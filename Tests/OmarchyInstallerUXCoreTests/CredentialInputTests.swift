@@ -11,6 +11,7 @@
     func testValidityMatchesMachineOwnerAuthorization() {
       let usernames = [
         "", "owner", "own.er", "own_er", "own-er", "Owner1",
+        "firstname.lastname@company.com",
         "owner name", "owner!", "øwner",
         String(repeating: "a", count: 255),
         String(repeating: "a", count: 256),
@@ -42,6 +43,9 @@
     func testReasonsExplainOnlyRealRejections() {
       XCTAssertNil(CredentialInput(username: "", password: "").usernameReason)
       XCTAssertNil(CredentialInput(username: "owner", password: "").usernameReason)
+      XCTAssertNil(
+        CredentialInput(username: "firstname.lastname@company.com", password: "").usernameReason
+      )
       XCTAssertNotNil(
         CredentialInput(username: "owner name", password: "").usernameReason
       )

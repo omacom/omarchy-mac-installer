@@ -1913,6 +1913,10 @@ class Step2ScriptTests(unittest.TestCase):
         with self.assertRaises(AsahiAdapterError):
             self.make("scott")
 
+    def test_an_owner_with_at_sign_is_accepted_and_quoted(self):
+        owner = "firstname.lastname@company.com"
+        self.assertIn(f'OWNER="{owner}"', self.make(owner).read_text())
+
     def test_an_owner_that_could_break_the_script_is_refused(self):
         with self.assertRaises(AsahiAdapterError):
             self.make('scott"; rm -rf /; "')

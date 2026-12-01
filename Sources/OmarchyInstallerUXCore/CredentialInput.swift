@@ -41,12 +41,13 @@
           || (byte >= 65 && byte <= 90)
           || (byte >= 97 && byte <= 122)
           || byte == 46
+          || byte == 64
           || byte == 95
           || byte == 45
       }
       return allowed
         ? nil
-        : "Use your short macOS account name (letters, numbers, dots, underscores, or hyphens)."
+        : "Use your short macOS account name (letters, numbers, dots, underscores, hyphens, or @)."
     }
 
     public var passwordReason: String? {

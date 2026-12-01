@@ -12,6 +12,11 @@
           password: Data("owner-password".utf8)
         )
       )
+      let enterprise = try MachineOwnerAuthorization(
+        username: "firstname.lastname@company.com",
+        password: Data("owner-password".utf8)
+      )
+      XCTAssertEqual(enterprise.username, "firstname.lastname@company.com")
     }
 
     func testShellMetacharactersAreRejectedFromUsername() {
