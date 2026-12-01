@@ -378,6 +378,154 @@
       XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty)
     }
 
+    func testLargePayloadImportKeepsMemoryFootprintBounded() throws {
+      let payloadBytes: UInt64 = 128 * 1_048_576
+      let fixture = try makeLargePayloadFixture(payloadSizeBytes: payloadBytes)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+
+      let baseline = try Self.physicalFootprintBytes()
+      let observedPeak = ImportedByteObservation()
+      observedPeak.record(Int(baseline))
+
+      let importer = EngineHandoffPackageImporter(readArtifactChunk: { _, handle, limit in
+        let chunk = try handle.read(upToCount: limit)
+        if let current = try? Self.physicalFootprintBytes() {
+          observedPeak.record(Int(current))
+        }
+        return chunk
+      })
+      let imported = try importer.prepare(from: source, in: fixture.destination)
+      defer { try? FileManager.default.removeItem(at: imported.packageURL) }
+
+      let attributes = try FileManager.default.attributesOfItem(atPath: imported.payloadURL.path)
+      XCTAssertEqual((attributes[.size] as? NSNumber)?.uint64Value, payloadBytes)
+
+      let growthBytes = UInt64(max(0, observedPeak.maximum - Int(baseline)))
+      XCTAssertLessThan(
+        growthBytes,
+        32 * 1_048_576,
+        "Importing a 128 MiB payload grew physical footprint by \(growthBytes / 1_048_576) MiB"
+      )
+    }
+
+    private static func physicalFootprintBytes() throws -> UInt64 {
+      var info = task_vm_info_data_t()
+      var count = mach_msg_type_number_t(
+        MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
+      )
+      let status = withUnsafeMutablePointer(to: &info) { pointer in
+        pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
+          task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rebound, &count)
+        }
+      }
+      guard status == KERN_SUCCESS else {
+        throw CocoaError(.fileReadUnknown)
+      }
+      return info.phys_footprint
+    }
+
+    private func makeLargePayloadFixture(payloadSizeBytes: UInt64) throws -> ImportFixture {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "omarchy-helper-import-large-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      let source = root.appendingPathComponent("source", isDirectory: true)
+      let destination = root.appendingPathComponent("destination", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: source,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      try FileManager.default.createDirectory(
+        at: destination,
+        withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700]
+      )
+
+      let engine = Data("engine-a".utf8)
+      let metadata = Data("metadata".utf8)
+      let restoreImage = Data("signed decoder".utf8)
+      let engineURL = source.appendingPathComponent("engine.tar.gz")
+      let metadataURL = source.appendingPathComponent("installer-data.json")
+      let payloadURL = source.appendingPathComponent("omarchy.img.zst")
+      try writePrivate(engine, to: engineURL)
+      try writePrivate(metadata, to: metadataURL)
+      try writePrivate(
+        restoreImage,
+        to: source.appendingPathComponent(RestoreImageHelper.fileName)
+      )
+
+      FileManager.default.createFile(
+        atPath: payloadURL.path,
+        contents: nil,
+        attributes: [.posixPermissions: 0o600]
+      )
+      let writer = try FileHandle(forWritingTo: payloadURL)
+      var hasher = SHA256()
+      let block = Data(repeating: 0x5A, count: 1_048_576)
+      var remaining = payloadSizeBytes
+      while remaining > 0 {
+        try autoreleasepool {
+          let step = Int(min(remaining, UInt64(block.count)))
+          let slice = step == block.count ? block : block.prefix(step)
+          try writer.write(contentsOf: slice)
+          hasher.update(data: slice)
+          remaining -= UInt64(step)
+        }
+      }
+      try writer.close()
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o400],
+        ofItemAtPath: payloadURL.path
+      )
+
+      let bindingDigest = digest(Data("binding".utf8))
+      let engineDigest = digest(engine)
+      let metadataDigest = digest(metadata)
+      let payloadDigest =
+        "sha256:" + hasher.finalize().map { String(format: "%02x", $0) }.joined()
+      let layoutDigest = digest(Data("layout".utf8))
+      let engineVersion = "v0.9.0-omarchy.2"
+      let planDigest = lengthPrefixedDigest([
+        "apple,j314s", "disk0", layoutDigest, "free", "disk0s3",
+        "2000", "1000", engineVersion, engineDigest, metadataDigest,
+        payloadDigest, "enterOneTrueRecovery,authenticateMachineOwner",
+      ])
+
+      let manifest = Data(
+        """
+        {"format":1,"binding_digest":"\(bindingDigest)","request_file":"request.json","identity_file":"identity.json","engine":{"file_name":"engine.tar.gz","digest":"\(engineDigest)","size_bytes":\(engine.count)},"metadata":{"file_name":"installer-data.json","digest":"\(metadataDigest)","size_bytes":\(metadata.count)},"payload":{"file_name":"omarchy.img.zst","digest":"\(payloadDigest)","size_bytes":\(payloadSizeBytes)},"restore_image":{"file_name":"\(RestoreImageHelper.fileName)","digest":"\(digest(restoreImage))","size_bytes":\(restoreImage.count)}}
+        """.utf8
+      )
+      let request = Data(
+        """
+        {"format":1,"operation":"install","plan_digest":"\(planDigest)","device_identifier":"apple,j314s","store_identifier":"disk0","layout_digest":"\(layoutDigest)","candidate_kind":"free","source_identifier":"disk0s3","offset_bytes":2000,"length_bytes":1000,"engine_version":"\(engineVersion)","required_human_steps":["enterOneTrueRecovery","authenticateMachineOwner"]}
+        """.utf8
+      )
+      let identity = Data(
+        """
+        {"format":1,"binding_digest":"\(bindingDigest)","trust_root_fingerprint":"\(digest(Data("root".utf8)))","catalog_sequence":40,"catalog_payload_digest":"\(digest(Data("catalog".utf8)))","plan_digest":"\(planDigest)","engine_digest":"\(engineDigest)","metadata_digest":"\(metadataDigest)","payload_digest":"\(payloadDigest)"}
+        """.utf8
+      )
+      try writePrivate(manifest, to: source.appendingPathComponent("manifest.json"))
+      try writePrivate(request, to: source.appendingPathComponent("request.json"))
+      try writePrivate(identity, to: source.appendingPathComponent("identity.json"))
+
+      return ImportFixture(
+        root: root,
+        source: source,
+        destination: destination,
+        engineURL: engineURL,
+        requestURL: source.appendingPathComponent("request.json"),
+        engine: engine,
+        metadata: metadata,
+        payload: Data(),
+        repairManifest: nil
+      )
+    }
+
     private func makeFixture(
       extraManifestField: Bool = false,
       corruptPayload: Bool = false,
