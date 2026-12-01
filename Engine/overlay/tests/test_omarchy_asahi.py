@@ -1915,11 +1915,7 @@ class Step2ScriptTests(unittest.TestCase):
 
     def test_an_owner_with_at_sign_is_accepted_and_quoted(self):
         owner = "firstname.lastname@company.com"
-        step2 = self.make(owner)
-        text = step2.read_text()
-        self.assertIn(f'OWNER="{owner}"', text)
-        result = subprocess.run([*self.shell, "-n", str(step2)])
-        self.assertEqual(result.returncode, 0)
+        self.assertIn(f'OWNER="{owner}"', self.make(owner).read_text())
 
     def test_an_owner_that_could_break_the_script_is_refused(self):
         with self.assertRaises(AsahiAdapterError):

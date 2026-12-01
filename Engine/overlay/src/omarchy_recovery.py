@@ -226,7 +226,7 @@ def source_bootstrap(dutil, source_os, authorized_owner=None, target_group=None)
               for user in users.get("Users", []) if user.get("VolumeOwner") is True}
     if authorized_owner is None:
         authorized_owner = os.environ.get("OMARCHY_MACHINE_OWNER", "")
-    if not isinstance(authorized_owner, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,255}", authorized_owner):
+    if not isinstance(authorized_owner, str) or not re.fullmatch(r"[A-Za-z0-9._@-]{1,255}", authorized_owner):
         raise RecoveryError("authorized bootstrap owner is unavailable")
     source_preboot = dutil.get("info", "-plist", source_os.preboot)
     if identifier(source_preboot.get("VolumeUUID")) != identifier(source_os.preboot_vgid):

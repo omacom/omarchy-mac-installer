@@ -448,6 +448,7 @@ class RecoveryTests(unittest.TestCase):
         admin_path.parent.mkdir(parents=True)
         admin_path.write_bytes(plistlib.dumps({
             "source-user": {"GeneratedUID": owner_uuid},
+            "firstname.lastname@company.com": {"GeneratedUID": owner_uuid},
             "other-user": {"GeneratedUID": other_owner},
             "not-owner": {"GeneratedUID": SYSTEM},
         }))
@@ -474,6 +475,10 @@ class RecoveryTests(unittest.TestCase):
             "mode": "source-volume-owner", "sourceSystemUUID": source_uuid,
             "sourceGroupUUID": source_group, "ownerUUIDs": [owner_uuid],
         })
+        enterprise = recovery.target_config(
+            self.installer, ESP, str(self.esp), source_os, "firstname.lastname@company.com",
+        )
+        self.assertEqual(enterprise["bootstrap"], config["bootstrap"])
         for missing in ("", "unlisted", "not-owner"):
             with self.subTest(owner=missing), self.assertRaises(recovery.RecoveryError):
                 recovery.target_config(self.installer, ESP, str(self.esp), source_os, missing)
