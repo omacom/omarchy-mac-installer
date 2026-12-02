@@ -45,7 +45,8 @@
   "minimum_versions": {
     "omarchy-mac-boot": "20260921-10",
     "limine-mkinitcpio-hook": "1.39.0-2",
-    "m1n1-aurora": "1.6.1.aurora20-3"
+    "m1n1-aurora": "1.6.1.aurora20-3",
+    "aura": "1.0.0b13.r20261118-1"
   },
   "channel": {
     "repository": "omarchy",
@@ -60,6 +61,10 @@
           "omarchy-settings": "omarchy-settings-dev",
           "omarchy-mac": "omarchy-mac",
           "omarchy-mac-boot": "omarchy-mac-boot"
+        },
+        "boot_loader": {
+          "stage2": "aura",
+          "stage1": "m1n1-aurora"
         }
       },
       "rc": {
@@ -68,6 +73,10 @@
           "omarchy-settings": "omarchy-settings",
           "omarchy-mac": "omarchy-mac",
           "omarchy-mac-boot": "omarchy-mac-boot"
+        },
+        "boot_loader": {
+          "stage2": "aura",
+          "stage1": "m1n1-aurora"
         }
       },
       "stable": {
@@ -125,5 +134,19 @@
     "t8122-j613",
     "t8122-j615",
     "t8140-j700"
+  ],
+  "edge_device_trees": [
+    "t6040-j614s",
+    "t6040-j616s",
+    "t6040-j773s",
+    "t6041-j575c",
+    "t6041-j614c",
+    "t6041-j616c",
+    "t8132-j604",
+    "t8132-j623",
+    "t8132-j624",
+    "t8132-j713",
+    "t8132-j715",
+    "t8132-j773g"
   ]
 }

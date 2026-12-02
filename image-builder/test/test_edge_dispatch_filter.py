@@ -17,7 +17,7 @@ FILTER = ROOT / "bin/edge-dispatch-filter"
 _loader = importlib.machinery.SourceFileLoader("edge_dispatch_filter", str(FILTER))
 edge_filter = importlib.util.module_from_spec(importlib.util.spec_from_loader("edge_dispatch_filter", _loader))
 _loader.exec_module(edge_filter)
-SET_NAMES = [fixtures.CHANNEL_NAMES.get(role, role) for role in fixtures.VERSIONS]
+SET_NAMES = [fixtures.CHANNEL_NAMES.get(role, role) for role in fixtures.VERSIONS] + ["aura"]
 
 
 def write_repo(path: Path, packages: dict[str, dict]) -> Path:
@@ -42,8 +42,8 @@ def write_repo(path: Path, packages: dict[str, dict]) -> Path:
     return path
 
 
-EDGE_ORDER = ("omarchy", "asahi-alarm", "core", "extra", "alarm", "aur")
-CANDIDATE_ORDER = ("asahi-alarm", "core", "extra", "alarm", "aur", "omarchy")
+EDGE_ORDER = ("omarchy", "core", "extra", "alarm", "aur")
+LAST_ORDER = ("core", "extra", "alarm", "aur", "omarchy")
 
 
 def template(order) -> bytes:
@@ -95,7 +95,7 @@ class EdgeDispatchFilterTest(unittest.TestCase):
         cls.base = Path(cls.tmp.name)
         # Edge's order, [omarchy] first, and a runtime whose template puts it last.
         cls.database, cls.runtime, cls.settings = make_edge(cls.base / "edge")
-        cls.last = make_edge(cls.base / "edge-last", CANDIDATE_ORDER)
+        cls.last = make_edge(cls.base / "edge-last", LAST_ORDER)
         # Arch Linux ARM's extra carries hyprland, a vulkan-driver of its own, a walker too old for
         # omarchy-dev, a libthing new enough for walker and a provider of zram-generator.
         cls.repos = cls.base / "repos"
@@ -103,7 +103,7 @@ class EdgeDispatchFilterTest(unittest.TestCase):
         write_repo(cls.repos / "extra.db", {"hyprland": {}, "mesa": {"provides": ["vulkan-driver"]},
                                             "walker": {"version": "1.0-1"}, "libthing": {"version": "3.0-1"},
                                             "zram-tools": {"provides": ["zram-generator"]}})
-        for name in ("asahi-alarm", "core", "alarm", "aur"):
+        for name in ("core", "alarm", "aur"):
             write_repo(cls.repos / f"{name}.db", {f"{name}-placeholder": {}})
 
     @classmethod
@@ -124,7 +124,7 @@ class EdgeDispatchFilterTest(unittest.TestCase):
 
     def test_a_channel_set_package_is_relevant(self):
         # The unified image's set: the runtime and every Aurora boot and support package.
-        for name in ("linux-aurora", "m1n1-aurora", "uboot-aurora", "aurora-audio", "alsa-ucm-conf-aurora", "speakerguardd",
+        for name in ("linux-aurora", "aura", "m1n1-aurora", "uboot-aurora", "aurora-audio", "alsa-ucm-conf-aurora", "speakerguardd",
                      "omarchy-aurora-firmware", "mesa-aurora", "vulkan-aurora", "aurora-bless", "omarchy-dev",
                      "omarchy-settings-dev", "omarchy-mac", "omarchy-mac-boot"):
             decision = self.decide(name, "claude-code")
@@ -132,7 +132,12 @@ class EdgeDispatchFilterTest(unittest.TestCase):
             self.assertEqual(decision["matched"], [name])
 
     def test_the_replaced_asahi_boot_chain_does_not_trigger_an_image(self):
-        self.assertFalse(self.decide("aura", "m1n1-neo", "uboot-asahi")["relevant"])
+        self.assertFalse(self.decide("m1n1-neo", "uboot-asahi")["relevant"])
+
+    def test_the_edge_boot_loader_and_its_stage1_source_trigger_an_image(self):
+        # Edge installs aura and stages m1n1-aurora's raw Stage 1: a publish of either changes the image.
+        for name in ("aura", "m1n1-aurora"):
+            self.assertEqual(self.decide(name)["matched"], [name], name)
 
     def test_runtime_lists_builder_packages_and_their_dependencies_are_relevant(self):
         self.assertEqual(self.decide("zram-generator")["matched"], ["zram-generator"], "the runtime's aarch64 list")
@@ -153,7 +158,7 @@ class EdgeDispatchFilterTest(unittest.TestCase):
 
     def test_the_runtime_template_orders_the_repositories(self):
         self.assertEqual(self.decide()["repository_order"], list(EDGE_ORDER))
-        self.assertEqual(self.decide(edge=self.last)["repository_order"], list(CANDIDATE_ORDER))
+        self.assertEqual(self.decide(edge=self.last)["repository_order"], list(LAST_ORDER))
 
     def test_a_package_both_omarchy_and_alarm_carry_is_omarchys_on_edge(self):
         decision = self.decide("hyprland", "nvidia-utils")
@@ -174,9 +179,9 @@ class EdgeDispatchFilterTest(unittest.TestCase):
         for name, text, message in (
                 ("missing", False, "no Apple pacman template"),
                 ("short", template(tuple(n for n in EDGE_ORDER if n != "extra")),
-                 "names the repositories omarchy asahi-alarm core alarm aur, not"),
+                 "names the repositories omarchy core alarm aur, not"),
                 ("short-without-aur", template(tuple(n for n in EDGE_ORDER if n not in ("extra", "aur"))),
-                 "names the repositories omarchy asahi-alarm core alarm, not"),
+                 "names the repositories omarchy core alarm, not"),
                 ("extra", template(EDGE_ORDER + ("testing",)), "not the pinned"),
                 ("crlf-missing", template(EDGE_ORDER[1:]).replace(b"\n", b"\r\n"), "not the pinned")):
             with self.subTest(name), self.assertRaisesRegex(ValueError, message):
@@ -197,7 +202,7 @@ class EdgeDispatchFilterTest(unittest.TestCase):
         self.assertIn("archive=$candidates/$(candidate_archive omarchy-settings)", builder)
         self.assertEqual(edge_filter.TEMPLATE,
                          "usr/share/omarchy/default/pacman/aarch64-apple/pacman-{channel}.conf")
-        self.assertIn("repository_order=(" + " ".join(CANDIDATE_ORDER) + ")", builder)
+        self.assertIn("repository_order=(" + " ".join(EDGE_ORDER) + ")", builder)
 
     def test_without_the_other_repositories_it_over_matches(self):
         decision = self.decide("hyprland", "nvidia-utils", "claude-code", repos=False)

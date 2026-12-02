@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Inspection fails an image whose boot components are missing or differ from the set."""
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
+import json
 import shutil
 import sys
 import tempfile
@@ -15,9 +17,9 @@ import fixtures  # noqa: E402
 
 inspection = fixtures.load("inspection", "builder/inspection.py")
 inspection.OWNER_UID = os.geteuid()
-CHECKS = ("candidate-versions", "runtime-sources", "minimum-versions", "refused-packages", "apple-packages", "installed-boot-payloads",
+CHECKS = ("candidate-versions", "runtime-sources", "boot-loader", "minimum-versions", "refused-packages", "apple-packages", "installed-boot-payloads",
           "candidate-files", "package-mtrees",
-          "m1n1-stage2", "aurora-device-trees", "limine-uki", "embedded-initramfs", "boot-splash", "boot-maintenance",
+          "m1n1-stage2", "ctxr-uboot", "aurora-device-trees", "limine-uki", "embedded-initramfs", "display-gate-modules", "boot-splash", "boot-maintenance",
           "image-target", "first-boot", "snapshots", "pacman-config", "installed-system", "speaker-routing", "factory")
 # Fixture roots live on whatever filesystem the tests run on: these paths stand in for btrfs subvolumes.
 SUBVOLUMES: set[Path] = set()
@@ -103,9 +105,20 @@ class InspectionTest(unittest.TestCase):
         for check in CHECKS:
             self.assertEqual(report["checks"][check]["result"], "passed", (check, report["checks"][check]))
         self.assertEqual(report["result"], "passed")
-        self.assertEqual(report["m1n1_stage2"]["device_trees"], 36)
+        # The kernel carries the edge-only trees too; stage 2 takes every tree it ships.
+        self.assertEqual(report["m1n1_stage2"]["device_trees"], len(fixtures.MODELS) + 1)
+        # An edge image (the fixture's lane) admits the edge-only Macs as well.
         self.assertEqual(report["supported_models"], sorted(fixtures.MODELS))
-        self.assertEqual(len(report["supported_models"]), 35)
+        # Counted from the manifest rather than the policy the check reads, so a
+        # bucket losing a board cannot agree with itself.
+        qualified = [
+            identifier
+            for identifier, record in json.loads(
+                (fixtures.ROOT.parent / "scripts/supported-models.json").read_text()
+            )["macs"].items()
+            if record.get("qualified") in ("edge", "rc", "stable")
+        ]
+        self.assertEqual(len(report["supported_models"]), len(qualified))
         self.assertNotIn("hardware_profile", report)
         self.assertEqual(report["hardware_setup"], "build")
 
@@ -131,6 +144,91 @@ class InspectionTest(unittest.TestCase):
         summary.write_text(__import__("json").dumps(value))
         with self.assertRaisesRegex(inspection.InspectionError, "retired hardware profile"):
             inspection.Candidates(imported)
+
+    def uki_with_initramfs_modules(self, *modules):
+        """The image's UKI with an initramfs carrying MODULES as packaged .ko files."""
+        uki = self.root / "boot/efi/EFI/Linux/omarchy_linux-aurora.efi"
+        sections = dict(inspection.limine.pe_sections(uki))
+        extra = fixtures.initramfs({f"usr/lib/modules/{fixtures.RELEASE}/kernel/drivers/{m}.ko": b"ko" for m in modules})
+        sections[".initrd"] = sections[".initrd"] + extra
+        uki.write_bytes(fixtures.pe_image(sections))
+
+    def display_gate_dropin(self):
+        dropin = self.root / inspection.DISPLAY_GATE_DROPIN
+        dropin.parent.mkdir(parents=True, exist_ok=True)
+        dropin.write_text("MODULES+=(phy-apple-t6040-usb2 mux-apple-display-crossbar atc-t6050-dp phy-apple-atc phy-apple-dptx)\n")
+
+    def test_an_image_without_the_display_gate_dropin_holds_no_modules(self):
+        # Today's lanes: the kernel ships some gate modules, but omarchy-mac-boot has no drop-in yet.
+        candidates = inspection.Candidates(self.candidates)
+        candidates._listings[inspection.KERNEL] = candidates.listing(inspection.KERNEL) + [
+            f"usr/lib/modules/{fixtures.RELEASE}/kernel/drivers/phy/apple/phy-apple-dptx.ko.zst"]
+        self.assertIn("no display gate drop-in", inspection.check_display_gate_modules(self.root, candidates))
+
+    def test_a_kernel_without_display_gate_modules_needs_none(self):
+        self.display_gate_dropin()
+        self.assertIn("ships none", inspection.check_display_gate_modules(self.root, inspection.Candidates(self.candidates)))
+
+    def test_the_display_gate_modules_a_kernel_ships_must_be_in_the_initramfs(self):
+        # out6: the J616s DP PHY was on the root only, so the first boot's display gate gave up.
+        self.display_gate_dropin()
+        shipped = [f"usr/lib/modules/{fixtures.RELEASE}/kernel/drivers/phy/apple/{m}.ko.zst"
+                   for m in ("phy-apple-t6040-usb2", "mux-apple-display-crossbar", "atc_t6050_dp", "phy-apple-atc",
+                             "phy-apple-dptx")]
+        candidates = inspection.Candidates(self.candidates)
+        listing = candidates.listing(inspection.KERNEL)
+        candidates._listings[inspection.KERNEL] = listing + shipped
+        with self.assertRaisesRegex(inspection.InspectionError, "lacks the display gate's .*phy-apple-t6040-usb2"):
+            inspection.check_display_gate_modules(self.root, candidates)
+        self.uki_with_initramfs_modules("mux-apple-display-crossbar", "atc-t6050-dp", "phy-apple-atc", "phy-apple-dptx")
+        with self.assertRaisesRegex(inspection.InspectionError, r"lacks the display gate's phy-apple-t6040-usb2 \("):
+            inspection.check_display_gate_modules(self.root, candidates)
+        self.uki_with_initramfs_modules("phy_apple_t6040_usb2")
+        self.assertIn("phy-apple-t6040-usb2", inspection.check_display_gate_modules(self.root, candidates))
+
+    def test_an_image_without_the_confined_stage2_needs_no_ctxr_uboot(self):
+        report = self.inspect()
+        self.assertEqual(report["checks"]["ctxr-uboot"]["result"], "passed")
+        self.assertIn("no confined Stage 2", report["checks"]["ctxr-uboot"]["detail"])
+
+    def confined_candidates(self, uboot=b"u-boot"):
+        """The fixture set as an aura set: aura's boot object and the given U-Boot."""
+        candidates = inspection.Candidates(self.candidates)
+        candidates.loader = {"stage2": "aura", "stage1": "m1n1-aurora"}
+        member = candidates.member
+        staged = {"usr/share/aura/stage1/aura-boot.macho": b"aura boot object",
+                  "usr/lib/asahi-boot/u-boot-nodtb.bin": uboot}
+        candidates.member = lambda name, path: staged[path] if path in staged else member(name, path)
+        return candidates
+
+    def stage_confined(self, confined=None, macho=b"aura boot object"):
+        stage2 = (self.root / "boot/efi/m1n1/boot.bin").read_bytes()
+        (self.root / "boot/efi/m1n1/boot-ctxr.bin").write_bytes(stage2 if confined is None else confined)
+        path = self.root / "boot/efi/aurora/stage1.macho"
+        path.unlink(missing_ok=True)
+        if macho is not None:
+            path.write_bytes(macho)
+
+    def test_the_confined_stage2_needs_a_uboot_that_reads_the_ctxr_window(self):
+        # A J616s booted on one CPU with uboot-aurora d30213e, which predates u-boot#32.
+        self.stage_confined()
+        self.assertFails("ctxr-uboot", "not aura")
+        with self.assertRaisesRegex(inspection.InspectionError, "aurora-silicon/u-boot#32"):
+            inspection.check_ctxr_uboot(self.root, self.confined_candidates())
+        candidates = self.confined_candidates(b"u-boot " + inspection.CTXR_WINDOW_PROPERTY)
+        self.assertIn("u-boot#32", inspection.check_ctxr_uboot(self.root, candidates))
+
+    def test_the_staged_m4_boot_payloads_must_be_the_sets(self):
+        # What an execute-window Mac loads is the staged copies, so a stale one is caught.
+        stage2 = (self.root / "boot/efi/m1n1/boot.bin").read_bytes()
+        candidates = self.confined_candidates(b"u-boot " + inspection.CTXR_WINDOW_PROPERTY)
+        for confined, macho, message in ((stage2 + b"stale", b"aura boot object", "the inspected common bundle"),
+                                         (None, b"another boot object", "the authenticated aura package"),
+                                         (None, None, "the authenticated aura package")):
+            with self.subTest(message=message, macho=macho):
+                self.stage_confined(confined, macho)
+                with self.assertRaisesRegex(inspection.InspectionError, message):
+                    inspection.check_ctxr_uboot(self.root, candidates)
 
     def test_the_j700_boot_payloads_must_be_the_sets(self):
         for rel, data in (("boot/efi/aurora/stage1-j700.bin", b"another stage 1"),
@@ -179,7 +277,7 @@ class InspectionTest(unittest.TestCase):
             "another m1n1": dict(m1n1=b"some other m1n1 build"),
             "a missing device tree": dict(dtbs=sorted(["s8000-n66", *fixtures.MODELS], key=str.encode)[:-1]),
             "device trees out of C order": dict(dtbs=sorted(["s8000-n66", *fixtures.MODELS], key=str.encode, reverse=True)),
-            "an extra device tree": dict(dtbs=[*sorted(["s8000-n66", *fixtures.MODELS], key=str.encode), "t8132-j604"]),
+            "an extra device tree": dict(dtbs=[*sorted(["s8000-n66", *fixtures.MODELS], key=str.encode), "t8152-j804"]),
             "another U-Boot": dict(uboot=b"stock asahi u-boot"),
             "trailing bytes": dict(tail=b"\x00\x01binary"),
             "options the image does not set": dict(tail=b"chosen.bootargs=init=/bin/sh\n"),
@@ -234,10 +332,19 @@ class InspectionTest(unittest.TestCase):
         self.assertFails("boot-maintenance", "Limine loader")
 
     def test_mac_without_an_aurora_device_tree(self):
-        policy = dict(fixtures.POLICY, device_trees=[*fixtures.POLICY["device_trees"], "t8132-j604"])
+        policy = dict(fixtures.POLICY, device_trees=[*fixtures.POLICY["device_trees"], "t8152-j804"])
         report = {}
-        with self.assertRaisesRegex(inspection.InspectionError, "t8132-j604"):
+        with self.assertRaisesRegex(inspection.InspectionError, "t8152-j804"):
             inspection.check_supported_models(self.root, inspection.Candidates(self.candidates), report, policy)
+
+    def test_an_edge_only_device_tree_is_required_on_edge_alone(self):
+        policy = dict(fixtures.POLICY, edge_device_trees=["t8152-j804"])
+        candidates = inspection.Candidates(self.candidates)
+        for channel in (None, "rc", "stable"):
+            with self.subTest(channel):
+                inspection.check_supported_models(self.root, candidates, {}, policy, channel)
+        with self.assertRaisesRegex(inspection.InspectionError, "t8152-j804"):
+            inspection.check_supported_models(self.root, candidates, {}, policy, "edge")
 
     def test_limine_loader_menu_and_uki(self):
         esp = type("Esp", (), {"__truediv__": lambda _, rel: self.root / "boot/efi" / rel})()
@@ -621,6 +728,17 @@ class InspectionTest(unittest.TestCase):
         (install / "omarchy-aarch64-apple.packages").symlink_to("omarchy-apple-silicon.packages")
         self.assertEqual(self.inspect()["apple_package_list"], "omarchy-apple-silicon.packages")
 
+    def test_apple_package_list_takes_the_lanes_tool_names(self):
+        install = self.root / "usr/share/omarchy/install"
+        (install / "omarchy-apple-silicon.packages").write_text("omarchy-mac\naurora-scripts\n")
+        self.assertFails("apple-packages", "names packages that are not installed: aurora-scripts$")
+        # A lane without the imports installs asahi-alarm's name for it.
+        entry = self.root / "var/lib/pacman/local/asahi-scripts-1-1"
+        entry.mkdir(parents=True)
+        (entry / "desc").write_text("%NAME%\nasahi-scripts\n\n%VERSION%\n1-1\n\n")
+        report = self.inspect()
+        self.assertEqual(report["checks"]["apple-packages"]["result"], "passed", report["checks"]["apple-packages"])
+
     def test_apple_package_list_prefers_upstreams_name(self):
         install = self.root / "usr/share/omarchy/install"
         (install / "omarchy-apple.packages").write_text("omarchy-mac\nnot-installed\n")
@@ -840,7 +958,6 @@ class InspectionTest(unittest.TestCase):
     def test_pacman_config_follows_the_runtimes_apple_silicon_template(self):
         templates = self.root / "usr/share/omarchy/default/pacman"
         apple = "[options]\nArchitecture = auto\n\n[omarchy]\nServer = https://pkgs.omarchy.org/edge/$arch\n"
-        apple += "\n[asahi-alarm]\nServer = https://github.com/asahi-alarm/asahi-alarm/releases/download/aarch64\n"
         apple += "".join(f"\n[{r}]\nInclude = /etc/pacman.d/mirrorlist\n" for r in ("core", "extra", "alarm", "aur"))
         (templates / "apple-silicon").mkdir()
         (templates / "apple-silicon/pacman-edge.conf").write_text(apple)
@@ -854,7 +971,6 @@ class InspectionTest(unittest.TestCase):
     def test_pacman_config_prefers_omarchy_macs_template(self):
         runtime = self.root / "usr/share/omarchy/default/pacman"
         apple = "[options]\nArchitecture = auto\n\n[omarchy]\nServer = https://pkgs.omarchy.org/edge/$arch\n"
-        apple += "\n[asahi-alarm]\nServer = https://github.com/asahi-alarm/asahi-alarm/releases/download/aarch64\n"
         apple += "".join(f"\n[{r}]\nInclude = /etc/pacman.d/mirrorlist\n" for r in ("core", "extra", "alarm", "aur"))
         (runtime / "apple-silicon").mkdir()
         (runtime / "apple-silicon/pacman-edge.conf").write_text(apple)
@@ -872,7 +988,6 @@ class InspectionTest(unittest.TestCase):
     def test_pacman_config_follows_the_runtimes_aarch64_apple_templates(self):
         runtime = self.root / "usr/share/omarchy/default/pacman"
         apple = "[options]\nArchitecture = auto\n\n[omarchy]\nServer = https://pkgs.omarchy.org/edge/$arch\n"
-        apple += "\n[asahi-alarm]\nServer = https://github.com/asahi-alarm/asahi-alarm/releases/download/aarch64\n"
         apple += "".join(f"\n[{r}]\nInclude = /etc/pacman.d/mirrorlist\n" for r in ("core", "extra", "alarm", "aur"))
         for directory in (runtime / "apple-silicon", self.root / "usr/share/omarchy-mac/pacman"):
             directory.mkdir(parents=True)
@@ -998,9 +1113,8 @@ class RuntimeLayoutInspectionTest(unittest.TestCase):
                         self.assertEqual(report["result"], "passed", failed)
                         self.assertEqual(report["apple_package_list"], apple_list)
                         self.assertIn(pacman, report["checks"]["pacman-config"]["detail"])
-                        # The plain aarch64 template, without asahi-alarm, is not what the image installs.
+                        # The plain aarch64 template is not what the image installs.
                         template = root / "usr/share/omarchy/default/pacman/aarch64/pacman-edge.conf"
-                        self.assertNotIn("[asahi-alarm]", template.read_text())
                         (root / "etc/pacman.conf").write_bytes(
                             fixtures.test_image_pin.render(template.read_bytes(), fixtures.test_image_pin.pinned(summary)))
                         report = inspection.inspect(root, candidates, "edge", factory, trust=signer.trust)
@@ -1067,7 +1181,8 @@ class ChannelImageInspectionTest(unittest.TestCase):
         self.assertEqual(report["runtime_sources"], {"omarchy-mac": fixtures.SOURCE, "omarchy-mac-boot": fixtures.SOURCE})
         self.assertNotIn("test image pin", report["checks"]["pacman-config"]["detail"])
         self.assertEqual(report["installed_versions"]["omarchy-dev"], fixtures.CHANNEL_VERSIONS["omarchy"])
-        self.assertEqual(len(report["supported_models"]), 35)
+        # An edge image admits the edge-only Macs as well.
+        self.assertEqual(len(report["supported_models"]), len(fixtures.MODELS))
         self.assertFalse({"lane-channel", "install-receipt"} & set(report["checks"]), "edge inspects as it always has")
         self.assertNotIn("install_receipt", report)
 
@@ -1095,6 +1210,48 @@ class ChannelImageInspectionTest(unittest.TestCase):
     def test_the_factory_must_be_sealed_for_the_channel_set(self):
         fixtures.write(self.factory, "var/lib/omarchy/factory-sealed", "format=2\ncandidate_set=x\ncandidate_source_commit=y\n")
         self.assertFails("factory", "records another channel set")
+
+    def test_an_edge_image_boots_aura_behind_m1n1_auroras_neo_stage1(self):
+        report = self.inspect()
+        self.assertEqual(report["installed_versions"]["aura"], fixtures.AURA_VERSION)
+        self.assertIsNone(report["installed_versions"]["m1n1-aurora"], "the Stage 1 source is never installed")
+        self.assertIn("Stage 2 from aura, the MacBook Neo's raw Stage 1 from m1n1-aurora",
+                      report["checks"]["boot-loader"]["detail"])
+        self.assertIn("m1n1-aurora", report["checks"]["refused-packages"]["detail"])
+        self.assertNotIn("aura,", report["checks"]["refused-packages"]["detail"])
+        stage2 = fixtures.aura_contents()["usr/lib/asahi-boot/m1n1.bin"]
+        self.assertTrue((self.root / "boot/efi/m1n1/boot.bin").read_bytes().startswith(stage2))
+        self.assertEqual((self.root / "boot/efi/aurora/stage1-j700.bin").read_bytes(),
+                         fixtures.default_contents()["m1n1-aurora"]["usr/share/m1n1-aurora/stage1/m1n1-raw.bin"])
+
+    def test_an_edge_image_with_aura_s_own_stage1_fails(self):
+        # Edge new installs keep m1n1-aurora's Stage 1 until aura's is qualified on a Neo.
+        (self.root / "boot/efi/aurora/stage1-j700.bin").write_bytes(
+            fixtures.aura_contents()["usr/share/aura/stage1/aura-raw.bin"])
+        self.assertFails("installed-boot-payloads", "J700 Stage 1 does not match the authenticated m1n1-aurora package")
+
+    def test_an_edge_image_with_m1n1_aurora_installed_fails(self):
+        fixtures.local_package(self.root, "m1n1-aurora", fixtures.VERSIONS["m1n1-aurora"], [])
+        self.assertFails("refused-packages", "m1n1-aurora")
+        self.assertFails("candidate-versions", "m1n1-aurora is installed, but the set carries it only for its raw Stage 1")
+
+    def test_an_edge_image_with_m1n1_aurora_s_stage2_fails(self):
+        (self.root / "usr/lib/asahi-boot/m1n1.bin").write_bytes(
+            fixtures.default_contents()["m1n1-aurora"]["usr/lib/asahi-boot/m1n1.bin"])
+        self.assertFails("installed-boot-payloads", "m1n1.bin is not aura's")
+
+    def test_an_edge_set_must_carry_the_policys_boot_loader(self):
+        imported = Path(tempfile.mkdtemp(dir=self.base)) / "set"
+        shutil.copytree(self.set, imported)
+        imported.chmod(0o755)
+        summary = imported / "import.json"
+        summary.chmod(0o644)
+        value = json.loads(summary.read_text())
+        value["boot_loader"] = {"stage2": "aura", "stage1": "aura"}
+        summary.write_text(json.dumps(value))
+        report = inspection.inspect(self.root, imported, "edge", self.factory, trust=self.trust)
+        self.assertEqual(report["checks"]["boot-loader"]["result"], "failed")
+        self.assertRegex(report["checks"]["boot-loader"]["detail"], "is not the policy's")
 
 
 class StableChannelImageInspectionTest(unittest.TestCase):
@@ -1294,6 +1451,82 @@ class RcChannelImageInspectionTest(unittest.TestCase):
         self.assertFails("lane-channel", "the rc image installs edge's omarchy-dev")
         self.assertFails("installed-system", "packages-no-legacy")
 
+    def test_rc_boots_aura_behind_m1n1_auroras_neo_stage1(self):
+        report = self.inspect()
+        self.assertEqual(report["installed_versions"]["aura"], fixtures.AURA_VERSION)
+        self.assertIsNone(report["installed_versions"]["m1n1-aurora"])
+        self.assertIn("Stage 2 from aura, the MacBook Neo's raw Stage 1 from m1n1-aurora",
+                      report["checks"]["boot-loader"]["detail"])
+
+    def test_retired_asahi_alarm_is_stripped_only_when_omarchy_mac_carries_the_drop_helper(self):
+        # Without usr/bin/omarchy-mac-drop-asahi-alarm in the set's omarchy-mac, a template
+        # still naming [asahi-alarm] cannot pass with [asahi-alarm] stripped from /etc/pacman.conf.
+        template = self.root / "usr/share/omarchy/default/pacman/aarch64-apple/pacman-rc.conf"
+        clean = template.read_text()
+        with_asahi = clean.replace(
+            "[core]\n",
+            "[asahi-alarm]\nServer = https://github.com/asahi-alarm/asahi-alarm/releases/download/aarch64\n\n[core]\n",
+        )
+        template.write_text(with_asahi)
+        self.assertFails("pacman-config", "aarch64-apple rc configuration$")
+
+        # Even planting an untracked helper file in the root is refused unless omarchy-mac's
+        # authenticated archive carries it.
+        fixtures.write(self.root, "usr/bin/omarchy-mac-drop-asahi-alarm", "#!/bin/bash\n", 0o755)
+        self.assertFails("pacman-config", "aarch64-apple rc configuration$")
+
+        # With omarchy-mac carrying an executable usr/bin/omarchy-mac-drop-asahi-alarm,
+        # /etc/pacman.conf must match the 4.6.0-rc2 template with [asahi-alarm] stripped.
+        work = Path(tempfile.mkdtemp(dir=self.base))
+        contents = fixtures.channel_contents()
+        contents["omarchy-mac"]["usr/bin/omarchy-mac-drop-asahi-alarm"] = b"#!/bin/bash\n"
+        contents["omarchy-settings"]["usr/share/omarchy/default/pacman/aarch64-apple/pacman-rc.conf"] = (
+            with_asahi.encode()
+        )
+        versions = {
+            "omarchy": "4.6.0rc2-1",
+            "omarchy-settings": "4.6.0rc2-1",
+            "linux-aurora": "7.3.0.aurora2-2",
+            "linux-aurora-headers": "7.3.0.aurora2-2",
+        }
+        database, sha256 = fixtures.make_channel(work / "rc", self.channel, lane="rc",
+                                                 versions=versions, contents=contents)
+        channel_set = fixtures.load("channel_set", "builder/channel_set.py")
+        drop_set = work / "set"
+        drop_summary = channel_set.snapshot(database, sha256, "rc", work / "rc/packages", drop_set, self.trust,
+                                            release_tag="v4.6.0-rc2")
+        drop_root = work / "root"
+        fixtures.make_root(drop_root, drop_set, "e1b0e5e9b", lane="rc")
+        fixtures.write(drop_root, "var/lib/omarchy/install-receipt", fixtures.install_receipt("rc", "v4.6.0-rc2"))
+        # Restore the template extracted from the signed omarchy-settings archive (make_root overwrites it).
+        archive_template = (
+            fixtures.subprocess.check_output(
+                ["bsdtar", "-xOf", str(drop_set / next(p["filename"] for p in drop_summary["packages"]
+                                                       if p["name"] == "omarchy-settings")),
+                 "usr/share/omarchy/default/pacman/aarch64-apple/pacman-rc.conf"]
+            )
+        )
+        (drop_root / "usr/share/omarchy/default/pacman/aarch64-apple/pacman-rc.conf").write_bytes(archive_template)
+        drop_factory = work / "factory"
+        fixtures.make_factory(drop_factory, drop_root, drop_summary)
+        SUBVOLUMES.add(drop_root / ".snapshots")
+        report = inspection.inspect(drop_root, drop_set, "rc", drop_factory, trust=self.trust)
+        self.assertEqual(report["checks"]["pacman-config"]["result"], "passed", report["checks"]["pacman-config"])
+        self.assertIn("retired [asahi-alarm] stripped", report["checks"]["pacman-config"]["detail"])
+        self.assertEqual(report["result"], "passed",
+                         {k: v for k, v in report["checks"].items() if v["result"] != "passed"})
+        # A non-executable helper in the root does not qualify to strip [asahi-alarm].
+        (drop_root / "usr/bin/omarchy-mac-drop-asahi-alarm").chmod(0o644)
+        nonexec = inspection.inspect(drop_root, drop_set, "rc", drop_factory, trust=self.trust)
+        self.assertEqual(nonexec["checks"]["pacman-config"]["result"], "failed")
+        (drop_root / "usr/bin/omarchy-mac-drop-asahi-alarm").chmod(0o755)
+        # Leaving [asahi-alarm] unstripped in /etc/pacman.conf fails both pacman-config and installed-system.
+        (drop_root / "etc/pacman.conf").write_text(with_asahi)
+        bad = inspection.inspect(drop_root, drop_set, "rc", drop_factory, trust=self.trust)
+        self.assertEqual(bad["checks"]["pacman-config"]["result"], "failed")
+        self.assertIn("without retired [asahi-alarm]", bad["checks"]["pacman-config"]["detail"])
+        self.assertEqual(bad["checks"]["installed-system"]["result"], "failed")
+
 
 class TestImagePinTest(unittest.TestCase):
     TEMPLATE = b"# pacman\n\n[options]\nArchitecture = auto\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n"
@@ -1319,9 +1552,71 @@ class TestImagePinTest(unittest.TestCase):
         self.assertEqual(pin.pinned(self.summary(candidate_only=False)), [])
         self.assertEqual(pin.render(self.TEMPLATE, []), self.TEMPLATE)
 
+    def test_drop_repository_removes_only_that_section(self):
+        pin = fixtures.test_image_pin
+        with_asahi = (
+            b"[options]\nArchitecture = auto\n\n"
+            b"[omarchy]\nServer = https://pkgs.omarchy.org/rc/$arch\n\n"
+            b"[asahi-alarm]\nServer = https://github.com/asahi-alarm/asahi-alarm/releases/download/aarch64\n\n"
+            b"[core]\nInclude = /etc/pacman.d/mirrorlist\n"
+        )
+        expected = (
+            b"[options]\nArchitecture = auto\n\n"
+            b"[omarchy]\nServer = https://pkgs.omarchy.org/rc/$arch\n\n"
+            b"[core]\nInclude = /etc/pacman.d/mirrorlist\n"
+        )
+        self.assertEqual(pin.drop_repository(with_asahi, "asahi-alarm"), expected)
+        self.assertEqual(pin.drop_repository(expected, "asahi-alarm"), expected)
+        self.assertEqual(pin.render(with_asahi, [], ("asahi-alarm",)), expected)
+        with self.assertRaisesRegex(ValueError, "refusing to drop"):
+            pin.drop_repository(with_asahi, "options")
+
     def test_template_needs_one_options_section(self):
         with self.assertRaisesRegex(ValueError, "options"):
             fixtures.test_image_pin.render(b"[core]\n", ["omarchy"])
+
+
+
+class DeviceTreeCoverageTest(unittest.TestCase):
+    """Device trees are per board: the trust policy names one for every Mac the
+    catalogs may offer (every board qualified for a channel in
+    scripts/supported-models.json) and none beyond them. A board joins both
+    together, so the image can never admit a Mac its kernel cannot describe, or
+    carry a tree no catalog offers. A rung's own bucket holds the trees of the
+    boards that have qualified that far and no further, which the tighter
+    channels never offer."""
+
+    def test_every_supported_mac_has_exactly_one_policy_device_tree(self):
+        macs = json.loads(
+            (fixtures.ROOT.parent / "scripts/supported-models.json").read_text()
+        )["macs"]
+
+        def at(*levels):
+            return {
+                identifier.removeprefix("apple,")
+                for identifier, record in macs.items()
+                if record.get("qualified") in levels
+            }
+
+        boards = at("edge", "rc", "stable")
+        for key, level in (("rc_device_trees", "rc"), ("edge_device_trees", "edge")):
+            bucket = {tree.split("-", 1)[1] for tree in fixtures.POLICY.get(key, [])}
+            self.assertEqual(
+                sorted(bucket - at(level)), [], f"a {level}-only device tree for another Mac"
+            )
+        every = (
+            fixtures.POLICY["device_trees"]
+            + fixtures.POLICY.get("rc_device_trees", [])
+            + fixtures.POLICY.get("edge_device_trees", [])
+        )
+        trees = {}
+        for tree in every:
+            found = re.fullmatch(r"t([0-9a-f]{4})-([jk][0-9]+[a-z]*)", tree)
+            self.assertIsNotNone(found, f"{tree} is not t<chip>-<board>")
+            self.assertNotIn(found[2], trees, f"{found[2]} has two device trees")
+            trees[found[2]] = tree
+        self.assertEqual(sorted(set(trees) - boards), [], "device trees for Macs no catalog offers")
+        self.assertEqual(sorted(boards - set(trees)), [], "supported Macs without a device tree")
 
 
 if __name__ == "__main__":

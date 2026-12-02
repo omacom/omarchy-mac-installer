@@ -7,6 +7,9 @@
     public let catalogSignature: Data
     public let trustRoot: AppOwnedTrustRoot
     public let validationTime: Date
+    /// The channel whose URL the catalog came from; nil only where there is no
+    /// destination to check against.
+    public let expectedChannel: String?
     public let previouslyAcceptedCatalog: AcceptedCatalogIdentity?
     public let installerVersion: InstallerVersion?
     public let stagingDirectory: URL
@@ -17,6 +20,7 @@
       catalogSignature: Data,
       trustRoot: AppOwnedTrustRoot,
       validationTime: Date,
+      expectedChannel: String?,
       previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil,
       installerVersion: InstallerVersion? = nil,
       stagingDirectory: URL
@@ -26,6 +30,7 @@
       self.catalogSignature = catalogSignature
       self.trustRoot = trustRoot
       self.validationTime = validationTime
+      self.expectedChannel = expectedChannel
       self.previouslyAcceptedCatalog = previouslyAcceptedCatalog
       self.installerVersion = installerVersion
       self.stagingDirectory = stagingDirectory
@@ -111,8 +116,6 @@
   }
 
   public struct InstallerAssetPreparer: Sendable {
-    private static let explicitlyUnsupportedDevices = ["apple,j614s"]
-
     private let trustCore: AppleInstallerTrustCore
     private let stager: VerifiedArtifactStager
 
@@ -130,7 +133,8 @@
       _ request: InstallerAssetPreparationRequest,
       progress: ArtifactStagingProgressHandler? = nil,
       previouslyPrepared: PreparedInstallerAssets? = nil,
-      includePayload: Bool = true
+      includePayload: Bool = true,
+      onCatalogValidated: (@Sendable (AcceptedCatalogIdentity) throws -> Void)? = nil
     ) async throws -> PreparedInstallerAssets {
       let deviceIdentifier = try validateHost(request.host)
 
@@ -139,8 +143,10 @@
         signature: request.catalogSignature,
         trustRoot: request.trustRoot,
         now: request.validationTime,
+        expectedChannel: request.expectedChannel,
         previouslyAccepted: request.previouslyAcceptedCatalog
       )
+      try onCatalogValidated?(catalog.acceptedIdentity)
       if let compatibility = catalog.installerCompatibility,
         let current = request.installerVersion,
         !compatibility.accepts(current)
@@ -322,11 +328,7 @@
       if case .blocked(let reason) = host.eligibility {
         throw InstallerAssetPreparationError.hostBlocked(reason)
       }
-      let deviceIdentifier = host.identity.deviceIdentifier
-      guard !Self.explicitlyUnsupportedDevices.contains(deviceIdentifier) else {
-        throw InstallerAssetPreparationError.unsupportedDevice(deviceIdentifier)
-      }
-      return deviceIdentifier
+      return host.identity.deviceIdentifier
     }
   }
 #endif
