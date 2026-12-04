@@ -1442,6 +1442,41 @@
       XCTAssertNotNil(failure.device)
     }
 
+    func testUnlistedJ714sShowsItsNameAndCannotStartInstallation() async {
+      let environment = MockInstallerEnvironment()
+      environment.engineSupported = false
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M5 Pro · 1.2 TB free", supported: false,
+        unsupportedModel: UnsupportedModelDisplay(
+          deviceIdentifier: "apple,j714s", modelIdentifier: "Mac17,9",
+          supportedDeviceIdentifiers: ["apple,j314s"]))
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      guard case .unsupported(let failure) = session.phase else {
+        return XCTFail("Expected unsupported, got \(session.phase)")
+      }
+      XCTAssertTrue(failure.isBlockedModel)
+      XCTAssertEqual(
+        MacModelNames.name(for: "APPLE,J714S"),
+        "MacBook Pro 14-inch (M5 Pro, 2026)"
+      )
+      XCTAssertEqual(
+        MacModelNames.supportedFamiliesSummary(["apple,j714s"]),
+        "M5: MacBook Pro"
+      )
+      XCTAssertEqual(
+        failure.plainDetail,
+        "This Mac (MacBook Pro 14-inch (M5 Pro, 2026) · Mac17,9 · apple,j714s) isn’t included in this release."
+      )
+
+      await session.continueToPlan()
+      XCTAssertFalse(session.canStartInstallation)
+      session.presentInstallCredentials()
+      XCTAssertNil(session.credentialSheet.context)
+      XCTAssertEqual(environment.prepareCount, 0)
+      XCTAssertTrue(environment.calls.isEmpty)
+    }
+
     func testShutdownRetainsInstructionsForAcceptedAndFailedRequests() async throws {
       for accepted in [false, true] {
         let environment = MockInstallerEnvironment()
