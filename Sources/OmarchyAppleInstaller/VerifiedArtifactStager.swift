@@ -598,6 +598,7 @@ public struct VerifiedArtifactStager: Sendable {
     }
 
     let writer = try FileHandle(forWritingTo: destination)
+    _ = fcntl(writer.fileDescriptor, F_NOCACHE, 1)
     var hasher = SHA256()
     var size: UInt64 = 0
 
@@ -605,17 +606,25 @@ public struct VerifiedArtifactStager: Sendable {
       for part in parts {
         let reader = try FileHandle(forReadingFrom: part)
         defer { try? reader.close() }
-        while let chunk = try reader.read(upToCount: Self.chunkBytes),
-          !chunk.isEmpty
-        {
-          try Task.checkCancellation()
-          try writer.write(contentsOf: chunk)
-          hasher.update(data: chunk)
-          let total = size.addingReportingOverflow(UInt64(chunk.count))
-          guard !total.overflow else {
-            throw ArtifactStageError.invalidExpectedSize
+        _ = fcntl(reader.fileDescriptor, F_NOCACHE, 1)
+        while true {
+          let hasMore: Bool = try autoreleasepool {
+            guard let chunk = try reader.read(upToCount: Self.chunkBytes),
+              !chunk.isEmpty
+            else {
+              return false
+            }
+            try Task.checkCancellation()
+            try writer.write(contentsOf: chunk)
+            hasher.update(data: chunk)
+            let total = size.addingReportingOverflow(UInt64(chunk.count))
+            guard !total.overflow else {
+              throw ArtifactStageError.invalidExpectedSize
+            }
+            size = total.partialValue
+            return true
           }
-          size = total.partialValue
+          if !hasMore { break }
         }
       }
       try writer.close()
@@ -786,19 +795,27 @@ public struct VerifiedArtifactStager: Sendable {
     try Task.checkCancellation()
     let handle = try FileHandle(forReadingFrom: fileURL)
     defer { try? handle.close() }
+    _ = fcntl(handle.fileDescriptor, F_NOCACHE, 1)
     var hasher = SHA256()
     var size: UInt64 = 0
 
-    while let chunk = try handle.read(upToCount: Self.chunkBytes),
-      !chunk.isEmpty
-    {
-      try Task.checkCancellation()
-      let addition = UInt64(chunk.count)
-      guard !size.addingReportingOverflow(addition).overflow else {
-        throw ArtifactStageError.invalidExpectedSize
+    while true {
+      let hasMore: Bool = try autoreleasepool {
+        guard let chunk = try handle.read(upToCount: Self.chunkBytes),
+          !chunk.isEmpty
+        else {
+          return false
+        }
+        try Task.checkCancellation()
+        let addition = UInt64(chunk.count)
+        guard !size.addingReportingOverflow(addition).overflow else {
+          throw ArtifactStageError.invalidExpectedSize
+        }
+        size += addition
+        hasher.update(data: chunk)
+        return true
       }
-      size += addition
-      hasher.update(data: chunk)
+      if !hasMore { break }
     }
 
     let digest = SHA256Digest.prefixedHex(hasher.finalize())
