@@ -545,6 +545,66 @@ class AsahiStage1AdapterTests(unittest.TestCase):
             for name, data in entries.items():
                 archive.writestr(name, data)
 
+    def _m3_max_on(self, firmware):
+        installer = FakeInstaller(FakeDiskUtil([[self.free]]))
+        installer.sysinfo.device_class = "j516cap"
+        installer.ipsw = SimpleNamespace(version=firmware)
+        return installer
+
+    def _qualify_common_stage1(self, machines):
+        metadata = self._target_metadata()
+        metadata["aurora_stage1"] = {"kind": "common-raw-v1", "qualified_machines": machines}
+        self._write_metadata([metadata])
+
+    def test_a_27_2_m3_max_payload_without_a_qualified_aurora_stage1_is_refused_before_disk_changes(self):
+        def bare():
+            pass
+
+        def member_without_contract():
+            self._common_payload()
+
+        def member_qualified_for_another_firmware():
+            self._common_payload()
+            self._qualify_common_stage1({"j516cap": ["14.8.3"]})
+
+        def member_qualified_for_another_board():
+            self._common_payload()
+            self._qualify_common_stage1({"j700ap": ["27.2"]})
+
+        payload, metadata = self.payload.read_bytes(), self._target_metadata()
+        for prepare in (bare, member_without_contract, member_qualified_for_another_firmware,
+                        member_qualified_for_another_board):
+            with self.subTest(payload=prepare.__name__):
+                self.payload.write_bytes(payload)
+                self._write_metadata([dict(metadata)])
+                prepare()
+                installer = self._m3_max_on("27.2")
+                adapter = self._adapter(installer)
+
+                with self.assertRaisesRegex(AsahiAdapterError, "no qualified Aurora Stage 1"):
+                    adapter.preflight(self.plan)
+
+                self.assertFalse(adapter.preflight_complete)
+                self.assertEqual(installer.dutil.add_calls, [])
+
+    def test_a_27_2_m3_max_preflights_with_the_common_stage1_qualified_for_it(self):
+        self._common_payload()
+        self._qualify_common_stage1({"j516cap": ["27.2"]})
+        adapter = self._adapter(self._m3_max_on("27.2"))
+
+        adapter.preflight(self.plan)
+
+        self.assertTrue(adapter.preflight_complete)
+        self.assertTrue(adapter.common_stage1)
+
+    def test_an_m3_max_on_14_8_3_still_takes_the_asahi_stage1(self):
+        adapter = self._adapter(self._m3_max_on("14.8.3"))
+
+        adapter.preflight(self.plan)
+
+        self.assertTrue(adapter.preflight_complete)
+        self.assertFalse(adapter.common_stage1)
+
     def test_generic_image_preflights_neo_without_legacy_board_payloads(self):
         self._common_payload()
         metadata = self._target_metadata()
@@ -2286,6 +2346,32 @@ class BoardStage1Tests(unittest.TestCase):
                 target = self.write_generic(root)
                 with self.assertRaises(AsahiAdapterError):
                     install_board_stage1("j613ap", "26.6.2", package.__getitem__, self.UUID, str(target))
+                self.assertEqual(target.read_bytes(), b"asahi stage 1")
+
+    def test_a_27_2_m3_max_image_without_an_aurora_stage1_is_refused(self):
+        for package in ({}, {"esp/aurora/stage1.bin": j700_stage1()}):
+            with self.subTest(package=sorted(package)), tempfile.TemporaryDirectory() as root:
+                target = self.write_generic(root)
+                # A common image the template does not qualify for this Mac is not allowed.
+                with self.assertRaisesRegex(AsahiAdapterError, "no qualified Aurora Stage 1"):
+                    install_board_stage1("j516cap", "27.2", package.__getitem__, self.UUID, str(target))
+                self.assertEqual(target.read_bytes(), b"asahi stage 1")
+
+    def test_a_27_2_m3_max_gets_the_qualified_common_stage1(self):
+        package = {"esp/aurora/stage1.bin": j700_stage1()}
+        with tempfile.TemporaryDirectory() as root:
+            target = self.write_generic(root)
+            install_board_stage1("j516cap", "27.2", package.__getitem__, self.UUID, str(target),
+                                 common_allowed=True)
+            self.assertIn(self.UUID.encode(), target.read_bytes())
+
+    def test_only_the_m3_max_on_27_2_is_held_to_an_aurora_stage1(self):
+        for device_class, firmware in (("j516cap", "14.8.3"), ("j514cap", "27.2"),
+                                       ("j516sap", "27.2"), ("j313ap", "13.5")):
+            with self.subTest(device_class=device_class, firmware=firmware), \
+                    tempfile.TemporaryDirectory() as root:
+                target = self.write_generic(root)
+                install_board_stage1(device_class, firmware, {}.__getitem__, self.UUID, str(target))
                 self.assertEqual(target.read_bytes(), b"asahi stage 1")
 
     def test_common_stage1_is_used_on_every_admitted_board_with_zero_delay(self):
