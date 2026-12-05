@@ -6,10 +6,13 @@ import SwiftUI
 @MainActor
 private final class InstallerApplicationDelegate: NSObject, NSApplicationDelegate {
   static var removalInProgress = false
+  static var bootloaderUpdateInProgress = false
   static weak var session: InstallerSession?
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    if Self.removalInProgress || Self.session?.isExecutionInProgress == true {
+    if Self.removalInProgress || Self.bootloaderUpdateInProgress
+      || Self.session?.isExecutionInProgress == true
+    {
       NSSound.beep()
       return .terminateCancel
     }
@@ -73,6 +76,8 @@ struct OmarchyAppleInstallerApp: App {
   @State private var showsRemoval = false
   @State private var removalInProgress = false
   @State private var removalNeedsReview = false
+  @State private var showsBootloaderUpdate = false
+  @State private var bootloaderUpdateInProgress = false
   #if DEBUG
     @State private var simulation = SimulationControls()
   #endif
@@ -138,9 +143,10 @@ struct OmarchyAppleInstallerApp: App {
       ) { _ in
         liveSession?.cancelPrefetchOnQuit()
       }
-      .disabled(showsRemoval)
+      .disabled(showsRemoval || showsBootloaderUpdate)
       .windowDismissBehavior(
-        removalInProgress || liveSession?.isExecutionInProgress == true ? .disabled : .enabled
+        removalInProgress || bootloaderUpdateInProgress
+          || liveSession?.isExecutionInProgress == true ? .disabled : .enabled
       )
       .sheet(isPresented: $showsRemoval, onDismiss: { generation = UUID() }) {
         OmarchyRemovalSheet(
@@ -153,6 +159,17 @@ struct OmarchyAppleInstallerApp: App {
             }
           }, onClose: { showsRemoval = false }, onRequiresReview: { removalNeedsReview = true },
           simulationScenario: previewRemovalScenario)
+      }
+      .sheet(isPresented: $showsBootloaderUpdate, onDismiss: { generation = UUID() }) {
+        OmarchyBootloaderUpdateSheet(
+          isSimulation: isSimulation,
+          onBusyChanged: { busy in
+            bootloaderUpdateInProgress = busy
+            InstallerApplicationDelegate.bootloaderUpdateInProgress = busy
+            for window in NSApp.windows where window.sheetParent == nil {
+              window.standardWindowButton(.closeButton)?.isEnabled = !busy
+            }
+          }, onClose: { showsBootloaderUpdate = false })
       }
       .preferredColorScheme(previewColorScheme)
       .frame(minWidth: 640)
@@ -197,26 +214,34 @@ struct OmarchyAppleInstallerApp: App {
             }.disabled(removalInProgress)
             Divider()
             Button("Reset Simulation") {
-              guard !removalInProgress else { return }
+              guard !removalInProgress, !bootloaderUpdateInProgress else { return }
               showsRemoval = false
+              showsBootloaderUpdate = false
               removalNeedsReview = false
               simulation.reset()
               generation = UUID()
-            }.disabled(removalInProgress)
+            }.disabled(removalInProgress || bootloaderUpdateInProgress)
             Button("Scenario Guidance…") { simulation.showGuidance() }
           }
         }
       #endif
       CommandMenu("Installation") {
+        Button("Update Bootloader…") { showsBootloaderUpdate = true }
+          .disabled(
+            removalNeedsReview || showsRemoval || showsBootloaderUpdate
+              || liveSession?.canOpenRemoval != true)
         Button("Remove Omarchy…") { showsRemoval = true }
-          .disabled(removalNeedsReview || showsRemoval || liveSession?.canOpenRemoval != true)
+          .disabled(
+            removalNeedsReview || showsRemoval || showsBootloaderUpdate
+              || liveSession?.canOpenRemoval != true)
         if liveSession?.recoveryAccountDeferred == true {
           Button(
             liveSession?.recoveryAccountStarted == true
               ? PlainLanguage.finishRecoveryAccount : PlainLanguage.setUpRecoveryAccount
           ) { liveSession?.setUpRecoveryAccount() }
           .disabled(
-            removalNeedsReview || showsRemoval || liveSession?.canSetUpRecoveryAccount != true)
+            removalNeedsReview || showsRemoval || showsBootloaderUpdate
+              || liveSession?.canSetUpRecoveryAccount != true)
         }
       }
       if InstallerBuildProfile.current.showsReleaseChannels {
@@ -234,15 +259,15 @@ struct OmarchyAppleInstallerApp: App {
                 option, selected: channel, availability: availability))
           }
           .disabled(
-            removalNeedsReview || showsRemoval || liveSession?.canChangeChannel != true
-              || isSimulation || channel == nil)
+            removalNeedsReview || showsRemoval || showsBootloaderUpdate
+              || liveSession?.canChangeChannel != true || isSimulation || channel == nil)
           Divider()
           Button(PlainLanguage.channelMenuCheckAgain) {
             Task { await liveSession?.refreshChannelAvailability() }
           }
           .disabled(
-            removalNeedsReview || showsRemoval || liveSession?.canChangeChannel != true
-              || isSimulation || channel == nil)
+            removalNeedsReview || showsRemoval || showsBootloaderUpdate
+              || liveSession?.canChangeChannel != true || isSimulation || channel == nil)
         }
       }
     }

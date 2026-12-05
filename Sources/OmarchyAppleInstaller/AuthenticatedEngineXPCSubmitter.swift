@@ -19,6 +19,10 @@
       action: String, ticket: String, username: String, password: Data,
       reply: @escaping @Sendable (Data?, NSError?) -> Void)
 
+    func bootloaderUpdate(
+      action: String, ticket: String,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void)
+
     /// Removes the installer app the installer package left in
     /// /Applications, when that is safe; replies with a summary for logs.
     /// See `PackageInstalledAppRetirement`.
@@ -385,6 +389,55 @@
         }
       }
       return try JSONDecoder().decode(OmarchyRemovalReply.self, from: data)
+    }
+
+    public func bootloaderUpdate(
+      action: BootloaderUpdateAction, ticket: String = ""
+    ) async throws -> BootloaderUpdateReply {
+      do {
+        try await ping()
+      } catch {
+        throw EngineXPCSubmissionError.notSubmitted
+      }
+      let connection = makeConnection()
+      let handle = SendableXPCConnection(connection)
+      let timer = Task {
+        try await Task.sleep(for: .seconds(180))
+        handle.invalidate()
+      }
+      defer { timer.cancel() }
+      let data: Data = try await withCheckedThrowingContinuation { continuation in
+        let gate = EngineXPCReplyGate(continuation: continuation)
+        connection.interruptionHandler = {
+          gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+        }
+        connection.invalidationHandler = {
+          gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+        }
+        connection.activate()
+        guard
+          let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+            gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+            handle.invalidate()
+          }) as? ClosedEngineXPCService
+        else {
+          gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+          handle.invalidate()
+          return
+        }
+        proxy.bootloaderUpdate(action: action.rawValue, ticket: ticket) { payload, error in
+          defer { handle.invalidate() }
+          if let error {
+            gate.resume(throwing: EngineXPCErrorBridge.submissionError(error))
+          } else if let payload {
+            gate.resume(returning: payload)
+          } else {
+            gate.resume(throwing: EngineXPCSubmissionError.emptyResponse)
+          }
+        }
+      }
+      guard !data.isEmpty else { throw EngineXPCSubmissionError.emptyResponse }
+      return try JSONDecoder().decode(BootloaderUpdateReply.self, from: data)
     }
 
     public func recoveryAccount(
