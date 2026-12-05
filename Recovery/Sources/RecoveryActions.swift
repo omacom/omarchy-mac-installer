@@ -71,9 +71,68 @@ enum RecoveryActions {
   static var state: URL { volume.appendingPathComponent("Aurora/Recovery/State") }
   static var receipt: URL { state.appendingPathComponent("installation.json") }
   static var pendingInstallation: URL { state.appendingPathComponent("installation.pending.json") }
+  static func updateRequestURL() throws -> URL {
+    try RecoveryInstallData.directory(system: volume)
+      .appendingPathComponent(RecoveryUpdateRequest.fileName)
+  }
+  static func pendingUpdateRequest() -> RecoveryUpdateRequest? {
+    guard let url = try? updateRequestURL(),
+      FileManager.default.fileExists(atPath: url.path),
+      let data = try? RecoveryAccountInstaller.protectedRead(url, limit: 16384),
+      let request = try? RecoveryUpdateRequest.decode(data)
+    else { return nil }
+    return request
+  }
+  static var pendingJournalKind: RecoveryOperationKind? {
+    guard FileManager.default.fileExists(atPath: pendingInstallation.path),
+      let data = try? RecoveryAccountInstaller.protectedRead(pendingInstallation, limit: 65536),
+      let journal = try? JSONDecoder().decode(RecoveryInstallationJournal.self, from: data)
+    else { return nil }
+    return journal.operationKind
+  }
+  static var updating: Bool {
+    let journalKind = pendingJournalKind
+    guard let config = try? configuration.get() else { return journalKind == .update }
+    let currentReceipt: [String: Any]? = {
+      guard FileManager.default.fileExists(atPath: receipt.path),
+        let data = try? RecoveryAccountInstaller.protectedRead(receipt, limit: 65536),
+        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+      else { return nil }
+      return object
+    }()
+    let stagedStage1SHA256: String = {
+      guard let m = try? manifest(),
+        let files = m["files"] as? [String: [String: Any]],
+        let entry = files[config.mode.stage1Path],
+        let sha = entry["sha256"] as? String
+      else { return "" }
+      return sha
+    }()
+    guard !stagedStage1SHA256.isEmpty else { return journalKind == .update }
+    return RecoveryBootloaderUpdateState.isPendingUpdate(
+      configuredMode: config.mode.rawValue,
+      stagedStage1SHA256: stagedStage1SHA256,
+      receipt: currentReceipt,
+      updateRequest: pendingUpdateRequest(),
+      pendingJournalKind: journalKind)
+  }
   static var recovering: Bool {
     FileManager.default.fileExists(atPath: receipt.path)
       && !FileManager.default.fileExists(atPath: pendingInstallation.path)
+      && !updating
+  }
+  static func hardwareTarget() -> String {
+    var size = 0
+    guard sysctlbyname("hw.target", nil, &size, nil, 0) == 0, size > 0 else {
+      InstallerLog.shared.append("Warning: could not query hw.target via sysctl.")
+      return ""
+    }
+    var buffer = [CChar](repeating: 0, count: size)
+    guard sysctlbyname("hw.target", &buffer, &size, nil, 0) == 0 else {
+      InstallerLog.shared.append("Warning: could not read hw.target via sysctl.")
+      return ""
+    }
+    return String(cString: buffer)
   }
 
   static func check(_ condition: Bool, _ message: String) throws {
@@ -436,7 +495,7 @@ enum RecoveryActions {
         from: RecoveryAccountInstaller.protectedRead(pendingInstallation, limit: 65536))
       try journal.validate(
         system: systemUUID, group: groupUUID, esp: espUUID,
-        stage1: hash(stage1), stage2: hash(stage2))
+        stage1: hash(stage1), stage2: hash(stage2), expectedKind: .install)
       operation = state.appendingPathComponent(journal.operation)
       transaction = try RecoveryFileTransaction.resume(
         directory: operation.appendingPathComponent("files"), files: files,
@@ -459,7 +518,7 @@ enum RecoveryActions {
         espUUID: espUUID, stage1SHA256: hash(stage1), stage2SHA256: hash(stage2),
         originalFiles: files.map(\.path),
         replacedISC: fm.fileExists(atPath: isc.appendingPathComponent("boot").path),
-        iscVarWasPresent: fm.fileExists(atPath: iscVar.path), phase: .prepared)
+        iscVarWasPresent: fm.fileExists(atPath: iscVar.path), phase: .prepared, kind: .install)
     }
     func record(_ phase: RecoveryInstallationPhase) throws {
       journal.phase = phase
@@ -568,6 +627,249 @@ enum RecoveryActions {
       throw original
     }
     progress(1, "Installation complete")
+  }
+
+  /// Updates an existing installation's Stage 1 bootloader in place (`raw -> macho`
+  /// forward or `macho -> raw` rollback). Never overwrites live `m1n1/boot.bin`,
+  /// skips the first-install account gate, forces `replacedISC = false`, validates
+  /// live Stage 2 (Aura >= 1.0.0b18 + CTXR U-Boot + <= 16 MiB) before `bputil`,
+  /// and refreshes the Recovery baseline to the validated live Stage 2.
+  static func update(
+    owner: RecoveryOwner, password: String,
+    progress: @escaping (Double, String) -> Void
+  ) throws {
+    try requireEnrollmentEnvironment()
+    InstallerLog.shared.append("Recovery environment verified. Checking pending bootloader update.")
+    let priorReceiptBytes = try RecoveryAccountInstaller.protectedRead(receipt, limit: 65536)
+    guard
+      let priorReceipt = try JSONSerialization.jsonObject(with: priorReceiptBytes)
+        as? [String: Any],
+      priorReceipt["status"] as? String == "installed"
+    else {
+      throw RecoveryFailure(message: "Complete Aurora installation before updating the bootloader.")
+    }
+    let config = try configuration.get()
+    let mode = config.mode
+    try RecoveryBootloaderUpdateState.requireNeoCustomBootArguments(
+      allowCustomBootArguments: allowsCustomBootArguments, hardwareTarget: hardwareTarget())
+    try RecoveryOwnerResolver.verify(owner, current: resolveOwner())
+    progress(0.05, "Verifying the bootloader update")
+    let m = try manifest()
+    let stage1 = try asset(mode.stage1Path, manifest: m)
+    let requestFile = try updateRequestURL()
+    try check(
+      RecoveryBootloaderUpdateState.isPendingUpdate(
+        configuredMode: mode.rawValue,
+        stagedStage1SHA256: hash(stage1),
+        receipt: priorReceipt,
+        updateRequest: pendingUpdateRequest(),
+        pendingJournalKind: pendingJournalKind),
+      "This installation’s startup software is already up to date.")
+    var minimumStage2Version = AuraStage2Version.minimumConfinedUpdate
+    if mode == .macho {
+      try MachOBootObject.check(stage1)
+      let filled = try Stage1Configuration.read(stage1)
+      try check(
+        filled.espUUID.uppercased() == config.espUUID.uppercased()
+          && filled.stage2Path == config.stage2Path,
+        "The startup software does not name this installation's startup partition.")
+      minimumStage2Version = try LiveStage2Validator.requiredStage2Version(forMachOStage1: stage1)
+    }
+    _ = try RecoveryBaseline.firmware(manifest: m, root: payloadRoot())
+    let modes = m["modes"] as? [String: [String: Any]]
+    guard let entry = modes?[mode.rawValue],
+      let destination = entry["espPath"] as? String, destination == config.stage2Path
+    else {
+      throw RecoveryFailure(
+        message: "This boot mode’s startup update has not been staged completely.")
+    }
+    progress(0.15, "Verifying the installed startup bundle")
+    let espMount = try esp()
+    let liveBootBinPath = try RecoveryBaseline.path(RecoveryBaseline.stage2Path, beneath: espMount)
+    let liveBootBin = try RecoveryBaseline.read(liveBootBinPath, maximum: 64 << 20)
+    if mode == .macho {
+      let inspected = try LiveStage2Validator.validateForConfinedMode(
+        liveBootBin, minimumVersion: minimumStage2Version)
+      InstallerLog.shared.append(
+        "Verified live Stage 2: Aura \(inspected.auraVersionRaw) (required >= \(minimumStage2Version)), \(inspected.dtbCount) DTBs, U-Boot \(inspected.ubootBytes) bytes (CTXR execute-window ready), total \(inspected.totalBytes) bytes."
+      )
+    } else {
+      try LiveStage2Validator.validateForRawMode(liveBootBin)
+      InstallerLog.shared.append(
+        "Verified live raw Stage 2 (\(liveBootBin.count) bytes) for rollback.")
+    }
+
+    try run("/sbin/mount", ["-u", "-w", volume.path])
+    let fm = FileManager.default
+    try fm.createDirectory(
+      at: state, withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    let target = try RecoveryBaseline.path(destination, beneath: espMount)
+    let baselineRoot = try payloadRoot()
+    let baselineStage2 = try RecoveryBaseline.path("raw/boot.bin", beneath: baselineRoot)
+    let baselineManifest = try RecoveryBaseline.path("manifest.json", beneath: baselineRoot)
+    let marker = volume.appendingPathComponent(".IAPhysicalMedia")
+    let disabledMarker = volume.appendingPathComponent("IAPhysicalMedia-disabled.plist")
+    let core = volume.appendingPathComponent("System/Library/CoreServices")
+    let visibleVersion = core.appendingPathComponent("SystemVersion.plist")
+    let hiddenVersion = core.appendingPathComponent("SystemVersion-disabled.plist")
+    let files: [URL] =
+      mode == .macho
+      ? [
+        target, baselineStage2, baselineManifest, requestFile, marker, disabledMarker,
+        visibleVersion, hiddenVersion, receipt,
+      ]
+      : [
+        baselineStage2, baselineManifest, requestFile, marker, disabledMarker, visibleVersion,
+        hiddenVersion, receipt,
+      ]
+    let dataOnly: Set<URL> = mode == .macho ? [target] : []
+    let iscVar = URL(fileURLWithPath: "/System/Volumes/iSCPreboot/" + groupUUID)
+      .appendingPathComponent("var")
+
+    var journal: RecoveryInstallationJournal
+    var transaction: RecoveryFileTransaction
+    var operation: URL
+    if fm.fileExists(atPath: pendingInstallation.path) {
+      journal = try JSONDecoder().decode(
+        RecoveryInstallationJournal.self,
+        from: RecoveryAccountInstaller.protectedRead(pendingInstallation, limit: 65536))
+      try journal.validate(
+        system: systemUUID, group: groupUUID, esp: espUUID,
+        stage1: hash(stage1), stage2: hash(liveBootBin), expectedKind: .update)
+      operation = state.appendingPathComponent(journal.operation)
+      transaction = try RecoveryFileTransaction.resume(
+        directory: operation.appendingPathComponent("files"), files: files,
+        originalFiles: journal.originalFiles.map { URL(fileURLWithPath: $0) })
+      if journal.phase.mayRestoreFiles {
+        try transaction.restore()
+        journal.phase = .prepared
+      }
+      InstallerLog.shared.append("Resuming the recorded bootloader update.")
+    } else {
+      operation = state.appendingPathComponent("operation-" + UUID().uuidString)
+      try fm.createDirectory(
+        at: operation, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+      transaction = try RecoveryFileTransaction(
+        directory: operation.appendingPathComponent("files"), files: files, dataOnly: dataOnly)
+      // Never copy Preboot/var over live iSCPreboot/var on an already-installed stub.
+      journal = RecoveryInstallationJournal(
+        operation: operation.lastPathComponent, systemUUID: systemUUID, groupUUID: groupUUID,
+        espUUID: espUUID, stage1SHA256: hash(stage1), stage2SHA256: hash(liveBootBin),
+        originalFiles: files.map(\.path), replacedISC: false,
+        iscVarWasPresent: fm.fileExists(atPath: iscVar.path), phase: .prepared, kind: .update)
+    }
+    func record(_ phase: RecoveryInstallationPhase) throws {
+      journal.phase = phase
+      try RecoveryFileTransaction.write(try JSONEncoder().encode(journal), to: pendingInstallation)
+    }
+    try record(journal.phase)
+    InstallerLog.shared.persist(to: operation.appendingPathComponent("installer.log"))
+    let stage1Path = operation.appendingPathComponent("stage1")
+    if let window = mode.executeWindowSize {
+      try stageExpandedStage1(stage1, window: window, at: stage1Path)
+    } else {
+      try RecoveryFileTransaction.write(stage1, to: stage1Path)
+    }
+    do {
+      try RecoveryInstallationCoordinator.run(
+        phase: journal.phase, persist: record,
+        authorizePolicy: {
+          try transaction.clearImmutableFlags()
+          progress(0.3, "Authorizing the boot environment")
+          try authorized(
+            "/usr/bin/bputil",
+            RecoveryBootPolicy.authorizationArguments(
+              groupUUID: groupUUID, allowCustomBootArguments: allowsCustomBootArguments),
+            owner: owner, password: password)
+        },
+        installBundle: {
+          if mode == .macho {
+            let existing = try? RecoveryBaseline.read(target, maximum: Int(ExecuteWindow.auraSlot))
+            if existing != liveBootBin {
+              try atomic(liveBootBin, to: target)
+            }
+          }
+        },
+        verifyBundle: {
+          let verifyPath = mode == .macho ? target : liveBootBinPath
+          try check(
+            try RecoveryBaseline.read(verifyPath, maximum: 64 << 20) == liveBootBin,
+            "The startup bundle changed during the update; its recovery record was preserved.")
+        },
+        enroll: {
+          progress(0.55, "Updating the startup software")
+          try authorized(
+            "/usr/bin/kmutil",
+            mode.enrollmentArguments(stage1: stage1Path.path, volume: volume.path),
+            owner: owner, password: password)
+        },
+        finalize: {
+          progress(0.85, "Finishing bootloader update")
+          // Refresh the Recovery repair baseline to the validated live Stage 2
+          // so `aura recover` never restores an obsolete pre-update Stage 2.
+          let updatedManifest = try RecoveryBootloaderUpdateState.refreshedManifest(
+            m, stage2Data: liveBootBin, mode: mode.rawValue, espStage2Path: destination)
+          try RecoveryFileTransaction.write(liveBootBin, to: baselineStage2)
+          try RecoveryFileTransaction.write(
+            try JSONSerialization.data(
+              withJSONObject: updatedManifest, options: [.prettyPrinted, .sortedKeys]),
+            to: baselineManifest)
+          try RecoveryVersionMetadata.showForStartupDisk(system: volume)
+          try RecoveryFileTransaction.flushDirectory(core)
+          let updatedReceipt = RecoveryBootloaderUpdateState.updatedReceipt(
+            previous: priorReceipt, mode: mode.rawValue, stage2Path: destination,
+            stage1SHA256: hash(stage1), stage2SHA256: hash(liveBootBin),
+            operationPath: operation.path)
+          try RecoveryFileTransaction.write(
+            try JSONSerialization.data(
+              withJSONObject: updatedReceipt, options: [.prettyPrinted, .sortedKeys]),
+            to: receipt)
+          if fm.fileExists(atPath: requestFile.path) {
+            try fm.removeItem(at: requestFile)
+            try RecoveryFileTransaction.flushDirectory(requestFile.deletingLastPathComponent())
+          }
+          if fm.fileExists(atPath: marker.path) {
+            try RecoveryFileTransaction.write(Data(contentsOf: marker), to: disabledMarker)
+            try fm.removeItem(at: marker)
+            try RecoveryFileTransaction.flushDirectory(volume)
+          }
+        },
+        commit: {
+          try transaction.commit(relocated: [
+            marker.standardizedFileURL.path: disabledMarker,
+            hiddenVersion.standardizedFileURL.path: visibleVersion,
+          ])
+        })
+      try? fm.removeItem(at: stage1Path)
+      try fm.removeItem(at: pendingInstallation)
+      try RecoveryFileTransaction.flushDirectory(state)
+    } catch {
+      let original = error
+      if journal.phase.mayRestoreFiles {
+        do {
+          try transaction.restore()
+          try? fm.removeItem(at: stage1Path)
+          try fm.removeItem(at: pendingInstallation)
+          try RecoveryFileTransaction.flushDirectory(state)
+        } catch {
+          throw RecoveryFailure(
+            message:
+              "Bootloader update stopped and file recovery needs review. Keep the saved operation at \(operation.path)."
+          )
+        }
+        InstallerLog.shared.append(
+          "Startup files restored. An authorized LocalPolicy change is not undone by file recovery."
+        )
+      } else {
+        InstallerLog.shared.append(
+          "The matching startup bundle and pending update were retained. Continue again to finish this update."
+        )
+      }
+      throw original
+    }
+    progress(1, "Bootloader update complete")
   }
   private static func replaceISC(
     _ journal: RecoveryInstallationJournal, source: URL, at target: URL
@@ -702,6 +1004,22 @@ enum RecoveryActions {
     try installed()["recoveryAccountRequired"] as? Bool == true
   }
 
+  private static func verifyInstalledStage2(receipt record: [String: Any]) throws {
+    let config = try configuration.get()
+    let target = try RecoveryBaseline.path(config.stage2Path, beneath: esp())
+    let actual = try RecoveryBaseline.read(target, maximum: 64 << 20)
+    if let expectedSHA256 = record["stage2SHA256"] as? String, !expectedSHA256.isEmpty {
+      try check(
+        hash(actual) == expectedSHA256,
+        "The installed startup bundle changed. Restore it before restarting.")
+    } else {
+      let expected = try asset("raw/boot.bin", manifest: manifest())
+      try check(
+        actual == expected,
+        "The installed startup bundle changed. Restore it before restarting.")
+    }
+  }
+
   static func restartCompletedSetup() throws {
     try recoveryOnly()
     let record = try installed()
@@ -709,12 +1027,7 @@ enum RecoveryActions {
       receipt: record,
       hasPendingInstallation: FileManager.default.fileExists(atPath: pendingInstallation.path),
       verifyBundle: {
-        let config = try configuration.get()
-        let expected = try asset("raw/boot.bin", manifest: manifest())
-        let target = try esp().appendingPathComponent(config.stage2Path)
-        try check(
-          try Data(contentsOf: target) == expected,
-          "The installed startup bundle changed. Restore it before restarting.")
+        try verifyInstalledStage2(receipt: record)
       },
       isTargetDefault: targetIsDefaultBoot,
       restart: {
@@ -726,12 +1039,7 @@ enum RecoveryActions {
   static func skipRecoveryAccountAndRestart() throws {
     try recoveryOnly()
     let record = try installed()
-    let config = try configuration.get()
-    let expected = try asset("raw/boot.bin", manifest: manifest())
-    let target = try esp().appendingPathComponent(config.stage2Path)
-    try check(
-      try Data(contentsOf: target) == expected,
-      "The installed startup bundle changed. Restore it before restarting.")
+    try verifyInstalledStage2(receipt: record)
     try RecoveryAccountRestart.perform(
       receipt: record,
       hasPendingInstallation: FileManager.default.fileExists(atPath: pendingInstallation.path),
@@ -804,6 +1112,12 @@ extension RecoveryActions {
     try run("/sbin/mount", ["-u", "-w", volume.path])
     switch arguments {
     case ["recover"]:
+      if updating {
+        throw RecoveryFailure(
+          message:
+            "A bootloader update is staged. Complete the update in Recovery or cancel it from macOS before running recover."
+        )
+      }
       let record = try installed()
       guard let name = record["mode"] as? String, let mode = AuraBootMode(rawValue: name),
         let path = record["stage2Path"] as? String,

@@ -15,6 +15,37 @@ struct RecoveryFailure: Error { let message: String }
       try resumed.validate(
         system: "system", group: "group", esp: "esp", stage1: "first", stage2: "second")
       precondition(resumed.phase == phase)
+      precondition(resumed.operationKind == .install)
+      let updateRecord = RecoveryInstallationJournal(
+        operation: "operation-" + UUID().uuidString, systemUUID: "system", groupUUID: "group",
+        espUUID: "esp", stage1SHA256: "first", stage2SHA256: "second", originalFiles: [],
+        replacedISC: false, iscVarWasPresent: false, phase: phase, kind: .update)
+      let resumedUpdate = try JSONDecoder().decode(
+        RecoveryInstallationJournal.self, from: JSONEncoder().encode(updateRecord))
+      precondition(resumedUpdate.operationKind == .update)
+      try resumedUpdate.validate(
+        system: "system", group: "group", esp: "esp", stage1: "first", stage2: "second",
+        expectedKind: .update)
+      // B2: Post-enrollment update resume admits a refreshed live Stage 2 hash
+      // (for example after Linux ran pacman -Syu), while pre-enrollment still rejects it.
+      if phase.mayRestoreFiles {
+        do {
+          try resumedUpdate.validate(
+            system: "system", group: "group", esp: "esp", stage1: "first", stage2: "refreshed",
+            expectedKind: .update)
+          preconditionFailure("Pre-enrollment update accepted changed Stage 2")
+        } catch {}
+      } else {
+        try resumedUpdate.validate(
+          system: "system", group: "group", esp: "esp", stage1: "first", stage2: "refreshed",
+          expectedKind: .update)
+      }
+      do {
+        try resumedUpdate.validate(
+          system: "system", group: "group", esp: "esp", stage1: "first", stage2: "second",
+          expectedKind: .install)
+        preconditionFailure("Update journal accepted by install")
+      } catch {}
       do {
         try resumed.validate(
           system: "other", group: "group", esp: "esp", stage1: "first", stage2: "second")

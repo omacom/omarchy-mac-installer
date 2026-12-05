@@ -30,6 +30,18 @@ import Foundation
         == "The password for jane was not accepted. Enter it again, or choose Utilities → Show Details.",
       target.message)
 
+    // Update startup software asks for owner authorization with update copy.
+    var update = install
+    update.purpose = .update
+    precondition(update.title == "Update startup software")
+    precondition(update.action == "Update")
+    precondition(
+      update.message
+        == "Enter password for jane. Use your existing macOS owner’s password to update Omarchy’s startup software.",
+      update.message)
+    update.macOSOwner = false
+    precondition(update.message == "Enter password for jane.", update.message)
+
     // Repairing the startup disk shuts down; the setup sentence does not apply.
     var repair = install
     repair.purpose = .repair

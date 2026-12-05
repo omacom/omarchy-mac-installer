@@ -5,7 +5,7 @@ import Foundation
 /// before shutting down.
 struct AuthorizationPrompt: Equatable {
   enum Purpose: Equatable {
-    case install, repair
+    case install, update, repair
   }
 
   var purpose: Purpose
@@ -17,17 +17,36 @@ struct AuthorizationPrompt: Equatable {
   /// Why the last password was refused; shown in place of the request.
   var rejection: String?
 
-  var title: String { purpose == .repair ? "Authorize startup disk" : "Finish setup" }
+  var title: String {
+    switch purpose {
+    case .install: return "Finish setup"
+    case .update: return "Update startup software"
+    case .repair: return "Authorize startup disk"
+    }
+  }
 
   var message: String {
     var text =
       rejection.map { $0 + " Enter it again, or choose Utilities → Show Details." }
       ?? "Enter password for \(owner)."
-    if purpose == .install && macOSOwner {
-      text += " Use your existing macOS owner’s password to set up Omarchy."
+    if macOSOwner {
+      switch purpose {
+      case .install:
+        text += " Use your existing macOS owner’s password to set up Omarchy."
+      case .update:
+        text += " Use your existing macOS owner’s password to update Omarchy’s startup software."
+      case .repair:
+        break
+      }
     }
     return text
   }
 
-  var action: String { purpose == .repair ? "Shut Down" : "Install" }
+  var action: String {
+    switch purpose {
+    case .install: return "Install"
+    case .update: return "Update"
+    case .repair: return "Shut Down"
+    }
+  }
 }

@@ -246,11 +246,13 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     case .welcome:
       return model.asksForAuthorization ? model.authorizationPrompt.title : "Repair startup"
     case .installing:
+      if model.updateInterface { return "Updating startup software" }
       return model.recoveryInterface ? "Restoring startup software" : "Setting up Omarchy"
     case .account:
       return model.accountAlreadyStarted ? "Resume recovery setup" : "Create a recovery account"
     case .complete:
       if model.accountNeedsAuthorization { return "Authorize recovery account" }
+      if model.updateInterface { return "Update complete!" }
       return model.recoveryInterface ? "Recovery complete" : "Installation complete!"
     }
   }

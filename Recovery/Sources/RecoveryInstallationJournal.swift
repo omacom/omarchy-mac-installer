@@ -25,12 +25,43 @@ struct RecoveryInstallationJournal: Codable {
   let replacedISC: Bool
   let iscVarWasPresent: Bool
   var phase: RecoveryInstallationPhase
+  let kind: RecoveryOperationKind?
 
-  func validate(system: String, group: String, esp: String, stage1: String, stage2: String) throws {
+  var operationKind: RecoveryOperationKind { kind ?? .install }
+
+  init(
+    operation: String, systemUUID: String, groupUUID: String, espUUID: String,
+    stage1SHA256: String, stage2SHA256: String, originalFiles: [String],
+    replacedISC: Bool, iscVarWasPresent: Bool, phase: RecoveryInstallationPhase,
+    kind: RecoveryOperationKind? = nil
+  ) {
+    self.operation = operation
+    self.systemUUID = systemUUID
+    self.groupUUID = groupUUID
+    self.espUUID = espUUID
+    self.stage1SHA256 = stage1SHA256
+    self.stage2SHA256 = stage2SHA256
+    self.originalFiles = originalFiles
+    self.replacedISC = replacedISC
+    self.iscVarWasPresent = iscVarWasPresent
+    self.phase = phase
+    self.kind = kind
+  }
+
+  func validate(
+    system: String, group: String, esp: String, stage1: String, stage2: String,
+    expectedKind: RecoveryOperationKind = .install
+  ) throws {
+    // For an in-place update, once enrollment has started the user may boot
+    // Linux and run `update-m1n1` before returning to Recovery. Require the
+    // journaled Stage 2 digest only while files may still be restored.
+    let stage2Matches =
+      (expectedKind == .update && !phase.mayRestoreFiles) || stage2SHA256 == stage2
     guard operation.hasPrefix("operation-"),
       UUID(uuidString: String(operation.dropFirst("operation-".count))) != nil,
       systemUUID == system, groupUUID == group, espUUID == esp,
-      stage1SHA256 == stage1, stage2SHA256 == stage2
+      stage1SHA256 == stage1, stage2Matches,
+      operationKind == expectedKind
     else {
       throw RecoveryFailure(
         message:
