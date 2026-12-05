@@ -126,6 +126,7 @@ from omarchy_asahi import (  # noqa: E402
     AsahiStage1Adapter,
     OmarchyOSInstaller,
     MAX_CONFINED_STAGE2_BYTES,
+    canonical_machine_owner,
     confined_stage1,
     esp_board_layout,
     fill_aurora_stage1,
@@ -280,12 +281,17 @@ class AsahiStage1AdapterTests(unittest.TestCase):
         adapter.recovery_app = "/private/job/Recovery.app"
         adapter.recovery_manifest = "/private/job/recovery.json"
         adapter.recovery_requirement = 'cdhash H"' + 'a' * 40 + '"'
+        adapter.authorized_owner = "mina"
         with patch("omarchy_asahi.omarchy_recovery.validate_source") as helper, patch(
             "omarchy_asahi.omarchy_recovery.validate_payload"
-        ) as image:
+        ) as image, patch(
+            "omarchy_asahi.omarchy_recovery.source_bootstrap"
+        ) as bootstrap:
+            bootstrap.return_value = {"ownerUUIDs": ["original owner"]}
             adapter.preflight(self.plan)
         helper.assert_not_called()
         image.assert_called_once()
+        bootstrap.assert_called_once_with(installer.dutil, installer.cur_os, "mina")
         self.assertTrue(adapter.native_recovery_gui)
         self.assertFalse(adapter.use_helper_recovery)
         adapter.prepare_target(self.plan)
@@ -293,6 +299,11 @@ class AsahiStage1AdapterTests(unittest.TestCase):
             adapter.install_stub_and_esp(self.plan)
         self.assertIsNone(stage.call_args.kwargs["app_source"])
         self.assertIsNone(stage.call_args.kwargs["manifest_path"])
+        self.assertEqual(stage.call_args.kwargs["authorized_owner"], "mina")
+        self.assertEqual(
+            stage.call_args.kwargs["expected_bootstrap"],
+            {"ownerUUIDs": ["original owner"]},
+        )
 
     def test_removal_records_precede_recovery_staging(self):
         import omarchy_recovery
@@ -301,7 +312,9 @@ class AsahiStage1AdapterTests(unittest.TestCase):
         self._write_metadata([metadata])
         installer = FakeInstaller(FakeDiskUtil([[self.free]]))
         adapter = self._adapter(installer)
-        with patch("omarchy_asahi.omarchy_recovery.validate_payload"):
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"), patch(
+            "omarchy_asahi.omarchy_recovery.source_bootstrap"
+        ):
             adapter.preflight(self.plan)
         adapter.prepare_target(self.plan)
         with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as esp_asahi:
@@ -359,7 +372,9 @@ class AsahiStage1AdapterTests(unittest.TestCase):
         self._write_metadata([metadata])
         installer = FakeInstaller(FakeDiskUtil([[self.free]]))
         adapter = self._adapter(installer)
-        with patch("omarchy_asahi.omarchy_recovery.validate_payload"):
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"), patch(
+            "omarchy_asahi.omarchy_recovery.source_bootstrap"
+        ):
             adapter.preflight(self.plan)
         adapter.prepare_target(self.plan)
         esp = Path(installer.dutil.mount("disk0s5"))
@@ -400,6 +415,66 @@ class AsahiStage1AdapterTests(unittest.TestCase):
             self.assertIsNone(adapter.osins)
             self.assertFalse(adapter.preflight_complete)
             self.assertIsNone(adapter.template)
+
+    def test_payload_native_recovery_invalid_source_owner_stops_before_disk_changes(self):
+        import omarchy_recovery
+        metadata = self._target_metadata()
+        metadata["recovery_gui"] = "omarchy-native-v1"
+        self._write_metadata([metadata])
+        installer = FakeInstaller(FakeDiskUtil([[self.free]]))
+        adapter = self._adapter(installer)
+        adapter.authorized_owner = "missing-owner"
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"), patch(
+            "omarchy_asahi.omarchy_recovery.source_bootstrap",
+            side_effect=omarchy_recovery.RecoveryError(
+                "authorized bootstrap owner is absent from source Preboot metadata"
+            ),
+        ):
+            with self.assertRaisesRegex(
+                AsahiAdapterError,
+                "native Recovery preflight failed: authorized bootstrap owner is absent from source Preboot metadata",
+            ):
+                adapter.preflight(self.plan)
+        self.assertFalse(adapter.preflight_complete)
+        self.assertEqual(installer.dutil.add_calls, [])
+        self.assertEqual(installer.check_cur_os_calls, 1)
+
+    def test_preflight_refreshes_stale_preboot_via_check_cur_os_before_failing(self):
+        import omarchy_recovery
+        metadata = self._target_metadata()
+        metadata["recovery_gui"] = "omarchy-native-v1"
+        self._write_metadata([metadata])
+        installer = FakeInstaller(FakeDiskUtil([[self.free]]))
+        adapter = self._adapter(installer)
+        adapter.authorized_owner = "mina"
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"), patch(
+            "omarchy_asahi.omarchy_recovery.source_bootstrap",
+            side_effect=[
+                omarchy_recovery.RecoveryError(
+                    "authorized bootstrap owner is absent from source Preboot metadata"
+                ),
+                {"ownerUUIDs": ["refreshed-owner"]},
+            ],
+        ) as bootstrap:
+            adapter.preflight(self.plan)
+        self.assertTrue(adapter.preflight_complete)
+        self.assertEqual(installer.check_cur_os_calls, 1)
+        self.assertEqual(bootstrap.call_count, 2)
+        self.assertEqual(adapter.source_bootstrap, {"ownerUUIDs": ["refreshed-owner"]})
+
+    def test_canonical_machine_owner_resolves_alias_and_preserves_unknown(self):
+        def lookup(name):
+            if name == "maralc":
+                return SimpleNamespace(pw_name="marceloalcantara")
+            if name == "bad-canonical":
+                return SimpleNamespace(pw_name="bad name;id")
+            raise KeyError(name)
+
+        self.assertEqual(canonical_machine_owner("maralc", lookup=lookup), "marceloalcantara")
+        self.assertEqual(canonical_machine_owner("bad-canonical", lookup=lookup), "bad-canonical")
+        self.assertEqual(canonical_machine_owner("unknown", lookup=lookup), "unknown")
+        self.assertEqual(canonical_machine_owner("", lookup=lookup), "")
+        self.assertEqual(canonical_machine_owner("bad;name", lookup=lookup), "bad;name")
 
     def test_preflight_accepts_the_partition_floor(self):
         metadata = self._target_metadata()
@@ -1173,7 +1248,9 @@ class AsahiStage1AdapterTests(unittest.TestCase):
 
     def _install_m4(self, device_class="j713ap", chip_id=0x8132):
         installer, adapter = self._on_chip(device_class, chip_id)
-        with patch("omarchy_asahi.omarchy_recovery.validate_payload"):
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"), patch(
+            "omarchy_asahi.omarchy_recovery.source_bootstrap"
+        ):
             adapter.preflight(self.plan)
         target = adapter.prepare_target(self.plan)
         partition_disk = adapter.osins.partition_disk

@@ -58,6 +58,19 @@
 
   public protocol MachineOwnerCredentialValidating: Sendable {
     func validate(_ authorization: MachineOwnerAuthorization) throws
+    /// Validate credentials and return an authorization normalized to the
+    /// directory's canonical account shortname (e.g. resolving case variants or
+    /// RealName aliases that OpenDirectory accepts during login).
+    func resolve(_ authorization: MachineOwnerAuthorization) throws -> MachineOwnerAuthorization
+  }
+
+  extension MachineOwnerCredentialValidating {
+    public func resolve(
+      _ authorization: MachineOwnerAuthorization
+    ) throws -> MachineOwnerAuthorization {
+      try validate(authorization)
+      return authorization
+    }
   }
 
   public enum MachineOwnerCredentialValidationError:
@@ -74,6 +87,12 @@
     public func validate(
       _ authorization: MachineOwnerAuthorization
     ) throws {
+      _ = try resolve(authorization)
+    }
+
+    public func resolve(
+      _ authorization: MachineOwnerAuthorization
+    ) throws -> MachineOwnerAuthorization {
       do {
         let node = try ODNode(
           session: ODSession.default(),
@@ -85,6 +104,13 @@
           attributes: nil
         )
         try record.verifyPassword(authorization.passwordString())
+        guard let canonical = record.recordName, !canonical.isEmpty else {
+          throw MachineOwnerCredentialValidationError.rejected
+        }
+        return try MachineOwnerAuthorization(
+          username: canonical,
+          password: authorization.password
+        )
       } catch {
         throw MachineOwnerCredentialValidationError.rejected
       }

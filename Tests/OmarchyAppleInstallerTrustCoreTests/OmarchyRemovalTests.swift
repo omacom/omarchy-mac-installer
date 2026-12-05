@@ -1523,6 +1523,37 @@
       XCTAssertEqual(disk.operations.count, 5)
     }
 
+    func testServerCanonicalizesUsernameForRemovalAdminCheckAndStartupDisk() async throws {
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let disk = FakeRemovalDisk()
+      disk.startupState = .other("Omarchy")
+      disk.startupAfterSet = [.success(.macOS)]
+      final class CheckedAdmins: @unchecked Sendable {
+        let lock = NSLock()
+        var usernames = [String]()
+        func record(_ username: String) { lock.withLock { usernames.append(username) } }
+        var recorded: [String] { lock.withLock { usernames } }
+      }
+      let checkedAdmins = CheckedAdmins()
+      let service = ClosedEngineHelperServer(
+        workingDirectory: root, executor: UnusedRemovalHandoffExecutor(),
+        credentialValidator: RemovalCredentials(
+          reject: false, canonicalUsername: "marceloalcantara"),
+        removalDisks: disk,
+        removalAdminValidator: { auth in checkedAdmins.record(auth.username) })
+      let inspection = try await service.removal(
+        ticketID: nil, confirmation: "", authorization: nil)
+      let ticket = try XCTUnwrap(inspection.ticket)
+      let alias = try MachineOwnerAuthorization(
+        username: "maralc", password: Data("test-password".utf8))
+      let result = try await service.removal(
+        ticketID: ticket.id, confirmation: ticket.confirmation, authorization: alias)
+      XCTAssertTrue(result.completed, result.message)
+      XCTAssertEqual(checkedAdmins.recorded, ["marceloalcantara"])
+      XCTAssertEqual(disk.startupUsernames, ["marceloalcantara"])
+    }
+
     func testServerStartupFailureSaysNothingWasDeletedAndKeepsNoRecord() async throws {
       let root = try temporaryDirectory()
       defer { try? FileManager.default.removeItem(at: root) }
@@ -1789,8 +1820,17 @@
 
   private struct RemovalCredentials: MachineOwnerCredentialValidating {
     let reject: Bool
+    var canonicalUsername: String? = nil
     func validate(_ authorization: MachineOwnerAuthorization) throws {
       if reject { throw RemovalFailure(message: "password rejected") }
+    }
+    func resolve(
+      _ authorization: MachineOwnerAuthorization
+    ) throws -> MachineOwnerAuthorization {
+      try validate(authorization)
+      guard let canonicalUsername else { return authorization }
+      return try MachineOwnerAuthorization(
+        username: canonicalUsername, password: authorization.password)
     }
   }
   private struct UnusedRemovalHandoffExecutor: ImportedEngineHandoffExecuting {

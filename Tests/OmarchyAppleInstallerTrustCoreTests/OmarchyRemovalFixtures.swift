@@ -282,6 +282,7 @@
     var startupAfterSet = [Result<RemovalStartup, RemovalStartupRefusal>]()
     /// `nextOnly` of each call, and whether a partition was already gone then.
     var startupWrites = [(nextOnly: Bool, afterDeletion: Bool)]()
+    var startupUsernames = [String]()
     var startupPasswords = [Data]()
     var operations = [String]()
     var evidenceReads = 0
@@ -317,6 +318,7 @@
       _ snapshot: RemovalSnapshot, nextOnly: Bool, authorization: MachineOwnerAuthorization
     ) throws {
       startupWrites.append((nextOnly, !operations.isEmpty))
+      startupUsernames.append(authorization.username)
       startupPasswords.append(authorization.password)
       guard !startupAfterSet.isEmpty else { throw RemovalStartupRefusal(reason: "unexpected") }
       startupState = try startupAfterSet.removeFirst().get()

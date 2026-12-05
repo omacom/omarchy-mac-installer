@@ -499,7 +499,6 @@ private enum OmarchyCanaryPhysicalTool {
       username: username,
       password: password
     )
-    try OpenDirectoryMachineOwnerCredentialValidator().validate(authorization)
-    return authorization
+    return try OpenDirectoryMachineOwnerCredentialValidator().resolve(authorization)
   }
 }
