@@ -462,6 +462,44 @@ class AsahiStage1AdapterTests(unittest.TestCase):
         self.assertEqual(bootstrap.call_count, 2)
         self.assertEqual(adapter.source_bootstrap, {"ownerUUIDs": ["refreshed-owner"]})
 
+    def test_preflight_refreshes_stale_preboot_for_second_admin_even_when_check_cur_os_is_noop(self):
+        import omarchy_recovery
+        metadata = self._target_metadata()
+        metadata["recovery_gui"] = "omarchy-native-v1"
+        self._write_metadata([metadata])
+        installer = FakeInstaller(FakeDiskUtil([[self.free]]))
+        reloaded = []
+        installer.cur_os = SimpleNamespace(
+            system="/",
+            admin_users=["alice"],
+            update_admin_users=lambda: reloaded.append("reloaded"),
+        )
+        adapter = self._adapter(installer)
+        adapter.authorized_owner = "bob"
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"), patch(
+            "omarchy_asahi.subprocess.run"
+        ) as run, patch(
+            "omarchy_asahi.omarchy_recovery.source_bootstrap",
+            side_effect=[
+                omarchy_recovery.RecoveryError(
+                    "authorized bootstrap owner is absent from source Preboot metadata"
+                ),
+                {"ownerUUIDs": ["bob-owner"]},
+            ],
+        ) as bootstrap:
+            adapter.preflight(self.plan)
+        self.assertTrue(adapter.preflight_complete)
+        self.assertEqual(installer.check_cur_os_calls, 0)
+        run.assert_called_once_with(
+            ["diskutil", "apfs", "updatePreboot", "/"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        self.assertEqual(reloaded, ["reloaded"])
+        self.assertEqual(bootstrap.call_count, 2)
+        self.assertEqual(adapter.source_bootstrap, {"ownerUUIDs": ["bob-owner"]})
+
     def test_canonical_machine_owner_resolves_alias_and_preserves_unknown(self):
         def lookup(name):
             if name == "maralc":

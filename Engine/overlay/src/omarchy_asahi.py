@@ -1402,22 +1402,43 @@ class AsahiStage1Adapter:
         self.store_receipt = None
         self.preflight_complete = False
 
+    def _refresh_source_preboot(self):
+        cur_os = getattr(self.installer, "cur_os", None)
+        system = getattr(cur_os, "system", None)
+        if isinstance(system, str) and system:
+            subprocess.run(
+                ["diskutil", "apfs", "updatePreboot", system],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            reload_admins = getattr(cur_os, "update_admin_users", None)
+            if callable(reload_admins):
+                reload_admins()
+            return True
+        check = getattr(self.installer, "check_cur_os", None)
+        if callable(check):
+            check()
+            return True
+        return False
+
     def _preflight_source_bootstrap(self):
+        cur_os = getattr(self.installer, "cur_os", None)
         try:
             return omarchy_recovery.source_bootstrap(
-                self.installer.dutil, self.installer.cur_os, self.authorized_owner,
+                self.installer.dutil, cur_os, self.authorized_owner,
             )
         except omarchy_recovery.RecoveryError as error:
             if "Preboot metadata" not in str(error):
                 raise
-            # A freshly set up Mac can hold stale Preboot metadata until
-            # check_cur_os() refreshes it via `diskutil apfs updatePreboot`.
-            check = getattr(self.installer, "check_cur_os", None)
-            if not callable(check):
+            # A freshly set up Mac or newly added second admin can hold stale
+            # Preboot metadata; check_cur_os() only refreshes Preboot when the
+            # admin list is empty/setup-only or misses the console user, so
+            # explicitly refresh the source system volume when available.
+            if not self._refresh_source_preboot():
                 raise
-            check()
             return omarchy_recovery.source_bootstrap(
-                self.installer.dutil, self.installer.cur_os, self.authorized_owner,
+                self.installer.dutil, cur_os, self.authorized_owner,
             )
 
     def preflight(self, plan):
