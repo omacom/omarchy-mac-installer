@@ -513,6 +513,23 @@ def board_stage1(device_class, os_firmware, members=(), *, common_allowed=False)
     return board
 
 
+# OS firmware a board must not be given asahi's Stage 1 for: nothing has shown
+# that it starts there (asahi's makes iBoot panic on a J613 with 26.6.2). A
+# payload that offers it has to carry Aurora's common Stage 1 and name the
+# board and firmware in its aurora_stage1 contract.
+AURORA_STAGE1_ONLY = {
+    "j516cap": ("27.2",),
+}
+
+
+def require_aurora_stage1(device_class, os_firmware, board):
+    """Refuse an install that would leave asahi's Stage 1 on OS firmware this
+    board needs an Aurora Stage 1 for. board is board_stage1's choice."""
+    if board is None and os_firmware in AURORA_STAGE1_ONLY.get(device_class, ()):
+        raise AsahiAdapterError(
+            f"this image has no qualified Aurora Stage 1 for this Mac on macOS {os_firmware}")
+
+
 # Execute-window chips (omarchy_chip.uses_execute_window: M4, A18 Pro, M5 and
 # later) boot aura's Mach-O Stage 1, padded for the window by the native
 # Recovery and enrolled with `kmutil configure-boot --compress`. It loads the
@@ -600,6 +617,7 @@ def install_board_stage1(
         common_image = None
     use_common = common_allowed and common_image is not None
     board = COMMON_STAGE1 if use_common else board_stage1(device_class, os_firmware)
+    require_aurora_stage1(device_class, os_firmware, board)
     if board is None:
         return
     image = common_image if use_common else read_board_stage1(board, read_member, next_object)
@@ -1476,6 +1494,7 @@ class AsahiStage1Adapter:
             self.template, self.installer.sysinfo.device_class, self.os_firmware)
         board = board_stage1(self.installer.sysinfo.device_class, self.os_firmware, esp_members,
                              common_allowed=self.common_stage1)
+        require_aurora_stage1(self.installer.sysinfo.device_class, self.os_firmware, board)
         if board is not None:
             read_board_stage1(board, self.osins.pkg.read, self.template["next_object"])
         device_class = self.installer.sysinfo.device_class
