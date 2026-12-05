@@ -84,7 +84,7 @@ index 88dd2ab..47aad7c 100644
      "j274ap":   Device("11.0", False),  # Mac mini (M1, 2020)
      "j293ap":   Device("11.0", False),  # MacBook Pro (13-inch, M1, 2020)
      "j313ap":   Device("11.0", False),  # MacBook Air (M1, 2020)
-@@ -95,6 +119,35 @@ if os.environ.get("ALLOW_VM", None):
+@@ -95,6 +119,45 @@ if os.environ.get("ALLOW_VM", None):
      DEVICES["vma2macosap"] = Device("12.0", False)
  
  IPSW_VERSIONS = [
@@ -117,10 +117,20 @@ index 88dd2ab..47aad7c 100644
 +          "j614sap", "j614cap", "j616sap", "j616cap", "j773sap", "j575cap",
 +          "j815ap"],
 +         "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"),
++    # Development only: the 16-inch M3 Max on macOS 27.2 (26B123) startup
++    # firmware, the build its kernel support on 27.2 has been run with.
++    # Chosen only when the payload's supported_fw names it and no later entry.
++    IPSW("27.2",
++         "27.2",
++         "mBoot-20457.41.3",
++         "26.2.123.0.0,0",
++         False,
++         ["j516cap"],
++         "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw"),
      IPSW("12.3.1",
           "12.1",
           "iBoot-7459.101.3",
-@@ -128,7 +181,10 @@ IPSW_VERSIONS = [
+@@ -128,7 +191,10 @@ IPSW_VERSIONS = [
  class InstallerMain:
      def __init__(self, version):
          self.version = version
@@ -131,7 +141,7 @@ index 88dd2ab..47aad7c 100644
          self.credentials_validated = False
          self.expert = False
          self.ipsw = None
-@@ -585,20 +641,11 @@ class InstallerMain:
+@@ -585,20 +651,11 @@ class InstallerMain:
          self.step2(report=True)
  
      def choose_ipsw(self, supported_fw=None):
@@ -157,7 +167,7 @@ index 88dd2ab..47aad7c 100644
  
          minver.sort(key=lambda ipsw: split_ver(ipsw.version))
  
-@@ -812,18 +859,15 @@ class InstallerMain:
+@@ -812,18 +869,15 @@ class InstallerMain:
          else:
              target = resizable[0]
  
@@ -185,7 +195,7 @@ index 88dd2ab..47aad7c 100644
  
          min_perc = 100 * min_size / total
  
-@@ -922,6 +966,25 @@ class InstallerMain:
+@@ -922,6 +976,25 @@ class InstallerMain:
  
          return True
  
@@ -211,7 +221,7 @@ index 88dd2ab..47aad7c 100644
      def action_select_disk(self):
          choices = {"1": "Internal storage"}
  
-@@ -939,21 +1002,22 @@ class InstallerMain:
+@@ -939,21 +1012,22 @@ class InstallerMain:
          return True
  
      def main(self):
@@ -247,7 +257,7 @@ index 88dd2ab..47aad7c 100644
              p_message("By default, this installer will hide certain advanced options that")
              p_message("are only useful for Asahi Linux developers. You can enable expert mode")
              p_message("to show them. Do not enable this unless you know what you are doing.")
-@@ -970,7 +1034,19 @@ class InstallerMain:
+@@ -970,7 +1044,19 @@ class InstallerMain:
  
          self.chip_min_ver = CHIP_MIN_VER.get(self.sysinfo.chip_id, None)
          self.device = DEVICES.get(self.sysinfo.device_class, None)
@@ -268,7 +278,7 @@ index 88dd2ab..47aad7c 100644
              p_error("This device is not supported yet!")
              p_error("Please check out the Asahi Linux Blog for updates on device support:")
              print()
-@@ -1126,6 +1202,19 @@ class InstallerMain:
+@@ -1126,6 +1212,19 @@ class InstallerMain:
  
          if self.cur_os is None and self.sysinfo.boot_mode != "macOS":
              self.cur_os = default_os
@@ -288,7 +298,7 @@ index 88dd2ab..47aad7c 100644
          self.check_cur_os()
  
          actions = {}
-@@ -1226,7 +1315,11 @@ if __name__ == "__main__":
+@@ -1226,7 +1325,11 @@ if __name__ == "__main__":
          logging.exception("Process execution failed")
          p_warning("If you need to file a bug report, please attach the log file:")
          p_warning(f"  {os.getcwd()}/installer.log")

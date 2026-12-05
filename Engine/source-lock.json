@@ -141,7 +141,7 @@
     }
   },
   "downstream_overlay": {
-    "version": "v0.9.2-omarchy.20261202.bd8704c0361f",
+    "version": "v0.9.2-omarchy.20261205.ab3b6533d6c0",
     "capability": "candidate_bound_full_os_stage_one_authenticated_recovery",
     "minimum_app_version": "2.3.0",
     "engine_modes": [
@@ -151,7 +151,7 @@
     ],
     "patch": {
       "path": "patches/0001-omarchy-engine-runtime.patch",
-      "sha256": "2e88a6199457720d91c2a03c3ac44efe023b41d14117d5cbf6a61c1eddc91941"
+      "sha256": "881eb71f36d62b8cf995a49631b5921a86379ec89f39638e06ebc16fe2ab78e4"
     },
     "files": [
       {
@@ -292,7 +292,7 @@
       {
         "path": "overlay/tests/test_omarchy_firmware.py",
         "destination": "tests/test_omarchy_firmware.py",
-        "sha256": "31305b9c6e92f7086b4510ecbb1086cf9376c0122df5f8bb8e7f624cbf9837bb"
+        "sha256": "fc55f0aaf00021a550f455812b15f4526eea8092f9b034d47da074efcd9831b7"
       },
       {
         "path": "overlay/src/omarchy_als.py",
@@ -502,9 +502,9 @@
     }
   ],
   "validation_artifact": {
-    "filename": "installer-v0.9.2-omarchy.20261202.bd8704c0361f.tar.gz",
-    "size_bytes": 17916731,
-    "sha256": "cd8ebb69309b405463c2f6dab03d7e2db1605149b889d2a40c976ec439a7ef5c",
+    "filename": "installer-v0.9.2-omarchy.20261205.ab3b6533d6c0.tar.gz",
+    "size_bytes": 17916881,
+    "sha256": "f29d409fedaa387204330ba20e37c8984821e1a0d7c2b459e680c6454452873e",
     "reproducibility_scope": "two-identical-python-overlay-repacks-authenticated-base",
     "signature": "absent",
     "metadata_sha256": "2e6181ce6b6e17c11039e04bfadade8d10ae0e11889885ad8c9960b68f179a5d"
@@ -531,7 +531,7 @@
           "upstream_base_sha256": "c8d4d2a80f3a88a9ba4d6d4024c0001062e35d15d72ae530681a0612e6525984",
           "upstream_sha256": "894fb8cd2ffc672bb96a14969ee9de2879d250c8c5990fee122ccf66d9b50024",
           "base_sha256": "95760ed02d44b5457acb81559a4e2d892ffbb7f0f2b7417c0b2eb02937945ae7",
-          "sha256": "3bb8e610098899e5ade6fc1829e87889fa3f846f96436497ebe7f2adf01e8d5f"
+          "sha256": "c7a7c975ec2f0ab53eabcb260fd1a4406d6adf24c41fb2af7f088ebfd696b44b"
         }
       ]
     },
