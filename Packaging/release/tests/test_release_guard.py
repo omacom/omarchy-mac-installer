@@ -343,6 +343,48 @@ class ReleaseGuardTest(unittest.TestCase):
         os.symlink("/", self.app / "Contents/Resources/root")
         self.assertEqual(self.findings(), [])
 
+    def add_bootloader_update(self, payload: bytes = b"bvx2" + b"\x00" * 60 + b"bvx$") -> Path:
+        directory = self.app / "Contents/Resources/BootloaderUpdate"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "aura-boot.macho.lzfse").write_bytes(payload)
+        manifest = {
+            "schema": 1,
+            "auraVersion": "1.0.0b18-gbddf4541",
+            "compression": "lzfse",
+            "fileName": "aura-boot.macho.lzfse",
+            "compressedBytes": len(payload),
+            "compressedSHA256": hashlib.sha256(payload).hexdigest(),
+            "decompressedBytes": 1572864,
+            "decompressedSHA256": "a" * 64,
+        }
+        (directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
+        return directory
+
+    def test_public_app_can_bundle_lzfse_bootloader_update(self) -> None:
+        repo_bundle = Path(__file__).resolve().parents[2] / "bootloader-update"
+        directory = self.app / "Contents/Resources/BootloaderUpdate"
+        shutil.copytree(repo_bundle, directory)
+        self.assertEqual(self.findings(), [])
+
+    def test_unwrapped_macho_in_bootloader_update_is_refused(self) -> None:
+        for magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+            self.add_bootloader_update(payload=magic + b"\x00" * 64)
+            self.assertRefused("unwrapped Mach-O binary")
+
+    def test_bootloader_update_checksum_mismatch_is_refused(self) -> None:
+        directory = self.add_bootloader_update()
+        (directory / "aura-boot.macho.lzfse").write_bytes(b"bvx2" + b"\x11" * 60 + b"bvx$")
+        self.assertRefused("does not match manifest.json")
+
+    def test_bootloader_update_symlink_and_extra_files_are_refused(self) -> None:
+        directory = self.add_bootloader_update()
+        (directory / "extra.bin").write_bytes(b"unexpected")
+        self.assertRefused("unexpected entry extra.bin")
+        (directory / "extra.bin").unlink()
+        (directory / "aura-boot.macho.lzfse").unlink()
+        os.symlink("/bin/sh", directory / "aura-boot.macho.lzfse")
+        self.assertRefused("missing or a symbolic link")
+
 
 if __name__ == "__main__":
     unittest.main()

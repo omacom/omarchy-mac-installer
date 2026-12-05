@@ -1,0 +1,10 @@
+{
+  "auraVersion" : "1.0.0b18-gbddf4541",
+  "compressedBytes" : 584573,
+  "compressedSHA256" : "2b7cde9bd7debbf6723e133b1ca24026ac7a8654bae5079096b61e6b926a635b",
+  "compression" : "lzfse",
+  "decompressedBytes" : 1572864,
+  "decompressedSHA256" : "1b4c3f3bab9f0003e8d48458fe71ad45cb8496e31c08d8283c3e68c9f478bf0f",
+  "fileName" : "aura-boot.macho.lzfse",
+  "schema" : 1
+}

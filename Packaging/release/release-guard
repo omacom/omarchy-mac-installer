@@ -311,6 +311,44 @@ class Guard:
             if path.exists() or path.is_symlink():
                 self.find(label, "Recovery template contains installation-specific " + name)
 
+    def check_bootloader_update(self, directory: Path, label: str) -> None:
+        if directory.is_symlink() or not directory.is_dir():
+            self.find(label, "BootloaderUpdate is not a regular directory")
+            return
+        allowed = {"manifest.json", "aura-boot.macho.lzfse"}
+        for entry in sorted(directory.iterdir()):
+            if entry.name not in allowed:
+                self.find(label, f"BootloaderUpdate contains unexpected entry {entry.name}")
+        manifest_path = directory / "manifest.json"
+        payload_path = directory / "aura-boot.macho.lzfse"
+        for name, path in (("manifest.json", manifest_path), ("aura-boot.macho.lzfse", payload_path)):
+            if path.is_symlink() or not path.is_file():
+                self.find(label, f"BootloaderUpdate/{name} is missing or a symbolic link")
+                return
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.find(label, "BootloaderUpdate/manifest.json is unreadable")
+            return
+        if (manifest.get("schema") != 1 or manifest.get("compression") != "lzfse"
+                or manifest.get("fileName") != "aura-boot.macho.lzfse"
+                or not isinstance(manifest.get("decompressedBytes"), int)
+                or manifest["decompressedBytes"] <= 0
+                or not isinstance(manifest.get("decompressedSHA256"), str)
+                or len(manifest["decompressedSHA256"]) != 64):
+            self.find(label, "BootloaderUpdate/manifest.json has an invalid header")
+            return
+        data = payload_path.read_bytes()
+        if data[:4] in (
+                b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
+                b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce",
+                b"\xca\xfe\xba\xbe"):
+            self.find(label, "BootloaderUpdate/aura-boot.macho.lzfse is an unwrapped Mach-O binary")
+            return
+        if (len(data) != manifest.get("compressedBytes")
+                or hashlib.sha256(data).hexdigest() != manifest.get("compressedSHA256")):
+            self.find(label, "BootloaderUpdate/aura-boot.macho.lzfse does not match manifest.json")
+
     # ── the app's identity ──────────────────────────────────────────────────
     def check_app(self, app: Path, label: str) -> None:
         v = self.values
@@ -352,6 +390,9 @@ class Guard:
         if pinned is not None and pinned != decoder_requirement:
             self.find(label, f"the helper's decoder requirement {pinned!r} is not the Developer ID team's")
         self.check_native_code(app, label)
+        bootloader_dir = contents / "Resources/BootloaderUpdate"
+        if bootloader_dir.exists() or bootloader_dir.is_symlink():
+            self.check_bootloader_update(bootloader_dir, label)
         release = contents / "Resources/Release"
         for entry in sorted(release.iterdir()) if release.is_dir() else []:
             if entry.is_symlink():
