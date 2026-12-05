@@ -238,6 +238,14 @@ struct OmarchyBootloaderUpdateSheet: View {
               }
               .omarchySecondaryButton()
               .accessibilityIdentifier("cancel-bootloader-update")
+              if reply.needsRecoveryRearm {
+                Button("Prepare Recovery Resume") {
+                  Task { await runAction(.rearmRecovery, ticket: ticket) }
+                }
+                .omarchyPrimaryButton()
+                .keyboardShortcut(.defaultAction)
+                .accessibilityIdentifier("rearm-bootloader-update")
+              }
             }
           case .inProgressInRecovery:
             if reply.needsRecoveryRearm, let ticket = reply.ticket {

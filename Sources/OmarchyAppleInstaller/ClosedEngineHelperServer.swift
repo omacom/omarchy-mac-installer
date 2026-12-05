@@ -155,7 +155,9 @@
         case .stageUpgrade: return state == .readyToUpgrade
         case .stageRollback: return state == .upToDate && canRollback
         case .cancelPending: return state == .stagedPendingRecovery
-        case .rearmRecovery: return state == .inProgressInRecovery && needsRecoveryRearm
+        case .rearmRecovery:
+          return (state == .inProgressInRecovery || state == .stagedPendingRecovery)
+            && needsRecoveryRearm
         }
       }
     }

@@ -616,5 +616,94 @@
           system: system, hardwareTarget: "J700", readProtected: BootloaderUpdateStager.readRegular,
           requireRootOwnership: false))
     }
+
+    func testInterruptedStagingBeforeLauncherArmAndInterruptedCancellationBothResumeCleanly() throws
+    {
+      let bundle = try BootloaderUpdateBundleLoader.load(from: checkedInBundleDir)
+      let tmp = try makeTempDir()
+      let system = try makeInstalledRawStub(in: tmp)
+      let validStage2 = makeValidLiveStage2()
+      let fm = FileManager.default
+      let backupAppName = "\(UUID().uuidString).app"
+
+      try BootloaderUpdateStager.stageUpgrade(
+        system: system, espBootBin: validStage2, hardwareTarget: "J700", bundle: bundle,
+        updateRecoveryApp: {
+          let backups = system.appendingPathComponent(
+            "Aurora/Recovery/AppBackups", isDirectory: true)
+          try fm.createDirectory(
+            at: backups, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+          let active = system.appendingPathComponent(
+            InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
+          try fm.copyItem(at: active, to: backups.appendingPathComponent(backupAppName))
+          try Data("new-recovery-app".utf8).write(to: active.appendingPathComponent("marker"))
+          return backupAppName
+        },
+        readProtected: BootloaderUpdateStager.readRegular,
+        requireRootOwnership: false)
+
+      // 1. Simulate crash immediately after RENAME_SWAP before armRecoveryAutoLaunch
+      //    (update-request.json & InstallData.prev are both in place, marker not yet armed).
+      try fm.removeItem(at: system.appendingPathComponent(".IAPhysicalMedia"))
+      try fm.moveItem(
+        at: system.appendingPathComponent(
+          "System/Library/CoreServices/SystemVersion-disabled.plist"),
+        to: system.appendingPathComponent("System/Library/CoreServices/SystemVersion.plist"))
+
+      let disarmedStaged = BootloaderUpdateStager.inspectStub(
+        system: system, espBootBin: validStage2, hardwareTarget: "J700", bundle: bundle)
+      XCTAssertEqual(disarmedStaged.state, .stagedPendingRecovery)
+      XCTAssertTrue(disarmedStaged.needsRecoveryRearm)
+
+      // Re-arming completes staging cleanly without redoing the swap.
+      try BootloaderUpdateStager.rearmPendingRecovery(
+        system: system, readProtected: BootloaderUpdateStager.readRegular,
+        requireRootOwnership: false)
+      let rearmedStaged = BootloaderUpdateStager.inspectStub(
+        system: system, espBootBin: validStage2, hardwareTarget: "J700", bundle: bundle)
+      XCTAssertEqual(rearmedStaged.state, .stagedPendingRecovery)
+      XCTAssertFalse(rearmedStaged.needsRecoveryRearm)
+
+      // 2. Simulate crash mid-cancellation: durable cancel record exists, InstallData
+      //    was already swapped back, but .IAPhysicalMedia is still armed and backup app
+      //    is still sitting in AppBackups/.
+      let stateDir = system.appendingPathComponent("Aurora/Recovery/State", isDirectory: true)
+      let cancelRecord = BootloaderUpdateStager.CancelRecord(
+        schema: 1, previousInstallData: BootloaderUpdateStager.prevInstallDataName,
+        backupAppName: backupAppName)
+      try JSONEncoder().encode(cancelRecord)
+        .write(to: stateDir.appendingPathComponent(BootloaderUpdateStager.cancelRecordFileName))
+      let installData = system.appendingPathComponent(
+        "Aurora/Recovery/InstallData", isDirectory: true)
+      let prevData = system.appendingPathComponent(
+        "Aurora/Recovery/InstallData.prev", isDirectory: true)
+      XCTAssertEqual(renamex_np(prevData.path, installData.path, UInt32(RENAME_SWAP)), 0)
+
+      // Inspect MUST report stagedPendingRecovery so the user can retry cancellation.
+      let interruptedCancel = BootloaderUpdateStager.inspectStub(
+        system: system, espBootBin: validStage2, hardwareTarget: "J700", bundle: bundle)
+      XCTAssertEqual(interruptedCancel.state, .stagedPendingRecovery)
+
+      // Retrying cancelPending finishes disarming, restores the backup app, removes
+      // the cancelled staged tree at InstallData.prev, and deletes the cancel record.
+      try BootloaderUpdateStager.cancelPending(
+        system: system, readProtected: BootloaderUpdateStager.readRegular,
+        requireRootOwnership: false)
+      XCTAssertFalse(fm.fileExists(atPath: prevData.path))
+      XCTAssertFalse(fm.fileExists(atPath: system.appendingPathComponent(".IAPhysicalMedia").path))
+      XCTAssertFalse(
+        fm.fileExists(
+          atPath: stateDir.appendingPathComponent(BootloaderUpdateStager.cancelRecordFileName).path)
+      )
+      XCTAssertTrue(
+        fm.fileExists(
+          atPath: system.appendingPathComponent("System/Library/CoreServices/SystemVersion.plist")
+            .path))
+      let restoredMarker = try String(
+        contentsOf: system.appendingPathComponent(
+          "\(InstallerProductIdentity.recoveryAppBundleName)/marker"),
+        encoding: .utf8)
+      XCTAssertEqual(restoredMarker, "old-recovery-app")
+    }
   }
 #endif

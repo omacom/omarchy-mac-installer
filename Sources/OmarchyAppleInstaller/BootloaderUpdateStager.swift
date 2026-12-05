@@ -213,10 +213,19 @@
       let backupAppName: String?
     }
 
+    struct CancelRecord: Codable, Equatable {
+      let schema: Int
+      let previousInstallData: String
+      let backupAppName: String?
+    }
+
     static let stateRelativePath = "Aurora/Recovery/State"
     static let stageRecordFileName = "bootloader-update-stage.json"
+    static let cancelRecordFileName = "bootloader-update-cancel.json"
     static let prevInstallDataName = "InstallData.prev"
+    static let prevOldInstallDataName = "InstallData.prev-old"
     static let machoPrevInstallDataName = "InstallData.macho-prev"
+    static let machoPrevOldInstallDataName = "InstallData.macho-prev-old"
     static let requiredVendorFirmware = [
       "vendorfw/firmware.tar", "vendorfw/firmware.cpio", "vendorfw/manifest.txt",
     ]
@@ -260,6 +269,16 @@
         )
       }
 
+      let cancelRecordURL = stateDir.appendingPathComponent(cancelRecordFileName)
+      if pathExistsOrSymlink(cancelRecordURL) {
+        return BootloaderUpdateReply(
+          state: .stagedPendingRecovery,
+          volumeName: volumeName,
+          message:
+            "A previous bootloader update cancellation was interrupted before finishing. Choose Cancel Pending Update to finish restoring your previous Recovery configuration."
+        )
+      }
+
       let receiptURL = stateDir.appendingPathComponent("installation.json")
       guard
         let receiptBytes = try? readRegular(receiptURL, limit: 65536),
@@ -281,13 +300,17 @@
         {
           let direction =
             request.toMode == "macho" ? "Mach-O (deep sleep)" : "raw (rollback)"
+          let markerArmed = pathExistsOrSymlink(system.appendingPathComponent(".IAPhysicalMedia"))
           return BootloaderUpdateReply(
             state: .stagedPendingRecovery,
             volumeName: volumeName,
             currentMode: receipt["mode"] as? String,
             targetMode: request.toMode,
+            needsRecoveryRearm: !markerArmed,
             message:
-              "A \(direction) bootloader update is staged and waiting for Recovery. Shut down, hold the power button until Startup Options appears, and select Omarchy — or cancel the pending update here."
+              markerArmed
+              ? "A \(direction) bootloader update is staged and waiting for Recovery. Shut down, hold the power button until Startup Options appears, and select Omarchy — or cancel the pending update here."
+              : "A \(direction) bootloader update was staged, but Recovery auto-launch was not armed before interruption. Choose Prepare Recovery Resume to finish arming it, or Cancel Pending Update to restore your previous configuration."
           )
         }
         return BootloaderUpdateReply(
@@ -377,6 +400,10 @@
       else {
         throw BootloaderUpdateFailure(
           "A Recovery operation is already in progress. Finish it in Omarchy Recovery first.")
+      }
+      guard !pathExistsOrSymlink(stateDir.appendingPathComponent(cancelRecordFileName)) else {
+        throw BootloaderUpdateFailure(
+          "A previous bootloader update cancellation did not finish. Finish cancelling it first.")
       }
       let installData = try RecoveryInstallData.directory(system: system)
       guard !pathExistsOrSymlink(installData.appendingPathComponent(RecoveryUpdateRequest.fileName))
@@ -479,10 +506,12 @@
 
       let parent = installData.deletingLastPathComponent()
       let prevURL = parent.appendingPathComponent(prevInstallDataName, isDirectory: true)
+      let prevOldURL = parent.appendingPathComponent(prevOldInstallDataName, isDirectory: true)
       try requireAbsentOrTrustedDirectory(prevURL, requireRoot: requireRootOwnership)
+      try requireAbsentOrTrustedDirectory(prevOldURL, requireRoot: requireRootOwnership)
 
       let staging = parent.appendingPathComponent(
-        ".install-data-upgrade-\(UUID().uuidString)", isDirectory: true)
+        ".install-data-building-\(UUID().uuidString)", isDirectory: true)
       try fm.createDirectory(
         at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
       defer {
@@ -533,40 +562,52 @@
       let stageRecord = StageRecord(
         schema: 1, targetMode: "macho", previousInstallData: prevInstallDataName,
         backupAppName: backupAppName)
+      var movedToPrev = false
       var swapped = false
-      var parkedPrev: URL?
+      var parkedPrevOld = false
       do {
-        // Store the stage record inside staging BEFORE RENAME_SWAP so InstallData
-        // and its rollback metadata publish atomically together.
+        // Store the stage record inside staging BEFORE moving to prevURL and
+        // swapping so InstallData and its rollback metadata publish atomically.
         try writeStageRecord(stageRecord, in: staging)
         try RecoveryFileTransaction.flushTree(staging)
 
-        // Park any pre-existing InstallData.prev before swapping so we never
-        // lose it if the swap itself fails.
+        // Recover any abandoned pre-swap staging directory left at prevURL, or
+        // park an existing valid InstallData.prev at the fixed sibling name
+        // InstallData.prev-old before placing the new tree at InstallData.prev.
         if pathExistsOrSymlink(prevURL) {
-          let parked = parent.appendingPathComponent(
-            ".install-data-prev-old-\(UUID().uuidString)", isDirectory: true)
-          try fm.moveItem(at: prevURL, to: parked)
-          parkedPrev = parked
+          if pathExistsOrSymlink(prevURL.appendingPathComponent(RecoveryUpdateRequest.fileName)) {
+            try fm.removeItem(at: prevURL)
+          } else {
+            if pathExistsOrSymlink(prevOldURL) { try fm.removeItem(at: prevOldURL) }
+            try fm.moveItem(at: prevURL, to: prevOldURL)
+            parkedPrevOld = true
+          }
+          try RecoveryFileTransaction.flushDirectory(parent)
         }
-        // Atomic RENAME_SWAP: InstallData is valid at every instant.
-        try atomicSwap(staging, installData)
-        swapped = true
         try fm.moveItem(at: staging, to: prevURL)
+        movedToPrev = true
+        try RecoveryFileTransaction.flushDirectory(parent)
+
+        // Single atomic RENAME_SWAP(prevURL, installData): in one kernel syscall
+        // InstallData becomes the new staged Mach-O tree and InstallData.prev
+        // becomes the original raw backup, leaving zero window without .prev.
+        try atomicSwap(prevURL, installData)
+        swapped = true
         try RecoveryFileTransaction.flushDirectory(parent)
         try armRecoveryAutoLaunch(system: system, readProtected: readProtected)
-        if let parkedPrev { try? fm.removeItem(at: parkedPrev) }
+        if pathExistsOrSymlink(prevOldURL) {
+          try? fm.removeItem(at: prevOldURL)
+          try? RecoveryFileTransaction.flushDirectory(parent)
+        }
       } catch {
         if swapped {
-          if pathExistsOrSymlink(prevURL) {
-            _ = try? atomicSwap(prevURL, installData)
-            if pathExistsOrSymlink(prevURL) { try? fm.removeItem(at: prevURL) }
-          } else if pathExistsOrSymlink(staging) {
-            _ = try? atomicSwap(staging, installData)
-          }
+          _ = try? atomicSwap(prevURL, installData)
+          if pathExistsOrSymlink(prevURL) { try? fm.removeItem(at: prevURL) }
+        } else if movedToPrev && pathExistsOrSymlink(prevURL) {
+          try? fm.removeItem(at: prevURL)
         }
-        if let parkedPrev, pathExistsOrSymlink(parkedPrev), !pathExistsOrSymlink(prevURL) {
-          try? fm.moveItem(at: parkedPrev, to: prevURL)
+        if parkedPrevOld, pathExistsOrSymlink(prevOldURL), !pathExistsOrSymlink(prevURL) {
+          try? fm.moveItem(at: prevOldURL, to: prevURL)
         }
         try? disarmRecoveryAutoLaunch(system: system, readProtected: readProtected)
         if let backupAppName {
@@ -598,6 +639,10 @@
         throw BootloaderUpdateFailure(
           "A Recovery operation is already in progress. Finish it in Omarchy Recovery first.")
       }
+      guard !pathExistsOrSymlink(stateDir.appendingPathComponent(cancelRecordFileName)) else {
+        throw BootloaderUpdateFailure(
+          "A previous bootloader update cancellation did not finish. Finish cancelling it first.")
+      }
       let installData = try RecoveryInstallData.directory(system: system)
       guard !pathExistsOrSymlink(installData.appendingPathComponent(RecoveryUpdateRequest.fileName))
       else {
@@ -618,8 +663,11 @@
       let parent = installData.deletingLastPathComponent()
       let prevURL = parent.appendingPathComponent(prevInstallDataName, isDirectory: true)
       let machoPrev = parent.appendingPathComponent(machoPrevInstallDataName, isDirectory: true)
+      let machoPrevOld = parent.appendingPathComponent(
+        machoPrevOldInstallDataName, isDirectory: true)
       try requireTrustedDirectory(prevURL, requireRoot: requireRootOwnership)
       try requireAbsentOrTrustedDirectory(machoPrev, requireRoot: requireRootOwnership)
+      try requireAbsentOrTrustedDirectory(machoPrevOld, requireRoot: requireRootOwnership)
       guard hasValidRawBackup(system: system, requireRootOwnership: requireRootOwnership) else {
         throw BootloaderUpdateFailure(
           "No valid previous raw bootloader backup (InstallData.prev) was found on this stub.")
@@ -655,7 +703,7 @@
       let rawStage1SHA = BootloaderUpdateBundleLoader.sha256Hex(rawStage1)
 
       let staging = parent.appendingPathComponent(
-        ".install-data-rollback-\(UUID().uuidString)", isDirectory: true)
+        ".install-data-building-rollback-\(UUID().uuidString)", isDirectory: true)
       try copyTrustedTree(from: prevURL, to: staging, requireRoot: requireRootOwnership)
       defer {
         if pathExistsOrSymlink(staging) { try? fm.removeItem(at: staging) }
@@ -674,34 +722,43 @@
         in: staging)
       try RecoveryFileTransaction.flushTree(staging)
 
+      var movedToMachoPrev = false
       var swapped = false
-      var parkedMachoPrev: URL?
+      var parkedMachoPrevOld = false
       do {
         if pathExistsOrSymlink(machoPrev) {
-          let parked = parent.appendingPathComponent(
-            ".install-data-macho-prev-old-\(UUID().uuidString)", isDirectory: true)
-          try fm.moveItem(at: machoPrev, to: parked)
-          parkedMachoPrev = parked
+          if pathExistsOrSymlink(machoPrev.appendingPathComponent(RecoveryUpdateRequest.fileName)) {
+            try fm.removeItem(at: machoPrev)
+          } else {
+            if pathExistsOrSymlink(machoPrevOld) { try fm.removeItem(at: machoPrevOld) }
+            try fm.moveItem(at: machoPrev, to: machoPrevOld)
+            parkedMachoPrevOld = true
+          }
+          try RecoveryFileTransaction.flushDirectory(parent)
         }
-        try atomicSwap(staging, installData)
-        swapped = true
         try fm.moveItem(at: staging, to: machoPrev)
+        movedToMachoPrev = true
+        try RecoveryFileTransaction.flushDirectory(parent)
+
+        // Single atomic RENAME_SWAP(machoPrev, installData): InstallData becomes
+        // the rollback tree and InstallData.macho-prev becomes the Mach-O backup.
+        try atomicSwap(machoPrev, installData)
+        swapped = true
         try RecoveryFileTransaction.flushDirectory(parent)
         try armRecoveryAutoLaunch(system: system, readProtected: readProtected)
-        if let parkedMachoPrev { try? fm.removeItem(at: parkedMachoPrev) }
+        if pathExistsOrSymlink(machoPrevOld) {
+          try? fm.removeItem(at: machoPrevOld)
+          try? RecoveryFileTransaction.flushDirectory(parent)
+        }
       } catch {
         if swapped {
-          if pathExistsOrSymlink(machoPrev) {
-            _ = try? atomicSwap(machoPrev, installData)
-            if pathExistsOrSymlink(machoPrev) { try? fm.removeItem(at: machoPrev) }
-          } else if pathExistsOrSymlink(staging) {
-            _ = try? atomicSwap(staging, installData)
-          }
+          _ = try? atomicSwap(machoPrev, installData)
+          if pathExistsOrSymlink(machoPrev) { try? fm.removeItem(at: machoPrev) }
+        } else if movedToMachoPrev && pathExistsOrSymlink(machoPrev) {
+          try? fm.removeItem(at: machoPrev)
         }
-        if let parkedMachoPrev, pathExistsOrSymlink(parkedMachoPrev),
-          !pathExistsOrSymlink(machoPrev)
-        {
-          try? fm.moveItem(at: parkedMachoPrev, to: machoPrev)
+        if parkedMachoPrevOld, pathExistsOrSymlink(machoPrevOld), !pathExistsOrSymlink(machoPrev) {
+          try? fm.moveItem(at: machoPrevOld, to: machoPrev)
         }
         try? disarmRecoveryAutoLaunch(system: system, readProtected: readProtected)
         try? RecoveryFileTransaction.flushDirectory(parent)
@@ -734,65 +791,108 @@
 
       let installData = try RecoveryInstallData.directory(system: system)
       let requestURL = installData.appendingPathComponent(RecoveryUpdateRequest.fileName)
-      guard pathExistsOrSymlink(requestURL) else {
-        throw BootloaderUpdateFailure("There is no pending bootloader update to cancel.")
-      }
-      let requestBytes = try readRegular(requestURL, limit: 16_384)
-      let request = try RecoveryUpdateRequest.decode(requestBytes)
-
-      // Read atomic stage record inside InstallData first, falling back to State/
-      // or deriving previous backup directory from request.toMode.
-      let inInstallDataRecord = installData.appendingPathComponent(stageRecordFileName)
+      let cancelRecordURL = stateDir.appendingPathComponent(cancelRecordFileName)
       let legacyStateRecord = stateDir.appendingPathComponent(stageRecordFileName)
-      let record: StageRecord? = {
-        for candidate in [inInstallDataRecord, legacyStateRecord] {
-          if let bytes = try? readRegular(candidate, limit: 16_384),
-            let decoded = try? JSONDecoder().decode(StageRecord.self, from: bytes)
-          {
-            return decoded
-          }
-        }
-        return nil
-      }()
-      let fallbackPrevious =
-        request.toMode == "raw" ? machoPrevInstallDataName : prevInstallDataName
-      let previousName = record?.previousInstallData ?? fallbackPrevious
-      guard [prevInstallDataName, machoPrevInstallDataName].contains(previousName) else {
-        throw BootloaderUpdateFailure("The staged bootloader backup record is invalid.")
-      }
-
       let parent = installData.deletingLastPathComponent()
-      let previousURL = parent.appendingPathComponent(previousName, isDirectory: true)
-      try requireTrustedDirectory(previousURL, requireRoot: requireRootOwnership)
-      guard configsMatchInstallation(first: installData, second: previousURL) else {
-        throw BootloaderUpdateFailure(
-          "The previous bootloader configuration backup is missing or does not match this installation."
-        )
+
+      let cancelRecord: CancelRecord
+      if pathExistsOrSymlink(cancelRecordURL) {
+        let bytes = try readRegular(cancelRecordURL, limit: 16_384)
+        cancelRecord = try JSONDecoder().decode(CancelRecord.self, from: bytes)
+        guard
+          [prevInstallDataName, machoPrevInstallDataName].contains(
+            cancelRecord.previousInstallData)
+        else {
+          throw BootloaderUpdateFailure("The interrupted cancellation record is invalid.")
+        }
+      } else {
+        guard pathExistsOrSymlink(requestURL) else {
+          throw BootloaderUpdateFailure("There is no pending bootloader update to cancel.")
+        }
+        let requestBytes = try readRegular(requestURL, limit: 16_384)
+        let request = try RecoveryUpdateRequest.decode(requestBytes)
+
+        // Read atomic stage record inside InstallData first, falling back to State/
+        // or deriving previous backup directory from request.toMode.
+        let inInstallDataRecord = installData.appendingPathComponent(stageRecordFileName)
+        let record: StageRecord? = {
+          for candidate in [inInstallDataRecord, legacyStateRecord] {
+            if let bytes = try? readRegular(candidate, limit: 16_384),
+              let decoded = try? JSONDecoder().decode(StageRecord.self, from: bytes)
+            {
+              return decoded
+            }
+          }
+          return nil
+        }()
+        let fallbackPrevious =
+          request.toMode == "raw" ? machoPrevInstallDataName : prevInstallDataName
+        let previousName = record?.previousInstallData ?? fallbackPrevious
+        guard [prevInstallDataName, machoPrevInstallDataName].contains(previousName) else {
+          throw BootloaderUpdateFailure("The staged bootloader backup record is invalid.")
+        }
+        let previousURL = parent.appendingPathComponent(previousName, isDirectory: true)
+        try requireTrustedDirectory(previousURL, requireRoot: requireRootOwnership)
+        guard configsMatchInstallation(first: installData, second: previousURL) else {
+          throw BootloaderUpdateFailure(
+            "The previous bootloader configuration backup is missing or does not match this installation."
+          )
+        }
+        // Persist a durable cancellation record BEFORE modifying Recovery
+        // launcher metadata, the app bundle, or InstallData so any interruption
+        // is resumable on the next inspection.
+        let newRecord = CancelRecord(
+          schema: 1, previousInstallData: previousName, backupAppName: record?.backupAppName)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try RecoveryFileTransaction.write(try encoder.encode(newRecord), to: cancelRecordURL)
+        cancelRecord = newRecord
       }
 
-      // Atomic RENAME_SWAP puts previousURL back into InstallData in one step.
-      try atomicSwap(previousURL, installData)
-      try RecoveryFileTransaction.flushDirectory(parent)
-      // previousURL now holds the cancelled staging directory; remove it.
-      try? fm.removeItem(at: previousURL)
-      try RecoveryFileTransaction.flushDirectory(parent)
-
+      // 1. Disarm Recovery auto-launch and restore SystemVersion.plist first (idempotent).
       try disarmRecoveryAutoLaunch(system: system, readProtected: readProtected)
 
-      if let backupName = record?.backupAppName {
+      // 2. Restore backed-up Recovery app if still present in AppBackups (idempotent).
+      if let backupName = cancelRecord.backupAppName {
         try restoreBackupApp(
           backupName: backupName, system: system, requireRoot: requireRootOwnership)
+      }
+
+      // 3. Swap previous InstallData back and remove the cancelled staged tree (idempotent).
+      let previousURL = parent.appendingPathComponent(
+        cancelRecord.previousInstallData, isDirectory: true)
+      if pathExistsOrSymlink(requestURL) {
+        try requireTrustedDirectory(previousURL, requireRoot: requireRootOwnership)
+        guard configsMatchInstallation(first: installData, second: previousURL) else {
+          throw BootloaderUpdateFailure(
+            "The previous bootloader configuration backup is missing or does not match this installation."
+          )
+        }
+        try atomicSwap(previousURL, installData)
+        try RecoveryFileTransaction.flushDirectory(parent)
+      }
+      if pathExistsOrSymlink(previousURL),
+        pathExistsOrSymlink(previousURL.appendingPathComponent(RecoveryUpdateRequest.fileName))
+      {
+        try requireTrustedDirectory(previousURL, requireRoot: requireRootOwnership)
+        try fm.removeItem(at: previousURL)
+        try RecoveryFileTransaction.flushDirectory(parent)
       }
 
       if pathExistsOrSymlink(legacyStateRecord) {
         try fm.removeItem(at: legacyStateRecord)
         try RecoveryFileTransaction.flushDirectory(stateDir)
       }
+      if pathExistsOrSymlink(cancelRecordURL) {
+        try fm.removeItem(at: cancelRecordURL)
+        try RecoveryFileTransaction.flushDirectory(stateDir)
+      }
     }
 
     /// Re-arms `.IAPhysicalMedia` and hides `SystemVersion.plist` when a
-    /// Recovery update crashed after disarming the auto-launcher but before
-    /// deleting `installation.pending.json`.
+    /// Recovery update crashed after disarming the auto-launcher (leaving
+    /// `installation.pending.json`) or staging crashed after `RENAME_SWAP`
+    /// before arming the launcher (leaving `update-request.json`).
     static func rearmPendingRecovery(
       system: URL,
       readProtected: (URL, Int) throws -> Data = RecoveryAccountInstaller.protectedRead,
@@ -802,8 +902,17 @@
         system: system, relativeComponents: ["Aurora", "Recovery", "State"],
         requireRoot: requireRootOwnership)
       let stateDir = system.appendingPathComponent(stateRelativePath, isDirectory: true)
-      _ = try readRegular(
-        stateDir.appendingPathComponent("installation.pending.json"), limit: 65536)
+      let pendingURL = stateDir.appendingPathComponent("installation.pending.json")
+      let installData = try RecoveryInstallData.directory(system: system)
+      let requestURL = installData.appendingPathComponent(RecoveryUpdateRequest.fileName)
+      if pathExistsOrSymlink(pendingURL) {
+        _ = try readRegular(pendingURL, limit: 65536)
+      } else if pathExistsOrSymlink(requestURL) {
+        _ = try RecoveryUpdateRequest.decode(try readRegular(requestURL, limit: 16_384))
+      } else {
+        throw BootloaderUpdateFailure(
+          "There is no pending Recovery operation to re-arm on this stub.")
+      }
       try armRecoveryAutoLaunch(system: system, readProtected: readProtected)
     }
 
@@ -813,7 +922,9 @@
       }
       let prevURL = installData.deletingLastPathComponent()
         .appendingPathComponent(prevInstallDataName, isDirectory: true)
-      guard (try? requireTrustedDirectory(prevURL, requireRoot: requireRootOwnership)) != nil else {
+      guard (try? requireTrustedDirectory(prevURL, requireRoot: requireRootOwnership)) != nil,
+        !pathExistsOrSymlink(prevURL.appendingPathComponent(RecoveryUpdateRequest.fileName))
+      else {
         return false
       }
       guard configsMatchInstallation(first: installData, second: prevURL) else { return false }
