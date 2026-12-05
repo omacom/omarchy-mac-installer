@@ -128,6 +128,18 @@ class PatchedFirmwareTableTests(unittest.TestCase):
             "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/"
             "A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"))
 
+    def test_the_m3_max_27_2_entry_is_the_last_patched_one_and_only_for_the_j516c(self):
+        patched = patched_ipsws()
+        self.assertEqual([ipsw.version for ipsw in patched], ["26.6", "26.5.1", "26.6.2", "27.2"])
+        self.assertEqual(IPSW_VERSIONS[3], IPSW(
+            "27.2", "27.2", "mBoot-20457.41.3", "26.2.123.0.0,0", False,
+            ["j516cap"],
+            "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
+            "UniversalMac_27.2_26B123_Restore.ipsw"))
+        # Upstream's entries, 14.8.3 last, follow it: that order keeps 14.8.3 the default.
+        self.assertEqual([ipsw.version for ipsw in IPSW_VERSIONS[4:]],
+                         ["12.3.1", "12.3", "13.5", "14.8.3"])
+
     def test_the_patch_sizes_the_stub_and_chooses_firmware_here(self):
         main = PATCH.read_text().split("diff --git a/src/main.py")[1]
         main = main.split("diff --git")[0]
@@ -192,19 +204,6 @@ class M5AirFirmwareTableTests(unittest.TestCase):
             with self.subTest(board):
                 sysinfo, device = mac(board, chip, **ON_26_5_1)
                 self.assertIsNone(choose(sysinfo, device, ["26.5.1"])[0])
-
-
-    def test_the_m3_max_27_2_entry_is_the_last_patched_one_and_only_for_the_j516c(self):
-        patched = patched_ipsws()
-        self.assertEqual([ipsw.version for ipsw in patched], ["26.6", "26.5.1", "26.6.2", "27.2"])
-        self.assertEqual(IPSW_VERSIONS[3], IPSW(
-            "27.2", "27.2", "mBoot-20457.41.3", "26.2.123.0.0,0", False,
-            ["j516cap"],
-            "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
-            "UniversalMac_27.2_26B123_Restore.ipsw"))
-        # Upstream's entries, 14.8.3 last, follow it: that order keeps 14.8.3 the default.
-        self.assertEqual([ipsw.version for ipsw in IPSW_VERSIONS[4:]],
-                         ["12.3.1", "12.3", "13.5", "14.8.3"])
 
 
 class DefaultFirmwareTests(unittest.TestCase):

@@ -120,12 +120,14 @@ import omarchy_apple_aea  # noqa: E402
 from omarchy_asahi import (  # noqa: E402
     _collect_neo_radios,
     _collect_neo_touch_id,
+    AURORA_STAGE1_ONLY,
     STEP2_SCRIPT,
     AsahiAdapterError,
     AsahiInPlaceRepairAdapter,
     AsahiStage1Adapter,
     OmarchyOSInstaller,
     MAX_CONFINED_STAGE2_BYTES,
+    board_stage1,
     confined_stage1,
     esp_board_layout,
     fill_aurora_stage1,
@@ -2364,6 +2366,20 @@ class BoardStage1Tests(unittest.TestCase):
             install_board_stage1("j516cap", "27.2", package.__getitem__, self.UUID, str(target),
                                  common_allowed=True)
             self.assertIn(self.UUID.encode(), target.read_bytes())
+
+    def test_every_board_the_27_2_row_offers_is_held_to_an_aurora_stage1(self):
+        # The firmware table's 27.2 row and the guard are separate lists. A
+        # board added to the row needs a board Stage 1 for 27.2 or a guard
+        # entry, or it would be installed with asahi's Stage 1.
+        patch_text = (Path(__file__).resolve().parents[2]
+                      / "patches/0001-omarchy-engine-runtime.patch").read_text()
+        row = re.search(r'^\+    IPSW\("27\.2",.*?\[([^\]]*)\]', patch_text, re.M | re.S)
+        boards = re.findall(r'"([a-z0-9]+ap)"', row[1])
+        self.assertIn("j516cap", boards)
+        for board in boards:
+            with self.subTest(board):
+                self.assertTrue(board_stage1(board, "27.2") is not None
+                                or "27.2" in AURORA_STAGE1_ONLY.get(board, ()))
 
     def test_only_the_m3_max_on_27_2_is_held_to_an_aurora_stage1(self):
         for device_class, firmware in (("j516cap", "14.8.3"), ("j514cap", "27.2"),
