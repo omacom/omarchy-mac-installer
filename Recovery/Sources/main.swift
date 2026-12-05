@@ -10,6 +10,7 @@ enum Stage: Int, CaseIterable {
 final class InstallerModel {
   var onChange: (() -> Void)?
   private func changed() { onChange?() }
+  let updateInterface = !RecoveryActions.isPreview && RecoveryActions.updating
   let recoveryInterface =
     CommandLine.arguments.contains("--recovery-preview")
     || (!RecoveryActions.isPreview && RecoveryActions.recovering)
@@ -17,9 +18,11 @@ final class InstallerModel {
   var password = "" { didSet { changed() } }
   var authorizationOwner: RecoveryOwner? { didSet { changed() } }
   var authorizationUsesSourceOwner = false { didSet { changed() } }
-  /// The first screen asks for the password to install, or to repair the
+  /// The first screen asks for the password to install, update, or repair the
   /// startup disk after a wrong-Recovery issue.
-  var authorizationPurpose = AuthorizationPrompt.Purpose.install { didSet { changed() } }
+  var authorizationPurpose: AuthorizationPrompt.Purpose =
+    (!RecoveryActions.isPreview && RecoveryActions.updating) ? .update : .install
+  { didSet { changed() } }
   var authorizationRejection: String? { didSet { changed() } }
   var progress = 0.0 { didSet { changed() } }
   var currentOperation = "Preparing installation" { didSet { changed() } }
@@ -285,7 +288,7 @@ final class InstallerModel {
 
   func cancelStartupDiskRepair() {
     guard authorizationPurpose == .repair, !checkingEnvironment else { return }
-    authorizationPurpose = .install
+    authorizationPurpose = updateInterface ? .update : .install
     authorizationRejection = nil
   }
 
@@ -387,20 +390,36 @@ final class InstallerModel {
       let credential = password
       password.removeAll(keepingCapacity: false)
       let selection = bootSelection
+      let isUpdate = updateInterface
       stage = .installing
       operations = []
       DispatchQueue.global(qos: .userInitiated).async {
         do {
-          try RecoveryActions.install(selection: selection, owner: owner, password: credential) {
-            amount, operation in
-            DispatchQueue.main.async {
-              self.progress = amount
-              self.currentOperation = operation
-              self.operations.append(operation)
+          if isUpdate {
+            try RecoveryActions.update(owner: owner, password: credential) { amount, operation in
+              DispatchQueue.main.async {
+                self.progress = amount
+                self.currentOperation = operation
+                self.operations.append(operation)
+              }
             }
+            DispatchQueue.main.async {
+              self.accountOffered = false
+              self.accountNeedsAuthorization = false
+              self.stage = .complete
+            }
+          } else {
+            try RecoveryActions.install(selection: selection, owner: owner, password: credential) {
+              amount, operation in
+              DispatchQueue.main.async {
+                self.progress = amount
+                self.currentOperation = operation
+                self.operations.append(operation)
+              }
+            }
+            let account = try RecoveryActions.recoveryAccount()
+            DispatchQueue.main.async { self.showAccountStep(account) }
           }
-          let account = try RecoveryActions.recoveryAccount()
-          DispatchQueue.main.async { self.showAccountStep(account) }
         } catch {
           InstallerLog.shared.append("Setup failed: " + error.localizedDescription)
           DispatchQueue.main.async {
