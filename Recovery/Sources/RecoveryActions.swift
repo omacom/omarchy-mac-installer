@@ -727,24 +727,37 @@ enum RecoveryActions {
     let iscVar = URL(fileURLWithPath: "/System/Volumes/iSCPreboot/" + groupUUID)
       .appendingPathComponent("var")
 
+    let liveStage2Hash = hash(liveBootBin)
     var journal: RecoveryInstallationJournal
     var transaction: RecoveryFileTransaction
     var operation: URL
+    var resumePlan: UpdateResumePlan?
     if fm.fileExists(atPath: pendingInstallation.path) {
       journal = try JSONDecoder().decode(
         RecoveryInstallationJournal.self,
         from: RecoveryAccountInstaller.protectedRead(pendingInstallation, limit: 65536))
       try journal.validate(
         system: systemUUID, group: groupUUID, esp: espUUID,
-        stage1: hash(stage1), stage2: hash(liveBootBin), expectedKind: .update)
+        stage1: hash(stage1), stage2: liveStage2Hash, expectedKind: .update)
       operation = state.appendingPathComponent(journal.operation)
       transaction = try RecoveryFileTransaction.resume(
         directory: operation.appendingPathComponent("files"), files: files,
         originalFiles: journal.originalFiles.map { URL(fileURLWithPath: $0) })
-      if journal.phase.mayRestoreFiles {
+      let plan = journal.planUpdateResume(
+        isMachO: mode == .macho,
+        receiptStage2SHA256: priorReceipt["stage2SHA256"] as? String,
+        liveStage2SHA256: liveStage2Hash)
+      resumePlan = plan
+      if plan.restoreFiles {
         try transaction.restore()
-        journal.phase = .prepared
+      } else if journal.phase == .committed && plan.effectivePhase == .finalizing {
+        for mutableTarget in [baselineStage2, baselineManifest, receipt]
+        where fm.fileExists(atPath: mutableTarget.path) {
+          _ = chflags(mutableTarget.path, 0)
+        }
       }
+      journal.phase = plan.effectivePhase
+      journal.stage2SHA256 = liveStage2Hash
       InstallerLog.shared.append("Resuming the recorded bootloader update.")
     } else {
       operation = state.appendingPathComponent("operation-" + UUID().uuidString)
@@ -756,7 +769,7 @@ enum RecoveryActions {
       // Never copy Preboot/var over live iSCPreboot/var on an already-installed stub.
       journal = RecoveryInstallationJournal(
         operation: operation.lastPathComponent, systemUUID: systemUUID, groupUUID: groupUUID,
-        espUUID: espUUID, stage1SHA256: hash(stage1), stage2SHA256: hash(liveBootBin),
+        espUUID: espUUID, stage1SHA256: hash(stage1), stage2SHA256: liveStage2Hash,
         originalFiles: files.map(\.path), replacedISC: false,
         iscVarWasPresent: fm.fileExists(atPath: iscVar.path), phase: .prepared, kind: .update)
     }
@@ -773,6 +786,15 @@ enum RecoveryActions {
       try RecoveryFileTransaction.write(stage1, to: stage1Path)
     }
     do {
+      // On post-enrollment Mach-O resume, sync the confined ESP bundle from the
+      // newly validated live Stage 2 before verification or enrollment retry,
+      // without repeating bputil authorization or re-enabling file rollback.
+      if resumePlan?.syncConfinedBundle == true {
+        let existing = try? RecoveryBaseline.read(target, maximum: Int(ExecuteWindow.auraSlot))
+        if existing != liveBootBin {
+          try atomic(liveBootBin, to: target)
+        }
+      }
       try RecoveryInstallationCoordinator.run(
         phase: journal.phase, persist: record,
         authorizePolicy: {

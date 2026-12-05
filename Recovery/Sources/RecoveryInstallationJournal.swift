@@ -20,7 +20,7 @@ struct RecoveryInstallationJournal: Codable {
   let groupUUID: String
   let espUUID: String
   let stage1SHA256: String
-  let stage2SHA256: String
+  var stage2SHA256: String
   let originalFiles: [String]
   let replacedISC: Bool
   let iscVarWasPresent: Bool
@@ -52,11 +52,11 @@ struct RecoveryInstallationJournal: Codable {
     system: String, group: String, esp: String, stage1: String, stage2: String,
     expectedKind: RecoveryOperationKind = .install
   ) throws {
-    // For an in-place update, once enrollment has started the user may boot
-    // Linux and run `update-m1n1` before returning to Recovery. Require the
-    // journaled Stage 2 digest only while files may still be restored.
-    let stage2Matches =
-      (expectedKind == .update && !phase.mayRestoreFiles) || stage2SHA256 == stage2
+    // For an in-place update, live Stage 2 comes from the ESP and may be
+    // refreshed by Linux `update-m1n1` between Recovery attempts. The caller
+    // validates the live bundle before resuming, and `stage1SHA256` still
+    // pins the exact staged Stage 1 build.
+    let stage2Matches = expectedKind == .update || stage2SHA256 == stage2
     guard operation.hasPrefix("operation-"),
       UUID(uuidString: String(operation.dropFirst("operation-".count))) != nil,
       systemUUID == system, groupUUID == group, espUUID == esp,
@@ -69,6 +69,30 @@ struct RecoveryInstallationJournal: Codable {
       )
     }
   }
+
+  /// Determines how an interrupted in-place bootloader update resumes against
+  /// the currently validated live `m1n1/boot.bin`.
+  func planUpdateResume(
+    isMachO: Bool, receiptStage2SHA256: String?, liveStage2SHA256: String
+  ) -> UpdateResumePlan {
+    if phase.mayRestoreFiles {
+      return UpdateResumePlan(
+        restoreFiles: true, syncConfinedBundle: false, effectivePhase: .prepared)
+    }
+    let committedNeedsRefresh =
+      phase == .committed
+      && (stage2SHA256 != liveStage2SHA256 || receiptStage2SHA256 != liveStage2SHA256)
+    return UpdateResumePlan(
+      restoreFiles: false,
+      syncConfinedBundle: isMachO,
+      effectivePhase: committedNeedsRefresh ? .finalizing : phase)
+  }
+}
+
+struct UpdateResumePlan: Equatable {
+  let restoreFiles: Bool
+  let syncConfinedBundle: Bool
+  let effectivePhase: RecoveryInstallationPhase
 }
 
 /// Commands and file operations are injected so the same phase runner can be

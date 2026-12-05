@@ -233,6 +233,42 @@ struct AccountSetupFailure: Error {
       preconditionFailure("accepted mid-DEFLATE truncated gzip U-Boot stream")
     } catch Stage2ValidationError.malformedBundle {}
 
+    // Rejects missing gzip trailer (0 bytes remaining after DEFLATE)
+    let missingTrailer = Data(noTail.prefix(noTail.count - 8))
+    do {
+      _ = try LiveStage2Validator.validateForConfinedMode(missingTrailer)
+      preconditionFailure("accepted gzip U-Boot missing 8-byte trailer")
+    } catch Stage2ValidationError.malformedBundle {}
+
+    // Rejects partial gzip trailer (only 4 of 8 trailer bytes)
+    let partialTrailer = Data(noTail.prefix(noTail.count - 4))
+    do {
+      _ = try LiveStage2Validator.validateForConfinedMode(partialTrailer)
+      preconditionFailure("accepted gzip U-Boot with truncated trailer")
+    } catch Stage2ValidationError.malformedBundle {}
+
+    // Rejects corrupted CRC32 in gzip trailer (both without and with trailing m1n1 config)
+    var badCRC = noTail
+    badCRC[badCRC.count - 8] ^= 0x01
+    do {
+      _ = try LiveStage2Validator.validateForConfinedMode(badCRC)
+      preconditionFailure("accepted gzip U-Boot with bad CRC32")
+    } catch Stage2ValidationError.malformedBundle {}
+    var badCRCWithTail = badCRC
+    badCRCWithTail.append(Data("chosen.bootargs=loglevel=3\n".utf8))
+    do {
+      _ = try LiveStage2Validator.validateForConfinedMode(badCRCWithTail)
+      preconditionFailure("accepted gzip U-Boot with bad CRC32 and trailing config")
+    } catch Stage2ValidationError.malformedBundle {}
+
+    // Rejects corrupted ISIZE in gzip trailer
+    var badISIZE = noTail
+    badISIZE[badISIZE.count - 1] ^= 0x01
+    do {
+      _ = try LiveStage2Validator.validateForConfinedMode(badISIZE)
+      preconditionFailure("accepted gzip U-Boot with bad ISIZE")
+    } catch Stage2ValidationError.malformedBundle {}
+
     // 3. Stage1Configuration.fill fills canonical lowercase UUID & passes Stage1Configuration.read
     let template = makeUnfilledStage1Block()
     let espUpper = "44444444-4444-4444-8444-444444444444"

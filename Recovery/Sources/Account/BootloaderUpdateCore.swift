@@ -1,5 +1,5 @@
-import Compression
 import Foundation
+import zlib
 
 /// Parsed semantic version from aura's embedded `##aura_ver##` banner
 /// (for example `1.0.0b18-gbddf4541` or `1.0.0`). Beta releases sort before the
@@ -232,10 +232,11 @@ public enum LiveStage2Validator {
       throw Stage2ValidationError.malformedBundle(reason: "no device trees after Aura Stage 2")
     }
 
-    // Parse the RFC 1952 gzip header and inflate raw DEFLATE U-Boot payload.
-    let deflateStart = try gzipDeflateStart(bytes: bytes, offset: offset)
-    let uboot = try inflateRawDeflate(
-      bytes: bytes, from: deflateStart, maximumBytes: maxInflatedUBootBytes)
+    // Inflate the RFC 1952 gzip U-Boot member, verifying its header, DEFLATE
+    // stream, CRC32, and ISIZE trailer while tolerating any trailing m1n1
+    // configuration lines after the gzip member.
+    let uboot = try inflateGzipMember(
+      bytes: bytes, from: offset, maximumBytes: maxInflatedUBootBytes)
     guard uboot.range(of: ctxrWindowProperty) != nil else {
       throw Stage2ValidationError.ubootUpdateRequired
     }
@@ -245,67 +246,29 @@ public enum LiveStage2Validator {
       ubootBytes: uboot.count, totalBytes: data.count)
   }
 
-  private static func gzipDeflateStart(bytes: [UInt8], offset: Int) throws -> Int {
-    guard offset + 10 <= bytes.count,
-      bytes[offset] == 0x1F, bytes[offset + 1] == 0x8B, bytes[offset + 2] == 0x08
+  private static func inflateGzipMember(
+    bytes: [UInt8], from start: Int, maximumBytes: Int
+  ) throws -> Data {
+    guard start + 18 <= bytes.count,
+      bytes[start] == 0x1F, bytes[start + 1] == 0x8B, bytes[start + 2] == 0x08
     else {
       throw Stage2ValidationError.malformedBundle(reason: "missing gzipped U-Boot payload")
     }
-    let flags = bytes[offset + 3]
-    guard flags & 0xE0 == 0 else {
+    guard bytes[start + 3] & 0xE0 == 0 else {
       throw Stage2ValidationError.malformedBundle(reason: "invalid gzip header flags")
     }
-    var cursor = offset + 10
-    if flags & 0x04 != 0 {  // FEXTRA
-      guard cursor + 2 <= bytes.count else {
-        throw Stage2ValidationError.malformedBundle(reason: "truncated gzip extra field")
-      }
-      let extraLength = Int(bytes[cursor]) | (Int(bytes[cursor + 1]) << 8)
-      cursor += 2
-      guard extraLength <= bytes.count - cursor else {
-        throw Stage2ValidationError.malformedBundle(reason: "truncated gzip extra payload")
-      }
-      cursor += extraLength
+    let remaining = bytes.count - start
+    guard remaining <= Int(uInt.max) else {
+      throw Stage2ValidationError.malformedBundle(reason: "gzipped U-Boot exceeds decoder range")
     }
-    if flags & 0x08 != 0 {  // FNAME
-      guard let nul = bytes[cursor...].firstIndex(of: 0) else {
-        throw Stage2ValidationError.malformedBundle(reason: "unterminated gzip filename")
-      }
-      cursor = nul + 1
-    }
-    if flags & 0x10 != 0 {  // FCOMMENT
-      guard let nul = bytes[cursor...].firstIndex(of: 0) else {
-        throw Stage2ValidationError.malformedBundle(reason: "unterminated gzip comment")
-      }
-      cursor = nul + 1
-    }
-    if flags & 0x02 != 0 {  // FHCRC
-      guard cursor + 2 <= bytes.count else {
-        throw Stage2ValidationError.malformedBundle(reason: "truncated gzip header CRC")
-      }
-      cursor += 2
-    }
-    guard cursor < bytes.count else {
-      throw Stage2ValidationError.malformedBundle(reason: "empty gzip payload")
-    }
-    return cursor
-  }
 
-  private static func inflateRawDeflate(
-    bytes: [UInt8], from start: Int, maximumBytes: Int
-  ) throws -> Data {
-    var stream = compression_stream(
-      dst_ptr: UnsafeMutablePointer<UInt8>.allocate(capacity: 1), dst_size: 0,
-      src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!, src_size: 0, state: nil)
-    let dummyDst = stream.dst_ptr
-    defer { dummyDst.deallocate() }
-    guard
-      compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
-        == COMPRESSION_STATUS_OK
-    else {
+    var stream = z_stream()
+    let initStatus = inflateInit2_(
+      &stream, 16 + MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+    guard initStatus == Z_OK else {
       throw Stage2ValidationError.malformedBundle(reason: "cannot initialize U-Boot decompressor")
     }
-    defer { compression_stream_destroy(&stream) }
+    defer { inflateEnd(&stream) }
 
     let chunkSize = 64 * 1024
     let outBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
@@ -316,14 +279,13 @@ public enum LiveStage2Validator {
       guard let base = source.baseAddress else {
         throw Stage2ValidationError.malformedBundle(reason: "empty gzip payload")
       }
-      stream.src_ptr = base + start
-      stream.src_size = bytes.count - start
+      stream.next_in = UnsafeMutablePointer(mutating: base + start)
+      stream.avail_in = uInt(remaining)
       while true {
-        stream.dst_ptr = outBuffer
-        stream.dst_size = chunkSize
-        let status = compression_stream_process(
-          &stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
-        let produced = chunkSize - stream.dst_size
+        stream.next_out = outBuffer
+        stream.avail_out = uInt(chunkSize)
+        let status = inflate(&stream, Z_NO_FLUSH)
+        let produced = chunkSize - Int(stream.avail_out)
         if produced > 0 {
           guard result.count + produced <= maximumBytes else {
             throw Stage2ValidationError.malformedBundle(reason: "U-Boot exceeds 16 MiB")
@@ -331,13 +293,14 @@ public enum LiveStage2Validator {
           result.append(outBuffer, count: produced)
         }
         switch status {
-        case COMPRESSION_STATUS_OK:
-          if produced == 0 && stream.src_size == 0 {
-            throw Stage2ValidationError.malformedBundle(reason: "truncated U-Boot stream")
-          }
-          continue
-        case COMPRESSION_STATUS_END:
+        case Z_STREAM_END:
           return
+        case Z_OK:
+          if produced == 0 && stream.avail_in == 0 {
+            throw Stage2ValidationError.malformedBundle(reason: "truncated gzipped U-Boot stream")
+          }
+        case Z_BUF_ERROR:
+          throw Stage2ValidationError.malformedBundle(reason: "truncated gzipped U-Boot stream")
         default:
           throw Stage2ValidationError.malformedBundle(reason: "corrupt gzipped U-Boot stream")
         }
