@@ -244,8 +244,9 @@
       _ authorization: MachineOwnerAuthorization,
       reenablingSwitchedOff: Bool = false
     ) async -> InstallerHelperProvisioningOutcome {
+      let resolvedAuthorization: MachineOwnerAuthorization
       do {
-        try credentialValidator.validate(authorization)
+        resolvedAuthorization = try credentialValidator.resolve(authorization)
       } catch {
         return .credentialsRejected
       }
@@ -262,7 +263,7 @@
       }
       // Only installing needs an administrator; a standard account can use a
       // helper that is already current.
-      guard administrators.isAdministrator(authorization.username) else {
+      guard administrators.isAdministrator(resolvedAuthorization.username) else {
         return .notAdministrator
       }
       // Replacing a helper ends its engine too, so it is replaced only with
@@ -294,7 +295,7 @@
       let confirm: @Sendable () async -> Bool = {
         await Self.stillClear(clearance, probe: probe, token: token)
       }
-      let outcome = await bless(authorization, confirm: confirm)
+      let outcome = await bless(resolvedAuthorization, confirm: confirm)
       if !outcome.installed {
         await probe.cancelReplacement(token: token)
       }

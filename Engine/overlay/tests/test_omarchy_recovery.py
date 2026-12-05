@@ -486,6 +486,110 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(recovery.RecoveryError, "source volume identity changed"):
             recovery.target_config(self.installer, ESP, str(self.esp), source_os, "source-user")
 
+    def test_source_bootstrap_resolves_canonical_owner_from_directory_alias(self):
+        source_uuid = "55555555-5555-4555-8555-555555555555"
+        source_group = "66666666-6666-4666-8666-666666666666"
+        owner_uuid = "77777777-7777-4777-8777-777777777777"
+        preboot_uuid = "88888888-8888-4888-8888-888888888888"
+        preboot = self.root / "alias-preboot"
+        admin_path = preboot / source_group / "var/db/AdminUserRecoveryInfo.plist"
+        admin_path.parent.mkdir(parents=True)
+        admin_path.write_bytes(plistlib.dumps({
+            "marceloalcantara": {"GeneratedUID": owner_uuid, "RealName": "maralc"},
+        }))
+        source_os = SimpleNamespace(sys_volume="source-system", vgid=source_group,
+                                    preboot=str(preboot), preboot_vgid=preboot_uuid)
+
+        def get(*args):
+            if args == ("apfs", "list", "-plist"):
+                return {"Containers": [{"Volumes": [{"APFSVolumeUUID": source_uuid,
+                                                       "Roles": ["System"]}]}]}
+            if args == ("apfs", "listUsers", source_uuid, "-plist"):
+                return {"Users": [{"APFSCryptoUserUUID": owner_uuid, "VolumeOwner": True}]}
+            if args[-1] in ("source-system", source_uuid):
+                return {"VolumeUUID": source_uuid, "APFSVolumeGroupID": source_group}
+            if args[-1] == str(preboot):
+                return {"VolumeUUID": preboot_uuid}
+            return self.infos[args[-1]]
+
+        dutil = SimpleNamespace(get=get)
+
+        def lookup(name):
+            if name in ("maralc", "MARCELOALCANTARA"):
+                return SimpleNamespace(pw_name="marceloalcantara")
+            raise KeyError(name)
+
+        for alias in ("maralc", "MARCELOALCANTARA"):
+            with self.subTest(alias=alias):
+                bootstrap = recovery.source_bootstrap(
+                    dutil, source_os, alias, user_lookup=lookup
+                )
+                self.assertEqual(bootstrap["ownerUUIDs"], [owner_uuid])
+
+    def test_source_bootstrap_never_confuses_non_admin_user_with_admin_realname(self):
+        source_uuid = "55555555-5555-4555-8555-555555555555"
+        source_group = "66666666-6666-4666-8666-666666666666"
+        owner_uuid = "77777777-7777-4777-8777-777777777777"
+        preboot_uuid = "88888888-8888-4888-8888-888888888888"
+        preboot = self.root / "non-admin-preboot"
+        admin_path = preboot / source_group / "var/db/AdminUserRecoveryInfo.plist"
+        admin_path.parent.mkdir(parents=True)
+        admin_path.write_bytes(plistlib.dumps({
+            "alice": {"GeneratedUID": owner_uuid, "RealName": "bob"},
+        }))
+        source_os = SimpleNamespace(sys_volume="source-system", vgid=source_group,
+                                    preboot=str(preboot), preboot_vgid=preboot_uuid)
+
+        def get(*args):
+            if args == ("apfs", "list", "-plist"):
+                return {"Containers": [{"Volumes": [{"APFSVolumeUUID": source_uuid,
+                                                       "Roles": ["System"]}]}]}
+            if args == ("apfs", "listUsers", source_uuid, "-plist"):
+                return {"Users": [{"APFSCryptoUserUUID": owner_uuid, "VolumeOwner": True}]}
+            if args[-1] in ("source-system", source_uuid):
+                return {"VolumeUUID": source_uuid, "APFSVolumeGroupID": source_group}
+            if args[-1] == str(preboot):
+                return {"VolumeUUID": preboot_uuid}
+            return self.infos[args[-1]]
+
+        # Standard user `bob` resolves to canonical shortname `bob`, never to admin `alice`.
+        def lookup(name):
+            if name == "bob":
+                return SimpleNamespace(pw_name="bob")
+            raise KeyError(name)
+
+        with self.assertRaisesRegex(
+            recovery.RecoveryError, "absent from source Preboot metadata"
+        ):
+            recovery.source_bootstrap(SimpleNamespace(get=get), source_os, "bob", user_lookup=lookup)
+
+    def test_source_bootstrap_distinguishes_unreadable_preboot_plist(self):
+        source_uuid = "55555555-5555-4555-8555-555555555555"
+        source_group = "66666666-6666-4666-8666-666666666666"
+        owner_uuid = "77777777-7777-4777-8777-777777777777"
+        preboot_uuid = "88888888-8888-4888-8888-888888888888"
+        preboot = self.root / "missing-preboot"
+        preboot.mkdir()
+        source_os = SimpleNamespace(sys_volume="source-system", vgid=source_group,
+                                    preboot=str(preboot), preboot_vgid=preboot_uuid)
+
+        def get(*args):
+            if args == ("apfs", "list", "-plist"):
+                return {"Containers": [{"Volumes": [{"APFSVolumeUUID": source_uuid,
+                                                       "Roles": ["System"]}]}]}
+            if args == ("apfs", "listUsers", source_uuid, "-plist"):
+                return {"Users": [{"APFSCryptoUserUUID": owner_uuid, "VolumeOwner": True}]}
+            if args[-1] in ("source-system", source_uuid):
+                return {"VolumeUUID": source_uuid, "APFSVolumeGroupID": source_group}
+            if args[-1] == str(preboot):
+                return {"VolumeUUID": preboot_uuid}
+            return self.infos[args[-1]]
+
+        with self.assertRaisesRegex(
+            recovery.RecoveryError, "source Preboot metadata is unreadable"
+        ):
+            recovery.source_bootstrap(SimpleNamespace(get=get), source_os, "alice")
+
 
 class SourceSystemTests(unittest.TestCase):
     def setUp(self):

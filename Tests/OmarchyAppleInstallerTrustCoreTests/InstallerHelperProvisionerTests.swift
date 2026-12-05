@@ -51,6 +51,26 @@
       XCTAssertEqual(blesser.calls, [.silent("owner")])
     }
 
+    func testProvisionerUsesCanonicalizedUsernameForAdminCheckAndBless() async throws {
+      let probe = FakeProbe(registered: false, installsVersion: "28")
+      let blesser = FakeBlesser(silent: .blessed, installing: probe)
+      let admins = RecordingAdministrators(adminUsername: "marceloalcantara")
+      let alias = try MachineOwnerAuthorization(
+        username: "maralc", password: Data("secret".utf8))
+      let subject = InstallerHelperProvisioner(
+        probe: probe,
+        blesser: blesser,
+        credentialValidator: FakeValidator(accepts: true, canonicalUsername: "marceloalcantara"),
+        administrators: admins,
+        bundledHelperVersion: "28",
+        housekeeping: NoInstallerHelperHousekeeping()
+      )
+      let outcome = await subject.ensureCurrent(alias)
+      XCTAssertEqual(outcome, .installedSilently)
+      XCTAssertEqual(admins.checkedUsernames, ["marceloalcantara"])
+      XCTAssertEqual(blesser.calls, [.silent("marceloalcantara")])
+    }
+
     func testOutdatedHelperIsReplacedSilently() async {
       let probe = FakeProbe(registered: true, version: nil, installsVersion: "28")
       let blesser = FakeBlesser(silent: .blessed, installing: probe)
@@ -650,11 +670,37 @@
     func isAdministrator(_ username: String) -> Bool { isAdministrator }
   }
 
+  private final class RecordingAdministrators: HelperAdministratorChecking, @unchecked Sendable {
+    private let lock = NSLock()
+    let adminUsername: String
+    private var recorded: [String] = []
+    var checkedUsernames: [String] { lock.withLock { recorded } }
+
+    init(adminUsername: String) {
+      self.adminUsername = adminUsername
+    }
+
+    func isAdministrator(_ username: String) -> Bool {
+      lock.withLock { recorded.append(username) }
+      return username == adminUsername
+    }
+  }
+
   private struct FakeValidator: MachineOwnerCredentialValidating {
     let accepts: Bool
+    var canonicalUsername: String? = nil
 
     func validate(_ authorization: MachineOwnerAuthorization) throws {
       guard accepts else { throw MachineOwnerCredentialValidationError.rejected }
+    }
+
+    func resolve(
+      _ authorization: MachineOwnerAuthorization
+    ) throws -> MachineOwnerAuthorization {
+      try validate(authorization)
+      guard let canonicalUsername else { return authorization }
+      return try MachineOwnerAuthorization(
+        username: canonicalUsername, password: authorization.password)
     }
   }
 #endif

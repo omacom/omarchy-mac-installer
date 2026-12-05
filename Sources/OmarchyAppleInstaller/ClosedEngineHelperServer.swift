@@ -288,12 +288,13 @@
       let reply = await Task.detached {
         var phase = "checking"
         do {
-          do { try validator.validate(authorization) } catch {
+          let resolvedAuthorization: MachineOwnerAuthorization
+          do { resolvedAuthorization = try validator.resolve(authorization) } catch {
             throw RemovalFailure(message: "The macOS account or password was not accepted.")
           }
-          try validateAdministrator(authorization)
+          try validateAdministrator(resolvedAuthorization)
           let executor = OmarchyRemovalExecutor(disks: disks)
-          try executor.execute(approved.plan, authorization: authorization) { next in
+          try executor.execute(approved.plan, authorization: resolvedAuthorization) { next in
             // The private journal is durable before each mutation, without
             // credentials. Its install journals are set aside only after
             // "complete", and the record says so only once that is durable.
@@ -398,9 +399,10 @@
         throw ClosedEngineHelperError.earlierRemovalUnfinished
       }
 
+      let resolvedAuthorization: MachineOwnerAuthorization
       do {
-        try InstallerPerformance.measure("credential_validation") {
-          try credentialValidator.validate(authorization)
+        resolvedAuthorization = try InstallerPerformance.measure("credential_validation") {
+          try credentialValidator.resolve(authorization)
         }
       } catch {
         throw ClosedEngineHelperError.invalidMachineOwnerCredentials
@@ -431,7 +433,7 @@
       do {
         result = try await executor.execute(
           package,
-          authorization: authorization,
+          authorization: resolvedAuthorization,
           operation: operation
         )
       } catch {
@@ -492,7 +494,7 @@
       try work.beginJob()
       defer { work.endJob() }
       do {
-        try credentialValidator.validate(authorization)
+        _ = try credentialValidator.resolve(authorization)
       } catch {
         throw ClosedEngineHelperError.invalidMachineOwnerCredentials
       }
