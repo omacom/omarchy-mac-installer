@@ -1461,6 +1461,7 @@ stage_board_boot_payloads() {
 # alarm-aurora's prepare-ctxr-stage2.py requires. Any other image carries
 # neither file, and the engine refuses an M4 on it.
 CONFINED_STAGE2_MAX_BYTES=$(( 16 << 20 ))
+CONFINED_STAGE2_WARN_BYTES=$(( 15 << 20 ))
 # aura 1.0.0b7 is the first without the EL2 monitor (aura#77).
 MONITOR_FREE_AURA=1.0.0b7
 
@@ -1508,8 +1509,13 @@ stage_confined_boot_payloads() {
     fail "the image's aura boots M4 and later Macs, but its linux-aurora is not 7.3 or later, the kernel they run inside the CTXR window"
   [[ -s $stage1 && ! -L $stage1 && -s $stage2 && ! -L $stage2 ]] ||
     fail "the image lacks matched aura Mach-O Stage 1 and Stage 2 payloads for M4 and later Macs"
-  (( $(wc -c <"$stage2") <= CONFINED_STAGE2_MAX_BYTES )) ||
+  local stage2_bytes
+  stage2_bytes=$(wc -c <"$stage2")
+  (( stage2_bytes <= CONFINED_STAGE2_MAX_BYTES )) ||
     fail "m1n1/boot.bin is over the 16 MiB slot aura keeps for the confined Stage 2"
+  if (( stage2_bytes >= CONFINED_STAGE2_WARN_BYTES )); then
+    echo "build-mac-image: WARNING: m1n1/boot.bin is $stage2_bytes bytes (>= 15 MiB warning threshold; $(( CONFINED_STAGE2_MAX_BYTES - stage2_bytes )) bytes left in aura's 16 MiB confined Stage 2 slot)" >&2
+  fi
   mkdir -p "$target/boot/efi/aurora" "$target/boot/efi/m1n1"
   install -m 0644 "$stage1" "$target/boot/efi/aurora/stage1.macho"
   install -m 0644 "$stage2" "$target/boot/efi/m1n1/boot-ctxr.bin"
