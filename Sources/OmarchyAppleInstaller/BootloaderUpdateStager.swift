@@ -215,8 +215,13 @@
 
     struct CancelRecord: Codable, Equatable {
       let schema: Int
+      let targetMode: String?
       let previousInstallData: String
       let backupAppName: String?
+
+      var resolvedTargetMode: String {
+        targetMode ?? (previousInstallData == prevInstallDataName ? "macho" : "raw")
+      }
     }
 
     static let stateRelativePath = "Aurora/Recovery/State"
@@ -602,8 +607,13 @@
       } catch {
         if swapped {
           _ = try? atomicSwap(prevURL, installData)
-          if pathExistsOrSymlink(prevURL) { try? fm.removeItem(at: prevURL) }
-        } else if movedToPrev && pathExistsOrSymlink(prevURL) {
+        }
+        // Only remove prevURL if it holds the staged tree (identifiable by
+        // update-request.json); if swap-back failed, prevURL still holds the
+        // original raw backup and must be preserved.
+        if swapped || movedToPrev,
+          pathExistsOrSymlink(prevURL.appendingPathComponent(RecoveryUpdateRequest.fileName))
+        {
           try? fm.removeItem(at: prevURL)
         }
         if parkedPrevOld, pathExistsOrSymlink(prevOldURL), !pathExistsOrSymlink(prevURL) {
@@ -622,6 +632,7 @@
     static func stageRollback(
       system: URL,
       hardwareTarget: String,
+      updateRecoveryApp: (() throws -> String?)? = nil,
       readProtected: (URL, Int) throws -> Data = RecoveryAccountInstaller.protectedRead,
       requireRootOwnership: Bool = true
     ) throws {
@@ -715,17 +726,17 @@
       try RecoveryFileTransaction.write(
         try encoder.encode(request),
         to: staging.appendingPathComponent(RecoveryUpdateRequest.fileName))
-      try writeStageRecord(
-        StageRecord(
-          schema: 1, targetMode: "raw", previousInstallData: machoPrevInstallDataName,
-          backupAppName: nil),
-        in: staging)
-      try RecoveryFileTransaction.flushTree(staging)
-
+      let backupAppName = try updateRecoveryApp?()
       var movedToMachoPrev = false
       var swapped = false
       var parkedMachoPrevOld = false
       do {
+        try writeStageRecord(
+          StageRecord(
+            schema: 1, targetMode: "raw", previousInstallData: machoPrevInstallDataName,
+            backupAppName: backupAppName),
+          in: staging)
+        try RecoveryFileTransaction.flushTree(staging)
         if pathExistsOrSymlink(machoPrev) {
           if pathExistsOrSymlink(machoPrev.appendingPathComponent(RecoveryUpdateRequest.fileName)) {
             try fm.removeItem(at: machoPrev)
@@ -753,14 +764,22 @@
       } catch {
         if swapped {
           _ = try? atomicSwap(machoPrev, installData)
-          if pathExistsOrSymlink(machoPrev) { try? fm.removeItem(at: machoPrev) }
-        } else if movedToMachoPrev && pathExistsOrSymlink(machoPrev) {
+        }
+        // Only remove machoPrev if it holds the staged rollback tree; preserve
+        // it if swap-back failed and it still holds the active Mach-O backup.
+        if swapped || movedToMachoPrev,
+          pathExistsOrSymlink(machoPrev.appendingPathComponent(RecoveryUpdateRequest.fileName))
+        {
           try? fm.removeItem(at: machoPrev)
         }
         if parkedMachoPrevOld, pathExistsOrSymlink(machoPrevOld), !pathExistsOrSymlink(machoPrev) {
           try? fm.moveItem(at: machoPrevOld, to: machoPrev)
         }
         try? disarmRecoveryAutoLaunch(system: system, readProtected: readProtected)
+        if let backupAppName {
+          try? restoreBackupApp(
+            backupName: backupAppName, system: system, requireRoot: requireRootOwnership)
+        }
         try? RecoveryFileTransaction.flushDirectory(parent)
         throw error
       }
@@ -842,11 +861,39 @@
         // launcher metadata, the app bundle, or InstallData so any interruption
         // is resumable on the next inspection.
         let newRecord = CancelRecord(
-          schema: 1, previousInstallData: previousName, backupAppName: record?.backupAppName)
+          schema: 1, targetMode: request.toMode, previousInstallData: previousName,
+          backupAppName: record?.backupAppName)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try RecoveryFileTransaction.write(try encoder.encode(newRecord), to: cancelRecordURL)
         cancelRecord = newRecord
+      }
+
+      // If cancellation crashed before disarming and the user booted into
+      // Recovery, which already applied the staged update (request is gone and
+      // installation.json matches the staged targetMode), drop the stale
+      // cancel record without downgrading Omarchy Installer.app.
+      let alreadyAppliedInRecovery: Bool = {
+        guard !pathExistsOrSymlink(requestURL),
+          let receiptBytes = try? readRegular(
+            stateDir.appendingPathComponent("installation.json"), limit: 65536),
+          let receipt = try? JSONSerialization.jsonObject(with: receiptBytes) as? [String: Any],
+          receipt["status"] as? String == "installed",
+          let installedMode = receipt["mode"] as? String
+        else { return false }
+        return installedMode == cancelRecord.resolvedTargetMode
+      }()
+
+      if alreadyAppliedInRecovery {
+        try disarmRecoveryAutoLaunch(system: system, readProtected: readProtected)
+        if pathExistsOrSymlink(legacyStateRecord) {
+          try fm.removeItem(at: legacyStateRecord)
+        }
+        if pathExistsOrSymlink(cancelRecordURL) {
+          try fm.removeItem(at: cancelRecordURL)
+        }
+        try RecoveryFileTransaction.flushDirectory(stateDir)
+        return
       }
 
       // 1. Disarm Recovery auto-launch and restore SystemVersion.plist first (idempotent).
@@ -1380,12 +1427,30 @@
     }
 
     static func stageRollback(
-      stub: DiscoveredStub
+      stub: DiscoveredStub,
+      clientBundle: URL? = nil,
+      clientRequirement: String? = nil
     ) throws -> BootloaderUpdateReply {
+      if let clientBundle {
+        try verifyClientBundle(clientBundle, requirement: clientRequirement)
+      }
       let mounted = try mountStubSystem(uuid: stub.target.systemUUID, writable: true)
       defer { unmountIfMounted(mounted) }
       try BootloaderUpdateStager.stageRollback(
-        system: mounted.url, hardwareTarget: stub.hardwareTarget)
+        system: mounted.url,
+        hardwareTarget: stub.hardwareTarget,
+        updateRecoveryApp: clientBundle.map { bundle in
+          {
+            let backupsDir = mounted.url.appendingPathComponent(
+              "Aurora/Recovery/AppBackups", isDirectory: true)
+            let before = Set(
+              (try? FileManager.default.contentsOfDirectory(atPath: backupsDir.path)) ?? [])
+            try RecoveryAccountHandoff.updateRecoveryApp(for: stub.target, clientBundle: bundle)
+            let after = Set(
+              (try? FileManager.default.contentsOfDirectory(atPath: backupsDir.path)) ?? [])
+            return after.subtracting(before).first(where: { $0.hasSuffix(".app") })
+          }
+        })
       return BootloaderUpdateReply(
         state: .stagedPendingRecovery,
         volumeName: stub.volumeName,

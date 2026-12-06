@@ -669,7 +669,8 @@
       //    is still sitting in AppBackups/.
       let stateDir = system.appendingPathComponent("Aurora/Recovery/State", isDirectory: true)
       let cancelRecord = BootloaderUpdateStager.CancelRecord(
-        schema: 1, previousInstallData: BootloaderUpdateStager.prevInstallDataName,
+        schema: 1, targetMode: "macho",
+        previousInstallData: BootloaderUpdateStager.prevInstallDataName,
         backupAppName: backupAppName)
       try JSONEncoder().encode(cancelRecord)
         .write(to: stateDir.appendingPathComponent(BootloaderUpdateStager.cancelRecordFileName))
@@ -704,6 +705,68 @@
           "\(InstallerProductIdentity.recoveryAppBundleName)/marker"),
         encoding: .utf8)
       XCTAssertEqual(restoredMarker, "old-recovery-app")
+    }
+
+    func testCancelResumeDoesNotDowngradeRecoveryAppIfRecoveryAlreadyAppliedUpdate() throws {
+      let bundle = try BootloaderUpdateBundleLoader.load(from: checkedInBundleDir)
+      let tmp = try makeTempDir()
+      let system = try makeInstalledRawStub(in: tmp)
+      let validStage2 = makeValidLiveStage2()
+      let fm = FileManager.default
+      let backupAppName = "\(UUID().uuidString).app"
+
+      try BootloaderUpdateStager.stageUpgrade(
+        system: system, espBootBin: validStage2, hardwareTarget: "J700", bundle: bundle,
+        updateRecoveryApp: {
+          let backups = system.appendingPathComponent(
+            "Aurora/Recovery/AppBackups", isDirectory: true)
+          try fm.createDirectory(
+            at: backups, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+          let active = system.appendingPathComponent(
+            InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
+          try fm.copyItem(at: active, to: backups.appendingPathComponent(backupAppName))
+          try Data("new-recovery-app".utf8).write(to: active.appendingPathComponent("marker"))
+          return backupAppName
+        },
+        readProtected: BootloaderUpdateStager.readRegular,
+        requireRootOwnership: false)
+
+      // Simulate cancel record written before crash, then user booted Recovery
+      // which applied the Mach-O update (removing update-request.json and writing
+      // receipt mode = "macho").
+      let stateDir = system.appendingPathComponent("Aurora/Recovery/State", isDirectory: true)
+      let cancelRecord = BootloaderUpdateStager.CancelRecord(
+        schema: 1, targetMode: "macho",
+        previousInstallData: BootloaderUpdateStager.prevInstallDataName,
+        backupAppName: backupAppName)
+      try JSONEncoder().encode(cancelRecord)
+        .write(to: stateDir.appendingPathComponent(BootloaderUpdateStager.cancelRecordFileName))
+      try fm.removeItem(
+        at: system.appendingPathComponent(
+          "Aurora/Recovery/InstallData/\(RecoveryUpdateRequest.fileName)"))
+      let machoReceipt: [String: Any] = [
+        "status": "installed", "mode": "macho", "stage2Path": "m1n1/boot-ctxr.bin",
+      ]
+      try JSONSerialization.data(withJSONObject: machoReceipt)
+        .write(to: stateDir.appendingPathComponent("installation.json"))
+
+      // Resuming cancelPending must drop the stale cancel record and keep the
+      // updated Recovery app AND InstallData.prev intact.
+      try BootloaderUpdateStager.cancelPending(
+        system: system, readProtected: BootloaderUpdateStager.readRegular,
+        requireRootOwnership: false)
+      XCTAssertFalse(
+        fm.fileExists(
+          atPath: stateDir.appendingPathComponent(BootloaderUpdateStager.cancelRecordFileName).path)
+      )
+      XCTAssertTrue(
+        fm.fileExists(
+          atPath: system.appendingPathComponent("Aurora/Recovery/InstallData.prev").path))
+      let activeMarker = try String(
+        contentsOf: system.appendingPathComponent(
+          "\(InstallerProductIdentity.recoveryAppBundleName)/marker"),
+        encoding: .utf8)
+      XCTAssertEqual(activeMarker, "new-recovery-app")
     }
   }
 #endif

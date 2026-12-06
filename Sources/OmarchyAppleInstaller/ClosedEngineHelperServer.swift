@@ -329,7 +329,8 @@
         }.value
       case .stageRollback:
         return try await Task.detached {
-          try BootloaderUpdateCoordinator.stageRollback(stub: approved.stub)
+          try BootloaderUpdateCoordinator.stageRollback(
+            stub: approved.stub, clientBundle: clientBundle, clientRequirement: clientRequirement)
         }.value
       case .cancelPending:
         return try await Task.detached {
