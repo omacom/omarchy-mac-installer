@@ -142,9 +142,30 @@
     /// even while the actor is busy verifying a payload for a long job.
     private nonisolated let retirement = HelperRetirementFlag()
     public nonisolated var isRetiring: Bool { retirement.isSet }
+    private struct ApprovedBootloaderUpdateTarget {
+      let stub: BootloaderUpdateCoordinator.DiscoveredStub
+      let state: BootloaderUpdateStateKind
+      let canRollback: Bool
+      let needsRecoveryRearm: Bool
+      let expires: Date
+
+      func permits(_ action: BootloaderUpdateAction) -> Bool {
+        switch action {
+        case .inspect: return false
+        case .stageUpgrade: return state == .readyToUpgrade
+        case .stageRollback: return state == .upToDate && canRollback
+        case .cancelPending: return state == .stagedPendingRecovery
+        case .rearmRecovery:
+          return (state == .inProgressInRecovery || state == .stagedPendingRecovery)
+            && needsRecoveryRearm
+        }
+      }
+    }
+
     private var completedInstallPlan: CompletedEngineInstallPlan?
     private var installConfConsumed = false
     private var recoveryAccountTargets: [String: (CompletedRecoveryInstallation, Date)] = [:]
+    private var bootloaderUpdateTargets: [String: ApprovedBootloaderUpdateTarget] = [:]
     private var removalPlan:
       (ticket: OmarchyRemovalTicket, plan: OmarchyRemovalPlan, expires: Date)?
 
@@ -238,6 +259,88 @@
       return RecoveryAccountReply(
         ticket: ticket, target: observed.target, record: record,
         accountDeferred: observed.accountDeferred)
+    }
+
+    public func bootloaderUpdate(
+      action: String, ticket: String, clientBundle: URL? = nil, clientRequirement: String? = nil
+    ) async throws -> BootloaderUpdateReply {
+      guard !isRetiring else { throw ClosedEngineHelperError.retiring }
+      guard let parsedAction = BootloaderUpdateAction(rawValue: action) else {
+        throw ClosedEngineHelperError.invalidOperation
+      }
+      try work.beginJob()
+      defer { work.endJob() }
+      let disks = removalDisks
+      if parsedAction == .inspect {
+        let (stub, reply) = try await Task.detached {
+          try BootloaderUpdateCoordinator.inspect(
+            disks: disks, clientBundle: clientBundle, clientRequirement: clientRequirement)
+        }.value
+        let actionable =
+          reply.state == .readyToUpgrade || reply.state == .stagedPendingRecovery
+          || (reply.state == .upToDate && reply.canRollback)
+          || (reply.state == .inProgressInRecovery && reply.needsRecoveryRearm)
+        guard let stub, actionable else { return reply }
+        let id = UUID().uuidString
+        bootloaderUpdateTargets = bootloaderUpdateTargets.filter { $0.value.expires > Date() }
+        bootloaderUpdateTargets[id] = ApprovedBootloaderUpdateTarget(
+          stub: stub,
+          state: reply.state,
+          canRollback: reply.canRollback,
+          needsRecoveryRearm: reply.needsRecoveryRearm,
+          expires: Date().addingTimeInterval(1800))
+        return BootloaderUpdateReply(
+          ticket: id,
+          state: reply.state,
+          volumeName: reply.volumeName,
+          currentMode: reply.currentMode,
+          targetMode: reply.targetMode,
+          auraVersion: reply.auraVersion,
+          dtbCount: reply.dtbCount,
+          canRollback: reply.canRollback,
+          needsRecoveryRearm: reply.needsRecoveryRearm,
+          message: reply.message)
+      }
+      guard let approved = bootloaderUpdateTargets[ticket], approved.expires > Date() else {
+        throw BootloaderUpdateFailure(
+          "The bootloader update session expired. Close and reopen Update Bootloader to inspect again."
+        )
+      }
+      guard approved.permits(parsedAction) else {
+        throw BootloaderUpdateFailure(
+          "That bootloader update action is not allowed for the current installation state.")
+      }
+      let current = try await Task.detached {
+        try BootloaderUpdateCoordinator.discover(disks: disks)
+      }.value
+      guard current == approved.stub else {
+        bootloaderUpdateTargets.removeValue(forKey: ticket)
+        throw BootloaderUpdateFailure(
+          "The Omarchy installation layout changed. Reopen Update Bootloader to inspect again.")
+      }
+      bootloaderUpdateTargets.removeValue(forKey: ticket)
+      switch parsedAction {
+      case .inspect:
+        throw ClosedEngineHelperError.invalidOperation
+      case .stageUpgrade:
+        return try await Task.detached {
+          try BootloaderUpdateCoordinator.stageUpgrade(
+            stub: approved.stub, clientBundle: clientBundle, clientRequirement: clientRequirement)
+        }.value
+      case .stageRollback:
+        return try await Task.detached {
+          try BootloaderUpdateCoordinator.stageRollback(
+            stub: approved.stub, clientBundle: clientBundle, clientRequirement: clientRequirement)
+        }.value
+      case .cancelPending:
+        return try await Task.detached {
+          try BootloaderUpdateCoordinator.cancelPending(stub: approved.stub)
+        }.value
+      case .rearmRecovery:
+        return try await Task.detached {
+          try BootloaderUpdateCoordinator.rearmRecovery(stub: approved.stub)
+        }.value
+      }
     }
 
     public func removal(
@@ -618,6 +721,36 @@
             (error as? AccountSetupFailure)?.message
             ?? "The helper could not finish the recovery account setup. Your installation has been preserved."
           reply(try? JSONEncoder().encode(RecoveryAccountReply(message: message)), nil)
+        }
+      }
+    }
+
+    public func bootloaderUpdate(
+      action: String, ticket: String,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      let requirement = clientRequirement
+      let clientBundle = requirement.flatMap { req in
+        NSXPCConnection.current().flatMap {
+          RecoveryAccountHandoff.clientBundle(pid: $0.processIdentifier, requirement: req)
+        }
+      }
+      let server = server
+      Task {
+        do {
+          let result = try await server.bootloaderUpdate(
+            action: action, ticket: ticket, clientBundle: clientBundle,
+            clientRequirement: requirement)
+          reply(try JSONEncoder().encode(result), nil)
+        } catch {
+          let message =
+            (error as? BootloaderUpdateFailure)?.message
+            ?? (error as? LocalizedError)?.errorDescription
+            ?? "The helper could not stage the bootloader update. Your installation was left unchanged."
+          reply(
+            try? JSONEncoder().encode(
+              BootloaderUpdateReply(
+                state: .notApplicable, actionError: message, message: message)), nil)
         }
       }
     }

@@ -307,6 +307,11 @@ install -m 0444 "$package_directory/Design/Assets/MacBookPowerButton.png" "$reso
 install -m 0444 "$package_directory/Design/Assets/MacDesktopPowerButton.png" "$resources/MacDesktopPowerButton.png"
 mkdir -p "$resources/RecoveryTemplate"
 /usr/bin/ditto "$recovery_template" "$resources/RecoveryTemplate/Omarchy Installer.app"
+mkdir -p "$resources/BootloaderUpdate"
+install -m 0444 "$package_directory/Packaging/bootloader-update/manifest.json" \
+  "$resources/BootloaderUpdate/manifest.json"
+install -m 0444 "$package_directory/Packaging/bootloader-update/aura-boot.macho.lzfse" \
+  "$resources/BootloaderUpdate/aura-boot.macho.lzfse"
 if [[ $signing_identity != "none" ]]; then
   codesign --force --sign "$signing_identity" "${timestamp_arguments[@]}" --options runtime \
     "$resources/RecoveryTemplate/Omarchy Installer.app"
