@@ -1006,11 +1006,13 @@
       let backupApp = system.appendingPathComponent(
         "Aurora/Recovery/AppBackups/" + backupName, isDirectory: true)
       guard pathExistsOrSymlink(backupApp) else { return }
-      try requireTrustedDirectory(backupApp, requireRoot: requireRoot)
+      // Aurora/Recovery/AppBackups is verified root-owned 0700 above; the app
+      // bundle itself may preserve non-root owner (e.g. uid 501) from ditto.
+      try requireTrustedDirectory(backupApp, requireRoot: false)
       let activeApp = system.appendingPathComponent(
         InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
       if pathExistsOrSymlink(activeApp) {
-        try requireTrustedDirectory(activeApp, requireRoot: requireRoot)
+        try requireTrustedDirectory(activeApp, requireRoot: false)
         try atomicSwap(backupApp, activeApp)
         try RecoveryFileTransaction.flushDirectory(system)
         try? fm.removeItem(at: backupApp)
@@ -1230,6 +1232,7 @@
       let url: URL
       let uuid: String
       let didMount: Bool
+      let restoreReadOnly: Bool
     }
 
     static func readHardwareTarget() throws -> String {
@@ -1311,7 +1314,11 @@
     ) throws -> MountedStub {
       var info = try AccountNativeCommand.disk(uuid)
       var didMount = false
-      if (info["MountPoint"] as? String ?? "").isEmpty {
+      let wasAlreadyMounted = !(info["MountPoint"] as? String ?? "").isEmpty
+      let wasReadOnly =
+        wasAlreadyMounted
+        && ((info["WritableVolume"] as? Bool) == false || (info["Writable"] as? Bool) == false)
+      if !wasAlreadyMounted {
         let args =
           writable ? ["mount", "nobrowse", uuid] : ["mount", "readOnly", "nobrowse", uuid]
         _ = try AccountNativeCommand.checked("/usr/sbin/diskutil", args)
@@ -1336,12 +1343,22 @@
         }
       }
       return MountedStub(
-        url: URL(fileURLWithPath: mount, isDirectory: true), uuid: uuid, didMount: didMount)
+        url: URL(fileURLWithPath: mount, isDirectory: true), uuid: uuid, didMount: didMount,
+        restoreReadOnly: wasReadOnly && writable)
     }
 
     static func unmountIfMounted(_ mounted: MountedStub) {
-      guard mounted.didMount else { return }
-      _ = try? AccountNativeCommand.run("/usr/sbin/diskutil", ["unmount", mounted.uuid])
+      if mounted.didMount {
+        _ = try? AccountNativeCommand.run("/usr/sbin/diskutil", ["unmount", mounted.uuid])
+      } else if mounted.restoreReadOnly {
+        // APFS rejects `mount -u -r`; unmount and re-mount readOnly cleanly.
+        if (try? AccountNativeCommand.run("/usr/sbin/diskutil", ["unmount", mounted.uuid]).status)
+          == 0
+        {
+          _ = try? AccountNativeCommand.run(
+            "/usr/sbin/diskutil", ["mount", "readOnly", mounted.uuid])
+        }
+      }
     }
 
     static func inspect(
