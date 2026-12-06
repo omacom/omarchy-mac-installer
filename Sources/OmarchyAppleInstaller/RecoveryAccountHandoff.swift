@@ -254,6 +254,7 @@
       let candidate = scratch.appendingPathComponent(
         InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
       try fm.copyItem(at: source, to: candidate)
+      BootloaderUpdateStager.hardenRecoveryAppTree(candidate)
       _ = try AccountNativeCommand.checked(
         "/usr/bin/codesign",
         ["--verify", "--deep", "--strict", "-R=" + requirement, candidate.path])

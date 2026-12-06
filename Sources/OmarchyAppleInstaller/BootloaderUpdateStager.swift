@@ -79,7 +79,7 @@
   /// bundled inside `Contents/Resources/BootloaderUpdate/` of the signed app,
   /// pinning both compressed and decompressed hashes against the helper's
   /// build-time `BundledBootloaderUpdatePin` so an attacker with write access
-  /// to `/Applications/Omarchy Installer.app` cannot substitute Stage 1.
+  /// to the installed app bundle cannot substitute Stage 1.
   enum BootloaderUpdateBundleLoader {
     static let directoryName = "BootloaderUpdate"
     static let manifestName = "manifest.json"
@@ -111,7 +111,7 @@
         isSHA256Hex(decompressedSHA)
       else {
         throw BootloaderUpdateFailure(
-          "The bundled bootloader update manifest is invalid. Download Omarchy Installer again.")
+          "The bundled bootloader update manifest is invalid. Download the installer again.")
       }
       // Enforce helper build-time cryptographic pin before decompressing.
       guard auraVersion == expectedPin.auraVersion,
@@ -131,7 +131,7 @@
         sha256Hex(compressed) == expectedPin.compressedSHA256
       else {
         throw BootloaderUpdateFailure(
-          "The bundled bootloader update payload failed verification. Download Omarchy Installer again."
+          "The bundled bootloader update payload failed verification. Download the installer again."
         )
       }
       // Guard against accidentally bundling an unwrapped Mach-O binary.
@@ -799,7 +799,7 @@
         requireRoot: requireRootOwnership)
 
       let stateDir = system.appendingPathComponent(stateRelativePath, isDirectory: true)
-      // Never cancel or downgrade Omarchy Installer.app once Recovery has
+      // Never cancel or downgrade the Recovery app once Recovery has
       // started the update and written installation.pending.json.
       guard !pathExistsOrSymlink(stateDir.appendingPathComponent("installation.pending.json"))
       else {
@@ -872,7 +872,7 @@
       // If cancellation crashed before disarming and the user booted into
       // Recovery, which already applied the staged update (request is gone and
       // installation.json matches the staged targetMode), drop the stale
-      // cancel record without downgrading Omarchy Installer.app.
+      // cancel record without downgrading the Recovery app.
       let alreadyAppliedInRecovery: Bool = {
         guard !pathExistsOrSymlink(requestURL),
           let receiptBytes = try? readRegular(
@@ -1020,7 +1020,40 @@
         try fm.moveItem(at: backupApp, to: activeApp)
         try RecoveryFileTransaction.flushDirectory(system)
       }
+      hardenRecoveryAppTree(activeApp)
       try? fm.removeItem(at: backupApp.appendingPathExtension("json"))
+    }
+
+    /// Recursively normalizes a staged or restored Recovery app bundle to root:wheel
+    /// (when running as root) and strips group/world write bits without following symlinks.
+    /// Code signatures do not cover POSIX ownership, so this preserves bundle verification
+    /// while preventing a non-root admin user from modifying the 1TR root-executed app.
+    static func hardenRecoveryAppTree(_ root: URL) {
+      let runningAsRoot = geteuid() == 0
+      func hardenOne(_ path: String) -> mode_t? {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return nil }
+        if runningAsRoot && (info.st_uid != 0 || info.st_gid != 0) {
+          _ = lchown(path, 0, 0)
+        }
+        let kind = info.st_mode & S_IFMT
+        if kind != S_IFLNK && (info.st_mode & 0o022) != 0 {
+          _ = chmod(path, (info.st_mode & 0o7777) & ~mode_t(0o022))
+        }
+        return kind
+      }
+      guard hardenOne(root.path) == S_IFDIR else { return }
+      var stack = [root]
+      let fm = FileManager.default
+      while let dir = stack.popLast() {
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
+        for name in names {
+          let child = dir.appendingPathComponent(name)
+          if hardenOne(child.path) == S_IFDIR {
+            stack.append(child)
+          }
+        }
+      }
     }
 
     private static func atomicSwap(_ first: URL, _ second: URL) throws {
@@ -1292,7 +1325,7 @@
         ["--verify", "--strict", "-R=" + requirement, clientBundle.path])
       guard check.status == 0 else {
         throw BootloaderUpdateFailure(
-          "The calling Omarchy Installer bundle failed signature verification. Download the installer again."
+          "The calling installer bundle failed signature verification. Download the installer again."
         )
       }
     }
@@ -1315,9 +1348,7 @@
       var info = try AccountNativeCommand.disk(uuid)
       var didMount = false
       let wasAlreadyMounted = !(info["MountPoint"] as? String ?? "").isEmpty
-      let wasReadOnly =
-        wasAlreadyMounted
-        && ((info["WritableVolume"] as? Bool) == false || (info["Writable"] as? Bool) == false)
+      let wasReadOnly = wasAlreadyMounted && (info["WritableVolume"] as? Bool) == false
       if !wasAlreadyMounted {
         let args =
           writable ? ["mount", "nobrowse", uuid] : ["mount", "readOnly", "nobrowse", uuid]
@@ -1352,11 +1383,19 @@
         _ = try? AccountNativeCommand.run("/usr/sbin/diskutil", ["unmount", mounted.uuid])
       } else if mounted.restoreReadOnly {
         // APFS rejects `mount -u -r`; unmount and re-mount readOnly cleanly.
-        if (try? AccountNativeCommand.run("/usr/sbin/diskutil", ["unmount", mounted.uuid]).status)
-          == 0
-        {
-          _ = try? AccountNativeCommand.run(
+        let unmount = try? AccountNativeCommand.run("/usr/sbin/diskutil", ["unmount", mounted.uuid])
+        if unmount?.status == 0 {
+          let remount = try? AccountNativeCommand.run(
             "/usr/sbin/diskutil", ["mount", "readOnly", mounted.uuid])
+          if remount?.status != 0 {
+            fputs(
+              "OmarchyInstallerHelper: warning: could not remount \(mounted.uuid) read-only (status \(remount?.status ?? -1)).\n",
+              stderr)
+          }
+        } else {
+          fputs(
+            "OmarchyInstallerHelper: warning: could not unmount \(mounted.uuid) to restore read-only state (status \(unmount?.status ?? -1)).\n",
+            stderr)
         }
       }
     }
@@ -1376,7 +1415,7 @@
       }
       guard let clientBundle else {
         throw BootloaderUpdateFailure(
-          "Couldn’t verify the calling Omarchy Installer bundle. Quit and reopen the installer.")
+          "Couldn’t verify the calling installer bundle. Quit and reopen the installer.")
       }
       try verifyClientBundle(clientBundle, requirement: clientRequirement)
       let bundle = try BootloaderUpdateBundleLoader.load(
@@ -1401,7 +1440,7 @@
     ) throws -> BootloaderUpdateReply {
       guard let clientBundle else {
         throw BootloaderUpdateFailure(
-          "Couldn’t verify the calling Omarchy Installer bundle. Quit and reopen the installer.")
+          "Couldn’t verify the calling installer bundle. Quit and reopen the installer.")
       }
       try verifyClientBundle(clientBundle, requirement: clientRequirement)
       let bundle = try BootloaderUpdateBundleLoader.load(

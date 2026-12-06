@@ -768,5 +768,38 @@
         encoding: .utf8)
       XCTAssertEqual(activeMarker, "new-recovery-app")
     }
+
+    func testHardenRecoveryAppTreeStripsGroupWorldWriteWithoutFollowingSymlinks() throws {
+      let tmp = try makeTempDir()
+      let fm = FileManager.default
+      let app = tmp.appendingPathComponent(
+        InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
+      let macosDir = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
+      try fm.createDirectory(at: macosDir, withIntermediateDirectories: true)
+      let bin = macosDir.appendingPathComponent("Recovery")
+      try Data("#!/bin/sh\n".utf8).write(to: bin)
+      let outside = tmp.appendingPathComponent("outside.txt")
+      try Data("outside".utf8).write(to: outside)
+      let link = app.appendingPathComponent("Contents/link")
+      try fm.createSymbolicLink(at: link, withDestinationURL: outside)
+
+      XCTAssertEqual(chmod(app.path, 0o777), 0)
+      XCTAssertEqual(chmod(macosDir.path, 0o775), 0)
+      XCTAssertEqual(chmod(bin.path, 0o777), 0)
+      XCTAssertEqual(chmod(outside.path, 0o666), 0)
+
+      BootloaderUpdateStager.hardenRecoveryAppTree(app)
+
+      func modeOf(_ url: URL) -> mode_t {
+        var st = stat()
+        XCTAssertEqual(lstat(url.path, &st), 0)
+        return st.st_mode & 0o7777
+      }
+      XCTAssertEqual(modeOf(app), 0o755)
+      XCTAssertEqual(modeOf(macosDir), 0o755)
+      XCTAssertEqual(modeOf(bin), 0o755)
+      // Symlink target outside the app bundle must NOT be touched.
+      XCTAssertEqual(modeOf(outside), 0o666)
+    }
   }
 #endif
