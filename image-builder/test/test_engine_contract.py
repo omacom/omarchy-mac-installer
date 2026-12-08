@@ -116,14 +116,15 @@ def engine_admits(metadata: Path, payload: Path, device_class: str = "j314sap", 
     returns the firmware it chose from."""
     chosen = []
     installer = SimpleNamespace(
-        dutil=None, sysinfo=SimpleNamespace(device_class=device_class), osinfo=None,
+        dutil=None, cur_os=None, sysinfo=SimpleNamespace(device_class=device_class), osinfo=None,
         choose_ipsw=lambda supported: chosen.append(supported)
         or SimpleNamespace(version=firmware or supported[-1]),
     )
     adapter = omarchy_asahi.AsahiStage1Adapter(installer=installer, metadata_path=str(metadata),
                                                payload_path=str(payload), stub_size=0)
     try:
-        adapter.preflight(SimpleNamespace(length_bytes=1 << 50))
+        with unittest.mock.patch("omarchy_asahi.omarchy_recovery.source_bootstrap"):
+            adapter.preflight(SimpleNamespace(length_bytes=1 << 50))
     finally:
         if adapter.osins is not None and getattr(adapter.osins, "pkg", None) is not None:
             adapter.osins.pkg.close()

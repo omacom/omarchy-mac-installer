@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import pwd
 import re
 import shutil
 import stat
@@ -212,7 +213,29 @@ def validate_payload(package):
     return manifest
 
 
-def source_bootstrap(dutil, source_os, authorized_owner=None, target_group=None):
+def _resolve_admin_entry(authorized_owner, admins, lookup=None):
+    """Resolve authorized_owner to its AdminUserRecoveryInfo entry.
+
+    Accepts an exact shortname key first. If absent (for example when an older
+    app passed a macOS RealName or case variant accepted by OpenDirectory),
+    consults the local account directory via getpwnam to obtain the canonical
+    shortname and requires that exact canonical key to exist in admins.
+    """
+    if not isinstance(admins, dict):
+        raise RecoveryError("source Preboot metadata is invalid")
+    if authorized_owner in admins:
+        return admins[authorized_owner]
+    resolver = pwd.getpwnam if lookup is None else lookup
+    try:
+        canonical = resolver(authorized_owner).pw_name
+    except KeyError:
+        canonical = None
+    if isinstance(canonical, str) and canonical in admins:
+        return admins[canonical]
+    raise RecoveryError("authorized bootstrap owner is absent from source Preboot metadata")
+
+
+def source_bootstrap(dutil, source_os, authorized_owner=None, target_group=None, user_lookup=None):
     """Validate the exact authenticated source owner before target mutation."""
     if source_os is None:
         raise RecoveryError("native Recovery requires the original source OS")
@@ -234,8 +257,12 @@ def source_bootstrap(dutil, source_os, authorized_owner=None, target_group=None)
     admin_path = Path(source_os.preboot) / source_group / "var/db/AdminUserRecoveryInfo.plist"
     try:
         admins = plistlib.loads(admin_path.read_bytes())
-        selected = identifier(admins[authorized_owner]["GeneratedUID"])
-    except (OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException) as error:
+    except (OSError, ValueError, TypeError, plistlib.InvalidFileException) as error:
+        raise RecoveryError("source Preboot metadata is unreadable") from error
+    entry = _resolve_admin_entry(authorized_owner, admins, lookup=user_lookup)
+    try:
+        selected = identifier(entry["GeneratedUID"])
+    except (KeyError, TypeError, RecoveryError) as error:
         raise RecoveryError("authorized bootstrap owner is absent from source Preboot metadata") from error
     if selected not in owners:
         raise RecoveryError("authorized bootstrap user is not an APFS source volume owner")

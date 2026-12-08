@@ -222,6 +222,35 @@
       XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty)
     }
 
+    func testSubmitPassesCanonicalizedUsernameToEngine() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+      let executor = RecordingHandoffExecutor(result: fixture.transcript)
+      let server = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: executor,
+        credentialValidator: CanonicalizingMachineOwnerCredentialValidator(
+          canonicalUsername: "marceloalcantara"
+        )
+      )
+
+      let submitted = try MachineOwnerAuthorization(
+        username: "maralc",
+        password: Data("owner-password".utf8)
+      )
+      let result = try await server.submit(
+        packageDirectory: source,
+        authorization: submitted
+      )
+      let recorded = await executor.lastAuthorization
+
+      XCTAssertEqual(result, fixture.transcript)
+      XCTAssertEqual(recorded?.username, "marceloalcantara")
+      XCTAssertEqual(recorded?.password, submitted.password)
+    }
+
     func testEngineFailureIsKeptInRootDiagnosticsAndRethrown() async throws {
       let fixture = try makeFixture()
       defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -694,6 +723,7 @@
 
   private actor RecordingHandoffExecutor: ImportedEngineHandoffExecuting {
     private(set) var executionCount = 0
+    private(set) var lastAuthorization: MachineOwnerAuthorization?
     private let result: Data
 
     init(result: Data) {
@@ -706,7 +736,25 @@
       operation: EngineHandoffOperation
     ) async throws -> Data {
       executionCount += 1
+      lastAuthorization = authorization
       return result
+    }
+  }
+
+  private struct CanonicalizingMachineOwnerCredentialValidator:
+    MachineOwnerCredentialValidating
+  {
+    let canonicalUsername: String
+
+    func validate(_ authorization: MachineOwnerAuthorization) throws {}
+
+    func resolve(
+      _ authorization: MachineOwnerAuthorization
+    ) throws -> MachineOwnerAuthorization {
+      try MachineOwnerAuthorization(
+        username: canonicalUsername,
+        password: authorization.password
+      )
     }
   }
 

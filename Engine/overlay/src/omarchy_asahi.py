@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import plistlib
+import pwd
 import re
 import stat
 import shutil
@@ -43,6 +44,20 @@ from omarchy_image import (
 TARGET = "apple-silicon-full-os"
 MAXIMUM_PASSWORD_BYTES = 1_024
 MACHINE_OWNER_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,255}$")
+
+
+def canonical_machine_owner(owner, lookup=None):
+    """Resolve an OpenDirectory alias/case variant to its canonical shortname."""
+    if not owner or MACHINE_OWNER_PATTERN.fullmatch(owner) is None:
+        return owner
+    resolver = pwd.getpwnam if lookup is None else lookup
+    try:
+        canonical = resolver(owner).pw_name
+    except KeyError:
+        return owner
+    if isinstance(canonical, str) and MACHINE_OWNER_PATTERN.fullmatch(canonical) is not None:
+        return canonical
+    return owner
 INSTALLER_TITLE_PATTERN = re.compile(r"^[A-Za-z0-9 ._()-]{1,64}$")
 VOLUME_GROUP_PATTERN = re.compile(r"^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$")
 PARTITION_PATTERN = re.compile(r"^disk[0-9]+s[0-9]+$")
@@ -395,7 +410,7 @@ reboot
 
 
 def _write_step2(installer):
-    owner = os.environ.get("OMARCHY_MACHINE_OWNER", "")
+    owner = canonical_machine_owner(os.environ.get("OMARCHY_MACHINE_OWNER", ""))
     if owner and MACHINE_OWNER_PATTERN.fullmatch(owner) is None:
         raise AsahiAdapterError("machine owner name is invalid for the Recovery setup")
     # The app passes its configured name (Packaging/identity.conf).
@@ -1267,7 +1282,7 @@ class AsahiInPlaceRepairAdapter:
         return open("/dev/r" + identifier, mode, buffering=0)
 
     def _authorize_boot_policy(self, plan, stub_identifier):
-        owner = os.environ.get("OMARCHY_MACHINE_OWNER", "")
+        owner = canonical_machine_owner(os.environ.get("OMARCHY_MACHINE_OWNER", ""))
         if MACHINE_OWNER_PATTERN.fullmatch(owner) is None:
             raise AsahiAdapterError("machine owner is unavailable")
         password_input = sys.stdin.buffer.read(MAXIMUM_PASSWORD_BYTES + 2)
@@ -1387,6 +1402,45 @@ class AsahiStage1Adapter:
         self.store_receipt = None
         self.preflight_complete = False
 
+    def _refresh_source_preboot(self):
+        cur_os = getattr(self.installer, "cur_os", None)
+        system = getattr(cur_os, "system", None)
+        if isinstance(system, str) and system:
+            subprocess.run(
+                ["diskutil", "apfs", "updatePreboot", system],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            reload_admins = getattr(cur_os, "update_admin_users", None)
+            if callable(reload_admins):
+                reload_admins()
+            return True
+        check = getattr(self.installer, "check_cur_os", None)
+        if callable(check):
+            check()
+            return True
+        return False
+
+    def _preflight_source_bootstrap(self):
+        cur_os = getattr(self.installer, "cur_os", None)
+        try:
+            return omarchy_recovery.source_bootstrap(
+                self.installer.dutil, cur_os, self.authorized_owner,
+            )
+        except omarchy_recovery.RecoveryError as error:
+            if "Preboot metadata" not in str(error):
+                raise
+            # A freshly set up Mac or newly added second admin can hold stale
+            # Preboot metadata; check_cur_os() only refreshes Preboot when the
+            # admin list is empty/setup-only or misses the console user, so
+            # explicitly refresh the source system volume when available.
+            if not self._refresh_source_preboot():
+                raise
+            return omarchy_recovery.source_bootstrap(
+                self.installer.dutil, cur_os, self.authorized_owner,
+            )
+
     def preflight(self, plan):
         if self.preflight_complete:
             return
@@ -1413,10 +1467,12 @@ class AsahiStage1Adapter:
                     self.recovery_app, self.recovery_manifest,
                     requirement=self.recovery_requirement,
                 )
-                self.source_bootstrap = omarchy_recovery.source_bootstrap(
-                    self.installer.dutil, self.installer.cur_os, self.authorized_owner,
-                )
-            except (omarchy_recovery.RecoveryError, subprocess.CalledProcessError) as error:
+                self.source_bootstrap = self._preflight_source_bootstrap()
+            except omarchy_recovery.RecoveryError as error:
+                raise AsahiAdapterError(
+                    f"native Recovery preflight failed: {error}"
+                ) from error
+            except subprocess.CalledProcessError as error:
                 raise AsahiAdapterError("native Recovery preflight failed") from error
         elif any(value is not None for value in
                  (self.recovery_app, self.recovery_manifest, self.recovery_requirement)):
@@ -1497,6 +1553,15 @@ class AsahiStage1Adapter:
         stage2 = ESP_STAGE2 if self.common_stage1 else BOARD_STAGE2.get(device_class)
         if stage2 is not None and self.osins.pkg.getinfo(stage2).file_size <= 0:
             raise AsahiAdapterError(f"this image has an empty {stage2}")
+        if not self.use_helper_recovery and self.native_recovery_gui:
+            try:
+                self.source_bootstrap = self._preflight_source_bootstrap()
+            except omarchy_recovery.RecoveryError as error:
+                raise AsahiAdapterError(
+                    f"native Recovery preflight failed: {error}"
+                ) from error
+            except subprocess.CalledProcessError as error:
+                raise AsahiAdapterError("native Recovery preflight failed") from error
         self.installer.osins = self.osins
         self.preflight_complete = True
 
@@ -1692,8 +1757,8 @@ class AsahiStage1Adapter:
                 app_source=self.recovery_app if self.use_helper_recovery else None,
                 manifest_path=self.recovery_manifest if self.use_helper_recovery else None,
                 requirement=self.recovery_requirement if self.use_helper_recovery else None,
-                authorized_owner=self.authorized_owner if self.use_helper_recovery else None,
-                expected_bootstrap=self.source_bootstrap if self.use_helper_recovery else None,
+                authorized_owner=self.authorized_owner,
+                expected_bootstrap=self.source_bootstrap,
                 boot_mode="macho" if self.confined is not None else "raw",
             )
         self._record_installation(log_only=True)
@@ -1870,7 +1935,7 @@ class AsahiStage1Adapter:
 
     def prepare_recovery_handoff(self, plan):
         self._require_preflight()
-        owner = os.environ.get("OMARCHY_MACHINE_OWNER", "")
+        owner = canonical_machine_owner(os.environ.get("OMARCHY_MACHINE_OWNER", ""))
         if MACHINE_OWNER_PATTERN.fullmatch(owner) is None:
             raise AsahiAdapterError("machine owner is unavailable")
 
