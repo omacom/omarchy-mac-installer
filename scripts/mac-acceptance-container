@@ -11,16 +11,14 @@
 # settings, passed through. The command runs as a user with the runner's uid
 # and passwordless sudo, as the harness expects.
 #
-# Three things the runner differs in, handled here:
+# Two things the runner differs in, handled here:
 # - its root filesystem is overlayfs, which overlayfs (the harness's chroot)
 #   cannot use as its upper layer, so $ROOT/state is an ext4 file system in a
 #   sparse file, $ROOT/state.ext4;
 # - it has no udev, so reloading udev rules (which only hides the run's devices
-#   from a desktop automounter) is a no-op;
-# - its kernel has no FAT driver, which the harness does not need since it
-#   reads and writes the ESP with mtools.
+#   from a desktop automounter) is a no-op.
 set -euo pipefail
-[[ $# -ge 1 ]] || { sed -n '2,22p' "$0" >&2; exit 2; }
+[[ $# -ge 1 ]] || { sed -n '2,20p' "$0" >&2; exit 2; }
 : "${ROOT:?ROOT is required}"
 [[ $ROOT =~ ^/var/tmp/omarchy-mac-acceptance/ ]] || { echo "mac-acceptance-container: unexpected ROOT $ROOT" >&2; exit 2; }
 
