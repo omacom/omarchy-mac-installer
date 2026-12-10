@@ -608,6 +608,24 @@ for case in "order:root=UUID=$ROOT_UUID rw quiet a=1 b=2:0" "missing:root=UUID=$
     fail "the refusal names the command line ($name)" "$(<"$scratch/boot-error")"
 done
 pass "the build holds the UKI's command line to the image's limine-entry-tool --get-cmdline, word for word and in its order"
+
+boot_layout dispatcher entry
+uki_cmdline="root=UUID=$ROOT_UUID rw quiet splash initramfs_async=0 quiet splash"
+entry_tool_output="root=UUID=$ROOT_UUID rw quiet splash  initramfs_async=0  quiet splash"$'\n'
+activate || fail "a UKI with mkinitcpio's form of limine-entry-tool's command line passes"
+for case in "raw|root=UUID=$ROOT_UUID rw quiet splash  initramfs_async=0  quiet splash" \
+  "deduplicated|root=UUID=$ROOT_UUID rw quiet splash initramfs_async=0" \
+  "tab|root=UUID=$ROOT_UUID rw quiet splash"$'\t'"initramfs_async=0 quiet splash"; do
+  IFS='|' read -r name line <<<"$case"
+  boot_layout dispatcher entry
+  uki_cmdline=$line entry_tool_output="root=UUID=$ROOT_UUID rw quiet splash  initramfs_async=0  quiet splash"$'\n'
+  if activate 2>"$scratch/boot-error"; then
+    fail "a UKI that is not mkinitcpio's form of the tool's line is refused ($name)"
+  fi
+  grep -Fq "does not carry limine-entry-tool's command line" "$scratch/boot-error" ||
+    fail "the refusal names the command line ($name)" "$(<"$scratch/boot-error")"
+done
+pass "the build holds the UKI to mkinitcpio 42.2's form of the tool's line: spaces squeezed, every word kept"
 unset -f findmnt isolated_chroot
 
 # ── lab access ─────────────────────────────────────────────────────────────
