@@ -22,7 +22,8 @@ class PackageRecordTest(unittest.TestCase):
         self.root = self.base / "root"
         self.packages = []
         for name, version, group in (("aura", "1.0.0b13-1", "boot"), ("uboot-aurora", "2026.07-1", "boot"),
-                                     ("m1n1-aurora", "1.6.1.aurora23-3", "stage1")):
+                                     ("m1n1-aurora", "1.6.1.aurora23-3", "stage1"),
+                                     ("omvm", "0.1.0-1", "macos-vm-staged")):
             filename = f"{name}-{version}-aarch64.pkg.tar.zst"
             (self.repos / filename).write_bytes(name.encode())
             digest = hashlib.sha256(name.encode()).hexdigest()
@@ -64,6 +65,12 @@ class PackageRecordTest(unittest.TestCase):
         result = self.record()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("m1n1-aurora is installed, but the set carries it only for its raw Stage 1", result.stderr)
+
+    def test_a_staged_macos_vm_package_must_not_be_installed(self):
+        self.install("aura", "uboot-aurora", "omvm")
+        result = self.record()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("omvm is installed, but the set stages it for first boot only", result.stderr)
 
     def test_an_installable_candidate_must_still_be_installed(self):
         self.install("aura")

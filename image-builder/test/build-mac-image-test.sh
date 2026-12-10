@@ -1333,3 +1333,370 @@ declare -f build_payload | awk '/prepare_toolchain/ { toolchain = NR } /mac-imag
   END { exit !(toolchain && check > toolchain) }' ||
   fail "build_payload checks /inputs after prepare_toolchain"
 pass "the in-container inputs check waits for the toolchain's python3"
+
+developer=$scratch/developer
+mkdir -p "$developer/trust" "$developer/candidates" "$developer/set"
+printf '{"schema": 1, "kind": "omarchy-developer-trust", "developer_only": true}\n' >"$developer/trust/policy.json"
+printf -- '-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nZGV2ZWxvcGVyIHB1YmxpYyBrZXk=\n-----END PGP PUBLIC KEY BLOCK-----\n' \
+  >"$developer/trust/public.asc"
+mkdir -m 0700 "$scratch/gnupg"
+developer_keyring=$(gpg --homedir "$scratch/gnupg" --no-options --batch --dearmor <"$developer/trust/public.asc" |
+  sha256sum | cut -d' ' -f1)
+developer_record() {
+  awk -v commit="$source_commit" -v policy="$(sha256_of "$developer/trust/policy.json")" \
+    -v key="$(sha256_of "$developer/trust/public.asc")" -v vm="$1" '
+      /^channel_/ { next }
+      /^resolved_at=/ { print; print "candidate_set=apple-test-fixture"; print "candidate_source_commit=" commit;
+        print "candidate_signer=DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+        print "candidate_receipt_sha256=" sprintf("%064d", 1); print "candidate_manifest_sha256=" sprintf("%064d", 2);
+        print "developer_trust_policy_sha256=" policy; print "developer_trust_key_sha256=" key;
+        if (vm) print "macos_vm_repository_db_sha256=" sprintf("%064d", 3); next }
+      { print }' "$channel/inputs"
+}
+developer_record 1 >"$developer/inputs"
+developer_record "" >"$developer/runtime-inputs"
+for record in inputs runtime-inputs; do
+  "$BASH" "$here/bin/mac-image-inputs" check "$developer/$record" >/dev/null || fail "the developer fixture $record is a canonical record"
+done
+cp "$developer/runtime-inputs" "$developer/plain-inputs"
+sed -i.bak '/^developer_trust_/d' "$developer/plain-inputs"
+refused_build() {
+  local expected=$1 refusal
+  shift
+  refusal=$( (command() { return 0; }; docker() { return 1; }; curl() { return 1; }
+    host_main "$@" "$scratch/developer-out") 2>&1 >/dev/null) &&
+    fail "a build is refused ($expected)"
+  [[ $refusal == *"$expected"* ]] || fail "a build is refused with: $expected (got: $refusal)"
+  [[ ! -e $scratch/developer-out ]] || fail "a refused developer build writes nothing"
+}
+refused_build "pins developer trust: build with --developer-trust DIR" --inputs "$developer/inputs" --candidates "$developer/set"
+refused_build "pins the macOS VM stack: build with --macos-vm" --inputs "$developer/inputs" --candidates "$developer/set" \
+  --developer-trust "$developer/trust"
+refused_build "pins no macOS VM stack: build without --macos-vm" --inputs "$developer/runtime-inputs" --candidates "$developer/set" \
+  --developer-trust "$developer/trust" --macos-vm
+refused_build "pins no developer trust: build without --developer-trust" --inputs "$developer/plain-inputs" \
+  --candidates "$developer/set" --developer-trust "$developer/trust"
+refused_build "pins no macOS VM stack: build without --macos-vm" --inputs "$developer/plain-inputs" --candidates "$developer/set" --macos-vm
+refused_build "a developer image is never a lab image" --inputs "$developer/inputs" --candidates "$developer/set" \
+  --developer-trust "$developer/trust" --macos-vm --lab-access "$scratch/lab-access"
+refused_build "it takes no --developer-trust or --macos-vm" --inputs "$channel/inputs" --developer-trust "$developer/trust"
+refused_build "it takes no --developer-trust or --macos-vm" --inputs "$channel/inputs" --macos-vm
+cp -R "$developer/trust" "$developer/other-trust"
+printf 'another key\n' >"$developer/other-trust/public.asc"
+refused_build "the developer trust is not the one the inputs record pins" --inputs "$developer/inputs" \
+  --candidates "$developer/set" --developer-trust "$developer/other-trust" --macos-vm
+refused_build "the developer trust has no regular policy.json" --inputs "$developer/inputs" \
+  --candidates "$developer/set" --developer-trust "$scratch/lab-access" --macos-vm
+cp -R "$developer/trust" "$developer/other-policy"
+printf '{"schema": 1, "kind": "omarchy-developer-trust", "developer_only": false}\n' >"$developer/other-policy/policy.json"
+refused_build "the developer trust is not the one the inputs record pins" --inputs "$developer/inputs" \
+  --candidates "$developer/set" --developer-trust "$developer/other-policy" --macos-vm
+ln -s "$developer/trust" "$developer/linked-trust"
+refused_build "--developer-trust names no directory" --inputs "$developer/inputs" \
+  --candidates "$developer/set" --developer-trust "$developer/linked-trust" --macos-vm
+mkdir "$developer/linked-policy"
+cp "$developer/trust/public.asc" "$developer/linked-policy/"
+ln -s "$developer/trust/policy.json" "$developer/linked-policy/policy.json"
+refused_build "the developer trust has no regular policy.json" --inputs "$developer/inputs" \
+  --candidates "$developer/set" --developer-trust "$developer/linked-policy" --macos-vm
+pass "developer trust and the macOS VM stack are named by the record and the build alike, never with a channel record or lab access"
+
+(
+  candidates=$developer/candidates target=$developer/target logs=$scratch developer_trust_dir=$developer/trust
+  field() { sed -n "s/^$1=//p" "$developer/inputs"; }
+  fail() { builder_fail "$@"; }
+  for name in signing.json manifest.json; do
+    printf '{"schema": 1, "stand_in": "%s"}\n' "$name" >"$candidates/$name"
+  done
+  for name in signing.json.sig omvm-0.1.0-1-aarch64.pkg.tar.zst omvm-0.1.0-1-aarch64.pkg.tar.zst.sig \
+    omarchy-macos-vm.db.tar.zst omarchy-macos-vm.db.tar.zst.sig; do
+    printf 'stand-in %s\n' "$name" >"$candidates/$name"
+  done
+  jq --arg policy "$(sha256_of "$developer/trust/policy.json")" --arg key "$(sha256_of "$developer/trust/public.asc")" \
+    --arg keyring "$developer_keyring" \
+    --arg receipt "$(sha256_of "$candidates/signing.json")" --arg manifest "$(sha256_of "$candidates/manifest.json")" \
+    '. + {candidate_only: true, receipt_sha256: $receipt, manifest_sha256: $manifest,
+      developer_trust: {developer_only: true, label: "omarchy-vm-beta-dev", fingerprint: "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+                        policy_sha256: $policy, key_sha256: $key, keyring_sha256: $keyring},
+      macos_vm: {repository: "omarchy-macos-vm", staging_directory: "var/lib/omarchy/macos-vm/repo",
+                 signature_directory: "var/lib/omarchy/macos-vm/signatures", installed_packages: ["omarchy-macos-vm"],
+                 staged_packages: ["omvm"],
+                 repository_db: {filename: "omarchy-macos-vm.db.tar.zst", sha256: ("3" | . * 1 | "0" * 63 + .), signature_sha256: ("e" * 64)},
+                 setup_unit: "omarchy-macos-vm-setup.service"},
+      packages: (.packages + [
+        {name: "omarchy-macos-vm", version: "0.1.0-9", filename: "omarchy-macos-vm-0.1.0-9-any.pkg.tar.xz", sha256: ("f" * 64),
+         group: "macos-vm", signature_sha256: ("9" * 64), source_repository: "example/omarchy-mac-pkgs", source_commit: ("d" * 40)},
+        {name: "omvm", version: "0.1.0-1", filename: "omvm-0.1.0-1-aarch64.pkg.tar.zst", sha256: ("e" * 64),
+         group: "macos-vm-staged", signature_sha256: ("8" * 64), source_repository: "example/omarchy-mac-pkgs", source_commit: ("d" * 40)}])}' \
+    "$scratch/candidates/import.json" >"$candidates/import.json"
+  developer_build && macos_vm_build || fail "the record pins developer trust and the stack"
+  check_developer_inputs
+  [[ $(installed_set '.name' | grep -c '^omvm$') == 0 && $(installed_set '.name' | grep -c '^omarchy-macos-vm$') == 1 ]] ||
+    fail "the image installs the hook and never a staged package"
+  [[ $(image_inputs | tr ' ' '\n' | grep -c -e '^developer_trust_policy_sha256$' -e '^developer_trust_key_sha256$' \
+    -e '^macos_vm_repository_db_sha256$') == 3 ]] || fail "IMAGE names the developer trust and the stack: $(image_inputs)"
+  dropin_sha256=$(cat <<DROPIN | sha256sum | cut -d' ' -f1
+# DEVELOPER IMAGES ONLY (build-mac-image --developer-trust DIR --macos-vm).
+# Before omarchy-macos-vm-setup.service installs the staged macOS VM stack, the verifier
+# checks every staged archive, the repository database and their detached
+# signatures with gpgv against the developer trust sealed in
+# /usr/lib/omarchy/developer-trust (that keyring alone), each trust file against the
+# sha256 the build pinned below. Without the "-" prefix its failure fails the
+# unit: the setup never runs and nothing falls back to another source.
+[Service]
+ExecStartPre=/usr/bin/python3 -I /usr/lib/omarchy/developer-trust/verify-macos-vm --root / --gpgv /usr/bin/gpgv --keyring-sha256 $developer_keyring --policy-sha256 $(sha256_of "$developer/trust/policy.json") --receipt-sha256 $(sha256_of "$candidates/signing.json") --receipt-signature-sha256 $(sha256_of "$candidates/signing.json.sig") --manifest-sha256 $(sha256_of "$candidates/manifest.json")
+DROPIN
+)
+  provenance=$(developer_provenance)
+  [[ $provenance == "developer_only=true
+developer_trust_label=omarchy-vm-beta-dev
+developer_signer=DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD
+macos_vm_installed=omarchy-macos-vm|0.1.0-9|omarchy-macos-vm-0.1.0-9-any.pkg.tar.xz|$(printf 'f%.0s' {1..64})|$(printf '9%.0s' {1..64})|example/omarchy-mac-pkgs|$(printf 'd%.0s' {1..40})
+macos_vm_staged=omvm|0.1.0-1|omvm-0.1.0-1-aarch64.pkg.tar.zst|$(printf 'e%.0s' {1..64})|$(printf '8%.0s' {1..64})|example/omarchy-mac-pkgs|$(printf 'd%.0s' {1..40})
+macos_vm_repository_db=omarchy-macos-vm.db.tar.zst|$(printf '0%.0s' {1..63})3|$(printf 'e%.0s' {1..64})
+macos_vm_staging_directory=var/lib/omarchy/macos-vm/repo
+macos_vm_first_boot_unit=omarchy-macos-vm-setup.service
+macos_vm_first_boot_file=/etc/systemd/system/omarchy-macos-vm-setup.service.d/50-omarchy-developer-verify.conf|$dropin_sha256
+macos_vm_first_boot_file=/usr/lib/omarchy/developer-trust/manifest.json|$(sha256_of "$candidates/manifest.json")
+macos_vm_first_boot_file=/usr/lib/omarchy/developer-trust/policy.json|$(sha256_of "$developer/trust/policy.json")
+macos_vm_first_boot_file=/usr/lib/omarchy/developer-trust/public.gpg|$developer_keyring
+macos_vm_first_boot_file=/usr/lib/omarchy/developer-trust/signing.json|$(sha256_of "$candidates/signing.json")
+macos_vm_first_boot_file=/usr/lib/omarchy/developer-trust/signing.json.sig|$(sha256_of "$candidates/signing.json.sig")
+macos_vm_first_boot_file=/usr/lib/omarchy/developer-trust/verify-macos-vm|$(sha256_of "$here/builder/developer-trust/verify-macos-vm")" ]] ||
+    fail "PROVENANCE names the developer trust, every stack package and the first-boot gate: $provenance"
+  reimported() {
+    local copy=$scratch/reimport-$RANDOM$RANDOM
+    cp -R "$candidates" "$copy"
+    jq "$1" "$candidates/import.json" >"$copy/import.json"
+    [[ -z ${2:-} ]] || printf '{"schema": 1, "changed": true}\n' >"$copy/$2"
+    candidates=$copy
+  }
+  for change in '.receipt_sha256 = ("a" * 64)|' '.manifest_sha256 = ("a" * 64)|' 'del(.receipt_sha256)|' \
+    'del(.manifest_sha256)|' '.|signing.json' '.|manifest.json'; do
+    refusal=$( (reimported "${change%%|*}" "${change#*|}"; developer_provenance) 2>&1 >/dev/null) &&
+      fail "a first-boot gate is read from a set that is not the one imported ($change)"
+    [[ $refusal == *"the set's signing.json or manifest.json is not the one it was imported with"* ]] ||
+      fail "the first-boot gate says why ($change): $refusal"
+  done
+  mount_api() { :; }
+  unmount_api() { :; }
+  pacman() { installed_set '"\(.name) \(.version)"'; }
+  target_pacman() { printf '%s\n' "$*" >"$scratch/developer-transaction"; }
+  install_apple_set
+  if (pacman() { printf 'omvm 0.1.0-1\n'; installed_set '"\(.name) \(.version)"'; }; install_apple_set) >/dev/null 2>&1; then
+    fail "an image that installs a staged macOS VM package is accepted"
+  fi
+  [[ " $(<"$scratch/developer-transaction") " == *" omarchy-candidates/omarchy-macos-vm "* &&
+    " $(<"$scratch/developer-transaction") " != *omvm* ]] || fail "the Apple set installs the hook alone: $(<"$scratch/developer-transaction")"
+  mkdir -p "$target/usr/lib/systemd/system-preset" "$target/etc/systemd/system/multi-user.target.wants"
+  printf 'enable omarchy-macos-vm-setup.service\nenable omarchy-macos-vm-vmxfer.service\n' \
+    >"$target/usr/lib/systemd/system-preset/80-omarchy-macos-vm.preset"
+  refusal=$( (stage_macos_vm) 2>&1 ) && fail "the stack is staged before its units are enabled"
+  [[ $refusal == *"the macOS VM preset did not enable omarchy-macos-vm-setup.service"* ]] || fail "staging says why: $refusal"
+  for unit in omarchy-macos-vm-setup.service omarchy-macos-vm-vmxfer.service; do
+    ln -s "/usr/lib/systemd/system/$unit" "$target/etc/systemd/system/multi-user.target.wants/$unit"
+  done
+  mkdir -p "$target/usr/lib/systemd/system"
+  printf '[Service]\nExecStart=/usr/lib/omarchy-macos-vm/omarchy-macos-vm-setup\n' \
+    >"$target/usr/lib/systemd/system/omarchy-macos-vm-setup.service"
+  : >"$logs/macos-vm.log"
+  before=$(cd "$target" && find . | LC_ALL=C sort)
+  refusal=$( (stage_macos_vm) 2>&1 ) && fail "stand-in archives are staged"
+  [[ $refusal == *"could not stage the macOS VM stack (logs/macos-vm.log)"* ]] || fail "staging fails closed: $refusal"
+  grep -Fq 'omvm-0.1.0-1-aarch64.pkg.tar.zst is not the archive the set signed' "$logs/macos-vm.log" ||
+    fail "staging refuses the stand-in archive by its digest: $(<"$logs/macos-vm.log")"
+  [[ ! -e $target/var/lib/omarchy/macos-vm && ! -e $target/usr/lib/omarchy/developer-trust &&
+    ! -e $target/etc/systemd/system/omarchy-macos-vm-setup.service.d &&
+    -d $target/etc/systemd/system/multi-user.target.wants && -f $target/usr/lib/systemd/system/omarchy-macos-vm-setup.service &&
+    $(cd "$target" && find . | LC_ALL=C sort) == "$before" ]] ||
+    fail "nothing unverified is staged: $(cd "$target" && find . | LC_ALL=C sort | diff <(printf '%s\n' "$before") - )"
+  refused_inputs() {
+    local expected=$1 refusal
+    shift
+    refusal=$( ("$@"; check_developer_inputs) 2>&1 >/dev/null) && { echo "FAIL: inputs are refused ($expected)" >&2; exit 1; }
+    [[ $refusal == *"$expected"* ]] || { echo "FAIL: inputs are refused with: $expected (got: $refusal)" >&2; exit 1; }
+  }
+  frozen_trust() {
+    developer_trust_dir=$scratch/frozen-$RANDOM$RANDOM
+    mkdir -p "$developer_trust_dir"
+    if [[ -n $1 ]]; then printf '%s\n' "$1" >"$developer_trust_dir/policy.json"; else cp "$developer/trust/policy.json" "$developer_trust_dir/"; fi
+    if [[ -n $2 ]]; then printf '%s\n' "$2" >"$developer_trust_dir/public.asc"; else cp "$developer/trust/public.asc" "$developer_trust_dir/"; fi
+  }
+  edited_import() {
+    local copy=$scratch/import-$RANDOM$RANDOM
+    mkdir -p "$copy"
+    jq "$1" "$candidates/import.json" >"$copy/import.json"
+    candidates=$copy
+  }
+  record() { field() { sed -n "s/^$1=//p" "$developer/$record_file"; }; }
+  mismatch="the developer trust is not the one the inputs record pins and the set was imported with"
+  refused_inputs "$mismatch" frozen_trust changed ""
+  refused_inputs "$mismatch" frozen_trust "" "another key"
+  refused_inputs "$mismatch" edited_import '.developer_trust.policy_sha256 = ("a" * 64)'
+  refused_inputs "$mismatch" edited_import '.developer_trust.key_sha256 = ("a" * 64)'
+  refused_inputs "$mismatch" edited_import '.developer_trust.fingerprint = ("A" * 40)'
+  refused_inputs "$mismatch" edited_import 'del(.developer_trust)'
+  refused_inputs "the candidate set's macOS VM stack is not the one the inputs record pins" \
+    edited_import '.macos_vm.repository_db.sha256 = ("a" * 64)'
+  record_file=runtime-inputs
+  refused_inputs "the candidate set carries a macOS VM stack the inputs record does not pin" record
+  check_developer_inputs
+)
+pass "a developer build installs the hook, never a staged package, and records the developer trust and the stack"
+(
+  candidates=$scratch/candidates developer_trust_dir=$developer/trust
+  fail() { builder_fail "$@"; }
+  ! developer_build && ! macos_vm_build || fail "a plain record pins no developer trust"
+  if (check_developer_inputs) >/dev/null 2>&1; then
+    fail "a developer trust given to a build whose record pins none is accepted"
+  fi
+  mkdir -p "$scratch/plain-import"
+  jq '. + {developer_trust: {policy_sha256: ("a" * 64)}}' "$candidates/import.json" >"$scratch/plain-import/import.json"
+  if (candidates=$scratch/plain-import developer_trust_dir=$scratch/no-such-trust; check_developer_inputs) >/dev/null 2>&1; then
+    fail "an import carrying developer trust is accepted for a plain record"
+  fi
+  developer_trust_dir=$scratch/no-such-trust
+  check_developer_inputs
+  [[ -z $(developer_provenance) ]] || fail "a plain build records no developer provenance"
+)
+pass "a plain build takes no developer trust and records none"
+
+retention=$scratch/retention
+mkdir -p "$retention/candidates" "$retention/target/$templates/aarch64-apple" "$retention/target/etc" \
+  "$retention/target/var/lib/pacman/sync" "$retention/target/usr/share/libalpm/hooks" "$retention/target/usr/lib/omarchy"
+printf '[options]\nArchitecture = auto\n\n[omarchy]\nServer = https://pkgs.omarchy.org/edge/$arch\n' \
+  >"$retention/target/$templates/aarch64-apple/pacman-edge.conf"
+printf 'Server = https://mirror.invalid/$arch/$repo\n' >"$retention/target/$templates/aarch64-apple/mirrorlist-edge"
+retention_package() {
+  local name=$1 dir
+  shift
+  dir=$(mktemp -d "$scratch/package.XXXXXX")
+  { printf 'pkgname = %s\npkgver = 1-1\narch = aarch64\n' "$name"; printf '%s\n' "$@"; } >"$dir/.PKGINFO"
+  bsdtar -cJf "$retention/candidates/$name-1-1-aarch64.pkg.tar.xz" -C "$dir" .PKGINFO
+}
+retention_package omarchy 'conflict = omarchy-dev'
+retention_package m1n1-aurora 'replaces = aura' 'conflict = aura' 'conflict = m1n1' 'conflict = linux-aurora<7.2' \
+  'provides = m1n1=1.6.1'
+retention_package hyprland 'conflict = hyprland-git'
+retention_package omarchy-macos-vm
+retention_package omvm 'conflict = omvm-git' 'depend = m1n1>=1.6.1'
+channel_db() {
+  local dir
+  dir=$(mktemp -d "$scratch/channel.XXXXXX")
+  mkdir "$dir/aura-2-1" "$dir/m1n1-next-2-1" "$dir/hyprland-2-1"
+  printf '%%NAME%%\naura\n\n%%VERSION%%\n2-1\n\n%%REPLACES%%\nm1n1-aurora\n\n' >"$dir/aura-2-1/desc"
+  printf '%%NAME%%\nm1n1-next\n\n%%VERSION%%\n2-1\n\n%%PROVIDES%%\nm1n1=2\n\n' >"$dir/m1n1-next-2-1/desc"
+  printf '%%NAME%%\nhyprland\n\n%%VERSION%%\n2-1\n\n' >"$dir/hyprland-2-1/desc"
+  COPYFILE_DISABLE=1 bsdtar -czf "$retention/target/var/lib/pacman/sync/omarchy.db" -C "$dir" \
+    aura-2-1 m1n1-next-2-1 hyprland-2-1
+}
+channel_db
+retention_import() {
+  jq -n --argjson developer "$1" '{candidate_only: true, packages: [
+      {name: "omarchy", origin: "commit", group: "runtime"}, {name: "m1n1-aurora", origin: "channel", group: "boot"},
+      {name: "hyprland", origin: "channel", group: "closure"},
+      {name: "omarchy-macos-vm", origin: "macos-vm", group: "macos-vm"},
+      {name: "omvm", origin: "macos-vm", group: "macos-vm-staged"}] | map(. + {version: "1-1", filename: "\(.name)-1-1-aarch64.pkg.tar.xz"})}
+    + if $developer then {developer_trust: {developer_only: true}} else {} end' >"$retention/candidates/import.json"
+}
+developer_field() {
+  case $1 in omarchy_channel) echo edge ;; developer_trust_policy_sha256) [[ -z $developer_record ]] || printf '%064d\n' 1 ;; esac
+}
+retention_config() {
+  (candidates=$retention/candidates target=$retention/target work=$retention
+    field() { developer_field "$@"; }
+    fail() { builder_fail "$@"; }
+    write_installed_config
+    printf '%s\n' "$developer_retention")
+}
+retention_import true
+records=$(developer_record=1 retention_config) || fail "a developer image writes its update retention"
+block=$(sed -n '/^# Developer image only/,/^IgnorePkg = aura /p' "$retention/target/etc/pacman.conf")
+[[ $(grep '^IgnorePkg = ' "$retention/target/etc/pacman.conf") == "IgnorePkg = omarchy
+IgnorePkg = m1n1-aurora omarchy-macos-vm
+IgnorePkg = aura linux-aurora m1n1 m1n1-next omarchy-dev" ]] ||
+  fail "a developer image ignores the kept set and its conflicts: $(grep '^IgnorePkg' "$retention/target/etc/pacman.conf")"
+[[ $(sed -n 2p "$retention/target/etc/pacman.conf") == "# Test image only"* && $block == "# Developer image only"* &&
+  $(tail -n 2 "$retention/target/etc/pacman.conf") == $'[omarchy]\nServer = https://pkgs.omarchy.org/edge/$arch' ]] ||
+  fail "the retention follows the test image pin in [options] and leaves the repositories alone"
+[[ ! -e $retention/target/usr/share/libalpm/hooks/00-omarchy-developer-hold.hook &&
+  ! -e $retention/target/usr/lib/omarchy/developer-hold ]] ||
+  fail "the hold's hook waits until the build's last transaction"
+(candidates=$retention/candidates target=$retention/target developer_retention=$records
+  field() { developer_field "$@"; }
+  fail() { builder_fail "$@"; }
+  developer_record=1 install_developer_hold) || fail "a developer image seals its hold"
+hook=$retention/target/usr/share/libalpm/hooks/00-omarchy-developer-hold.hook
+guard=$retention/target/usr/lib/omarchy/developer-hold/omarchy-developer-hold
+[[ $(grep '^Target = ' "$hook" | paste -sd' ' -) == "Target = aura Target = linux-aurora Target = m1n1 Target = m1n1-aurora Target = m1n1-next Target = omarchy Target = omarchy-dev Target = omarchy-macos-vm" ]] ||
+  fail "the hook names every held and guarded package and no staged one: $(grep '^Target' "$hook" | paste -sd' ' -)"
+grep -Fxq 'Exec = /usr/lib/omarchy/developer-hold/omarchy-developer-hold' "$hook" && grep -Fxq AbortOnFail "$hook" &&
+  grep -Fxq 'When = PreTransaction' "$hook" && grep -Fxq NeedsTargets "$hook" ||
+  fail "the hook runs the guard before the transaction and aborts it"
+[[ $(stat -c %a "$hook" 2>/dev/null || stat -f %Lp "$hook") == 644 && $(stat -c %a "$guard" 2>/dev/null || stat -f %Lp "$guard") == 755 ]] ||
+  fail "the hook is 0644 and the guard 0755"
+if output=$(printf 'm1n1-aurora\naura\n' | "$guard" 2>&1); then
+  fail "the sealed guard lets a transaction through"
+fi
+[[ $output == *"m1n1-aurora (held)"* && $output == *"aura (replaces, conflicts with or stands in for a held package)"* ]] ||
+  fail "the sealed guard names what it refuses: $output"
+[[ $records == "developer_retained=m1n1-aurora omarchy omarchy-macos-vm
+developer_guarded=aura linux-aurora m1n1 m1n1-next omarchy-dev
+developer_retention_sha256=$(printf '%s\n' "$block" | sha256sum | cut -d' ' -f1)
+developer_hold_hook=/usr/share/libalpm/hooks/00-omarchy-developer-hold.hook|$(sha256sum <"$hook" | cut -d' ' -f1)
+developer_hold_guard=/usr/lib/omarchy/developer-hold/omarchy-developer-hold|$(sha256sum <"$guard" | cut -d' ' -f1)
+developer_hold_channel_database_sha256=$(sha256sum <"$retention/target/var/lib/pacman/sync/omarchy.db" | cut -d' ' -f1)" ]] ||
+  fail "IMAGE and PROVENANCE get the held and guarded packages and every digest of the hold: $records"
+if output=$( (candidates=$retention/candidates target=$retention/target developer_retention=$records
+  field() { developer_field "$@"; }
+  fail() { builder_fail "$@"; }
+  developer_record=1 install_developer_hold) 2>&1); then
+  fail "a second hold is sealed over the first"
+fi
+[[ $output == *"already carries a developer hold"* ]] || fail "it says why: $output"
+rm -rf "$retention/target/usr/share/libalpm/hooks/00-omarchy-developer-hold.hook" "$retention/target/usr/lib/omarchy/developer-hold"
+if output=$( (candidates=$retention/candidates target=$retention/target developer_retention=${records/omarchy-dev/omarchy-settings-dev}
+  field() { developer_field "$@"; }
+  fail() { builder_fail "$@"; }
+  developer_record=1 install_developer_hold) 2>&1); then
+  fail "a hold other than the one pacman.conf keeps is accepted"
+fi
+[[ $output == *"the developer hold is not the one the image's pacman.conf keeps"* ]] || fail "it says why: $output"
+rm -rf "$retention/target/usr/share/libalpm/hooks/00-omarchy-developer-hold.hook" "$retention/target/usr/lib/omarchy/developer-hold"
+declare -f configure_image | grep -A1 '^ *write_install_receipt;\?$' | grep -q 'install_developer_hold' &&
+  declare -f configure_image | grep -A2 'install_developer_hold' | grep -q '\[\[ -s' ||
+  fail "configure_image seals the hold after the last transaction and before the databases are kept and @factory is sealed"
+(lane=edge hardware_setup=build test_image_pin=omarchy profile=release package_set_digest=$(printf '%064d' 0)
+  built=2026-11-24T00:00:00Z developer_retention=$records
+  sha256_of() { printf '%064d\n' 0; }
+  field() {
+    case $1 in developer_trust_policy_sha256) printf '%064d\n' 1 ;; developer_trust_key_sha256) printf '%064d\n' 2 ;;
+      *) developer_field "$1" ;; esac
+  }
+  fail() { builder_fail "$@"; }
+  developer_record=1 write_image >"$retention/IMAGE")
+[[ $(grep '^developer_' "$retention/IMAGE") == "$(printf 'developer_trust_policy_sha256=%064d\ndeveloper_trust_key_sha256=%064d\ndeveloper_only=true' 1 2)
+$records" ]] || fail "IMAGE records the developer trust, developer_only=true and the retention: $(grep '^developer_' "$retention/IMAGE")"
+grep -A3 '^    developer_provenance$' "$here/bin/build-mac-image" | grep -Fq '[[ -z $developer_retention ]] || printf' ||
+  fail "PROVENANCE records the developer retention after the developer provenance"
+if output=$(developer_record="" retention_config 2>&1); then
+  fail "a developer set's retention in an image whose record pins no developer trust is accepted"
+fi
+[[ $output == *"only a developer image keeps its matched set through pacman -Syu" ]] || fail "it says why: $output"
+retention_import false
+records=$(developer_record="" retention_config) || fail "a test candidate image writes its pacman.conf"
+[[ -z $records && $(<"$retention/target/etc/pacman.conf") == "$(printf '[options]\n%s\n%s\nIgnorePkg = omarchy\nArchitecture = auto\n\n[omarchy]\nServer = https://pkgs.omarchy.org/edge/$arch' \
+  "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import test_image_pin; print(test_image_pin.MARK)' "$here/builder")" \
+  "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import test_image_pin; print(test_image_pin.REASON)' "$here/builder")")" ]] ||
+  fail "a test candidate image keeps its pin alone, with no developer retention"
+(candidates=$retention/candidates target=$retention/target developer_retention=""
+  field() { developer_field "$@"; }
+  fail() { builder_fail "$@"; }
+  developer_record="" install_developer_hold) || fail "a test candidate image seals no hold"
+[[ ! -e $retention/target/usr/share/libalpm/hooks/00-omarchy-developer-hold.hook &&
+  ! -e $retention/target/usr/lib/omarchy/developer-hold ]] || fail "a test candidate image carries no developer hold"
+if output=$(developer_record=1 retention_config 2>&1); then
+  fail "a developer record whose import keeps no matched set is accepted"
+fi
+[[ $output == *"the developer image keeps no matched set through pacman -Syu" ]] || fail "it says why: $output"
+pass "a developer image holds its matched set in pacman.conf and a sealed pacman hook, recorded in IMAGE; a test image keeps its pin alone"

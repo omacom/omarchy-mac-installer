@@ -40,11 +40,19 @@ Findings, wherever they are and whatever they are called:
   runtime in pacman.conf, an [omarchy-candidates] repository, or an image target
   manifest naming a candidate set or a test or lab profile
 - get-task-allow: a debugging entitlement, as a plist key or DER, in any file
+- developer images: records that name developer trust (a set signed by a
+  developer key, mac-image-inputs resolve --developer-trust), developer_only, the
+  macOS VM stack or an inspection of either, and in any tree the stack itself
+  (its hook, its staged packages and /var/lib/omarchy/macos-vm, the first-boot
+  request, its private repository; builder/inspection.py's macos_vm_traces)
+  and the developer hold (its marked IgnorePkg block in pacman.conf, its hook and
+  guard; builder/inspection.py's developer_hold_traces)
 """
 from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -296,6 +304,8 @@ def pin_findings(root: Path) -> list[tuple[str, str]]:
         where = str(config.relative_to(root))
         if test_image_pin.MARK in body:
             found.append((where, "the test image pin"))
+        if developer_hold().DEVELOPER_MARK in body:
+            found.append((where, "the developer hold (developer images only)"))
         for line in body.splitlines():
             words = line.split("#", 1)[0].replace("=", " ").split()
             if words[:1] == ["IgnorePkg"] and set(words[1:]) & set(RUNTIME_PACKAGES):
@@ -312,6 +322,26 @@ def pin_findings(root: Path) -> list[tuple[str, str]]:
     return found
 
 
+@functools.cache
+def inspection():
+    return load("inspection", ROOT / "builder/inspection.py")
+
+
+def developer_hold():
+    return inspection().developer_hold
+
+
+def macos_vm_findings(root: Path) -> list[tuple[str, str]]:
+    """The macOS VM stack, which only a developer image carries."""
+    return [(where, "the macOS VM stack (developer images only)") for where in inspection().macos_vm_traces(root)]
+
+
+def developer_hold_findings(root: Path) -> list[tuple[str, str]]:
+    """The developer hold's hook and guard (or a hook named like it), which only a developer image carries."""
+    return [(where.lstrip("/"), "the developer hold (developer images only)")
+            for where in inspection().developer_hold_traces(root)]
+
+
 def scan_tree(root: Path, patterns: dict[bytes, str] | None = None) -> list[tuple[str, str]]:
     """Every finding in ROOT as (path, what). An OS root (with etc/) is scanned for lab hosts where it keeps
     configuration and state; any other tree (the ESP, the boot tree, a home) everywhere."""
@@ -324,6 +354,8 @@ def scan_tree(root: Path, patterns: dict[bytes, str] | None = None) -> list[tupl
         found.append(("var/lib/tailscale", "Tailscale state"))
     found += config_findings(root)
     found += pin_findings(root)
+    found += macos_vm_findings(root)
+    found += developer_hold_findings(root)
     os_root = (root / "etc").is_dir()
     for relative, path in regular_files(root):
         found += [(relative, what) for what in sorted(file_findings(path, patterns))]
@@ -393,6 +425,15 @@ def records_findings(directory: Path) -> list[str]:
             found.append(f"{where} records a lab image")
         if record.get("test_image_pin") != [""]:
             found.append(f"{where} records a test image pin")
+    developer_keys = (*check.DEVELOPER_INPUTS, *check.MACOS_VM_INPUTS)
+    for where, record, prefix in (("IMAGE", fields, ""), ("PROVENANCE", provenance, "input."), ("inputs", inputs, "")):
+        if any(f"{prefix}{key}" in record for key in developer_keys):
+            found.append(f"{where} names developer trust: a developer image is never public")
+    for where, record in (("IMAGE", fields), ("PROVENANCE", provenance)):
+        if "developer_only" in record or any(key in record for key in (*check.DEVELOPER_RECORDS, *check.MACOS_VM_RECORDS)):
+            found.append(f"{where} records a developer-only image")
+    if report.get("developer_trust") is not None or report.get("macos_vm") is not None:
+        found.append("INSPECTION inspected a developer image")
     if "-lab-" in payload.name:
         found.append(f"{payload.name} is a lab payload")
     target = report.get("image_target") or {}

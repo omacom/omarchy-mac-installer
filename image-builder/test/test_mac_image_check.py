@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -208,6 +209,16 @@ class ChannelBuildDirectoryTest(unittest.TestCase):
         self.assertEqual(provenance["input.omarchy_db_sha256"], [CHANNEL_DB])
         self.assertEqual({p.split("|")[1]: p.split("|")[5] for p in provenance["package"]},
                          {n: s for n, _, _, _, s in CHANNEL_PACKAGES}, "PROVENANCE records every package's digest")
+
+    def test_a_channel_build_never_names_developer_trust(self):
+        developer = {key: DEVELOPER_INPUTS[key] for key in ("developer_trust_policy_sha256", "developer_trust_key_sha256")}
+        for inputs in (developer, dict(developer, macos_vm_repository_db_sha256="c3" * 32)):
+            with self.subTest(inputs=sorted(inputs)):
+                self.build(inputs={**self.inputs, **inputs})
+                with self.assertRaisesRegex(check.CheckError, "a channel build names developer trust"):
+                    check.check_provenance("edge", self.out)
+                with self.assertRaisesRegex(check.CheckError, "a channel build names developer trust"):
+                    check.check_descriptor("edge", self.out)
 
     def test_a_record_naming_a_retired_hardware_profile_is_refused(self):
         for target, edit in (("PROVENANCE", lambda lines: [*lines, "hardware_profile=neo"]),
@@ -807,6 +818,313 @@ class BuildDirectoryTest(unittest.TestCase):
                         "omarchy-volume.icns"], cwd=payload, check=True)
         with self.assertRaisesRegex(check.CheckError, "not Limine"):
             check.check_payload("edge", self.out / NAME, self.out / "installer_data.json")
+
+
+DEVELOPER_SIGNER = "D" * 40
+DEVELOPER_INPUTS = dict(INPUTS, candidate_signer=DEVELOPER_SIGNER, developer_trust_policy_sha256="a1" * 32,
+                        developer_trust_key_sha256="b2" * 32, omarchy_db_sha256=CHANNEL_DB)
+VM_INPUTS = dict(DEVELOPER_INPUTS, macos_vm_repository_db_sha256="c3" * 32)
+HOOK = ("omarchy-macos-vm", "0.1.0-9", "omarchy-candidates", "omarchy-macos-vm-0.1.0-9-any.pkg.tar.xz", "f" * 64)
+VM_PACKAGES = [*PACKAGES[:2], HOOK, *PACKAGES[2:]]
+VM_HOOK = {"name": HOOK[0], "version": HOOK[1], "filename": HOOK[3], "sha256": HOOK[4], "signature_sha256": "9" * 64,
+           "source_repository": "example/omarchy-mac-pkgs", "source_commit": "d" * 40}
+VM_STAGED = [{"name": "omvm", "version": "0.1.0-1", "filename": "omvm-0.1.0-1-aarch64.pkg.tar.zst", "sha256": "e" * 64,
+              "signature_sha256": "8" * 64, "source_repository": "example/omarchy-mac-pkgs", "source_commit": "d" * 40}]
+VM_DB = {"filename": "omarchy-macos-vm.db.tar.zst", "sha256": "c3" * 32, "signature_sha256": "7" * 64}
+VM_UNIT = "omarchy-macos-vm-setup.service"
+VM_DROPIN = f"/etc/systemd/system/{VM_UNIT}.d/50-omarchy-developer-verify.conf"
+VM_GATE_FILES = {VM_DROPIN: "61" * 32, "/usr/lib/omarchy/developer-trust/verify-macos-vm": "62" * 32,
+                 **{f"/usr/lib/omarchy/developer-trust/{name}": f"{n}{n}" * 32
+                    for n, name in enumerate(("public.gpg", "policy.json", "signing.json", "signing.json.sig",
+                                              "manifest.json"), start=3)}}
+VM_GATE = {"unit": VM_UNIT, "drop_in": VM_DROPIN, "verifier": "/usr/lib/omarchy/developer-trust/verify-macos-vm",
+           "files": VM_GATE_FILES}
+
+
+HOLD_HOOK = "/usr/share/libalpm/hooks/00-omarchy-developer-hold.hook"
+HOLD_GUARD = "/usr/lib/omarchy/developer-hold/omarchy-developer-hold"
+RETENTION = {"retained": ["omarchy", "omarchy-macos-vm", "uboot-aurora"], "guarded": ["omarchy-dev", "uboot-asahi"],
+             "sha256": "5e" * 32, "hook": {"path": HOLD_HOOK, "sha256": "6e" * 32},
+             "guard": {"path": HOLD_GUARD, "sha256": "7e" * 32}, "channel_database_sha256": CHANNEL_DB}
+
+
+def retention_lines(retention: dict) -> list[str]:
+    return [f"developer_retained={' '.join(retention['retained'])}", f"developer_guarded={' '.join(retention['guarded'])}",
+            f"developer_retention_sha256={retention['sha256']}",
+            f"developer_hold_hook={retention['hook']['path']}|{retention['hook']['sha256']}",
+            f"developer_hold_guard={retention['guard']['path']}|{retention['guard']['sha256']}",
+            f"developer_hold_channel_database_sha256={retention['channel_database_sha256']}"]
+
+
+def stack_line(package: dict) -> str:
+    return "|".join(package[key] for key in ("name", "version", "filename", "sha256", "signature_sha256",
+                                              "source_repository", "source_commit"))
+
+
+def developer_build(out: Path, vm: bool = True, provenance_extra=(), report_changes=None, image_extra=None,
+                    drop=(), **options) -> None:
+    """A developer build directory as build-mac-image writes it; DROP leaves its own PROVENANCE lines out by
+    prefix, and PROVENANCE_EXTRA lines are added after, so a dropped line can be replaced with another value."""
+    inputs = VM_INPUTS if vm else DEVELOPER_INPUTS
+    retention = RETENTION if vm else dict(RETENTION, retained=["omarchy", "uboot-aurora"])
+    if image_extra is None:
+        image_extra = ("developer_only=true", *retention_lines(retention))
+    trust = {"developer_only": True, "label": "omarchy-vm-beta-dev", "fingerprint": DEVELOPER_SIGNER,
+             "policy_sha256": inputs["developer_trust_policy_sha256"], "key_sha256": inputs["developer_trust_key_sha256"]}
+
+    def report_edit(report):
+        report["developer_trust"] = dict(trust)
+        report["developer_retention"] = json.loads(json.dumps(retention))
+        if vm:
+            report["macos_vm"] = {"installed": [dict(VM_HOOK)], "staged": [dict(p) for p in VM_STAGED],
+                                  "repository_db": dict(VM_DB), "staging_directory": "var/lib/omarchy/macos-vm/repo",
+                                  "units": ["omarchy-macos-vm-setup.service"],
+                                  "first_boot": json.loads(json.dumps(VM_GATE))}
+        for key, value in (report_changes or {}).items():
+            report[key] = value
+
+    lines = ["developer_only=true", "developer_trust_label=omarchy-vm-beta-dev", f"developer_signer={DEVELOPER_SIGNER}",
+             *retention_lines(retention)]
+    if vm:
+        lines += [f"macos_vm_installed={stack_line(VM_HOOK)}", *[f"macos_vm_staged={stack_line(p)}" for p in VM_STAGED],
+                  f"macos_vm_repository_db={VM_DB['filename']}|{VM_DB['sha256']}|{VM_DB['signature_sha256']}",
+                  "macos_vm_staging_directory=var/lib/omarchy/macos-vm/repo", f"macos_vm_first_boot_unit={VM_UNIT}",
+                  *[f"macos_vm_first_boot_file={path}|{sha}" for path, sha in sorted(VM_GATE_FILES.items())]]
+    lines = [line for line in lines if not line.startswith(tuple(drop))] + list(provenance_extra)
+    packages = VM_PACKAGES if vm else PACKAGES
+    settings = dict(inputs=inputs, packages=packages, candidates=[*packages[:2], *([HOOK] if vm else [])],
+                    report_edit=report_edit, provenance_edit=lambda base: base[:-3] + lines + base[-3:],
+                    image_edit=lambda image: image[:-1] + list(image_extra) + image[-1:])
+    settings.update(options)
+    build(out, **settings)
+
+
+class DeveloperBuildDirectoryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self.tmp.name) / "out"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def build(self, **options):
+        if self.out.exists():
+            shutil.rmtree(self.out)
+        self.out.mkdir()
+        developer_build(self.out, **options)
+
+    def refused(self, pattern, mode="provenance", **options):
+        self.build(**options)
+        with self.assertRaisesRegex(check.CheckError, pattern):
+            (check.check_provenance if mode == "provenance" else check.check_descriptor)("edge", self.out)
+
+    def test_a_developer_build_with_and_without_the_stack_passes(self):
+        for vm in (False, True):
+            with self.subTest(vm=vm):
+                self.build(vm=vm)
+                check.check_provenance("edge", self.out)
+                check.check_descriptor("edge", self.out)
+                with self.assertRaisesRegex(check.CheckError, "only a public image"):
+                    check.image_name("edge", self.out)
+
+    def test_developer_records_must_be_whole(self):
+        self.refused("does not record developer_only=true", drop=("developer_only",))
+        self.refused("developer trust is not the one", drop=("developer_signer",))
+        self.refused("macos_vm_staged packages are not the ones", drop=("macos_vm_staged",))
+        self.refused("macOS VM repository is not the one", drop=("macos_vm_repository_db",))
+        self.refused("part of a developer image's inputs",
+                     inputs={k: v for k, v in VM_INPUTS.items() if k != "developer_trust_key_sha256"})
+        self.refused("IMAGE developer_only does not match", mode="descriptor", image_extra=())
+        for key in ("developer_trust_policy_sha256", "developer_trust_key_sha256", "macos_vm_repository_db_sha256"):
+            with self.subTest(malformed=key):
+                self.refused(f"names a malformed {key}", inputs=dict(VM_INPUTS, **{key: "C3" * 32}))
+        for key, value, pattern in (("developer_trust_label", "omarchy-other-dev", "developer trust is not the one"),
+                                    ("macos_vm_staging_directory", "var/lib/omarchy/macos-vm/other",
+                                     "macOS VM repository is not the one")):
+            with self.subTest(replaced=key):
+                self.refused(pattern, drop=(key,), provenance_extra=(f"{key}={value}",))
+                self.assertEqual(check.parse_fields(self.out / "PROVENANCE")[key], [value])
+        self.refused("developer trust is not the one", report_changes={"developer_trust": dict(
+            developer_only=True, label="omarchy-other-dev", fingerprint=DEVELOPER_SIGNER,
+            policy_sha256=VM_INPUTS["developer_trust_policy_sha256"], key_sha256=VM_INPUTS["developer_trust_key_sha256"])})
+        for trust in (None, dict(developer_only=False, label="omarchy-vm-beta-dev", fingerprint=DEVELOPER_SIGNER,
+                                 policy_sha256=VM_INPUTS["developer_trust_policy_sha256"],
+                                 key_sha256=VM_INPUTS["developer_trust_key_sha256"])):
+            with self.subTest(trust=trust):
+                self.refused("INSPECTION read no developer trust", report_changes={"developer_trust": trust})
+
+    def test_the_update_retention_is_recorded_whole_and_as_inspection_read_it(self):
+        self.refused("does not name developer_retained once", drop=("developer_retained",))
+        self.refused("does not name developer_retention_sha256 once", drop=("developer_retention_sha256",))
+        self.refused("does not name developer_guarded once", provenance_extra=("developer_guarded=mesa",))
+        self.refused("INSPECTION read no developer update retention", report_changes={"developer_retention": None})
+        self.refused("INSPECTION read no developer update retention",
+                     report_changes={"developer_retention": dict(RETENTION, retained=[])})
+        for label, change in (("another kept package", dict(retained=["omarchy", "omarchy-macos-vm", "uboot-aurora", "zz"])),
+                              ("another guard", dict(guarded=["omarchy-dev"])),
+                              ("another block", dict(sha256="0" * 64))):
+            with self.subTest(label):
+                self.refused("developer update retention is not the one INSPECTION read",
+                             report_changes={"developer_retention": dict(RETENTION, **change)})
+        kept, guarded = retention_lines(RETENTION)[:2]
+        self.refused("malformed developer update retention", drop=(kept,),
+                     provenance_extra=("developer_retained=uboot-aurora omarchy omarchy-macos-vm",))
+        self.refused("malformed developer update retention", drop=(guarded,),
+                     provenance_extra=("developer_guarded=omarchy uboot-asahi",))
+        unset = dict(RETENTION, retained=["glibc", "omarchy", "omarchy-macos-vm", "uboot-aurora"])
+        self.refused("keeps a package the image does not install from the set", drop=(kept,),
+                     provenance_extra=retention_lines(unset)[:1], report_changes={"developer_retention": unset})
+        unhooked = dict(RETENTION, retained=["omarchy", "uboot-aurora"])
+        self.refused("does not keep the macOS VM hook", drop=(kept,),
+                     provenance_extra=retention_lines(unhooked)[:1], report_changes={"developer_retention": unhooked})
+
+    def test_the_hold_is_recorded_as_inspection_read_it_from_the_pinned_channel(self):
+        lines = retention_lines(RETENTION)
+        for key, changed in (("hook", dict(RETENTION["hook"], sha256="0" * 64)),
+                             ("guard", dict(RETENTION["guard"], sha256="0" * 64)),
+                             ("hook", dict(RETENTION["hook"], path="/etc/pacman.d/hooks/00-omarchy-developer-hold.hook"))):
+            with self.subTest(key=key, changed=changed):
+                self.refused("developer update retention is not the one INSPECTION read",
+                             report_changes={"developer_retention": dict(RETENTION, **{key: changed})})
+        self.refused("developer update retention is not the one INSPECTION read",
+                     report_changes={"developer_retention": dict(RETENTION, channel_database_sha256="0" * 64)})
+        self.refused("INSPECTION read no developer update retention",
+                     report_changes={"developer_retention": {k: v for k, v in RETENTION.items() if k != "guard"}})
+        for index, value in ((3, f"developer_hold_hook=/etc/pacman.d/hooks/x.hook|{'6e' * 32}"),
+                             (4, f"developer_hold_guard={HOLD_GUARD}|nothex"),
+                             (5, "developer_hold_channel_database_sha256=short")):
+            with self.subTest(value=value):
+                self.refused("malformed developer update retention", drop=(lines[index],), provenance_extra=(value,))
+        self.refused("does not name developer_hold_guard once", drop=("developer_hold_guard",))
+        other = dict(RETENTION, channel_database_sha256="8" * 64)
+        self.refused("was not derived from the channel database the inputs pin", drop=(lines[5],),
+                     provenance_extra=retention_lines(other)[5:], report_changes={"developer_retention": other})
+
+    def test_image_names_the_retention_provenance_names(self):
+        lines = retention_lines(RETENTION)
+        self.refused("IMAGE does not name developer_retained once", mode="descriptor",
+                     image_extra=("developer_only=true", *lines[1:]))
+        self.refused("IMAGE developer_guarded does not match", mode="descriptor",
+                     image_extra=("developer_only=true", lines[0], "developer_guarded=mesa", lines[2]))
+        self.refused("does not name developer_retention_sha256 once", mode="descriptor",
+                     image_extra=("developer_only=true", *lines, lines[2]))
+
+    def test_the_first_boot_gate_is_recorded_whole(self):
+        self.refused("first-boot gate is not the one INSPECTION read", drop=("macos_vm_first_boot_file",))
+        self.refused("first-boot gate is not the one INSPECTION read", drop=("macos_vm_first_boot_unit",))
+        key = "/usr/lib/omarchy/developer-trust/public.gpg"
+        recorded = f"macos_vm_first_boot_file={key}|{VM_GATE_FILES[key]}"
+        self.build(drop=(recorded,), provenance_extra=(f"macos_vm_first_boot_file={key}|" + "0" * 64,))
+        provenance = (self.out / "PROVENANCE").read_text()
+        self.assertNotIn(recorded, provenance)
+        self.assertIn(f"macos_vm_first_boot_file={key}|" + "0" * 64, provenance)
+        with self.assertRaisesRegex(check.CheckError, "first-boot gate is not the one INSPECTION read"):
+            check.check_provenance("edge", self.out)
+        stack = {"installed": [VM_HOOK], "staged": VM_STAGED, "repository_db": VM_DB,
+                 "staging_directory": "var/lib/omarchy/macos-vm/repo"}
+        self.refused("INSPECTION read no first-boot gate", report_changes={"macos_vm": stack})
+        partial = dict(VM_GATE, files={k: v for k, v in VM_GATE_FILES.items() if not k.endswith("public.gpg")})
+        self.refused("INSPECTION's first-boot gate is not whole", report_changes={"macos_vm": dict(stack, first_boot=partial)})
+        self.refused("records a macOS VM stack the inputs do not pin", inputs=DEVELOPER_INPUTS, vm=False,
+                     provenance_extra=(f"macos_vm_first_boot_unit={VM_UNIT}",))
+
+    def test_the_macos_vm_hook_must_come_from_the_candidate_set(self):
+        self.refused("PROVENANCE does not install the macOS VM hook from the candidate set", candidates=PACKAGES[:2])
+
+    def test_provenance_must_match_what_inspection_read(self):
+        stack = {"installed": [VM_HOOK], "staged": VM_STAGED, "repository_db": VM_DB,
+                 "staging_directory": "var/lib/omarchy/macos-vm/repo", "first_boot": VM_GATE}
+        for group in ("installed", "staged"):
+            with self.subTest(group=group):
+                changed = [dict(stack[group][0], sha256="0" * 64)]
+                self.refused(f"macos_vm_{group} packages are not the ones",
+                             report_changes={"macos_vm": dict(stack, **{group: changed})})
+        self.refused("macOS VM repository is not the one",
+                     report_changes={"macos_vm": dict(stack, staging_directory="var/lib/omarchy/macos-vm/other")})
+        self.refused("developer trust is not the one", report_changes={"developer_trust": dict(
+            developer_only=True, label="omarchy-vm-beta-dev", fingerprint=DEVELOPER_SIGNER,
+            policy_sha256="0" * 64, key_sha256=VM_INPUTS["developer_trust_key_sha256"])})
+        self.refused("INSPECTION read no macOS VM stack", report_changes={"macos_vm": None})
+        self.refused("records a macOS VM stack the inputs do not pin",
+                     inputs=DEVELOPER_INPUTS, vm=False, provenance_extra=(f"macos_vm_staged={stack_line(VM_STAGED[0])}",))
+
+    def test_a_developer_build_never_names_a_production_key_or_installs_a_staged_package(self):
+        production = sorted(check._module("candidate_set").PRODUCTION_FINGERPRINTS)
+        self.assertTrue(production)
+        for signer in production:
+            with self.subTest(signer=signer):
+                self.build(inputs=dict(VM_INPUTS, candidate_signer=signer))
+                provenance = (self.out / "PROVENANCE").read_text().replace(DEVELOPER_SIGNER, signer)
+                report = json.loads((self.out / "INSPECTION").read_text())
+                report["developer_trust"]["fingerprint"] = signer
+                (self.out / "INSPECTION").write_text(json.dumps(report))
+                provenance = re.sub("inspection_sha256=.*", "inspection_sha256=" + sha(self.out / "INSPECTION"),
+                                    provenance)
+                (self.out / "PROVENANCE").write_text(provenance)
+                with self.assertRaisesRegex(check.CheckError, "names a production signing key"):
+                    check.check_provenance("edge", self.out)
+        staged = ("omvm", "0.1.0-1", "omarchy-candidates", VM_STAGED[0]["filename"], VM_STAGED[0]["sha256"])
+        self.refused("installs a macOS VM package the image only stages", packages=[*VM_PACKAGES, staged])
+
+    def test_no_other_build_names_developer_records(self):
+        self.out.mkdir()
+        build(self.out, provenance_edit=lambda lines: lines + ["developer_only=true"])
+        with self.assertRaisesRegex(check.CheckError, "records a developer image its inputs do not pin"):
+            check.check_provenance("edge", self.out)
+        shutil.rmtree(self.out)
+        self.out.mkdir()
+        build(self.out, report_edit=lambda report: report.update(developer_trust={"developer_only": True}))
+        with self.assertRaisesRegex(check.CheckError, "INSPECTION inspected a developer image"):
+            check.check_provenance("edge", self.out)
+        shutil.rmtree(self.out)
+        self.out.mkdir()
+        build(self.out, image_edit=lambda image: image[:-1] + ["developer_only=true"] + image[-1:])
+        with self.assertRaisesRegex(check.CheckError, "IMAGE developer_only does not match"):
+            check.check_descriptor("edge", self.out)
+        for line in retention_lines(RETENTION):
+            with self.subTest(line=line):
+                shutil.rmtree(self.out)
+                self.out.mkdir()
+                build(self.out, provenance_edit=lambda lines, extra=line: lines + [extra])
+                with self.assertRaisesRegex(check.CheckError, "records a developer image its inputs do not pin"):
+                    check.check_provenance("edge", self.out)
+                shutil.rmtree(self.out)
+                self.out.mkdir()
+                build(self.out, image_edit=lambda image, extra=line: image[:-1] + [extra] + image[-1:])
+                with self.assertRaisesRegex(check.CheckError, "does not match the inputs record and PROVENANCE"):
+                    check.check_descriptor("edge", self.out)
+        shutil.rmtree(self.out)
+        self.out.mkdir()
+        build(self.out, report_edit=lambda report: report.update(developer_retention=dict(RETENTION)))
+        with self.assertRaisesRegex(check.CheckError, "INSPECTION inspected a developer image"):
+            check.check_provenance("edge", self.out)
+        planted = ["developer_trust_label=omarchy-vm-beta-dev", f"developer_signer={DEVELOPER_SIGNER}",
+                   f"macos_vm_installed={stack_line(VM_HOOK)}", f"macos_vm_staged={stack_line(VM_STAGED[0])}",
+                   f"macos_vm_repository_db={VM_DB['filename']}|{VM_DB['sha256']}|{VM_DB['signature_sha256']}",
+                   "macos_vm_staging_directory=var/lib/omarchy/macos-vm/repo", f"macos_vm_first_boot_unit={VM_UNIT}",
+                   f"macos_vm_first_boot_file={VM_DROPIN}|{VM_GATE_FILES[VM_DROPIN]}"]
+        self.assertEqual({line.split("=", 1)[0] for line in planted} - set(check.DEVELOPER_RECORDS),
+                         set(check.MACOS_VM_RECORDS))
+        for line in planted:
+            with self.subTest(line=line):
+                shutil.rmtree(self.out)
+                self.out.mkdir()
+                build(self.out, provenance_edit=lambda lines, extra=line: lines + [extra])
+                with self.assertRaisesRegex(check.CheckError, "records a developer image its inputs do not pin"):
+                    check.check_provenance("edge", self.out)
+        shutil.rmtree(self.out)
+        self.out.mkdir()
+        build(self.out, report_edit=lambda report: report.update(macos_vm={
+            "installed": [VM_HOOK], "staged": VM_STAGED, "repository_db": VM_DB,
+            "staging_directory": "var/lib/omarchy/macos-vm/repo", "first_boot": VM_GATE}))
+        with self.assertRaisesRegex(check.CheckError, "INSPECTION inspected a developer image"):
+            check.check_provenance("edge", self.out)
+        shutil.rmtree(self.out)
+        self.out.mkdir()
+        build(self.out, image_edit=lambda image: image[:-1] + ["developer_trust_policy_sha256=" + "a1" * 32,
+                                                            "developer_trust_key_sha256=" + "b2" * 32] + image[-1:])
+        with self.assertRaisesRegex(check.CheckError, "different developer inputs"):
+            check.check_descriptor("edge", self.out)
 
 
 class SubvolumeTest(unittest.TestCase):
