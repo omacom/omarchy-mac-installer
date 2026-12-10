@@ -1,6 +1,7 @@
 #if os(macOS)
   import Darwin
   import Foundation
+  import OmarchyMacOSVM
   import Security
   import RecoveryAccountCore
 
@@ -61,6 +62,13 @@
       storeIdentifier: String,
       offsetBytes: UInt64,
       lengthBytes: UInt64,
+      machineOwner: String,
+      password: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    )
+
+    func ensureMacOSVMTransferPartition(
+      physicalStore: String,
       machineOwner: String,
       password: Data,
       reply: @escaping @Sendable (Data?, NSError?) -> Void
@@ -768,7 +776,7 @@
           return
         }
         proxy.writeInstallConf(
-          document: conf.serializedData,
+          document: conf.transportData,
           storeIdentifier: storeIdentifier,
           offsetBytes: offsetBytes,
           lengthBytes: lengthBytes,
@@ -787,6 +795,113 @@
       return try InstallConfXPCCodec.decode(data)
     }
 
+    static let transferPartitionTimeout: Duration =
+      MacOSVMTransferPartitionPlanner.overallDeadline + transferPartitionMargin
+    static let transferPartitionMargin: Duration = .seconds(120)
+
+    public func ensureMacOSVMTransferPartition(
+      physicalStore: String,
+      authorization: MachineOwnerAuthorization
+    ) async throws -> MacOSVMTransferPartitionReply {
+      _ = try MacOSVMTransferPartitionPlanner.validatePhysicalStore(physicalStore)
+      try await ping()
+      let connection = makeConnection()
+      let handle = SendableXPCConnection(connection)
+      return try await Self.awaitTransferPartition(
+        physicalStore: physicalStore,
+        timeout: Self.transferPartitionTimeout,
+        request: {
+          try await transferPartitionReply(
+            connection: connection, handle: handle, physicalStore: physicalStore,
+            authorization: authorization)
+        },
+        abandon: { handle.invalidate() })
+    }
+
+    static func awaitTransferPartition(
+      physicalStore: String,
+      timeout: Duration,
+      request: () async throws -> Data,
+      abandon: @escaping @Sendable () -> Void
+    ) async throws -> MacOSVMTransferPartitionReply {
+      let wholeDisk = try MacOSVMTransferPartitionPlanner.validatePhysicalStore(physicalStore)
+      let timedOut = TransferPartitionTimeoutFlag()
+      let timer = Task {
+        try await Task.sleep(for: timeout)
+        timedOut.set()
+        abandon()
+      }
+      defer { timer.cancel() }
+      let data: Data
+      do {
+        data = try await request()
+      } catch EngineXPCSubmissionError.connectionFailed where timedOut.isSet {
+        throw MacOSVMTransferPartitionFailure(
+          "The helper didn’t answer within \(timeoutMinutes(timeout)) minutes while preparing VMXFER. Check Disk Utility for a VMXFER partition before you retry."
+        )
+      }
+      let reply: MacOSVMTransferPartitionReply
+      do {
+        reply = try JSONDecoder().decode(MacOSVMTransferPartitionReply.self, from: data)
+      } catch {
+        throw MacOSVMTransferPartitionFailure("The helper returned an invalid VMXFER partition.")
+      }
+      if let message = reply.message {
+        throw MacOSVMTransferPartitionFailure(message)
+      }
+      guard let deviceIdentifier = reply.deviceIdentifier,
+        MacOSVMTransferPartitionPlanner.isValidSliceIdentifier(deviceIdentifier),
+        MacOSVMPartitionMap.wholeDisk(of: deviceIdentifier) == wholeDisk
+      else {
+        throw MacOSVMTransferPartitionFailure("The helper returned an invalid VMXFER partition.")
+      }
+      return reply
+    }
+
+    private static func timeoutMinutes(_ timeout: Duration) -> Int64 {
+      max(1, (timeout.components.seconds + 59) / 60)
+    }
+
+    private func transferPartitionReply(
+      connection: NSXPCConnection, handle: SendableXPCConnection, physicalStore: String,
+      authorization: MachineOwnerAuthorization
+    ) async throws -> Data {
+      try await withCheckedThrowingContinuation { continuation in
+        let gate = EngineXPCReplyGate(continuation: continuation)
+        connection.interruptionHandler = {
+          gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+        }
+        connection.invalidationHandler = {
+          gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+        }
+        connection.activate()
+        guard
+          let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+            gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+            handle.invalidate()
+          }) as? ClosedEngineXPCService
+        else {
+          gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+          handle.invalidate()
+          return
+        }
+        proxy.ensureMacOSVMTransferPartition(
+          physicalStore: physicalStore,
+          machineOwner: authorization.username,
+          password: authorization.password
+        ) { response, error in
+          defer { handle.invalidate() }
+          if let error {
+            gate.resume(throwing: error)
+          } else if let response, !response.isEmpty {
+            gate.resume(returning: response)
+          } else {
+            gate.resume(throwing: EngineXPCSubmissionError.emptyResponse)
+          }
+        }
+      }
+    }
+
     static func isMachServiceName(_ value: String) -> Bool {
       guard (3...255).contains(value.utf8.count),
         value.contains("."),
@@ -803,6 +918,13 @@
           || byte == 46
       }
     }
+  }
+
+  private final class TransferPartitionTimeoutFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    func set() { lock.withLock { flag = true } }
+    var isSet: Bool { lock.withLock { flag } }
   }
 
   enum InstallConfXPCCodec {
@@ -829,9 +951,7 @@
         return payload(.recorded)
       }
       if let esp = error as? InstallConfESPError {
-        return payload(
-          esp.followedConfirmedWrite ? .unconfirmed(encrypt: encrypt) : .notRecorded
-        )
+        return payload(esp.handoff(encrypt: encrypt))
       }
       return (nil, EngineXPCErrorBridge.serviceError(for: error))
     }

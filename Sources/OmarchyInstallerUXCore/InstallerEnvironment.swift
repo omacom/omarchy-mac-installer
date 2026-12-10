@@ -1,6 +1,7 @@
 #if os(macOS)
   import Foundation
   import OmarchyAppleInstallerTrustCore
+  import OmarchyMacOSVM
   import RecoveryAccountCore
 
   /// Everything a screen renders, derived once by the environment from the
@@ -249,6 +250,7 @@
     /// existing install and reuses its exact extent, so there is nothing to
     /// drag; showing a divider there invites a re-plan the engine refuses.
     public let isResizable: Bool
+    public let macOSVMSupport: MacOSVMModelSupport
 
     public init(
       diskTotalBytes: UInt64,
@@ -259,7 +261,8 @@
       maximumBytes: UInt64? = nil,
       fixedMacOSBytes: UInt64? = nil,
       macOSFreeBeforeAllocationBytes: UInt64? = nil,
-      recommendedOmarchyBytes: UInt64? = nil
+      recommendedOmarchyBytes: UInt64? = nil,
+      macOSVMSupport: MacOSVMModelSupport = .unsupported
     ) {
       self.diskTotalBytes = diskTotalBytes
       self.omarchyBytes = omarchyBytes
@@ -270,6 +273,7 @@
       self.macOSFreeBeforeAllocationBytes = macOSFreeBeforeAllocationBytes
       self.recommendedOmarchyBytes = recommendedOmarchyBytes
       self.isResizable = isResizable && self.minimumBytes < self.maximumBytes
+      self.macOSVMSupport = macOSVMSupport
     }
   }
 
@@ -535,19 +539,22 @@
     public let subheadline: String
     public let verified: [PlanFactRow]
     public let handoff: HandoffDisplay?
+    public let macOSVMRecorded: Bool
 
     public init(
       nextAction: InstallerNextAction,
       headline: String,
       subheadline: String,
       verified: [PlanFactRow],
-      handoff: HandoffDisplay?
+      handoff: HandoffDisplay?,
+      macOSVMRecorded: Bool = true
     ) {
       self.nextAction = nextAction
       self.headline = headline
       self.subheadline = subheadline
       self.verified = verified
       self.handoff = handoff
+      self.macOSVMRecorded = macOSVMRecorded
     }
   }
 
@@ -726,6 +733,8 @@
       operation: InstallOperationKind,
       authorization: MachineOwnerAuthorization,
       encryptLinuxDisk: Bool,
+      setUpMacOSVM: Bool,
+      macOSVMAccount: MacOSVMAccount?,
       journal: @escaping @Sendable (Data) -> Void
     ) async throws -> CompletionDisplay
 
@@ -751,6 +760,13 @@
     /// What each release channel's verified catalog offers this Mac. Read
     /// only: it never records a catalog or starts a download.
     func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability]
+
+    func macOSVMHostFacts() async -> MacOSVMHostFacts?
+    func downloadMacOSVMImage(progress: @escaping @Sendable (MacOSVMProgress) -> Void)
+      async throws
+    func prepareMacOSVMTransfer() async throws
+    func runMacOSVMStep(progress: @escaping @Sendable (MacOSVMProgress) -> Void) async throws
+    func discardMacOSVMAuthorization()
   }
 
   extension InstallerEnvironment {
@@ -785,5 +801,20 @@
     public func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability] {
       [:]
     }
+    public func macOSVMHostFacts() async -> MacOSVMHostFacts? { nil }
+    public func downloadMacOSVMImage(
+      progress: @escaping @Sendable (MacOSVMProgress) -> Void
+    ) async throws {
+      throw AccountSetupFailure("The macOS VM step is unavailable in this environment.")
+    }
+    public func prepareMacOSVMTransfer() async throws {
+      throw AccountSetupFailure("The macOS VM step is unavailable in this environment.")
+    }
+    public func runMacOSVMStep(
+      progress: @escaping @Sendable (MacOSVMProgress) -> Void
+    ) async throws {
+      throw AccountSetupFailure("The macOS VM step is unavailable in this environment.")
+    }
+    public func discardMacOSVMAuthorization() {}
   }
 #endif

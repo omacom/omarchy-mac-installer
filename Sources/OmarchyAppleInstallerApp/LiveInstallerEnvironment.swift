@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import OmarchyAppleInstallerTrustCore
 import OmarchyInstallerUXCore
+import OmarchyMacOSVM
 
 /// The real installer environment.
 ///
@@ -25,6 +26,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var selectedLane = ReleaseChannel.stable.rawValue
   private let prefetch = PayloadPrefetchOrchestrator()
   private var plannedPayload: StagedInstallerArtifact?
+  private var planMacOSVMSupport: MacOSVMModelSupport = .unsupported
+  private var planMacOSFreeBytes: UInt64?
+  private var macOSVMAuthorization: MachineOwnerAuthorization?
+  private var macOSVMAuthorizationGeneration = UUID()
 
   private func accountClient() throws -> AuthenticatedEngineXPCSubmitter {
     let configuration = try InstallerReleaseConfigurationLocator().loadFromMainBundle()
@@ -61,6 +66,147 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   var payloadPrefetchRequired: Bool { true }
+
+  func macOSVMHostFacts() async -> MacOSVMHostFacts? {
+    let (support, host, planFree) = lock.withLock {
+      (planMacOSVMSupport, hostInspection, planMacOSFreeBytes)
+    }
+    guard support != .unsupported, let host else {
+      return nil
+    }
+    let store = host.storage.physicalStoreIdentifier
+    let free = planFree ?? host.storage.containerFreeBytes
+    return await Task.detached {
+      MacOSVMStepRunner.hostFacts(physicalStore: store, macOSFreeBytes: free)
+    }.value
+  }
+
+  func downloadMacOSVMImage(progress: @escaping @Sendable (MacOSVMProgress) -> Void) async throws {
+    let support = lock.withLock { planMacOSVMSupport }
+    guard support != .unsupported else {
+      throw MacOSVMStepRunner.Failure(message: PlainLanguage.macOSVMModelUnsupported)
+    }
+    try await Self.detached { try await MacOSVMStepRunner.download(progress: progress) }
+  }
+
+  func prepareMacOSVMTransfer() async throws {
+    let store = try macOSVMPhysicalStore()
+    try await Self.detached { [self] in
+      try await MacOSVMStepRunner.prepareTransfer(physicalStore: store) { physicalStore in
+        try await self.ensureMacOSVMTransferPartition(physicalStore: physicalStore)
+      }
+    }
+  }
+
+  func runMacOSVMStep(progress: @escaping @Sendable (MacOSVMProgress) -> Void) async throws {
+    let store = try macOSVMPhysicalStore()
+    try await Self.detached { [self] in
+      try await MacOSVMStepRunner.run(
+        physicalStore: store,
+        ensureTransferPartition: { physicalStore in
+          try await self.ensureMacOSVMTransferPartition(physicalStore: physicalStore)
+        },
+        progress: progress)
+    }
+  }
+
+  func discardMacOSVMAuthorization() {
+    lock.withLock {
+      macOSVMAuthorization = nil
+      macOSVMAuthorizationGeneration = UUID()
+    }
+  }
+
+  var holdsMacOSVMAuthorization: Bool { lock.withLock { macOSVMAuthorization != nil } }
+
+  func holdingMacOSVMAuthorization<Result>(
+    _ authorization: MachineOwnerAuthorization, setUpMacOSVM: Bool,
+    keep: (Result) -> Bool = { _ in true },
+    during run: () async throws -> Result
+  ) async throws -> Result {
+    discardMacOSVMAuthorization()
+    let generation = lock.withLock { macOSVMAuthorizationGeneration }
+    let result = try await run()
+    if setUpMacOSVM, keep(result) {
+      lock.withLock {
+        guard macOSVMAuthorizationGeneration == generation else { return }
+        macOSVMAuthorization = authorization
+      }
+    }
+    return result
+  }
+
+  private func ensureMacOSVMTransferPartition(physicalStore: String) async throws -> String {
+    guard let authorization = lock.withLock({ macOSVMAuthorization }) else {
+      throw MacOSVMStepRunner.Failure(message: PlainLanguage.macOSVMNeedsAuthorization)
+    }
+    guard await probeHelperStatus().isCurrent else {
+      throw MacOSVMStepRunner.Failure(
+        message:
+          "The privileged helper couldn’t be reached to create the VMXFER partition. Make sure this build’s helper is installed and try again."
+      )
+    }
+    do {
+      let configuration =
+        try lock.withLock { releaseConfiguration }
+        ?? InstallerReleaseConfigurationLocator().loadFromMainBundle()
+      let submitter = try AuthenticatedEngineXPCSubmitter(
+        machServiceName: configuration.helperMachServiceName,
+        helperCodeSigningRequirement: configuration.helperCodeSigningRequirement)
+      let reply = try await submitter.ensureMacOSVMTransferPartition(
+        physicalStore: physicalStore, authorization: authorization)
+      guard let deviceIdentifier = reply.deviceIdentifier else {
+        throw MacOSVMStepRunner.Failure(
+          message: reply.message ?? "The VMXFER partition couldn’t be created.")
+      }
+      return deviceIdentifier
+    } catch let error as MacOSVMStepRunner.Failure {
+      throw error
+    } catch let error as MacOSVMTransferPartitionFailure {
+      throw MacOSVMStepRunner.Failure(message: error.message)
+    } catch let error as EngineXPCSubmissionError {
+      switch error {
+      case .connectionFailed, .helperUnresponsive, .notSubmitted:
+        throw MacOSVMStepRunner.Failure(
+          message:
+            "The privileged helper couldn’t be reached to create the VMXFER partition. Make sure this build’s helper is installed and try again."
+        )
+      case .machineOwnerCredentialsRejected:
+        throw MacOSVMStepRunner.Failure(
+          message:
+            "The helper didn’t accept the administrator name or password for VMXFER. Retry, or skip the macOS VM. \(PlainLanguage.macOSVMLater)"
+        )
+      case .helperRejected:
+        throw MacOSVMStepRunner.Failure(
+          message:
+            "The helper refused to create the VMXFER partition. It only does so right after it installed Omarchy on this disk, so if it restarted since, retrying won’t help: skip the macOS VM. \(PlainLanguage.macOSVMLater)"
+        )
+      default:
+        throw MacOSVMStepRunner.Failure(
+          message: "The privileged helper couldn’t create the VMXFER partition.")
+      }
+    } catch {
+      throw MacOSVMStepRunner.Failure(
+        message: "The VMXFER partition wasn’t created (\(error.localizedDescription)).")
+    }
+  }
+
+  private func macOSVMPhysicalStore() throws -> String {
+    let (support, host) = lock.withLock { (planMacOSVMSupport, hostInspection) }
+    guard support != .unsupported, let host else {
+      throw MacOSVMStepRunner.Failure(message: PlainLanguage.macOSVMModelUnsupported)
+    }
+    return host.storage.physicalStoreIdentifier
+  }
+
+  private static func detached(_ work: @escaping @Sendable () async throws -> Void) async throws {
+    let task = Task.detached { try await work() }
+    try await withTaskCancellationHandler {
+      try await task.value
+    } onCancel: {
+      task.cancel()
+    }
+  }
 
   var payloadPrefetchState: PayloadPrefetchState {
     prefetch.currentState()
@@ -243,6 +389,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       planApproval = nil
       reusableAssets = nil
       releaseConfiguration = nil
+      planMacOSVMSupport = .unsupported
+      planMacOSFreeBytes = nil
+      macOSVMAuthorization = nil
+      macOSVMAuthorizationGeneration = UUID()
     }
     cancelPayloadPrefetch()
   }
@@ -348,6 +498,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       preparedPlan = nil
       planApproval = nil
       releaseConfiguration = nil
+      planMacOSVMSupport = .unsupported
+      planMacOSFreeBytes = nil
+      macOSVMAuthorization = nil
+      macOSVMAuthorizationGeneration = UUID()
       return retained
     }
 
@@ -467,16 +621,26 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         )
       )
 
+    let macOSVMSupport = MacOSVMHardwareEligibility.offeredSupport(
+      release.assets.installer.macOSVMSupport,
+      developerBuild: buildProfile == .developer
+    )
+
     lock.withLock {
       preparedPlan = prepared
       planReview = prepared.review
       releaseConfiguration = configuration
+      planMacOSVMSupport = macOSVMSupport
+      planMacOSFreeBytes =
+        freshHost.storage.containerFreeBytes
+        - min(freshHost.storage.containerFreeBytes, planningReserve)
     }
 
     return .plan(
       Self.planDisplay(
         review: prepared.review, host: freshHost, recommendation: recommendation,
-        reservedBytes: planningReserve
+        reservedBytes: planningReserve,
+        macOSVMSupport: macOSVMSupport
       ))
   }
 
@@ -595,10 +759,16 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     configuration: InstallerReleaseConfiguration,
     plan: ValidatedEnginePlan,
     authorization: MachineOwnerAuthorization,
-    encrypt: Bool
+    encrypt: Bool,
+    macOSVM: Bool,
+    macOSVMAccount: MacOSVMAccount?
   ) async -> InstallConfHandoff {
     let lane = lock.withLock { selectedLane }
-    guard let conf = try? InstallConf(encrypt: encrypt, lane: lane) else {
+    guard
+      let conf = try? InstallConf(
+        encrypt: encrypt, lane: lane, macOSVM: macOSVM,
+        macOSVMAccount: macOSVM ? macOSVMAccount : nil)
+    else {
       return .notRecorded
     }
     do {
@@ -627,6 +797,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     operation: InstallOperationKind,
     authorization: MachineOwnerAuthorization,
     encryptLinuxDisk: Bool,
+    setUpMacOSVM: Bool,
+    macOSVMAccount: MacOSVMAccount?,
     journal: @escaping @Sendable (Data) -> Void
   ) async throws -> CompletionDisplay {
     guard buildProfile.allowsEncryption || !encryptLinuxDisk else {
@@ -639,78 +811,101 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         ))
     }
     let executionStarted = ProcessInfo.processInfo.systemUptime
-    let (prepared, approval, configuration, host) = lock.withLock {
-      (preparedPlan, planApproval, releaseConfiguration, hostInspection)
+    let (prepared, approval, configuration, host, macOSVMSupport) = lock.withLock {
+      (preparedPlan, planApproval, releaseConfiguration, hostInspection, planMacOSVMSupport)
+    }
+
+    guard !setUpMacOSVM || macOSVMSupport != .unsupported else {
+      throw InstallerPreSubmissionFailure(
+        NSError(
+          domain: "OmarchyMacOSVM", code: 1,
+          userInfo: [
+            NSLocalizedDescriptionKey: PlainLanguage.macOSVMModelUnsupported
+          ]
+        ))
     }
 
     guard let prepared, let approval, let configuration, let host else {
       throw InstallerPreSubmissionFailure(InstallerAppError.approvalUnavailable)
     }
 
-    // Re-inspection identity match: the Mac that is about to be written to
-    // must still be the Mac the plan was bound to.
-    let handoffDirectory: URL
-    do {
-      let currentHost = try AppleSiliconHostInspector().inspect()
-      guard currentHost.identity.deviceIdentifier == host.identity.deviceIdentifier else {
-        throw InstallerAppError.hostChanged
-      }
-      handoffDirectory = try installerWorkspace().handoff
-    } catch {
-      throw InstallerPreSubmissionFailure(error)
+    let confirmedMacOSVMLine: ((InstallerExecutionProgress, InstallConfHandoff?)) -> Bool = {
+      $0.1?.recordedMacOSVM == true
     }
+    let (progress, installConf) = try await holdingMacOSVMAuthorization(
+      authorization, setUpMacOSVM: setUpMacOSVM, keep: confirmedMacOSVMLine
+    ) { () async throws -> (InstallerExecutionProgress, InstallConfHandoff?) in
+      // Re-inspection identity match: the Mac that is about to be written to
+      // must still be the Mac the plan was bound to.
+      let handoffDirectory: URL
+      do {
+        let currentHost = try AppleSiliconHostInspector().inspect()
+        guard currentHost.identity.deviceIdentifier == host.identity.deviceIdentifier else {
+          throw InstallerAppError.hostChanged
+        }
+        handoffDirectory = try installerWorkspace().handoff
+      } catch {
+        throw InstallerPreSubmissionFailure(error)
+      }
 
-    let coordinator = InstallerExecutionCoordinator()
-    let shrinkTracker = LiveInstallShrinkTracker()
-    let trackedJournal: @Sendable (Data) -> Void = { chunk in
-      shrinkTracker.consume(chunk)
-      journal(chunk)
-    }
-    let progress: InstallerExecutionProgress
-    do {
-      switch operation {
-      case .install:
-        progress = try await coordinator.execute(
-          prepared,
-          approval: approval,
-          configuration: configuration,
-          handoffDirectory: handoffDirectory,
-          machineOwnerAuthorization: authorization,
-          journalProgress: trackedJournal
-        )
-      case .retryRecoveryAuthorization:
-        progress = try await coordinator.retryRecoveryAuthorization(
-          prepared,
-          approval: approval,
-          configuration: configuration,
-          handoffDirectory: handoffDirectory,
-          machineOwnerAuthorization: authorization,
-          journalProgress: trackedJournal
-        )
+      let coordinator = InstallerExecutionCoordinator()
+      let shrinkTracker = LiveInstallShrinkTracker()
+      let trackedJournal: @Sendable (Data) -> Void = { chunk in
+        shrinkTracker.consume(chunk)
+        journal(chunk)
       }
-    } catch let EngineXPCSubmissionError.engineFailed(notice) {
-      EngineFailureUserLog.write(notice, operation: String(describing: operation))
-      throw EngineXPCSubmissionError.engineFailed(notice)
-    }
-    var installConf: InstallConfHandoff = .recorded
-    let handoffOperation: EngineHandoffOperation =
-      operation == .retryRecoveryAuthorization ? .retryRecoveryAuthorization : .install
-    if InstallConfRecordPolicy.shouldRecord(
-      operation: handoffOperation, nextAction: progress.nextAction)
-    {
-      installConf = await recordInstallConf(
+      let progress: InstallerExecutionProgress
+      do {
+        switch operation {
+        case .install:
+          progress = try await coordinator.execute(
+            prepared,
+            approval: approval,
+            configuration: configuration,
+            handoffDirectory: handoffDirectory,
+            machineOwnerAuthorization: authorization,
+            journalProgress: trackedJournal
+          )
+        case .retryRecoveryAuthorization:
+          progress = try await coordinator.retryRecoveryAuthorization(
+            prepared,
+            approval: approval,
+            configuration: configuration,
+            handoffDirectory: handoffDirectory,
+            machineOwnerAuthorization: authorization,
+            journalProgress: trackedJournal
+          )
+        }
+      } catch let EngineXPCSubmissionError.engineFailed(notice) {
+        EngineFailureUserLog.write(notice, operation: String(describing: operation))
+        throw EngineXPCSubmissionError.engineFailed(notice)
+      }
+      let handoffOperation: EngineHandoffOperation =
+        operation == .retryRecoveryAuthorization ? .retryRecoveryAuthorization : .install
+      guard
+        InstallConfRecordPolicy.shouldRecord(
+          operation: handoffOperation, nextAction: progress.nextAction)
+      else {
+        return (progress, nil)
+      }
+      let installConf = await recordInstallConf(
         configuration: configuration,
         plan: prepared.review.plan,
         authorization: authorization,
-        encrypt: encryptLinuxDisk
+        encrypt: encryptLinuxDisk,
+        macOSVM: setUpMacOSVM,
+        macOSVMAccount: macOSVMAccount
       )
       if operation == .install {
         let elapsed = ProcessInfo.processInfo.systemUptime - executionStarted
         let nonShrinkSeconds = max(0, elapsed - shrinkTracker.totalShrinkSeconds)
         InstallationTimingHistory.recordCompleted(seconds: nonShrinkSeconds)
       }
+      return (progress, installConf)
     }
-    return Self.completionDisplay(progress, installConf: installConf)
+    return Self.completionDisplay(
+      progress, installConf: installConf ?? .recorded, macOSVMRequested: setUpMacOSVM,
+      macOSVMRecorded: installConf?.recordedMacOSVM == true)
   }
 
   // MARK: Display mapping
@@ -816,7 +1011,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     review: InstallerPlanReview,
     host: AppleSiliconHostInspection,
     recommendation: InstallerAllocationRecommendation,
-    reservedBytes: UInt64 = 0
+    reservedBytes: UInt64 = 0,
+    macOSVMSupport: MacOSVMModelSupport = .unsupported
   ) -> PlanDisplay {
     let length = review.plan.lengthBytes
     let total =
@@ -832,32 +1028,64 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       minimumBytes: recommendation.minimumBytes,
       maximumBytes: recommendation.maximumBytes,
       fixedMacOSBytes: review.plan.candidateKind == "free" ? host.storage.containerSizeBytes : nil,
-      macOSFreeBeforeAllocationBytes:
-        review.plan.candidateKind == "resize"
-        && recommendation.candidate.sourceIdentifier == host.storage.physicalStoreIdentifier
-        ? host.storage.containerFreeBytes - min(host.storage.containerFreeBytes, reservedBytes)
-        : nil,
-      recommendedOmarchyBytes: recommendation.candidate.recommendedInstallBytes
+      macOSFreeBeforeAllocationBytes: macOSFreeBeforeAllocation(
+        candidateKind: review.plan.candidateKind,
+        sourceIdentifier: recommendation.candidate.sourceIdentifier,
+        physicalStoreIdentifier: host.storage.physicalStoreIdentifier,
+        containerFreeBytes: host.storage.containerFreeBytes,
+        reservedBytes: reservedBytes),
+      recommendedOmarchyBytes: recommendation.candidate.recommendedInstallBytes,
+      macOSVMSupport: macOSVMSupport
     )
+  }
+
+  static func macOSFreeBeforeAllocation(
+    candidateKind: String, sourceIdentifier: String, physicalStoreIdentifier: String,
+    containerFreeBytes: UInt64, reservedBytes: UInt64
+  ) -> UInt64? {
+    let counts =
+      (candidateKind == "resize" && sourceIdentifier == physicalStoreIdentifier)
+      || candidateKind == "free"
+    return counts ? containerFreeBytes - min(containerFreeBytes, reservedBytes) : nil
   }
 
   static func completionDisplay(
     _ progress: InstallerExecutionProgress,
-    installConf: InstallConfHandoff = .recorded
+    installConf: InstallConfHandoff = .recorded,
+    macOSVMRequested: Bool = false,
+    macOSVMRecorded: Bool = true
+  ) -> CompletionDisplay {
+    completionDisplay(
+      nextAction: progress.nextAction, requiredHumanSteps: progress.requiredHumanSteps,
+      installConf: installConf, macOSVMRequested: macOSVMRequested,
+      macOSVMRecorded: macOSVMRecorded)
+  }
+
+  static func completionDisplay(
+    nextAction: InstallerNextAction,
+    requiredHumanSteps: [String],
+    installConf: InstallConfHandoff = .recorded,
+    macOSVMRequested: Bool = false,
+    macOSVMRecorded: Bool = true
   ) -> CompletionDisplay {
     let handoff: HandoffDisplay?
-    let warning = PlainLanguage.installConfWarning(installConf)
-    switch progress.nextAction {
+    let macOSVMSkipped = macOSVMRequested && !macOSVMRecorded
+    let warnings = [
+      PlainLanguage.installConfWarning(installConf),
+      macOSVMSkipped ? PlainLanguage.macOSVMNotRecorded : nil,
+    ].compactMap { $0 }
+    let warning = warnings.isEmpty ? nil : warnings.joined(separator: " ")
+    switch nextAction {
     case .enterRecovery:
       handoff = HandoffDisplay(
         headline: PlainLanguage.recoveryHeadline,
-        steps: PlainLanguage.recoverySteps(for: progress.requiredHumanSteps),
+        steps: PlainLanguage.recoverySteps(for: requiredHumanSteps),
         warning: warning
       )
     case .attachInstallationMedia:
       handoff = HandoffDisplay(
         headline: PlainLanguage.mediaHeadline,
-        steps: PlainLanguage.recoverySteps(for: progress.requiredHumanSteps),
+        steps: PlainLanguage.recoverySteps(for: requiredHumanSteps),
         warning: warning
       )
     default:
@@ -865,13 +1093,14 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     return CompletionDisplay(
-      nextAction: progress.nextAction,
-      headline: progress.nextAction == .verifyInstalledSystem
+      nextAction: nextAction,
+      headline: nextAction == .verifyInstalledSystem
         ? PlainLanguage.doneHeadline : PlainLanguage.recoveryHeadline,
       subheadline: PlainLanguage.nextActionMessage(
-        progress.nextAction, installConf: installConf),
+        nextAction, installConf: installConf),
       verified: PlainLanguage.doneVerifiedRows,
-      handoff: handoff
+      handoff: handoff,
+      macOSVMRecorded: !macOSVMSkipped
     )
   }
 
