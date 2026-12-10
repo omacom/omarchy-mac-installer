@@ -114,7 +114,8 @@
       return unsafeBitCast(symbol, to: MemoryStatusControlFn.self)
     }()
 
-    private let queue = DispatchQueue(label: "org.omarchy.installer.storagekit-idle-exit-guard")
+    private let queue = DispatchQueue(
+      label: InstallerProductIdentity.helperIdentifier + ".storagekit-idle-exit-guard")
     private let findStorageKitProcesses: @Sendable () -> [StorageKitProcessIdentity]
     private let inspectProcess: @Sendable (pid_t) -> StorageKitProcessIdentity?
     private let readJetsamState: @Sendable (pid_t) -> StorageKitJetsamState?
