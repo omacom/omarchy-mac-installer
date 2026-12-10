@@ -25,6 +25,10 @@ let package = Package(
       targets: ["OmarchyAppleInstallerHelper"]
     ),
     .executable(
+      name: "omarchy-macos-vm-restore",
+      targets: ["OmarchyMacOSVMRestore"]
+    ),
+    .executable(
       name: "OmarchyCanaryCandidateTool",
       targets: ["OmarchyCanaryCandidateTool"]
     ),
@@ -73,13 +77,22 @@ let package = Package(
     ),
     .target(
       name: "OmarchyAppleInstallerTrustCore",
-      dependencies: ["OmarchyInstallerSystem", "RecoveryAccountCore"],
+      dependencies: ["OmarchyInstallerSystem", "RecoveryAccountCore", "OmarchyMacOSVM"],
       path: "Sources/OmarchyAppleInstaller",
       plugins: ["OmarchyInstallerIdentityPlugin", "OmarchyEnginePinPlugin"]
     ),
     .target(
+      name: "OmarchyMacOSVM",
+      path: "Sources/OmarchyMacOSVM"
+    ),
+    .executableTarget(
+      name: "OmarchyMacOSVMRestore",
+      dependencies: ["OmarchyMacOSVM"],
+      path: "Sources/OmarchyMacOSVMRestore"
+    ),
+    .target(
       name: "OmarchyInstallerUXCore",
-      dependencies: ["OmarchyAppleInstallerTrustCore", "RecoveryAccountCore"],
+      dependencies: ["OmarchyAppleInstallerTrustCore", "RecoveryAccountCore", "OmarchyMacOSVM"],
       path: "Sources/OmarchyInstallerUXCore"
     ),
     .executableTarget(
@@ -87,6 +100,7 @@ let package = Package(
       dependencies: [
         "OmarchyAppleInstallerTrustCore",
         "OmarchyInstallerUXCore",
+        "OmarchyMacOSVM",
         "RecoveryAccountCore",
       ],
       path: "Sources/OmarchyAppleInstallerApp"
@@ -108,7 +122,7 @@ let package = Package(
     ),
     .testTarget(
       name: "OmarchyAppleInstallerTrustCoreTests",
-      dependencies: ["OmarchyAppleInstallerTrustCore", "RecoveryAccountCore"],
+      dependencies: ["OmarchyAppleInstallerTrustCore", "RecoveryAccountCore", "OmarchyMacOSVM"],
       path: "Tests/OmarchyAppleInstallerTrustCoreTests",
       resources: [.copy("Fixtures")]
     ),
@@ -119,8 +133,18 @@ let package = Package(
     ),
     .testTarget(
       name: "OmarchyAppleInstallerAppTests",
-      dependencies: ["OmarchyAppleInstallerApp"],
+      dependencies: ["OmarchyAppleInstallerApp", "OmarchyMacOSVM"],
       path: "Tests/OmarchyAppleInstallerAppTests"
+    ),
+    .testTarget(
+      name: "OmarchyMacOSVMTests",
+      dependencies: ["OmarchyMacOSVM"],
+      path: "Tests/OmarchyMacOSVMTests"
+    ),
+    .testTarget(
+      name: "OmarchyMacOSVMRestoreTests",
+      dependencies: ["OmarchyMacOSVMRestore", "OmarchyMacOSVM"],
+      path: "Tests/OmarchyMacOSVMRestoreTests"
     ),
     .testTarget(
       name: "OmarchyInstallerUXCoreTests",

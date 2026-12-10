@@ -60,6 +60,7 @@ read -r engine_file_name engine_digest engine_size < <(
 )
 
 restore_image_identifier="$INSTALLER_RESTORE_IMAGE_IDENTIFIER"
+macos_vm_restore_identifier="$INSTALLER_MACOS_VM_RESTORE_IDENTIFIER"
 if [[ $signing_identity == "-" ]]; then
   client_requirement="identifier \"$app_identifier\""
   helper_requirement="identifier \"$helper_identifier\""
@@ -308,8 +309,10 @@ fi
 
 app_binary="$binary_directory/$app_executable_name"
 helper_binary="$binary_directory/OmarchyAppleInstallerHelper"
+macos_vm_restore_binary="$binary_directory/omarchy-macos-vm-restore"
 [[ -x $app_binary ]] || fail "app executable was not built"
 [[ -x $helper_binary ]] || fail "helper executable was not built"
+[[ -x $macos_vm_restore_binary ]] || fail "the macOS VM restorer was not built"
 assembled_app="$assembly_root/$app_name"
 contents="$assembled_app/Contents"
 resources="$contents/Resources"
@@ -333,6 +336,8 @@ install -m 0755 "$restore_image_source" "$restore_image_path"
 python3 "$package_directory/Engine/verify-restore-image.py" "$restore_image_path" >/dev/null \
   || fail "the bundled restore-image decoder differs from its source build"
 install -m 0444 "$package_directory/Engine/RestoreImage/LICENSE" "$resources/omarchy-restore-image.LICENSE"
+macos_vm_restore_path="$contents/Helpers/omarchy-macos-vm-restore"
+install -m 0755 "$macos_vm_restore_binary" "$macos_vm_restore_path"
 install -m 0444 "$release_descriptor" "$resources/Release/release.json"
 install -m 0444 "$trust_root" "$resources/Release/trust-root.ed25519.pub"
 install -m 0444 "$package_directory/Design/Assets/MacBookPowerButton.png" "$resources/MacBookPowerButton.png"
@@ -475,6 +480,12 @@ if [[ $signing_identity != "none" ]]; then
     --options runtime \
     --identifier "$helper_identifier" \
     "$helper_path"
+  codesign --force --sign "$signing_identity" \
+    "${timestamp_arguments[@]}" \
+    --options runtime \
+    --identifier "$macos_vm_restore_identifier" \
+    --entitlements "$script_directory/macos-vm-restore.entitlements.plist" \
+    "$macos_vm_restore_path"
   codesign --force --sign "$signing_identity" \
     "${timestamp_arguments[@]}" \
     --options runtime \
