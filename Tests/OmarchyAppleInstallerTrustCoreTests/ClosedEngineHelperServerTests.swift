@@ -296,6 +296,113 @@
       }
     }
 
+    func testRemovalGuardRequiresValidAdminCredentialsAndReleasesBeforeSelfUninstall() async throws
+    {
+      // 1. Rejected macOS credentials must never invoke the keep-awake factory.
+      do {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let keepAwake = HelperKeepAwakeSpy()
+        let server = ClosedEngineHelperServer(
+          workingDirectory: fixture.destination,
+          executor: RecordingHandoffExecutor(result: fixture.transcript),
+          credentialValidator: RejectingMachineOwnerCredentialValidator(),
+          removalDisks: FakeRemovalDisk(RemovalFixtures.freeSpaceOnly(), install: nil),
+          removalAdminValidator: { _ in },
+          keepAwakeFactory: { reason in
+            keepAwake.recordReason(reason)
+            return keepAwake
+          }
+        )
+        let review = try await server.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        let reply = try await server.removal(
+          ticketID: ticket.id,
+          confirmation: ticket.confirmation,
+          authorization: try MachineOwnerAuthorization(
+            username: "owner", password: Data("wrong".utf8))
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertTrue(reply.message.contains("not accepted"))
+        XCTAssertTrue(keepAwake.reasons.isEmpty)
+        XCTAssertEqual(keepAwake.acquireCount, 0)
+        XCTAssertEqual(keepAwake.releaseCount, 0)
+      }
+
+      // 2. Failed administrator validation must never invoke the keep-awake factory.
+      do {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let keepAwake = HelperKeepAwakeSpy()
+        let server = ClosedEngineHelperServer(
+          workingDirectory: fixture.destination,
+          executor: RecordingHandoffExecutor(result: fixture.transcript),
+          credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+          removalDisks: FakeRemovalDisk(RemovalFixtures.freeSpaceOnly(), install: nil),
+          removalAdminValidator: { _ in
+            throw RemovalFailure(message: "Administrator required.")
+          },
+          keepAwakeFactory: { reason in
+            keepAwake.recordReason(reason)
+            return keepAwake
+          }
+        )
+        let review = try await server.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        let reply = try await server.removal(
+          ticketID: ticket.id,
+          confirmation: ticket.confirmation,
+          authorization: try MachineOwnerAuthorization(
+            username: "standard", password: Data("password".utf8))
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertTrue(reply.message.contains("Administrator required."))
+        XCTAssertTrue(keepAwake.reasons.isEmpty)
+        XCTAssertEqual(keepAwake.acquireCount, 0)
+        XCTAssertEqual(keepAwake.releaseCount, 0)
+      }
+
+      // 3. Completed removal must release the guard before self-uninstall begins.
+      do {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let keepAwake = HelperKeepAwakeSpy()
+        let selfUninstaller = ObservingSelfUninstaller {
+          (
+            isHeld: keepAwake.isHeld,
+            acquireCount: keepAwake.acquireCount,
+            releaseCount: keepAwake.releaseCount
+          )
+        }
+        let server = ClosedEngineHelperServer(
+          workingDirectory: fixture.destination,
+          executor: RecordingHandoffExecutor(result: fixture.transcript),
+          credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+          removalDisks: FakeRemovalDisk(RemovalFixtures.freeSpaceOnly(), install: nil),
+          removalAdminValidator: { _ in },
+          selfUninstaller: selfUninstaller,
+          keepAwakeFactory: { reason in
+            keepAwake.recordReason(reason)
+            return keepAwake
+          }
+        )
+        let review = try await server.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        let reply = try await server.removal(
+          ticketID: ticket.id,
+          confirmation: ticket.confirmation,
+          authorization: try MachineOwnerAuthorization(
+            username: "owner", password: Data("password".utf8))
+        )
+        XCTAssertTrue(reply.completed)
+        let observed = try XCTUnwrap(selfUninstaller.observed)
+        XCTAssertEqual(selfUninstaller.callCount, 1)
+        XCTAssertFalse(observed.isHeld)
+        XCTAssertEqual(observed.acquireCount, 1)
+        XCTAssertEqual(observed.releaseCount, 1)
+      }
+    }
+
     func testSubmitRecordsCurrentBootSessionMarker() async throws {
       let fixture = try makeFixture()
       defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -1168,6 +1275,41 @@
     var releaseCount: Int { lock.withLock { _releaseCount } }
     var isHeld: Bool { lock.withLock { _acquireCount > _releaseCount } }
     var reasons: [String] { lock.withLock { _reasons } }
+  }
+
+  private final class ObservingSelfUninstaller: HelperSelfUninstalling, @unchecked Sendable {
+    struct GuardSnapshot: Sendable {
+      let isHeld: Bool
+      let acquireCount: Int
+      let releaseCount: Int
+    }
+
+    private let lock = NSLock()
+    private let capture: @Sendable () -> (isHeld: Bool, acquireCount: Int, releaseCount: Int)
+    private var _callCount = 0
+    private var _observed: GuardSnapshot?
+
+    init(
+      capture: @escaping @Sendable () -> (isHeld: Bool, acquireCount: Int, releaseCount: Int)
+    ) {
+      self.capture = capture
+    }
+
+    var uninstallsAfterRemoval: Bool { true }
+    var callCount: Int { lock.withLock { _callCount } }
+    var observed: GuardSnapshot? { lock.withLock { _observed } }
+
+    func uninstallAfterRemoval() {
+      let state = capture()
+      lock.withLock {
+        _callCount += 1
+        _observed = GuardSnapshot(
+          isHeld: state.isHeld,
+          acquireCount: state.acquireCount,
+          releaseCount: state.releaseCount
+        )
+      }
+    }
   }
 
   private struct ObservingHandoffExecutor: ImportedEngineHandoffExecuting {
