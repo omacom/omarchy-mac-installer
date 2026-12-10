@@ -185,7 +185,12 @@
       removalAdminValidator = requireRemovalAdministrator
       espDisks = DiskutilInstallConfESPOperator()
       self.selfUninstaller = selfUninstaller
-      keepAwakeFactory = { IOPMInstallerKeepAwake(reason: $0) }
+      keepAwakeFactory = {
+        CompositeInstallerKeepAwake([
+          IOPMInstallerKeepAwake(reason: $0),
+          StorageKitIdleExitGuard(),
+        ])
+      }
       currentBootSessionUUID = { try? InstallBootSessionMarker.currentBootSessionUUID() }
     }
 
@@ -309,9 +314,7 @@
       }
       // One use only, including failures. A fresh review must obtain a new plan.
       removalPlan = nil
-      let keepAwake = keepAwakeFactory(Self.removalKeepAwakeReason)
-      keepAwake.acquire()
-      defer { keepAwake.release() }
+      let makeKeepAwake = keepAwakeFactory
       let validator = credentialValidator
       let workingDirectory = self.workingDirectory
       let journalURL = workingDirectory.appendingPathComponent(
@@ -323,6 +326,12 @@
             throw RemovalFailure(message: "The macOS account or password was not accepted.")
           }
           try validateAdministrator(authorization)
+          // Acquire after credential checks and release before retirement can
+          // arm its exit countdown, so bad credentials never touch host guards
+          // and cleanup finishes before helper self-uninstall begins.
+          let keepAwake = makeKeepAwake(Self.removalKeepAwakeReason)
+          keepAwake.acquire()
+          defer { keepAwake.release() }
           let executor = OmarchyRemovalExecutor(disks: disks)
           try executor.execute(approved.plan, authorization: authorization) { next in
             // The private journal is durable before each mutation, without
