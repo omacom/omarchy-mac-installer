@@ -212,6 +212,27 @@ import json
 import sys
 
 output, sequence, payload_url, payload_size, manifest = sys.argv[1:6]
+document = json.load(open(manifest))
+vm_tiers = document.get("macos_vm", {})
+
+
+def model(identifier):
+    entry = {
+        "deviceIdentifier": identifier,
+        "status": "enabled",
+        "payloadArtifact": {
+            "sourceURL": payload_url,
+            "fileName": "payload.zip",
+            "sizeBytes": int(payload_size),
+        },
+    }
+    # The manifest's macOS VM tier, as build_catalog emits it.
+    for tier in ("qualified", "unverified"):
+        if identifier in vm_tiers.get(tier, []):
+            entry["macOSVMSupport"] = tier
+    return entry
+
+
 catalog = {
     "schemaVersion": 4,
     "sequence": int(sequence),
@@ -222,16 +243,8 @@ catalog = {
         "downloadURL": "https://downloads.example.test/installer/2.3.17/app.dmg",
     },
     "models": [
-        {
-            "deviceIdentifier": identifier,
-            "status": "enabled",
-            "payloadArtifact": {
-                "sourceURL": payload_url,
-                "fileName": "payload.zip",
-                "sizeBytes": int(payload_size),
-            },
-        }
-        for identifier, record in json.load(open(manifest))["macs"].items()
+        model(identifier)
+        for identifier, record in document["macs"].items()
         if record.get("qualified") == "stable"
     ],
 }
@@ -316,6 +329,36 @@ refused_envelope "only-m1-and-m2" "catalog['models'] = models[:23]" "missing app
 refused_envelope "an-m3-ultra" "models.append(dict(models[0], deviceIdentifier='apple,j575d'))" "apple,j575d is refused"
 refused_envelope "an-m6-mac" "models.append(dict(models[0], deviceIdentifier='apple,j804'))" "apple,j804 is not in scripts/supported-models.json"
 pass "envelope refuses a catalog missing, disabling or overreaching any supported Mac"
+
+read -r vm_mac vm_tier < <(cd "$ROOT/scripts" && python3 -B -c '
+import supported_models
+tiers = supported_models.macos_vm_support()
+mac = next(b for b in sorted(supported_models.MACOS_VM_ELIGIBLE_BOARDS) if tiers.get(b, "unsupported") != "qualified")
+print(mac, tiers.get(mac, "unsupported"))')
+[[ -n $vm_mac && -n $vm_tier ]] || fail "an M1/M2 Mac the manifest has not qualified is found"
+refused_envelope "a-raised-vm-tier" \
+  "[m.update(macOSVMSupport='qualified') for m in models if m['deviceIdentifier'] == '$vm_mac']" \
+  "$vm_mac carries macOSVMSupport=qualified, but the manifest grants $vm_tier"
+refused_envelope "an-invalid-vm-tier" \
+  "[m.update(macOSVMSupport='maybe') for m in models if m['deviceIdentifier'] == '$vm_mac']" \
+  "$vm_mac has invalid macOSVMSupport 'maybe'"
+refused_envelope "a-vm-tier-on-an-m3-mac" \
+  "[m.update(macOSVMSupport='unverified') for m in models if m['deviceIdentifier'] == 'apple,j613']" \
+  "apple,j613 cannot enable macOSVMSupport=unverified on non-M1/M2 hardware"
+write_catalog "$WORK/a-dropped-vm-tier.catalog" 100 "$BASE/releases/x/payload.zip" 128
+python3 -c "
+import json, sys
+path = sys.argv[1]
+catalog = json.load(open(path))
+for model in catalog['models']:
+    model.pop('macOSVMSupport', None)
+json.dump(catalog, open(path, 'w'))
+" "$WORK/a-dropped-vm-tier.catalog" || fail "a-dropped-vm-tier catalog is written"
+sign_catalog "$WORK/a-dropped-vm-tier.catalog" "$WORK/a-dropped-vm-tier.sig"
+"$PUBLISHER" envelope --catalog "$WORK/a-dropped-vm-tier.catalog" --signature "$WORK/a-dropped-vm-tier.sig" \
+  --output "$WORK/a-dropped-vm-tier.envelope" >"$WORK/a-dropped-vm-tier.log" 2>&1 ||
+  fail "envelope packs a catalog signed before any macOS VM tier" "$(cat "$WORK/a-dropped-vm-tier.log")"
+pass "envelope refuses a macOS VM tier above the manifest's or malformed, and packs one signed before tiers"
 
 # --- a catalog is refused a channel it was not made for ----------------------
 refused_promotion() {

@@ -147,13 +147,18 @@ jobs:
         env:
           CATALOG_SIGNING_KEY: ${{ secrets.CATALOG_SIGNING_KEY }}
           CHANNEL: ${{ inputs.channel }}
+          GATE: ${{ inputs.gate }}
         run: |
           set -euo pipefail
           inputs=$RUNNER_TEMP/catalog-inputs
           status=0
+          promoted=()
+          if [[ $GATE == promotion ]]; then
+            promoted=(--promoted-from "$inputs/source.signed.json")
+          fi
           # No pipe: nothing but the signer starts while the key is set.
           python3 scripts/catalog_release.py sign --key-env CATALOG_SIGNING_KEY \
-            --catalog "$inputs/catalog-$CHANNEL.json" --out "$RUNNER_TEMP/catalog-signed" >"$inputs/sign.log" 2>&1 || status=$?
+            --catalog "$inputs/catalog-$CHANNEL.json" --out "$RUNNER_TEMP/catalog-signed" "${promoted[@]}" >"$inputs/sign.log" 2>&1 || status=$?
           unset CATALOG_SIGNING_KEY
           cat "$inputs/sign.log"
           exit "$status"
