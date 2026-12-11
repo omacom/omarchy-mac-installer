@@ -40,14 +40,17 @@ enum OmarchyTheme {
     return resolved
   }
 
-  private static func dynamic(light: Int, dark: Int, darkOpacity: CGFloat = 1) -> NSColor {
+  // Capture Double (from libswiftCore), never CGFloat, in the escaping
+  // dynamicProvider closure so older Recovery OS never needs libswiftCoreFoundation.
+  private static func dynamic(light: Int, dark: Int, darkOpacity: Double = 1) -> NSColor {
     NSColor(name: nil) { appearance in
-      let value = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+      let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+      let value = isDark ? dark : light
       return NSColor(
         srgbRed: CGFloat((value >> 16) & 0xFF) / 255,
         green: CGFloat((value >> 8) & 0xFF) / 255,
         blue: CGFloat(value & 0xFF) / 255,
-        alpha: appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? darkOpacity : 1)
+        alpha: CGFloat(isDark ? darkOpacity : 1))
     }
   }
 }

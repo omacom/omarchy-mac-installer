@@ -1,12 +1,16 @@
 import AppKit
 
+private func atLeast(_ value: CGFloat, _ minimum: CGFloat) -> CGFloat {
+  value > minimum ? value : minimum
+}
+
 /// Classic native bordered AppKit button with Tokyo Night Accent treatment
 /// (`#7AA2F7` fill + dark `#151722` text in dark mode).
 final class RecoveryPrimaryButton: NSButton {
   override var intrinsicContentSize: NSSize {
     let size = super.intrinsicContentSize
     return NSSize(
-      width: max(92, size.width + 24), height: max(OmarchyTheme.buttonHeight, size.height))
+      width: atLeast(size.width + 24, 92), height: atLeast(size.height, OmarchyTheme.buttonHeight))
   }
 
   override var title: String {
@@ -44,7 +48,7 @@ final class RecoverySecondaryButton: NSButton {
   override var intrinsicContentSize: NSSize {
     let size = super.intrinsicContentSize
     return NSSize(
-      width: max(92, size.width + 24), height: max(OmarchyTheme.buttonHeight, size.height))
+      width: atLeast(size.width + 24, 92), height: atLeast(size.height, OmarchyTheme.buttonHeight))
   }
 
   init(title: String, target: AnyObject?, action: Selector?) {
@@ -64,7 +68,7 @@ final class RecoverySecondaryButton: NSButton {
 final class RecoveryTextButton: NSButton {
   override var intrinsicContentSize: NSSize {
     let size = super.intrinsicContentSize
-    return NSSize(width: size.width + 24, height: max(OmarchyTheme.buttonHeight, size.height))
+    return NSSize(width: size.width + 24, height: atLeast(size.height, OmarchyTheme.buttonHeight))
   }
 
   init(title: String, target: AnyObject?, action: Selector?) {
