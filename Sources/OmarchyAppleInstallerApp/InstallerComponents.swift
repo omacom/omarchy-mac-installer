@@ -1,24 +1,57 @@
+import AppKit
 import OmarchyInstallerUXCore
 import SwiftUI
 
 // MARK: - Building blocks
 
+struct NativeSpinner: NSViewRepresentable {
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.controlSize) private var controlSize
+
+  func makeNSView(context: Context) -> NSProgressIndicator {
+    let view = NSProgressIndicator()
+    view.style = .spinning
+    view.isIndeterminate = true
+    view.usesThreadedAnimation = true
+    return view
+  }
+
+  func updateNSView(_ view: NSProgressIndicator, context: Context) {
+    view.controlSize = isSmall ? .small : .regular
+    view.appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+    view.startAnimation(nil)
+  }
+
+  func sizeThatFits(
+    _ proposal: ProposedViewSize, nsView: NSProgressIndicator, context: Context
+  ) -> CGSize? {
+    let side = isSmall ? 16.0 : 32.0
+    return CGSize(width: side, height: side)
+  }
+
+  static func dismantleNSView(_ view: NSProgressIndicator, coordinator: ()) {
+    view.stopAnimation(nil)
+  }
+
+  private var isSmall: Bool { controlSize == .small || controlSize == .mini }
+}
+
 struct Panel<Content: View>: View {
   @ViewBuilder var content: Content
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: Space.s) {
       content
     }
-    .padding(.horizontal, 14)
-    .padding(.vertical, 13)
+    .padding(.horizontal, Space.l)
+    .padding(.vertical, Space.m)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(
-      RoundedRectangle(cornerRadius: OmarchyTheme.cardRadius)
+      RoundedRectangle(cornerRadius: OmarchyTheme.cardRadius, style: .continuous)
         .fill(OmarchyTheme.card)
     )
     .overlay(
-      RoundedRectangle(cornerRadius: OmarchyTheme.cardRadius)
+      RoundedRectangle(cornerRadius: OmarchyTheme.cardRadius, style: .continuous)
         .strokeBorder(OmarchyTheme.separator, lineWidth: 1)
     )
   }
@@ -29,9 +62,9 @@ struct FactGrid: View {
   var labelWidth: CGFloat = 118
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
+    VStack(alignment: .leading, spacing: Space.s) {
       ForEach(rows) { row in
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
+        HStack(alignment: .firstTextBaseline, spacing: Space.m) {
           Text(row.label)
             .font(OmarchyTheme.body)
             .foregroundStyle(OmarchyTheme.secondaryText)
@@ -57,16 +90,14 @@ struct StatusBadge: View {
   var body: some View {
     Text(text)
       .font(OmarchyTheme.badge)
-      .textCase(.uppercase)
-      .tracking(OmarchyTheme.buttonTracking)
       .foregroundStyle(
-        kind == .ok ? OmarchyTheme.accentText : Color.white
+        kind == .ok ? OmarchyTheme.accent : OmarchyTheme.danger
       )
-      .padding(.horizontal, 12)
-      .padding(.vertical, 4)
+      .padding(.horizontal, Space.s + Space.xxs)
+      .padding(.vertical, Space.xxs + 1)
       .background(
         Capsule().fill(
-          kind == .ok ? OmarchyTheme.accent : OmarchyTheme.danger
+          kind == .ok ? OmarchyTheme.accent.opacity(0.14) : OmarchyTheme.danger.opacity(0.14)
         )
       )
   }
@@ -88,37 +119,56 @@ struct DiskBar: View {
 
   var body: some View {
     GeometryReader { geometry in
-      let total = max(1, Double(macOSBytes + omarchyBytes + unallocatedBytes))
+      let total = max(1, Double(macOSBytes) + Double(omarchyBytes) + Double(unallocatedBytes))
       let width = geometry.size.width
       let omarchyWidth = width * Double(omarchyBytes) / total
+      let handleWidth: CGFloat = 22
       ZStack(alignment: .leading) {
         HStack(spacing: 0) {
           segment(
-            name: unallocatedBytes > 0 ? "macOS and free space" : "macOS",
-            bytes: macOSBytes + unallocatedBytes,
-            width: width - omarchyWidth,
-            background: macOSSpaceCaution == nil ? OmarchyTheme.track : OmarchyTheme.caution,
-            foreground: macOSSpaceCaution == nil
-              ? OmarchyTheme.secondaryText : OmarchyTheme.accentText
+            name: "macOS",
+            width: width * Double(macOSBytes) / total,
+            background: macOSSpaceCaution == nil
+              ? OmarchyTheme.track : OmarchyTheme.caution.opacity(0.24),
+            foreground: macOSSpaceCaution == nil ? OmarchyTheme.secondaryText : OmarchyTheme.text
           )
+          if unallocatedBytes > 0 {
+            segment(
+              name: "Free",
+              width: width * Double(unallocatedBytes) / total,
+              background: OmarchyTheme.track.opacity(0.45),
+              foreground: OmarchyTheme.secondaryText
+            )
+          }
           segment(
             name: "Omarchy",
-            bytes: omarchyBytes,
             width: omarchyWidth,
             background: OmarchyTheme.accent,
             foreground: OmarchyTheme.accentText
           )
         }
+        .clipShape(RoundedRectangle(cornerRadius: OmarchyTheme.controlRadius, style: .continuous))
         if onAdjustOmarchyFraction != nil {
-          RoundedRectangle(cornerRadius: 3)
-            .fill(OmarchyTheme.handle)
-            .frame(width: 6, height: 18)
-            .overlay(
-              RoundedRectangle(cornerRadius: 3)
-                .strokeBorder(Color.black.opacity(0.25), lineWidth: 1)
+          Image(systemName: "arrow.left.and.right")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(Color.primary.opacity(0.75))
+            .accessibilityHidden(true)
+            .frame(width: handleWidth, height: 26)
+            .background(
+              .regularMaterial,
+              in: RoundedRectangle(cornerRadius: 6, style: .continuous)
             )
-            .shadow(color: .black.opacity(0.4), radius: 1.5)
-            .offset(x: min(max(4, width - omarchyWidth - 3), width - 10))
+            .overlay(
+              RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(.white.opacity(0.35), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.18), radius: 3, y: 1.5)
+            .offset(
+              x: min(
+                max(4, width - omarchyWidth - handleWidth / 2),
+                max(4, width - handleWidth - 4)
+              )
+            )
         }
       }
       .contentShape(Rectangle())
@@ -137,17 +187,16 @@ struct DiskBar: View {
         including: onAdjustOmarchyFraction == nil ? .none : .all
       )
     }
-    .frame(height: 24)
-    .clipShape(RoundedRectangle(cornerRadius: 8))
+    .frame(height: 38)
     .accessibilityElement(children: .combine)
     .accessibilityLabel("Disk space")
     .accessibilityValue(
-      "macOS \(PlainLanguage.bytes(macOSBytes)), Omarchy \(PlainLanguage.bytes(omarchyBytes)), unallocated \(PlainLanguage.bytes(unallocatedBytes))"
+      "macOS \(PlainLanguage.bytes(macOSBytes)), Omarchy \(PlainLanguage.bytes(omarchyBytes)), free \(PlainLanguage.bytes(unallocatedBytes))"
         + (macOSSpaceCaution.map { ". " + $0 } ?? "")
     )
     .accessibilityAdjustableAction { direction in
       guard !isFrozen else { return }
-      let total = max(1, Double(macOSBytes + omarchyBytes + unallocatedBytes))
+      let total = max(1, Double(macOSBytes) + Double(omarchyBytes) + Double(unallocatedBytes))
       let change: Double
       switch direction {
       case .increment: change = 1_000_000_000
@@ -160,48 +209,59 @@ struct DiskBar: View {
 
   private func segment(
     name: String,
-    bytes: UInt64,
     width: CGFloat,
     background: Color,
     foreground: Color
   ) -> some View {
     ZStack {
       background
-      // Center each live capacity in the full area on its side of the handle.
-      Text(PlainLanguage.bytes(bytes))
-        .accessibilityLabel(name + " " + PlainLanguage.bytes(bytes))
-        .font(OmarchyTheme.badge)
-        .foregroundStyle(foreground)
-        .lineLimit(1)
-        .padding(.horizontal, 4)
+      if width >= 68 {
+        Text(name)
+          .font(OmarchyTheme.caption.weight(.medium))
+          .foregroundStyle(foreground)
+          .lineLimit(1)
+          .padding(.horizontal, Space.s)
+      }
     }
     .frame(width: max(0, width))
   }
 }
 
 struct ProgressTrack: View {
-  let fraction: Double?
-  var height: CGFloat = 6
-
-  @State private var sweep = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  let fraction: Double?
+  var controlSize: ControlSize = .regular
+  @State private var sweep = false
+
+  private var barHeight: CGFloat {
+    switch controlSize {
+    case .mini, .small: 9
+    default: 14
+    }
+  }
 
   var body: some View {
     GeometryReader { geometry in
+      let width = max(0, geometry.size.width)
       ZStack(alignment: .leading) {
-        Capsule().fill(OmarchyTheme.track)
+        Capsule()
+          .fill(OmarchyTheme.track)
         if let fraction {
+          let clamped = min(1, max(0, fraction))
           Capsule()
             .fill(OmarchyTheme.accent)
-            .frame(width: geometry.size.width * min(1, max(0, fraction)))
-            .animation(reduceMotion ? nil : .linear(duration: 0.18), value: fraction)
+            .frame(width: clamped > 0 ? max(barHeight, width * clamped) : 0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: clamped)
         } else {
+          let pillWidth = max(barHeight * 3, width * 0.34)
+          let travel = max(0, width - pillWidth)
           Capsule()
-            .fill(OmarchyTheme.accent.opacity(0.75))
-            .frame(width: geometry.size.width * 0.32)
-            .offset(x: sweep ? geometry.size.width * 0.68 : 0)
+            .fill(OmarchyTheme.accent)
+            .frame(width: pillWidth)
+            .offset(x: reduceMotion ? travel / 2 : (sweep ? travel : 0))
             .animation(
-              reduceMotion ? nil : .easeInOut(duration: 1.1).repeatForever(autoreverses: true),
+              reduceMotion
+                ? nil : .easeInOut(duration: 1.15).repeatForever(autoreverses: true),
               value: sweep
             )
             .onAppear { sweep = !reduceMotion }
@@ -209,7 +269,8 @@ struct ProgressTrack: View {
         }
       }
     }
-    .frame(height: height)
+    .frame(maxWidth: .infinity)
+    .frame(height: barHeight)
     .accessibilityRepresentation {
       if let fraction {
         ProgressView("Progress", value: min(1, max(0, fraction)))
@@ -224,13 +285,14 @@ struct RecoveryStepRow: View {
   let step: RecoveryStep
 
   var body: some View {
-    HStack(alignment: .center, spacing: 13) {
+    HStack(alignment: .center, spacing: Space.s + Space.xxs) {
       Text("\(step.number)")
         .font(OmarchyTheme.numeral)
         .foregroundStyle(OmarchyTheme.accentText)
-        .frame(width: 24, height: 24)
+        .frame(width: 22, height: 22)
         .background(Circle().fill(OmarchyTheme.accent))
-      VStack(alignment: .leading, spacing: 3) {
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: Space.xxs) {
         Text(step.title)
           .font(OmarchyTheme.heading)
         if let detail = step.detail {
@@ -240,16 +302,74 @@ struct RecoveryStepRow: View {
       }
       Spacer(minLength: 0)
     }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 10)
+    .padding(.horizontal, Space.m)
+    .padding(.vertical, Space.s)
     .background(
-      RoundedRectangle(cornerRadius: OmarchyTheme.cardRadius)
+      RoundedRectangle(cornerRadius: OmarchyTheme.cardRadius, style: .continuous)
         .fill(OmarchyTheme.card)
     )
     .overlay(
-      RoundedRectangle(cornerRadius: OmarchyTheme.cardRadius)
+      RoundedRectangle(cornerRadius: OmarchyTheme.cardRadius, style: .continuous)
         .strokeBorder(OmarchyTheme.separator, lineWidth: 1)
     )
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel(Text("Step \(step.number). \(step.title)"))
+  }
+}
+
+/// A warning the user must read: an icon, primary-colour text, and a tinted
+/// background so contrast stays clear in both light and dark appearances.
+struct CautionCallout: View {
+  let text: String
+  var systemImage = "exclamationmark.triangle.fill"
+
+  var body: some View {
+    HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+      Image(systemName: systemImage)
+        .foregroundStyle(OmarchyTheme.caution)
+        .accessibilityHidden(true)
+      Text(text)
+        .font(OmarchyTheme.caption)
+        .foregroundStyle(OmarchyTheme.text)
+        .fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, Space.m)
+    .padding(.vertical, Space.xs + Space.xxs)
+    .background(
+      RoundedRectangle(cornerRadius: OmarchyTheme.controlRadius, style: .continuous)
+        .fill(OmarchyTheme.caution.opacity(0.12))
+    )
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel(Text("Warning: \(text)"))
+  }
+}
+
+/// Standard labelled form input shared by authorization and removal sheets.
+struct FormField<Content: View>: View {
+  let label: String
+  var reason: String? = nil
+  var labelSpacing: CGFloat = Space.xs + Space.xxs
+  var fieldLeadingInset: CGFloat = 0
+  @ViewBuilder let content: () -> Content
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: labelSpacing) {
+      Text(label)
+        .font(OmarchyTheme.caption.weight(.medium))
+        .foregroundStyle(OmarchyTheme.secondaryText)
+      content()
+        .controlSize(.large)
+        .padding(.leading, fieldLeadingInset)
+        .padding(.trailing, 1)
+      if let reason {
+        Text(reason)
+          .font(OmarchyTheme.caption)
+          .foregroundStyle(OmarchyTheme.secondaryText)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 
@@ -263,96 +383,175 @@ struct TechnicalDetailText: View {
       .foregroundStyle(OmarchyTheme.secondaryText)
       .textSelection(.enabled)
       .fixedSize(horizontal: false, vertical: true)
-      .padding(10)
+      .padding(Space.s + Space.xxs)
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(
-        RoundedRectangle(cornerRadius: 8).fill(OmarchyTheme.window)
+        RoundedRectangle(cornerRadius: OmarchyTheme.controlRadius, style: .continuous)
+          .fill(OmarchyTheme.window)
       )
   }
 }
 
-/// Try Omarchy's buttons: bold uppercase monospace on a rounded rectangle.
-/// The system's large bordered styles render as capsules, which the approved
-/// look rejects. Labels stay in sentence case in source; only the drawing is
-/// uppercase, so VoiceOver reads them normally.
-struct OmarchyButtonStyle: ButtonStyle {
-  enum Kind { case primary, secondary, danger }
+/// Classic native macOS bordered push buttons (`6pt` corners, `28pt` height)
+/// paired with Tokyo Night Accent (`#7AA2F7` + `#151722` dark text in dark mode,
+/// `#2E7DE9` + white in light mode) so contrast stays AAA in dark mode without
+/// Tahoe glass pill glow or tint leakage.
+struct OmarchyBorderedButtonStyle: ButtonStyle {
+  enum Role {
+    case primary
+    case secondary
+    case danger
+  }
 
-  let kind: Kind
-  @Environment(\.isEnabled) private var isEnabled
+  let role: Role
+  let size: ControlSize
 
   func makeBody(configuration: Configuration) -> some View {
-    OmarchyButtonBody(configuration: configuration, kind: kind, isEnabled: isEnabled)
+    OmarchyBorderedButtonBody(configuration: configuration, role: role, size: size)
   }
 }
 
-private struct OmarchyButtonBody: View {
+private struct OmarchyBorderedButtonBody: View {
   let configuration: ButtonStyleConfiguration
-  let kind: OmarchyButtonStyle.Kind
-  let isEnabled: Bool
+  let role: OmarchyBorderedButtonStyle.Role
+  let size: ControlSize
+
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.isEnabled) private var isEnabled
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var isHovered = false
 
+  private var isSmall: Bool { size == .small || size == .mini }
+  private var cornerRadius: CGFloat { isSmall ? 5 : OmarchyTheme.buttonRadius }
+  private var height: CGFloat { isSmall ? 22 : OmarchyTheme.buttonHeight }
+  private var horizontalPadding: CGFloat { isSmall ? 8 : 14 }
+
   var body: some View {
-    let colors = self.colors
+    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    let isDark = colorScheme == .dark
+    let pressed = isEnabled && configuration.isPressed
+    let hovered = isEnabled && isHovered
+
     configuration.label
-      .font(OmarchyTheme.button)
-      .textCase(.uppercase)
-      .tracking(OmarchyTheme.buttonTracking)
+      .font(isSmall ? OmarchyTheme.caption.weight(.medium) : OmarchyTheme.body.weight(.medium))
       .lineLimit(1)
-      .fixedSize()
-      .foregroundStyle(colors.foreground)
-      .padding(.horizontal, 18)
-      .frame(height: OmarchyTheme.buttonHeight)
+      .foregroundStyle(foregroundColor(pressed: pressed, hovered: hovered))
+      .padding(.horizontal, horizontalPadding)
+      .frame(height: height)
       .background(
-        RoundedRectangle(cornerRadius: OmarchyTheme.buttonRadius)
-          .fill(colors.background)
+        shape.fill(backgroundColor(isDark: isDark, pressed: pressed, hovered: hovered))
       )
       .overlay(
-        RoundedRectangle(cornerRadius: OmarchyTheme.buttonRadius)
-          .strokeBorder(colors.border, lineWidth: 1)
+        shape
+          .strokeBorder(
+            borderColor(isDark: isDark, pressed: pressed, hovered: hovered), lineWidth: 0.5)
       )
-      .opacity(isEnabled ? 1 : 0.4)
-      .contentShape(Rectangle())
+      .overlay(alignment: .top) {
+        if isDark || role == .primary || role == .danger {
+          shape
+            .strokeBorder(
+              LinearGradient(
+                colors: [
+                  Color.white.opacity(topHighlightOpacity(isDark: isDark)),
+                  Color.clear,
+                ],
+                startPoint: .top,
+                endPoint: .center
+              ),
+              lineWidth: 0.75
+            )
+            .allowsHitTesting(false)
+        }
+      }
+      .shadow(
+        color: Color.black.opacity(isDark ? 0.26 : 0.09),
+        radius: isDark ? 1.5 : 1,
+        y: 1
+      )
+      .opacity(isEnabled ? 1 : 0.42)
+      .saturation(isEnabled ? 1 : 0.45)
+      .scaleEffect(pressed && !reduceMotion ? 0.985 : 1)
+      .animation(reduceMotion ? nil : .easeOut(duration: 0.11), value: pressed)
+      .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: hovered)
+      .contentShape(shape)
       .onHover { isHovered = $0 }
   }
 
-  private var colors: (foreground: Color, background: Color, border: Color) {
-    let pressed = isEnabled && configuration.isPressed
-    let hovered = isEnabled && isHovered
-    switch kind {
-    case .primary:
-      let fill =
-        pressed
-        ? OmarchyTheme.buttonPressed : hovered ? OmarchyTheme.buttonHover : OmarchyTheme.accent
-      return (OmarchyTheme.accentText, fill, fill)
+  private func foregroundColor(pressed: Bool, hovered: Bool) -> Color {
+    switch role {
+    case .primary, .danger:
+      OmarchyTheme.accentText
     case .secondary:
-      return (
-        hovered ? OmarchyTheme.buttonHoverText : OmarchyTheme.text,
-        pressed ? OmarchyTheme.buttonPressedSurface : OmarchyTheme.card,
-        hovered ? OmarchyTheme.accent : OmarchyTheme.separator
-      )
+      OmarchyTheme.secondaryButtonText
+    }
+  }
+
+  private func backgroundColor(isDark: Bool, pressed: Bool, hovered: Bool) -> Color {
+    switch role {
+    case .primary:
+      if pressed {
+        return OmarchyTheme.accent.opacity(isDark ? 0.84 : 0.88)
+      }
+      if hovered {
+        return isDark
+          ? Color(red: 0.54, green: 0.69, blue: 1.0) : Color(red: 0.14, green: 0.44, blue: 0.86)
+      }
+      return OmarchyTheme.accent
+    case .secondary:
+      if pressed {
+        return isDark
+          ? Color(red: 0.16, green: 0.18, blue: 0.27) : Color(red: 0.91, green: 0.92, blue: 0.95)
+      }
+      if hovered {
+        return isDark
+          ? Color(red: 0.23, green: 0.26, blue: 0.37) : Color(red: 0.97, green: 0.98, blue: 1.0)
+      }
+      return OmarchyTheme.secondaryButtonFill
     case .danger:
-      // Quiet until the pointer commits to it, then filled red.
-      let filled = pressed || hovered
-      return (
-        filled ? OmarchyTheme.window : OmarchyTheme.danger,
-        filled ? OmarchyTheme.danger.opacity(pressed ? 0.8 : 1) : OmarchyTheme.card,
-        filled ? OmarchyTheme.danger : OmarchyTheme.separator
-      )
+      if pressed {
+        return OmarchyTheme.danger.opacity(isDark ? 0.84 : 0.88)
+      }
+      if hovered {
+        return isDark
+          ? Color(red: 1.0, green: 0.53, blue: 0.62) : Color(red: 0.76, green: 0.09, blue: 0.30)
+      }
+      return OmarchyTheme.danger
+    }
+  }
+
+  private func borderColor(isDark: Bool, pressed: Bool, hovered: Bool) -> Color {
+    switch role {
+    case .primary, .danger:
+      return isDark ? Color.white.opacity(0.18) : Color.black.opacity(0.12)
+    case .secondary:
+      if hovered {
+        return isDark ? Color.white.opacity(0.22) : Color.black.opacity(0.24)
+      }
+      return isDark ? Color.white.opacity(0.13) : Color.black.opacity(0.18)
+    }
+  }
+
+  private func topHighlightOpacity(isDark: Bool) -> Double {
+    switch role {
+    case .primary, .danger: isDark ? 0.32 : 0.24
+    case .secondary: 0.14
     }
   }
 }
 
 extension View {
-  func omarchyPrimaryButton() -> some View {
-    buttonStyle(OmarchyButtonStyle(kind: .primary))
+  func omarchyPrimaryButton(size: ControlSize = .large) -> some View {
+    buttonStyle(OmarchyBorderedButtonStyle(role: .primary, size: size))
+      .focusEffectDisabled()
   }
 
-  func omarchySecondaryButton() -> some View {
-    buttonStyle(OmarchyButtonStyle(kind: .secondary))
+  func omarchySecondaryButton(size: ControlSize = .large) -> some View {
+    buttonStyle(OmarchyBorderedButtonStyle(role: .secondary, size: size))
+      .focusEffectDisabled()
   }
 
-  func omarchyDangerButton() -> some View {
-    buttonStyle(OmarchyButtonStyle(kind: .danger))
+  func omarchyDangerButton(size: ControlSize = .large) -> some View {
+    buttonStyle(OmarchyBorderedButtonStyle(role: .danger, size: size))
+      .focusEffectDisabled()
   }
 }

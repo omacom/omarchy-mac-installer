@@ -30,111 +30,119 @@ struct CredentialSheet: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      Text(isRetry ? PlainLanguage.authorizeRetryTitle : PlainLanguage.authorizeTitle)
-        .font(OmarchyTheme.title)
-        .foregroundStyle(OmarchyTheme.accent)
-
-      Text(
-        isSimulation
-          ? "This simulation uses a test account. No real password is needed."
-          : "Use a macOS account that is allowed to install on this Mac. Your password approves the disk changes you reviewed and the final setup."
-      )
-      .font(OmarchyTheme.body)
-      .fixedSize(horizontal: false, vertical: true)
-
-      HStack {
-        Text(isRetry ? "Approved operation" : "Space for Omarchy")
-          .foregroundStyle(OmarchyTheme.secondaryText)
-        Spacer()
-        Text(isRetry ? "Recovery authorization only" : approvedSize ?? "Reviewed size")
-          .fontWeight(.medium)
-      }
-      .font(OmarchyTheme.body)
-      .padding(12)
-      .background(OmarchyTheme.card, in: RoundedRectangle(cornerRadius: 4))
-
-      if context.helperSwitchedOff && !isSimulation {
-        HStack(alignment: .top, spacing: 8) {
-          Image(systemName: "switch.2")
-          Text(PlainLanguage.authorizeHelperSwitchedOffNotice)
-        }
-        .font(OmarchyTheme.detail)
-        .foregroundStyle(OmarchyTheme.caution)
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityElement(children: .combine)
-      } else if context.mentionsBackgroundItem && !isSimulation {
-        Text(PlainLanguage.authorizeBackgroundItemNotice)
+    let showsOpenLoginItems = context.helperSwitchedOff && !isSimulation
+    VStack(alignment: .leading, spacing: Space.l + Space.xs) {
+      VStack(alignment: .leading, spacing: Space.l) {
+        VStack(alignment: .leading, spacing: Space.xs + Space.xxs) {
+          Text(isRetry ? PlainLanguage.authorizeRetryTitle : PlainLanguage.authorizeTitle)
+            .font(OmarchyTheme.sheetTitle)
+            .foregroundStyle(OmarchyTheme.text)
+          Text(
+            isSimulation
+              ? "This simulation uses a test account. No real password is needed."
+              : "Use a macOS account that is allowed to install on this Mac. Your password approves the disk changes you reviewed and the final setup."
+          )
           .font(OmarchyTheme.detail)
           .foregroundStyle(OmarchyTheme.secondaryText)
           .fixedSize(horizontal: false, vertical: true)
-      }
+        }
 
-      field(label: PlainLanguage.authorizeUsernameLabel, reason: input.usernameReason) {
-        TextField("", text: isSimulation ? .constant("simulation") : $input.username)
-          .textFieldStyle(.roundedBorder)
-          .textContentType(.username)
-          .accessibilityLabel(PlainLanguage.authorizeUsernameLabel)
-          .autocorrectionDisabled()
-          .focused($focus, equals: .username)
-          .onSubmit { focus = .password }
-          .disabled(isSimulation)
-      }
-      field(label: PlainLanguage.authorizePasswordLabel, reason: input.passwordReason) {
-        SecureField("", text: isSimulation ? .constant("simulation-only") : $input.password)
-          .textFieldStyle(.roundedBorder)
-          .textContentType(.password)
-          .accessibilityLabel(PlainLanguage.authorizePasswordLabel)
-          .privacySensitive()
-          .focused($focus, equals: .password)
-          .onSubmit(submit)
-          .disabled(isSimulation)
-      }
-
-      if context.isVerifying || context.error != nil {
-        HStack(alignment: .top, spacing: 8) {
-          if context.isVerifying {
-            ProgressView().controlSize(.small)
-            Text(
-              showsLongWait ? PlainLanguage.authorizeStillWorking : PlainLanguage.authorizeChecking)
-          } else if let message = errorMessage {
-            Image(systemName: "exclamationmark.triangle")
-            Text(message).foregroundStyle(OmarchyTheme.danger)
-          }
+        HStack {
+          Text(isRetry ? "Approved operation" : "Space for Omarchy")
+            .foregroundStyle(OmarchyTheme.secondaryText)
+          Spacer()
+          Text(isRetry ? "Recovery authorization only" : approvedSize ?? "Reviewed size")
+            .fontWeight(.semibold)
+            .monospacedDigit()
         }
         .font(OmarchyTheme.detail)
-        .foregroundStyle(OmarchyTheme.secondaryText)
-        .lineSpacing(OmarchyTheme.helpLineSpacing)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityElement(children: .combine)
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.s)
+        .background(
+          OmarchyTheme.card,
+          in: RoundedRectangle(cornerRadius: OmarchyTheme.controlRadius, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: OmarchyTheme.controlRadius, style: .continuous)
+            .strokeBorder(OmarchyTheme.separator, lineWidth: 1)
+        )
+
+        if showsOpenLoginItems {
+          CautionCallout(
+            text: PlainLanguage.authorizeHelperSwitchedOffNotice, systemImage: "switch.2")
+        } else if context.mentionsBackgroundItem && !isSimulation {
+          Text(PlainLanguage.authorizeBackgroundItemNotice)
+            .font(OmarchyTheme.caption)
+            .foregroundStyle(OmarchyTheme.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        VStack(alignment: .leading, spacing: Space.m) {
+          FormField(label: PlainLanguage.authorizeUsernameLabel, reason: input.usernameReason) {
+            TextField("", text: isSimulation ? .constant("simulation") : $input.username)
+              .textFieldStyle(.roundedBorder)
+              .textContentType(.username)
+              .accessibilityLabel(PlainLanguage.authorizeUsernameLabel)
+              .autocorrectionDisabled()
+              .focused($focus, equals: .username)
+              .onSubmit { focus = .password }
+              .disabled(isSimulation)
+          }
+          FormField(label: PlainLanguage.authorizePasswordLabel, reason: input.passwordReason) {
+            SecureField("", text: isSimulation ? .constant("simulation-only") : $input.password)
+              .textFieldStyle(.roundedBorder)
+              .textContentType(.password)
+              .accessibilityLabel(PlainLanguage.authorizePasswordLabel)
+              .privacySensitive()
+              .focused($focus, equals: .password)
+              .onSubmit(submit)
+              .disabled(isSimulation)
+          }
+        }
+
+        if context.isVerifying || context.error != nil {
+          HStack(alignment: .top, spacing: Space.s) {
+            if context.isVerifying {
+              NativeSpinner().controlSize(.small)
+              Text(
+                showsLongWait
+                  ? PlainLanguage.authorizeStillWorking : PlainLanguage.authorizeChecking)
+            } else if let message = errorMessage {
+              Image(systemName: "exclamationmark.triangle")
+              Text(message).foregroundStyle(OmarchyTheme.danger)
+            }
+          }
+          .font(OmarchyTheme.detail)
+          .foregroundStyle(OmarchyTheme.secondaryText)
+          .lineSpacing(OmarchyTheme.helpLineSpacing)
+          .frame(maxWidth: .infinity, alignment: .topLeading)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityElement(children: .combine)
+        }
       }
 
-      HStack(spacing: 12) {
-        if context.helperSwitchedOff && !isSimulation {
+      HStack(spacing: Space.s) {
+        if showsOpenLoginItems {
           Button(PlainLanguage.openLoginItems) {
             NSWorkspace.shared.open(PlainLanguage.loginItemsSettingsURL)
           }
-          .omarchySecondaryButton()
+          .omarchySecondaryButton(size: .large)
           .fixedSize()
-          .focusEffectDisabled()
         }
         Spacer(minLength: 0)
         Button(PlainLanguage.authorizeCancel, action: cancel)
-          .omarchySecondaryButton()
+          .omarchySecondaryButton(size: .large)
           .fixedSize()
           .keyboardShortcut(.cancelAction)
-          .focusEffectDisabled()
         Button(primaryTitle, action: submit)
-          .omarchyPrimaryButton()
+          .omarchyPrimaryButton(size: .large)
           .fixedSize()
           .keyboardShortcut(.defaultAction)
           .disabled(!input.isValid)
       }
-      .padding(.top, 8)
     }
-    .padding(24)
-    .frame(width: 456)
+    .padding(Space.l + Space.xs)
+    .frame(width: showsOpenLoginItems ? 400 : 310)
     .omarchyTypography()
     .foregroundStyle(OmarchyTheme.text)
     .background(OmarchyTheme.window)
@@ -188,28 +196,6 @@ struct CredentialSheet: View {
     case .notAdministrator: PlainLanguage.authorizeNotAdministrator
     case nil: nil
     }
-  }
-
-  private func field<Content: View>(
-    label: String,
-    reason: String?,
-    @ViewBuilder content: () -> Content
-  ) -> some View {
-    VStack(alignment: .leading, spacing: 4) {
-      Text(label)
-        .font(OmarchyTheme.control)
-        .foregroundStyle(OmarchyTheme.secondaryText)
-      content()
-        .controlSize(.large)
-        .frame(height: 36)
-      if let reason {
-        Text(reason)
-          .font(OmarchyTheme.detail)
-          .foregroundStyle(OmarchyTheme.secondaryText)
-      }
-    }
-    .frame(maxWidth: .infinity, alignment: .leading)
-
   }
 
   private func submit() {
