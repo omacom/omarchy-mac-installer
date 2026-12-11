@@ -574,7 +574,8 @@
       let note = PlainLanguage.encryptionNote
       XCTAssertTrue(note.contains("encrypts Omarchy"), note)
       XCTAssertTrue(note.contains("first-boot password"), note)
-      XCTAssertTrue(note.contains("no recovery key"), note)
+      XCTAssertTrue(note.contains("Keep it safe"), note)
+      XCTAssertFalse(note.contains("recovery key"), note)
       XCTAssertFalse(note.contains("\n"))
       // One line: 10-point SF Mono is about 6.2 points per character, and
       // the help text has 552 points of the page column.

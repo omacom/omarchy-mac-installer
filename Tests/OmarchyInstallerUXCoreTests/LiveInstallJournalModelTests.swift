@@ -195,6 +195,28 @@
       XCTAssertFalse(model.degraded)
       XCTAssertFalse(model.isShrinkingMacOS)
     }
+
+    func testResizePlanAccumulatesCompletedShrinkDuration() throws {
+      let lines = try JournalFixture.lines()
+      let start = Date(timeIntervalSinceReferenceDate: 1_000)
+      var model = LiveInstallJournalModel()
+      for line in lines.prefix(4) {
+        model.consume(line, at: start)
+      }
+      XCTAssertTrue(model.isShrinkingMacOS)
+      XCTAssertEqual(model.totalShrinkSeconds, 0)
+
+      // 30 minutes later, apfs-target-prepared finishes the shrink.
+      let shrinkEnd = start.addingTimeInterval(1_800)
+      for line in lines.dropFirst(4) {
+        model.consume(line, at: shrinkEnd)
+      }
+      XCTAssertFalse(model.isShrinkingMacOS)
+      XCTAssertEqual(model.totalShrinkSeconds, 1_800, accuracy: 0.001)
+
+      model.reset()
+      XCTAssertEqual(model.totalShrinkSeconds, 0)
+    }
   }
 
   /// The recorded 2026-08-29 M1 fresh install, decoded by the real trust core.

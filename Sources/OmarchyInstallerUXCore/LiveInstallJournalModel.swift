@@ -34,6 +34,7 @@
     public private(set) var lastEventName: String?
     public private(set) var planCandidateKind: String?
     public private(set) var shrinkStartedAt: Date?
+    public private(set) var totalShrinkSeconds: TimeInterval = 0
     public private(set) var feed = [JournalFeedLine]()
 
     public init() {}
@@ -67,6 +68,7 @@
       lastEventName = nil
       planCandidateKind = nil
       shrinkStartedAt = nil
+      totalShrinkSeconds = 0
       feed = []
     }
 
@@ -141,7 +143,8 @@
         if shrinkStartedAt == nil {
           shrinkStartedAt = now
         }
-      } else {
+      } else if let started = shrinkStartedAt {
+        totalShrinkSeconds += max(0, now.timeIntervalSince(started))
         shrinkStartedAt = nil
       }
     }

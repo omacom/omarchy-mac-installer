@@ -295,5 +295,212 @@
         journal: { _ in XCTFail("Recovery retry must not simulate another disk write") })
       XCTAssertEqual(result.nextAction, .enterRecovery)
     }
+
+    func testAPFSShrinkSimulationScenariosExposeExpectedElapsedAndThroughput() throws {
+      let active = try XCTUnwrap(
+        InstallerSimulationEnvironment(scenario: .apfsShrinkActive, delay: .zero)
+          .simulatedShrinkDisplay)
+      XCTAssertFalse(PlainLanguage.shouldShowResizeEscalation(elapsed: active.initialElapsed))
+      XCTAssertGreaterThanOrEqual(active.initialElapsed, 4 * 60)
+      let activeSample = try XCTUnwrap(active.throughput(atElapsed: active.initialElapsed))
+      XCTAssertGreaterThan(activeSample, 100_000_000)
+      XCTAssertTrue(
+        PlainLanguage.diskActivitySummary(throughputBytesPerSecond: activeSample)
+          .hasPrefix("Disk activity: active ("))
+
+      let extendedActive = try XCTUnwrap(
+        InstallerSimulationEnvironment(scenario: .apfsShrinkExtendedWaitActive, delay: .zero)
+          .simulatedShrinkDisplay)
+      XCTAssertTrue(
+        PlainLanguage.shouldShowResizeEscalation(elapsed: extendedActive.initialElapsed))
+      let extendedActiveSample = try XCTUnwrap(
+        extendedActive.throughput(atElapsed: extendedActive.initialElapsed))
+      XCTAssertTrue(
+        PlainLanguage.diskActivitySummary(throughputBytesPerSecond: extendedActiveSample)
+          .hasPrefix("Disk activity: active ("))
+
+      let extendedQuiet = try XCTUnwrap(
+        InstallerSimulationEnvironment(scenario: .apfsShrinkExtendedWaitQuiet, delay: .zero)
+          .simulatedShrinkDisplay)
+      XCTAssertTrue(
+        PlainLanguage.shouldShowResizeEscalation(elapsed: extendedQuiet.initialElapsed))
+      let quietSample = try XCTUnwrap(
+        extendedQuiet.throughput(atElapsed: extendedQuiet.initialElapsed))
+      XCTAssertLessThan(quietSample, 1_000_000)
+      XCTAssertTrue(
+        PlainLanguage.diskActivitySummary(throughputBytesPerSecond: quietSample)
+          .hasPrefix("Disk activity: quiet ("))
+
+      XCTAssertNil(
+        InstallerSimulationEnvironment(scenario: .success, delay: .zero).simulatedShrinkDisplay)
+    }
+
+    func testSessionAppliesSimulatedShrinkDisplayOnlyWhileShrinking() async throws {
+      let paused = PausedShrinkSimulationEnvironment(
+        simulatedShrinkDisplay: SimulatedShrinkDisplay(
+          initialElapsed: 35 * 60,
+          throughputBytesPerSecond: 140_000_000,
+          throughputJitterBytesPerSecond: 5_000_000
+        ))
+      let session = InstallerSession(environment: paused)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+      let dummy = try MachineOwnerAuthorization(
+        username: "simulation", password: Data("simulation-only".utf8))
+
+      let run = Task { await session.submit(dummy) }
+      await paused.waitUntilShrinkEntered()
+      // Drain main-actor journal hops.
+      for _ in 0..<20 {
+        if case .installing(let progress) = session.phase, progress.isShrinkingMacOS { break }
+        try await Task.sleep(for: .milliseconds(10))
+      }
+
+      guard case .installing(let duringShrink) = session.phase else {
+        paused.resumeShrink()
+        await run.value
+        return XCTFail("Expected installing phase while paused in shrink")
+      }
+      XCTAssertTrue(duringShrink.isShrinkingMacOS)
+      XCTAssertEqual(duringShrink.simulatedShrinkDisplay, paused.simulatedShrinkDisplay)
+      let shrinkStart = try XCTUnwrap(duringShrink.shrinkStartedAt)
+      let elapsed = Date().timeIntervalSince(shrinkStart)
+      XCTAssertTrue(PlainLanguage.shouldShowResizeEscalation(elapsed: elapsed))
+
+      paused.resumeShrink()
+      await run.value
+      guard case .awaitingRecovery = session.phase else {
+        return XCTFail("Expected awaitingRecovery after shrink finishes")
+      }
+    }
+
+    func testBackgroundDownloadRunsOnDiskSelectionAndCancelsOnReinspect() async throws {
+      let environment = InstallerSimulationEnvironment(
+        scenario: .success, delay: .zero, simulatesBackgroundDownload: true)
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      guard case .planReview = session.phase else {
+        return XCTFail("Expected planReview while background download runs")
+      }
+      // Download starts on the disk-selection screen and holds Install until verified.
+      session.setAcknowledged(true)
+      for _ in 0..<20 {
+        if case .downloading = session.prefetchState { break }
+        try await Task.sleep(for: .milliseconds(5))
+      }
+      if case .downloading = session.prefetchState {
+        XCTAssertEqual(session.planInstallHold, PlainLanguage.installHoldDownload)
+      }
+      // Changing disk size keeps the in-flight download running without discarding it.
+      await session.replan(omarchyBytes: 200_000_000_000)
+      XCTAssertNotEqual(session.prefetchState, .cancelled)
+      // Re-inspecting (as on channel switch) discards the download cleanly.
+      await session.inspect()
+      XCTAssertEqual(session.prefetchState, .idle)
+      // Starting again reaches .verified and unlocks Install.
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      session.setAcknowledged(true)
+      for _ in 0..<100 {
+        if session.prefetchState == .verified { break }
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      XCTAssertEqual(session.prefetchState, .verified)
+      XCTAssertNil(session.planInstallHold)
+    }
+  }
+
+  private final class PausedShrinkSimulationEnvironment: InstallerEnvironment, @unchecked Sendable {
+    let base = InstallerSimulationEnvironment(scenario: .success, delay: .zero)
+    let simulatedShrinkDisplay: SimulatedShrinkDisplay?
+    private let lock = NSLock()
+    private var entered = false
+    private var resumed = false
+    private var enterContinuations: [CheckedContinuation<Void, Never>] = []
+    private var resumeContinuations: [CheckedContinuation<Void, Never>] = []
+
+    init(simulatedShrinkDisplay: SimulatedShrinkDisplay?) {
+      self.simulatedShrinkDisplay = simulatedShrinkDisplay
+    }
+
+    var isSimulation: Bool { true }
+    var installationBlocked: Bool { base.installationBlocked }
+    var engineSupported: Bool { base.engineSupported }
+    var hasApprovedPlan: Bool { base.hasApprovedPlan }
+    var helperStatus: HelperDisplay { base.helperStatus }
+    func refreshHelperStatus() -> HelperDisplay { base.refreshHelperStatus() }
+    func probeHelperStatus() async -> HelperDisplay { await base.probeHelperStatus() }
+    func ensureHelper(
+      _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool
+    ) async throws {
+      try await base.ensureHelper(authorization, reenablingSwitchedOff: reenablingSwitchedOff)
+    }
+    func inspect() async throws -> HostDisplay { try await base.inspect() }
+    func preparePlan(
+      omarchyBytes: UInt64?, progress: @escaping @Sendable (AssetProgressUpdate) -> Void
+    ) async throws -> PlanPreparationDisplay {
+      try await base.preparePlan(omarchyBytes: omarchyBytes, progress: progress)
+    }
+    func approve() throws { try base.approve() }
+    func discardApproval() { base.discardApproval() }
+
+    func waitUntilShrinkEntered() async {
+      await withCheckedContinuation { continuation in
+        let already = lock.withLock { () -> Bool in
+          if entered { return true }
+          enterContinuations.append(continuation)
+          return false
+        }
+        if already { continuation.resume() }
+      }
+    }
+
+    func resumeShrink() {
+      let pending = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+        resumed = true
+        defer { resumeContinuations.removeAll() }
+        return resumeContinuations
+      }
+      for continuation in pending { continuation.resume() }
+    }
+
+    func execute(
+      operation: InstallOperationKind, authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool, journal: @escaping @Sendable (Data) -> Void
+    ) async throws -> CompletionDisplay {
+      for (index, line) in InstallerSimulationEnvironment.journalLines.enumerated() {
+        journal(line)
+        if index == 3 {
+          let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            entered = true
+            defer { enterContinuations.removeAll() }
+            return enterContinuations
+          }
+          for waiter in waiters { waiter.resume() }
+          await withCheckedContinuation { continuation in
+            let already = lock.withLock { () -> Bool in
+              if resumed { return true }
+              resumeContinuations.append(continuation)
+              return false
+            }
+            if already { continuation.resume() }
+          }
+        }
+      }
+      return CompletionDisplay(
+        nextAction: .enterRecovery, headline: PlainLanguage.doneHeadline,
+        subheadline: PlainLanguage.nextActionMessage(.enterRecovery), verified: [],
+        handoff: HandoffDisplay(
+          headline: PlainLanguage.recoveryHeadline,
+          steps: PlainLanguage.recoverySteps(for: [
+            "enterOneTrueRecovery", "authenticateMachineOwner",
+          ])))
+    }
   }
 #endif

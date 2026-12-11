@@ -93,7 +93,7 @@
     public static let downloadingPackagesTitle = "Downloading Omarchy"
     /// One help line under the disk card; there is no encryption choice.
     public static let encryptionNote =
-      "Your first-boot password encrypts Omarchy. Keep it safe: there’s no recovery key."
+      "Your first-boot password encrypts Omarchy. Keep it safe."
     public static let encryptionChoiceNotRecorded =
       "The encryption choice wasn’t saved, so Omarchy will encrypt its disk at first boot."
     public static let encryptionOptOutRecorded =
@@ -102,6 +102,7 @@
       "Encryption was recorded, but the installer could not confirm the disk was unmounted."
     public static let prefetchPaused = "Download paused"
     public static let prefetchVerifying = "Verifying the download…"
+    public static let prefetchVerified = "Download complete"
     public static let prefetchFailed = "The download failed or didn’t pass verification."
     public static let prefetchRetry = "Try again"
 
@@ -114,7 +115,7 @@
       case .verifying:
         prefetchVerifying
       case .verified:
-        downloadingPackagesTitle
+        prefetchVerified
       case .failed:
         prefetchFailed
       case .cancelled:

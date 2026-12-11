@@ -154,24 +154,27 @@ struct OmarchyAppleInstallerApp: App {
           }, onClose: { showsRemoval = false }, onRequiresReview: { removalNeedsReview = true },
           simulationScenario: previewRemovalScenario)
       }
+      #if DEBUG
+        .task {
+          guard isSimulation,
+            ProcessInfo.processInfo.arguments.contains("--simulate-removal")
+          else { return }
+          try? await Task.sleep(for: .milliseconds(350))
+          showsRemoval = true
+        }
+      #endif
       .preferredColorScheme(previewColorScheme)
-      .frame(minWidth: 640)
-      .background(
-        InstallerWindowPlacer(
-          growth: OnePageInstallerView.maximumContentHeight
-            - OnePageInstallerView.minimumContentHeight)
-      )
+      .frame(minWidth: 700, maxWidth: .infinity, minHeight: 450, maxHeight: .infinity)
+      .ignoresSafeArea(.container, edges: .top)
       .omarchyTypography()
       .tint(OmarchyTheme.accent)
       // The window itself takes the theme colour, title bar included, so the
       // translucent system title bar never tints from the wallpaper behind.
       .containerBackground(OmarchyTheme.window, for: .window)
     }
-    .defaultSize(width: 780, height: 600)
-    // Every launch opens where InstallerWindowPlacer puts it, not where the
-    // window was last left.
+    .defaultSize(width: 760, height: 500)
     .restorationBehavior(.disabled)
-    .windowResizability(.contentSize)
+    .windowResizability(.contentMinSize)
     .windowStyle(.hiddenTitleBar)
     .commands {
       #if DEBUG
