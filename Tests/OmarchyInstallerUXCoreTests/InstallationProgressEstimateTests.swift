@@ -39,5 +39,42 @@
       XCTAssertGreaterThanOrEqual(estimate.fraction, beforeStage1)
       XCTAssertNotNil(estimate.remainingMinutes(elapsed: 120, isShrinkingMacOS: false))
     }
+
+    func testLongAPFSShrinkDisplaysIndeterminateAndResumesCleanlyAfterward() {
+      var estimate = InstallationProgressEstimate(expectedSeconds: 300)
+      // Brief preflight before shrink starts.
+      estimate.update(elapsed: 10, completedStages: 0, isShrinkingMacOS: false)
+      let beforeShrink = estimate.fraction
+      XCTAssertGreaterThan(beforeShrink, 0)
+      XCTAssertEqual(estimate.displayedFraction(isShrinkingMacOS: false), beforeShrink)
+
+      // 45-minute APFS shrink: displayed bar stays indeterminate (nil) and
+      // internal fraction does not creep up to 0.95.
+      for minute in stride(from: 1, through: 45, by: 5) {
+        let elapsed = TimeInterval(minute * 60)
+        estimate.update(
+          elapsed: elapsed, completedStages: 0, isShrinkingMacOS: true, shrinkStartedElapsed: 10)
+        XCTAssertNil(estimate.displayedFraction(isShrinkingMacOS: true))
+        XCTAssertEqual(estimate.fraction, beforeShrink)
+        XCTAssertNil(estimate.remainingMinutes(elapsed: elapsed, isShrinkingMacOS: true))
+      }
+
+      // Shrink finishes after 45 minutes; post-shrink stage 1 starts cleanly at
+      // the 15% milestone with a valid countdown instead of sitting stuck at 95%.
+      let postShrinkElapsed: TimeInterval = 45 * 60 + 15
+      estimate.update(elapsed: postShrinkElapsed, completedStages: 1, isShrinkingMacOS: false)
+      XCTAssertEqual(estimate.displayedFraction(isShrinkingMacOS: false), 0.15)
+      XCTAssertEqual(
+        estimate.remainingMinutes(elapsed: postShrinkElapsed, isShrinkingMacOS: false), 5)
+
+      // Joining mid-shrink with a known shrinkStartedElapsed also discounts shrink time.
+      var midJoin = InstallationProgressEstimate(expectedSeconds: 300)
+      midJoin.update(
+        elapsed: 2_100, completedStages: 0, isShrinkingMacOS: true, shrinkStartedElapsed: 5)
+      XCTAssertNil(midJoin.displayedFraction(isShrinkingMacOS: true))
+      midJoin.update(elapsed: 2_110, completedStages: 1, isShrinkingMacOS: false)
+      XCTAssertEqual(midJoin.displayedFraction(isShrinkingMacOS: false), 0.15)
+      XCTAssertEqual(midJoin.remainingMinutes(elapsed: 2_110, isShrinkingMacOS: false), 5)
+    }
   }
 #endif

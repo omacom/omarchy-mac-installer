@@ -683,7 +683,7 @@
         return
       }
       retrySheet = .hidden
-      phase = .installing(journal.display(startedAt: installStartedAt))
+      phase = .installing(installProgressDisplay())
     }
 
     private func handleExecutionFailure(
@@ -905,7 +905,25 @@
         return
       }
       journal.consume(chunk)
-      phase = .installing(journal.display(startedAt: installStartedAt))
+      phase = .installing(installProgressDisplay())
+    }
+
+    private func installProgressDisplay() -> InstallProgressDisplay {
+      let base = journal.display(startedAt: installStartedAt)
+      guard isSimulation, base.isShrinkingMacOS, let simulated = environment.simulatedShrinkDisplay
+      else {
+        return base
+      }
+      return InstallProgressDisplay(
+        phaseTitle: base.phaseTitle,
+        stageFractions: base.stageFractions,
+        feed: base.feed,
+        degraded: base.degraded,
+        startedAt: base.startedAt,
+        isShrinkingMacOS: base.isShrinkingMacOS,
+        shrinkStartedAt: base.shrinkStartedAt?.addingTimeInterval(-simulated.initialElapsed),
+        simulatedShrinkDisplay: simulated
+      )
     }
 
     private var approvedPlan: PlanDisplay? {

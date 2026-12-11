@@ -241,6 +241,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       planReview = nil
       preparedPlan = nil
       planApproval = nil
+      reusableAssets = nil
       releaseConfiguration = nil
     }
     cancelPayloadPrefetch()

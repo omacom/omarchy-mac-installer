@@ -440,6 +440,37 @@
     }
   }
 
+  /// Simulation-only APFS shrink presentation parameters. Never populated by
+  /// live environments, which read real timing and IOKit counters.
+  public struct SimulatedShrinkDisplay: Equatable, Sendable {
+    /// How long ago the shrink appears to have started when entering APFS shrink.
+    public let initialElapsed: TimeInterval
+    /// Base throughput in bytes/second, or `nil` to preview `"monitoring…"`.
+    public let throughputBytesPerSecond: Double?
+    /// Optional +/- variation in bytes/second so active simulations feel live.
+    public let throughputJitterBytesPerSecond: Double
+
+    public init(
+      initialElapsed: TimeInterval,
+      throughputBytesPerSecond: Double?,
+      throughputJitterBytesPerSecond: Double = 0
+    ) {
+      self.initialElapsed = max(0, initialElapsed)
+      self.throughputBytesPerSecond = throughputBytesPerSecond
+      self.throughputJitterBytesPerSecond = max(0, throughputJitterBytesPerSecond)
+    }
+
+    /// Deterministic sample at a given shrink elapsed time so simulated disk
+    /// throughput ticks smoothly without timers or real IOKit reads.
+    public func throughput(atElapsed elapsed: TimeInterval) -> Double? {
+      guard let base = throughputBytesPerSecond else { return nil }
+      guard throughputJitterBytesPerSecond > 0 else { return max(0, base) }
+      let bucket = floor(max(0, elapsed) / 3)
+      let wave = sin(bucket * 1.7) * 0.65 + cos(bucket * 0.9) * 0.35
+      return max(0, base + wave * throughputJitterBytesPerSecond)
+    }
+  }
+
   public struct InstallProgressDisplay: Equatable, Sendable {
     public let phaseTitle: String
     public let stageFractions: [Double]
@@ -448,6 +479,7 @@
     public let startedAt: Date
     public let isShrinkingMacOS: Bool
     public let shrinkStartedAt: Date?
+    public let simulatedShrinkDisplay: SimulatedShrinkDisplay?
 
     public init(
       phaseTitle: String,
@@ -456,7 +488,8 @@
       degraded: Bool,
       startedAt: Date,
       isShrinkingMacOS: Bool = false,
-      shrinkStartedAt: Date? = nil
+      shrinkStartedAt: Date? = nil,
+      simulatedShrinkDisplay: SimulatedShrinkDisplay? = nil
     ) {
       self.phaseTitle = phaseTitle
       self.stageFractions = stageFractions
@@ -465,6 +498,7 @@
       self.startedAt = startedAt
       self.isShrinkingMacOS = isShrinkingMacOS
       self.shrinkStartedAt = shrinkStartedAt
+      self.simulatedShrinkDisplay = simulatedShrinkDisplay
     }
   }
 
@@ -653,6 +687,8 @@
   /// replays a recorded journal. Neither ever hands a credential back.
   public protocol InstallerEnvironment: Sendable {
     var isSimulation: Bool { get }
+    /// Simulation-only APFS shrink presentation overrides; `nil` in live runs.
+    var simulatedShrinkDisplay: SimulatedShrinkDisplay? { get }
     func inspectRecoveryAccount() async throws -> RecoveryAccountReply?
     func prepareRecoveryHandoff(ticket: String) async throws -> RecoveryAccountReply
     func prepareRecoveryAccount(ticket: String, username: String, password: Data) async throws
@@ -734,6 +770,7 @@
     }
     public func openStartupDisk() -> Bool { false }
     public var isSimulation: Bool { false }
+    public var simulatedShrinkDisplay: SimulatedShrinkDisplay? { nil }
     public func requestShutdown() -> Bool { false }
     public var payloadPrefetchRequired: Bool { false }
     public var payloadPrefetchState: PayloadPrefetchState { .verified }
