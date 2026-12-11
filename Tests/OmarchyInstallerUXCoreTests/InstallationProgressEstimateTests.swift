@@ -76,5 +76,22 @@
       XCTAssertEqual(midJoin.displayedFraction(isShrinkingMacOS: false), 0.15)
       XCTAssertEqual(midJoin.remainingMinutes(elapsed: 2_110, isShrinkingMacOS: false), 5)
     }
+
+    func testTimingHistoryIgnoresLegacyV1ValueAndStoresNonShrinkDuration() throws {
+      let suiteName = "InstallationTimingHistoryTests.\(UUID().uuidString)"
+      let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+      defer { defaults.removePersistentDomain(forName: suiteName) }
+
+      // Legacy v1 value inflated by an earlier 35-minute shrink must not carry over.
+      defaults.set(2_100.0, forKey: "installer.fast-v1.completedSeconds")
+      XCTAssertEqual(InstallationTimingHistory.expectedSeconds(in: defaults), 300)
+
+      InstallationTimingHistory.recordCompleted(seconds: 240, in: defaults)
+      XCTAssertEqual(InstallationTimingHistory.expectedSeconds(in: defaults), 240)
+
+      // Out-of-bounds durations are ignored.
+      InstallationTimingHistory.recordCompleted(seconds: 5, in: defaults)
+      XCTAssertEqual(InstallationTimingHistory.expectedSeconds(in: defaults), 240)
+    }
   }
 #endif

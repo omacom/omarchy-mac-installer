@@ -661,6 +661,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     let coordinator = InstallerExecutionCoordinator()
+    let shrinkTracker = LiveInstallShrinkTracker()
+    let trackedJournal: @Sendable (Data) -> Void = { chunk in
+      shrinkTracker.consume(chunk)
+      journal(chunk)
+    }
     let progress: InstallerExecutionProgress
     do {
       switch operation {
@@ -671,7 +676,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           configuration: configuration,
           handoffDirectory: handoffDirectory,
           machineOwnerAuthorization: authorization,
-          journalProgress: journal
+          journalProgress: trackedJournal
         )
       case .retryRecoveryAuthorization:
         progress = try await coordinator.retryRecoveryAuthorization(
@@ -680,7 +685,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           configuration: configuration,
           handoffDirectory: handoffDirectory,
           machineOwnerAuthorization: authorization,
-          journalProgress: journal
+          journalProgress: trackedJournal
         )
       }
     } catch let EngineXPCSubmissionError.engineFailed(notice) {
@@ -700,8 +705,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         encrypt: encryptLinuxDisk
       )
       if operation == .install {
-        InstallationTimingHistory.recordCompleted(
-          seconds: ProcessInfo.processInfo.systemUptime - executionStarted)
+        let elapsed = ProcessInfo.processInfo.systemUptime - executionStarted
+        let nonShrinkSeconds = max(0, elapsed - shrinkTracker.totalShrinkSeconds)
+        InstallationTimingHistory.recordCompleted(seconds: nonShrinkSeconds)
       }
     }
     return Self.completionDisplay(progress, installConf: installConf)
@@ -931,5 +937,23 @@ private final class StagingProgressCollector: @unchecked Sendable {
 
   func rows() -> [AssetProgressRow] {
     lock.withLock { AssetProgressRow.rows(from: latest) }
+  }
+}
+
+/// Measures monotonic APFS shrink duration from the live execution journal so
+/// `InstallationTimingHistory` records only non-shrink install seconds.
+private final class LiveInstallShrinkTracker: @unchecked Sendable {
+  private let lock = NSLock()
+  private var model = LiveInstallJournalModel()
+
+  func consume(_ chunk: Data) {
+    let monotonicNow = Date(timeIntervalSinceReferenceDate: ProcessInfo.processInfo.systemUptime)
+    lock.withLock {
+      model.consume(chunk, at: monotonicNow)
+    }
+  }
+
+  var totalShrinkSeconds: TimeInterval {
+    lock.withLock { model.totalShrinkSeconds }
   }
 }

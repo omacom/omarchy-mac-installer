@@ -26,6 +26,7 @@ struct ConfirmationSheet: View {
         Button(PlainLanguage.cancel, action: onCancel)
           .omarchySecondaryButton(size: .large)
           .keyboardShortcut(.cancelAction)
+          .focusEffectDisabled()
         Button(action, action: onConfirm)
           .omarchyPrimaryButton(size: .large)
           .keyboardShortcut(.defaultAction)

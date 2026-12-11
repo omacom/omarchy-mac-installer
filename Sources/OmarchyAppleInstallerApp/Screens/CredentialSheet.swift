@@ -128,12 +128,14 @@ struct CredentialSheet: View {
           }
           .omarchySecondaryButton(size: .large)
           .fixedSize()
+          .focusEffectDisabled()
         }
         Spacer(minLength: 0)
         Button(PlainLanguage.authorizeCancel, action: cancel)
           .omarchySecondaryButton(size: .large)
           .fixedSize()
           .keyboardShortcut(.cancelAction)
+          .focusEffectDisabled()
         Button(primaryTitle, action: submit)
           .omarchyPrimaryButton(size: .large)
           .fixedSize()

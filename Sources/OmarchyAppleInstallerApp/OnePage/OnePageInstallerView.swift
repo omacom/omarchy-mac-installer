@@ -1136,6 +1136,7 @@ struct DiskSizePrompt: View {
         Button(PlainLanguage.cancel, action: onCancel)
           .omarchySecondaryButton(size: .large)
           .keyboardShortcut(.cancelAction)
+          .focusEffectDisabled()
         Button("Set size", action: onApply)
           .omarchyPrimaryButton(size: .large)
           .disabled(input.requestedBytes == nil)

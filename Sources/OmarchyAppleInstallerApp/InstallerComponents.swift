@@ -122,68 +122,15 @@ struct DiskBar: View {
       let total = max(1, Double(macOSBytes) + Double(omarchyBytes) + Double(unallocatedBytes))
       let width = geometry.size.width
       let omarchyWidth = width * Double(omarchyBytes) / total
-      let handleWidth: CGFloat = 22
       ZStack(alignment: .leading) {
-        HStack(spacing: 0) {
-          segment(
-            name: "macOS",
-            width: width * Double(macOSBytes) / total,
-            background: macOSSpaceCaution == nil
-              ? OmarchyTheme.track : OmarchyTheme.caution.opacity(0.24),
-            foreground: macOSSpaceCaution == nil ? OmarchyTheme.secondaryText : OmarchyTheme.text
-          )
-          if unallocatedBytes > 0 {
-            segment(
-              name: "Free",
-              width: width * Double(unallocatedBytes) / total,
-              background: OmarchyTheme.track.opacity(0.45),
-              foreground: OmarchyTheme.secondaryText
-            )
-          }
-          segment(
-            name: "Omarchy",
-            width: omarchyWidth,
-            background: OmarchyTheme.accent,
-            foreground: OmarchyTheme.accentText
-          )
-        }
-        .clipShape(RoundedRectangle(cornerRadius: OmarchyTheme.controlRadius, style: .continuous))
+        barSegments(width: width, total: total, omarchyWidth: omarchyWidth)
         if onAdjustOmarchyFraction != nil {
-          Image(systemName: "arrow.left.and.right")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(Color.primary.opacity(0.75))
-            .accessibilityHidden(true)
-            .frame(width: handleWidth, height: 26)
-            .background(
-              .regularMaterial,
-              in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
-            .overlay(
-              RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(.white.opacity(0.35), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.18), radius: 3, y: 1.5)
-            .offset(
-              x: min(
-                max(4, width - omarchyWidth - handleWidth / 2),
-                max(4, width - handleWidth - 4)
-              )
-            )
+          dragHandle(width: width, omarchyWidth: omarchyWidth)
         }
       }
       .contentShape(Rectangle())
       .gesture(
-        DragGesture(minimumDistance: 0)
-          .onChanged { value in
-            guard !isFrozen else { return }
-            let x = min(max(0, value.location.x), width)
-            onAdjustOmarchyFraction?(1 - Double(x / max(1, width)))
-          }
-          .onEnded { value in
-            guard !isFrozen else { return }
-            let x = min(max(0, value.location.x), width)
-            onCommitOmarchyFraction?(1 - Double(x / max(1, width)))
-          },
+        dragGesture(width: width),
         including: onAdjustOmarchyFraction == nil ? .none : .all
       )
     }
@@ -205,6 +152,73 @@ struct DiskBar: View {
       }
       onCommitOmarchyFraction?(min(1, max(0, (Double(omarchyBytes) + change) / total)))
     }
+  }
+
+  private func barSegments(width: CGFloat, total: Double, omarchyWidth: CGFloat) -> some View {
+    let macOSBackground =
+      macOSSpaceCaution == nil ? OmarchyTheme.track : OmarchyTheme.caution.opacity(0.24)
+    let macOSForeground =
+      macOSSpaceCaution == nil ? OmarchyTheme.secondaryText : OmarchyTheme.text
+    return HStack(spacing: 0) {
+      segment(
+        name: "macOS",
+        width: width * Double(macOSBytes) / total,
+        background: macOSBackground,
+        foreground: macOSForeground
+      )
+      if unallocatedBytes > 0 {
+        segment(
+          name: "Free",
+          width: width * Double(unallocatedBytes) / total,
+          background: OmarchyTheme.track.opacity(0.45),
+          foreground: OmarchyTheme.secondaryText
+        )
+      }
+      segment(
+        name: "Omarchy",
+        width: omarchyWidth,
+        background: OmarchyTheme.accent,
+        foreground: OmarchyTheme.accentText
+      )
+    }
+    .clipShape(RoundedRectangle(cornerRadius: OmarchyTheme.controlRadius, style: .continuous))
+  }
+
+  private func dragHandle(width: CGFloat, omarchyWidth: CGFloat) -> some View {
+    let handleWidth: CGFloat = 22
+    let xOffset = min(
+      max(4, width - omarchyWidth - handleWidth / 2),
+      max(4, width - handleWidth - 4)
+    )
+    return Image(systemName: "arrow.left.and.right")
+      .font(.caption2.weight(.semibold))
+      .foregroundStyle(Color.primary.opacity(0.75))
+      .accessibilityHidden(true)
+      .frame(width: handleWidth, height: 26)
+      .background(
+        .regularMaterial,
+        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+          .strokeBorder(.white.opacity(0.35), lineWidth: 1)
+      )
+      .shadow(color: .black.opacity(0.18), radius: 3, y: 1.5)
+      .offset(x: xOffset)
+  }
+
+  private func dragGesture(width: CGFloat) -> some Gesture {
+    DragGesture(minimumDistance: 0)
+      .onChanged { value in
+        guard !isFrozen else { return }
+        let x = min(max(0, value.location.x), width)
+        onAdjustOmarchyFraction?(1 - Double(x / max(1, width)))
+      }
+      .onEnded { value in
+        guard !isFrozen else { return }
+        let x = min(max(0, value.location.x), width)
+        onCommitOmarchyFraction?(1 - Double(x / max(1, width)))
+      }
   }
 
   private func segment(
@@ -542,16 +556,13 @@ private struct OmarchyBorderedButtonBody: View {
 extension View {
   func omarchyPrimaryButton(size: ControlSize = .large) -> some View {
     buttonStyle(OmarchyBorderedButtonStyle(role: .primary, size: size))
-      .focusEffectDisabled()
   }
 
   func omarchySecondaryButton(size: ControlSize = .large) -> some View {
     buttonStyle(OmarchyBorderedButtonStyle(role: .secondary, size: size))
-      .focusEffectDisabled()
   }
 
   func omarchyDangerButton(size: ControlSize = .large) -> some View {
     buttonStyle(OmarchyBorderedButtonStyle(role: .danger, size: size))
-      .focusEffectDisabled()
   }
 }

@@ -248,6 +248,7 @@ struct OmarchyRemovalSheet: View {
         }
         .omarchySecondaryButton(size: .large)
         .keyboardShortcut(.cancelAction)
+        .focusEffectDisabled()
         .disabled(busy)
         if needsAccountFirst && ticket == nil && !isSimulation {
           if reenablingHelper {
@@ -255,6 +256,7 @@ struct OmarchyRemovalSheet: View {
               NSWorkspace.shared.open(PlainLanguage.loginItemsSettingsURL)
             }
             .omarchySecondaryButton(size: .large)
+            .focusEffectDisabled()
           }
           Button(continueTitle) { Task { await setUpHelperThenScan() } }
             .omarchyPrimaryButton(size: .large)
