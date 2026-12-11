@@ -11,6 +11,8 @@ struct OmarchyRemovalSheet: View {
   let simulationScenario: String?
 
   @State private var ticket: OmarchyRemovalTicket?
+  @State private var phrase = ""
+  @FocusState private var phraseFocused: Bool
   @State private var username = NSUserName()
   @State private var password = ""
   @State private var busy = false
@@ -28,6 +30,7 @@ struct OmarchyRemovalSheet: View {
   @State private var measuredHeightCap: CGFloat?
   private var fixedHeightCap: CGFloat?
   private var preloaded = false
+  private var showsAccountFieldsOverride: Bool?
   private var onControlFrame: ((String, CGRect) -> Void)?
   #if DEBUG
     @State private var scenario = RemovalPreviewScenario.success
@@ -70,12 +73,13 @@ struct OmarchyRemovalSheet: View {
       _busy = State(initialValue: removing)
       fixedHeightCap = heightCap
       preloaded = true
+      showsAccountFieldsOverride = showsAccountFields
       self.onControlFrame = onControlFrame
     }
   #endif
 
   private var canRemove: Bool {
-    ticket != nil && !busy && !submitted
+    ticket != nil && !busy && !submitted && phrase == ticket?.confirmation
       && (isSimulation || (!username.isEmpty && !password.isEmpty))
   }
 
@@ -100,7 +104,7 @@ struct OmarchyRemovalSheet: View {
         }
         .overlay(alignment: .top) { if bodyScrolls { Divider() } }
     }
-    .frame(width: 520)
+    .frame(width: 340)
     .coordinateSpace(.named(RemovalSheetLayout.coordinateSpace))
     .omarchyTypography()
     .foregroundStyle(OmarchyTheme.text)
@@ -135,38 +139,37 @@ struct OmarchyRemovalSheet: View {
 
   private var bodyScrolls: Bool { contentHeight > bodyHeight + 0.5 }
 
-  private var scrollingContent: some View {
-    VStack(alignment: .leading, spacing: 18) {
-      Text(heading)
-        .font(OmarchyTheme.title)
-        .foregroundStyle(OmarchyTheme.accent)
+  private static let fieldLeadingInset: CGFloat = -3
 
-      // While the sheet is busy, only the spinner line says what's happening.
-      if busy {
-        EmptyView()
-      } else if reenablingHelper && needsAccountFirst {
-        // The same caution callout as the authorize sheet, so a switched-off
-        // helper is not mistaken for the ordinary first-time account step.
-        HStack(alignment: .top, spacing: 8) {
-          Image(systemName: "switch.2")
+  private var scrollingContent: some View {
+    VStack(alignment: .leading, spacing: Space.m + Space.xxs) {
+      VStack(alignment: .leading, spacing: Space.m) {
+        Text(heading)
+          .font(OmarchyTheme.sheetTitle)
+          .foregroundStyle(OmarchyTheme.text)
+
+        // While the sheet is busy, only the spinner line says what's happening.
+        if busy {
+          EmptyView()
+        } else if reenablingHelper && needsAccountFirst {
+          // The same caution callout as the authorize sheet, so a switched-off
+          // helper is not mistaken for the ordinary first-time account step.
+          CautionCallout(text: message, systemImage: "switch.2")
+            .accessibilityIdentifier("removal-message")
+        } else {
           Text(message)
+            .font(OmarchyTheme.detail)
+            .foregroundStyle(OmarchyTheme.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("removal-message")
+            .reportsFrame("removal-message", to: onControlFrame)
         }
-        .font(OmarchyTheme.body)
-        .foregroundStyle(OmarchyTheme.caution)
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("removal-message")
-      } else {
-        Text(message)
-          .font(OmarchyTheme.body)
-          .fixedSize(horizontal: false, vertical: true)
-          .accessibilityIdentifier("removal-message")
-          .reportsFrame("removal-message", to: onControlFrame)
       }
       if let ticket, !submitted {
         ForEach(ticket.notes, id: \.self) { note in
           Text(note)
-            .font(OmarchyTheme.body)
+            .font(OmarchyTheme.detail)
+            .foregroundStyle(OmarchyTheme.secondaryText)
             .fixedSize(horizontal: false, vertical: true)
         }
         Text(
@@ -174,38 +177,76 @@ struct OmarchyRemovalSheet: View {
             ? "Your macOS files stay as they are. This can’t be undone."
             : "Your macOS files stay as they are. Removal can’t be undone."
         )
-        .font(OmarchyTheme.body)
+        .font(OmarchyTheme.detail)
+        .foregroundStyle(OmarchyTheme.text)
         .fixedSize(horizontal: false, vertical: true)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .padding([.horizontal, .top], 26)
+    .padding(.horizontal, Space.l + Space.xs)
+    .padding(.top, Space.xl)
+  }
+
+  private var showsAccountFieldsForTicket: Bool {
+    guard ticket != nil, !submitted else { return false }
+    return showsAccountFieldsOverride ?? true
   }
 
   private var footer: some View {
-    VStack(alignment: .leading, spacing: 18) {
-      if needsAccountFirst && ticket == nil && !isSimulation {
-        accountFields
-      }
-      if ticket != nil, !submitted, !isSimulation {
-        accountFields
+    let hasForm =
+      (needsAccountFirst && ticket == nil && !isSimulation)
+      || (ticket != nil && !submitted)
+    return VStack(alignment: .leading, spacing: hasForm ? Space.xl + Space.s : Space.xl) {
+      if hasForm {
+        VStack(alignment: .leading, spacing: Space.xl) {
+          if needsAccountFirst && ticket == nil && !isSimulation {
+            accountFields
+          }
+          if let ticket, !submitted {
+            VStack(alignment: .leading, spacing: Space.s + Space.xxs) {
+              VStack(alignment: .leading, spacing: Space.xs) {
+                Text("Type this to confirm:")
+                  .font(OmarchyTheme.caption.weight(.medium))
+                  .foregroundStyle(OmarchyTheme.secondaryText)
+                Text(ticket.confirmation)
+                  .font(OmarchyTheme.detail.weight(.semibold))
+                  .foregroundStyle(OmarchyTheme.text)
+                  .textSelection(.enabled)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+              TextField(ticket.confirmation, text: $phrase)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.large)
+                .autocorrectionDisabled()
+                .focused($phraseFocused)
+                .accessibilityLabel("Confirmation phrase")
+                .accessibilityIdentifier("removal-confirmation")
+                .reportsFrame("removal-confirmation", to: onControlFrame)
+                .padding(.leading, Self.fieldLeadingInset)
+                .padding(.trailing, 1)
+            }
+          }
+          if showsAccountFieldsForTicket {
+            accountFields
+          }
+        }
       }
       if busy {
-        HStack(spacing: 10) {
-          ProgressView().controlSize(.small)
+        HStack(spacing: Space.s) {
+          NativeSpinner().controlSize(.small)
           Text(progressText)
             .font(OmarchyTheme.detail)
         }
         .foregroundStyle(OmarchyTheme.secondaryText)
         .reportsFrame("removal-progress", to: onControlFrame)
       }
-      HStack(spacing: 12) {
-        Spacer()
+      HStack(spacing: Space.s) {
+        Spacer(minLength: 0)
         Button(submitted || ticket == nil ? "Close" : "Cancel") {
           password = ""
           onClose()
         }
-        .omarchySecondaryButton()
+        .omarchySecondaryButton(size: .large)
         .keyboardShortcut(.cancelAction)
         .focusEffectDisabled()
         .disabled(busy)
@@ -214,29 +255,38 @@ struct OmarchyRemovalSheet: View {
             Button(PlainLanguage.openLoginItems) {
               NSWorkspace.shared.open(PlainLanguage.loginItemsSettingsURL)
             }
-            .omarchySecondaryButton()
+            .omarchySecondaryButton(size: .large)
             .focusEffectDisabled()
           }
           Button(continueTitle) { Task { await setUpHelperThenScan() } }
-            .omarchyPrimaryButton()
+            .omarchyPrimaryButton(size: .large)
             .keyboardShortcut(.defaultAction)
             .disabled(busy || username.isEmpty || password.isEmpty)
         }
         if let ticket, !submitted {
-          Button(ticket.kind == .freeSpace ? "Return Space" : "Remove Omarchy", role: .destructive)
-          { Task { await remove() } }
-          .omarchyDangerButton()
-          .disabled(!canRemove)
-          .accessibilityIdentifier("remove-omarchy")
-          .reportsFrame("remove-omarchy", to: onControlFrame)
+          if ticket.kind == .freeSpace {
+            Button("Return Space") { Task { await remove() } }
+              .omarchyPrimaryButton(size: .large)
+              .disabled(!canRemove)
+              .accessibilityIdentifier("remove-omarchy")
+              .reportsFrame("remove-omarchy", to: onControlFrame)
+          } else {
+            Button("Remove Omarchy", role: .destructive) { Task { await remove() } }
+              .omarchyDangerButton(size: .large)
+              .disabled(!canRemove)
+              .accessibilityIdentifier("remove-omarchy")
+              .reportsFrame("remove-omarchy", to: onControlFrame)
+          }
         }
       }
-      .padding(.top, 4)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.horizontal, 26)
-    .padding(.top, 18)
-    .padding(.bottom, 26)
+    .padding(.horizontal, Space.l + Space.xs)
+    .padding(.top, bodyScrolls ? Space.l + Space.xs : (hasForm ? Space.xl + Space.s : Space.xl))
+    .padding(.bottom, Space.xl)
+    .onChange(of: ticket?.id) { _, id in
+      if id != nil { phraseFocused = true }
+    }
   }
 
   private var continueTitle: String {
@@ -249,18 +299,33 @@ struct OmarchyRemovalSheet: View {
   }
 
   private var accountFields: some View {
-    VStack(alignment: .leading, spacing: 7) {
-      Text("macOS administrator account").foregroundStyle(OmarchyTheme.secondaryText)
-      TextField("Account name", text: $username)
-        .textFieldStyle(.roundedBorder)
-        .textContentType(.username)
-        .autocorrectionDisabled()
-      SecureField("macOS password", text: $password)
-        .textFieldStyle(.roundedBorder)
-        .textContentType(.password)
-        .privacySensitive()
+    VStack(alignment: .leading, spacing: Space.l + Space.xs) {
+      FormField(
+        label: "macOS administrator account",
+        labelSpacing: Space.s,
+        fieldLeadingInset: Self.fieldLeadingInset
+      ) {
+        TextField("", text: isSimulation ? .constant("simulation") : $username)
+          .textFieldStyle(.roundedBorder)
+          .textContentType(.username)
+          .accessibilityLabel("Account name")
+          .autocorrectionDisabled()
+          .disabled(isSimulation)
+          .reportsFrame("removal-account", to: onControlFrame)
+      }
+      FormField(
+        label: PlainLanguage.authorizePasswordLabel,
+        labelSpacing: Space.s,
+        fieldLeadingInset: Self.fieldLeadingInset
+      ) {
+        SecureField("", text: isSimulation ? .constant("simulation-only") : $password)
+          .textFieldStyle(.roundedBorder)
+          .textContentType(.password)
+          .accessibilityLabel(PlainLanguage.authorizePasswordLabel)
+          .privacySensitive()
+          .disabled(isSimulation)
+      }
     }
-    .font(OmarchyTheme.body)
   }
 
   private var heading: String {
@@ -281,6 +346,7 @@ struct OmarchyRemovalSheet: View {
     busy = true
     defer { busy = false }
     ticket = nil
+    phrase = ""
     if !keepingAccount { password = "" }
     submitted = false
     completed = false
@@ -485,7 +551,7 @@ struct OmarchyRemovalSheet: View {
     }
     do {
       let reply = try await client.removal(
-        ticket: ticket, confirmation: ticket.confirmation, authorization: authorization)
+        ticket: ticket, confirmation: phrase, authorization: authorization)
       completed = reply.completed
       if reply.requiresReview { onRequiresReview() }
       message = reply.message
@@ -708,7 +774,7 @@ private struct RemovalSheetHeightCapReader: NSViewRepresentable {
               OmarchyRemovalItem(
                 title: "Linux partition", detail: "disk0s5", bytes: 29_776_412_672),
             ], recovery: "disk0s6"),
-          "Found “Arch Linux ARM”. Removal permanently deletes it and everything stored in it, then returns its space to macOS."
+          "The Arch Linux ARM installation was found. Removing it deletes it permanently and reallocates the space back to macOS."
         )
       default:
         let startsUpFromOmarchy = [.startupDisk, .startupFailed].contains(self)
@@ -730,8 +796,8 @@ private struct RemovalSheetHeightCapReader: NSViewRepresentable {
                 title: "Set macOS “Macintosh HD” as the startup disk",
                 detail: "Your Mac starts up from “Omarchy” now", bytes: 0) : nil),
           startsUpFromOmarchy
-            ? "Found “Omarchy”. Removal first sets macOS as the startup disk, then permanently deletes “Omarchy” and everything stored in it and returns its space to macOS."
-            : "Found “Omarchy”. Removal permanently deletes it and everything stored in it, then returns its space to macOS."
+            ? "The Omarchy installation was found. Removing it first sets macOS as the startup disk, then deletes it permanently and reallocates the space back to macOS."
+            : "The Omarchy installation was found. Removing it deletes it permanently and reallocates the space back to macOS."
         )
       }
     }

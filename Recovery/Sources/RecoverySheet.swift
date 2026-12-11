@@ -23,11 +23,16 @@ final class RecoverySheet: NSPanel {
     root.wantsLayer = true
     root.layer?.backgroundColor = OmarchyTheme.darkCGColor(OmarchyTheme.card)
     root.layer?.cornerRadius = OmarchyTheme.cardRadius
+    root.layer?.cornerCurve = .continuous
     contentView = root
 
     let heading = NSTextField(labelWithString: title)
-    heading.font = OmarchyTheme.mono(19, .semibold)
+    heading.font = OmarchyTheme.font(19, .semibold)
     heading.textColor = OmarchyTheme.text
+    heading.lineBreakMode = .byWordWrapping
+    heading.maximumNumberOfLines = 0
+    heading.preferredMaxLayoutWidth = width - 56
+    heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     heading.translatesAutoresizingMaskIntoConstraints = false
     root.addSubview(heading)
 
@@ -37,6 +42,7 @@ final class RecoverySheet: NSPanel {
     explanation.lineBreakMode = .byWordWrapping
     explanation.maximumNumberOfLines = 0
     explanation.preferredMaxLayoutWidth = width - 56
+    explanation.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     explanation.translatesAutoresizingMaskIntoConstraints = false
     root.addSubview(explanation)
 

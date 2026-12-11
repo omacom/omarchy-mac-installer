@@ -183,15 +183,13 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       let wasEnabled = authorizationField?.isEnabled
       authorizationField?.isEnabled = model.canAuthorize
       if wasEnabled == false && model.canAuthorize { focusAuthorizationField() }
-      // RecoveryPrimaryButton shows its title in capitals.
-      primaryButton?.title = prompt.action.uppercased()
+      primaryButton?.title = prompt.action
       cancelRepairButton?.isHidden = prompt.purpose != .repair
       cancelRepairButton?.isEnabled = prompt.purpose == .repair && model.canAuthorize
     }
     if model.stage == .complete, let restart = primaryButton {
       let action = completionAction
-      // RecoveryPrimaryButton shows its title in capitals.
-      let title = action.title.uppercased()
+      let title = action.title
       if restart.title != title { restart.title = title }
       restart.action =
         action == .restart ? #selector(restartPressed) : #selector(showRecoveryAccountForm(_:))
@@ -200,7 +198,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     proxyButton?.title = model.proxyEnabled ? "Disable Proxy" : "Enable Proxy"
     accountButton?.title =
       model.creatingAccount
-      ? "PREPARING…" : model.accountAlreadyStarted ? "CONTINUE" : "CREATE ACCOUNT"
+      ? "Preparing…" : model.accountAlreadyStarted ? "Continue" : "Create Account"
     accountButton?.isEnabled = model.canCreateAccount
     if !model.accountOffered {
       skipButton?.title = model.restartingWithoutAccount ? "Restarting…" : "Skip, Restart Now"
@@ -486,7 +484,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     _ text: String, size: CGFloat, alignment: NSTextAlignment = .center
   ) -> NSTextField {
     let field = NSTextField(labelWithString: text)
-    field.font = OmarchyTheme.mono(size)
+    field.font = OmarchyTheme.font(size)
     field.textColor = OmarchyTheme.secondaryText
     field.alignment = alignment
     field.lineBreakMode = .byWordWrapping
