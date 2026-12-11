@@ -12,7 +12,8 @@ final class LogTextView: NSScrollView {
     drawsBackground = true
     backgroundColor = OmarchyTheme.window
     wantsLayer = true
-    layer?.cornerRadius = OmarchyTheme.buttonRadius
+    layer?.cornerRadius = OmarchyTheme.controlRadius
+    layer?.cornerCurve = .continuous
     layer?.borderColor = OmarchyTheme.darkCGColor(OmarchyTheme.separator)
     layer?.borderWidth = 1
     editor.isEditable = false
