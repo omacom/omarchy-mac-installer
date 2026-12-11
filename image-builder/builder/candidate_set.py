@@ -668,7 +668,10 @@ def installed_unit_entries(root):
     file it resolves to, which is an entry too, wherever it lies) or ('symlink', None) when it resolves
     to nothing, a device or another non-file (a masked unit, /dev/null); a link to a directory is walked
     as that directory under the link's own name, as systemd reads it, so a directory reached under two
-    names (an alias, a linked drop-in directory) gives entries under both. A directory is not walked
+    names (an alias, a linked drop-in directory) gives entries under both. The one exception is a
+    usr-merged image's /lib/systemd: when it resolves to the very directory /usr/lib/systemd does, it is
+    the vendor tree under its legacy name, not another tree, and is walked once, as /usr/lib/systemd;
+    every other tree is walked under its own name wherever it resolves. A directory is not walked
     again inside itself (a link to an ancestor); beyond that loop guard, at most MAX_UNIT_DIRECTORY_WALKS
     directories are walked and each regular file is read once. Only those paths and the files their
     links resolve to are read: other files of the trees (catalogs, helpers, notes) are no entries, and
@@ -717,8 +720,11 @@ def installed_unit_entries(root):
     trees = list(INSTALLED_SYSTEMD_TREES)
     if homes is not None and stat.S_ISDIR(os.lstat(root / homes).st_mode):
         trees += [f'home/{name}/.config/systemd' for name in sorted(os.listdir(root / homes))]
+    vendor = root_path(root, SYSTEM_UNITS.rsplit('/', 1)[0])
     for tree in trees:
         real = root_path(root, tree)
+        if tree == 'lib/systemd' and real is not None and real == vendor:
+            continue
         if real is not None and stat.S_ISDIR(os.lstat(root / real).st_mode):
             walk(tree, real)
     return entries

@@ -142,6 +142,69 @@ class InstalledUnitTreeAliasTest(unittest.TestCase):
                 c.installed_unit_entries(self.root)
 
 
+class InstalledUnitTreeUsrMergeTest(unittest.TestCase):
+    """A usr-merged /lib/systemd is the vendor tree under its legacy name; every other alias is still its own tree."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "root"
+        fixtures.write(self.root, SETUP_UNIT_PATH, SETUP_UNIT)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def link(self, relative, target):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, path)
+
+    def test_a_usr_merged_lib_passes_and_is_walked_once_as_usr_lib(self):
+        self.link("lib", "usr/lib")
+        entries = c.installed_unit_entries(self.root)
+        self.assertEqual(entries[SETUP_UNIT_PATH], ("file", SETUP_UNIT))
+        self.assertEqual([path for path in entries if path.startswith("lib/")], [])
+        c.check_installed_setup(self.root, SETUP_SERVICE)
+
+    def test_a_lib_systemd_linked_to_usr_lib_systemd_passes(self):
+        self.link("lib/systemd", "../usr/lib/systemd")
+        c.check_installed_setup(self.root, SETUP_SERVICE)
+
+    def test_a_copy_in_a_real_lib_systemd_is_still_refused_by_name(self):
+        fixtures.write(self.root, f"lib/systemd/system/{SETUP_SERVICE}", SETUP_UNIT)
+        with self.assertRaisesRegex(ValueError, rf"the image has /lib/systemd/system/{SETUP_SERVICE}, "
+                                    rf"which overrides {SETUP_SERVICE}"):
+            c.check_installed_setup(self.root, SETUP_SERVICE)
+
+    def test_a_lib_systemd_linked_elsewhere_is_still_walked_under_its_own_name(self):
+        fixtures.write(self.root, f"opt/vendor/systemd/system/{SETUP_SERVICE}", SETUP_UNIT)
+        self.link("lib/systemd", "/opt/vendor/systemd")
+        with self.assertRaisesRegex(ValueError, rf"the image has /lib/systemd/system/{SETUP_SERVICE}, "
+                                    rf"which overrides {SETUP_SERVICE}"):
+            c.check_installed_setup(self.root, SETUP_SERVICE)
+
+    def test_a_usr_merged_image_still_refuses_a_copy_in_etc(self):
+        self.link("lib", "usr/lib")
+        fixtures.write(self.root, f"etc/systemd/system/{SETUP_SERVICE}", SETUP_UNIT)
+        with self.assertRaisesRegex(ValueError, rf"the image has /etc/systemd/system/{SETUP_SERVICE}, "
+                                    rf"which overrides {SETUP_SERVICE}"):
+            c.check_installed_setup(self.root, SETUP_SERVICE)
+
+    def test_a_usr_merged_image_still_refuses_a_vendor_drop_in_of_the_setup_unit(self):
+        self.link("lib", "usr/lib")
+        fixtures.write(self.root, f"{SETUP_UNIT_PATH}.d/note.conf", PLACEHOLDER_DROPIN)
+        with self.assertRaisesRegex(ValueError, rf"the image has /{SETUP_UNIT_PATH}\.d/note\.conf, "
+                                    rf"a drop-in of {SETUP_SERVICE} beside the first-boot gate"):
+            c.check_installed_setup(self.root, SETUP_SERVICE)
+
+    def test_a_usr_merged_image_does_not_mask_another_aliased_tree(self):
+        self.link("lib", "usr/lib")
+        fixtures.write(self.root, f"etc/systemd/system/{SETUP_SERVICE}.d/note.conf", PLACEHOLDER_DROPIN)
+        self.link("run/systemd", "/etc/systemd")
+        with self.assertRaisesRegex(ValueError, rf"the image has /run/systemd/system/{SETUP_SERVICE}\.d/note\.conf, "
+                                    rf"a drop-in of {SETUP_SERVICE} beside the first-boot gate"):
+            c.check_installed_setup(self.root, SETUP_SERVICE)
+
+
 class ImageJoinTest(unittest.TestCase):
     """image_join keeps every join image-relative, the image root ('') included."""
 
