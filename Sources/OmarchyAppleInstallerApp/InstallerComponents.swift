@@ -91,7 +91,7 @@ struct StatusBadge: View {
     Text(text)
       .font(OmarchyTheme.badge)
       .foregroundStyle(
-        kind == .ok ? OmarchyTheme.accent : OmarchyTheme.danger
+        kind == .ok ? OmarchyTheme.secondaryButtonText : OmarchyTheme.dangerBadgeText
       )
       .padding(.horizontal, Space.s + Space.xxs)
       .padding(.vertical, Space.xxs + 1)
@@ -327,7 +327,12 @@ struct RecoveryStepRow: View {
         .strokeBorder(OmarchyTheme.separator, lineWidth: 1)
     )
     .accessibilityElement(children: .combine)
-    .accessibilityLabel(Text("Step \(step.number). \(step.title)"))
+    .accessibilityLabel(
+      Text(
+        step.detail.map { "Step \(step.number). \(step.title). \($0)" }
+          ?? "Step \(step.number). \(step.title)"
+      )
+    )
   }
 }
 

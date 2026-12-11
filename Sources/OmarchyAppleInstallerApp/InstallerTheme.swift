@@ -24,6 +24,7 @@ enum OmarchyTheme {
   static let secondaryButtonText = dynamic(light: 0x24_335A, dark: 0xD5_DDF8)
   static let success = dynamic(light: 0x48_5E30, dark: 0x9E_CB6B)
   static let danger = dynamic(light: 0xD6_1F58, dark: 0xF7_768E)
+  static let dangerBadgeText = dynamic(light: 0x9E_1240, dark: 0xF7_768E)
   static let caution = dynamic(light: 0x8C_6C3E, dark: 0xE0_AF68)
 
   // MARK: Metrics
