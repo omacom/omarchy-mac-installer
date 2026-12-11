@@ -438,10 +438,10 @@
       if let installation {
         if startup != nil {
           return
-            "Found “\(installation.name)”. Removal first sets macOS as the startup disk, then permanently deletes “\(installation.name)” and everything stored in it and returns its space to macOS."
+            "The \(installation.name) installation was found. Removing it first sets macOS as the startup disk, then deletes it permanently and reallocates the space back to macOS."
         }
         return
-          "Found “\(installation.name)”. Removal permanently deletes it and everything stored in it, then returns its space to macOS."
+          "The \(installation.name) installation was found. Removing it deletes it permanently and reallocates the space back to macOS."
       }
       if isTrappedSpaceRecovery, let trappedSpace {
         let ceiling = trappedSpace.initialCeiling

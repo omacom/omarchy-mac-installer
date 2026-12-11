@@ -155,7 +155,7 @@
       XCTAssertEqual(plan.reclaimBytes, 32_800_505_856)
       XCTAssertEqual(
         plan.summary,
-        "Found “Asahi Alarm Minimal”. Removal permanently deletes it and everything stored in it, then returns its space to macOS."
+        "The Asahi Alarm Minimal installation was found. Removing it deletes it permanently and reallocates the space back to macOS."
       )
       let ticket = plan.ticket(id: UUID())
       XCTAssertEqual(ticket.confirmation, "delete omarchy installation and data")
@@ -664,7 +664,7 @@
         XCTAssertEqual(ticket.deletions.count, 3)
         XCTAssertEqual(
           plan.summary,
-          "Found “Asahi Alarm Minimal”. Removal first sets macOS as the startup disk, then permanently deletes “Asahi Alarm Minimal” and everything stored in it and returns its space to macOS."
+          "The Asahi Alarm Minimal installation was found. Removing it first sets macOS as the startup disk, then deletes it permanently and reallocates the space back to macOS."
         )
         XCTAssertTrue(disk.startupWrites.isEmpty, "planning is read-only")
       }
