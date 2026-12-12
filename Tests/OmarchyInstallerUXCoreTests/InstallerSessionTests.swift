@@ -1962,6 +1962,43 @@
       }
     }
 
+    func testHeaderReflectsModelRefusalsDuringPlanPreparation() async {
+      let cases: [(String, any Error, Bool)] = [
+        (
+          "model missing from the signed catalog",
+          InstallerAssetPreparationError.notInCatalog(
+            deviceIdentifier: "apple,j715", modelIdentifier: "Mac16,13",
+            supportedDeviceIdentifiers: ["apple,j314s"]),
+          false
+        ),
+        (
+          "model refused by the planner",
+          InstallerPlanPreparationError.unsupportedDevice("apple,j715"),
+          false
+        ),
+        ("network failure on a supported Mac", URLError(.notConnectedToInternet), true),
+      ]
+      for (name, error, expected) in cases {
+        let environment = MockInstallerEnvironment()
+        environment.prepareError = error
+        let session = InstallerSession(environment: environment)
+        await session.inspect()
+        XCTAssertEqual(session.modelSupported, true, name)
+
+        await session.continueToPlan()
+        guard case .failed(let failure) = session.phase else {
+          return XCTFail("Expected a preparation failure for \(name), got \(session.phase)")
+        }
+        XCTAssertEqual(failure.isBlockedModel, !expected, name)
+        XCTAssertEqual(session.modelSupported, expected, name)
+        XCTAssertFalse(session.canStartInstallation, name)
+        XCTAssertEqual(environment.executeCount, 0, name)
+
+        await session.inspect()
+        XCTAssertEqual(session.modelSupported, true, name)
+      }
+    }
+
     func testStandardInstallAlwaysSubmitsAnEncryptedInstallation() async throws {
       let environment = MockInstallerEnvironment()
       let session = InstallerSession(environment: environment)
