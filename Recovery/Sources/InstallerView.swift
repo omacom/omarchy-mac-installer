@@ -8,6 +8,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   private let titleLabel = NSTextField(labelWithString: "")
   private var titleWidthConstraint: NSLayoutConstraint?
   private var titleTopConstraint: NSLayoutConstraint?
+  private var footerHeightConstraint: NSLayoutConstraint?
   private let content = NSView()
   private let footer = NSView()
   private var renderedStage: Stage?
@@ -80,24 +81,26 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
 
     let titleWidth = titleLabel.widthAnchor.constraint(equalToConstant: 600)
     titleWidthConstraint = titleWidth
-    let titleTop = titleLabel.topAnchor.constraint(equalTo: wordmark.bottomAnchor, constant: 28)
+    let titleTop = titleLabel.topAnchor.constraint(equalTo: wordmark.bottomAnchor, constant: 18)
     titleTopConstraint = titleTop
+    let footerHeight = footer.heightAnchor.constraint(equalToConstant: 64)
+    footerHeightConstraint = footerHeight
     NSLayoutConstraint.activate([
-      wordmark.topAnchor.constraint(equalTo: root.topAnchor, constant: 62),
+      wordmark.topAnchor.constraint(equalTo: root.topAnchor, constant: 44),
       wordmark.centerXAnchor.constraint(equalTo: root.centerXAnchor),
       wordmark.widthAnchor.constraint(equalToConstant: 400),
       wordmark.heightAnchor.constraint(equalToConstant: 94),
       titleTop,
       titleLabel.centerXAnchor.constraint(equalTo: root.centerXAnchor),
       titleWidth,
-      content.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 24),
+      content.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 14),
       content.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-      content.widthAnchor.constraint(equalToConstant: 510),
+      content.widthAnchor.constraint(equalToConstant: 560),
       content.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -8),
       footer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 32),
       footer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -32),
       footer.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
-      footer.heightAnchor.constraint(equalToConstant: 80),
+      footerHeight,
     ])
     refresh()
   }
@@ -165,12 +168,14 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     titleLabel.stringValue = stageTitle
     titleLabel.alignment = model.stage == .account ? .left : .center
     titleWidthConstraint?.constant = model.stage == .account ? 380 : 600
-    // Title offsets balance each screen in the compact window.
+    // Title offsets and footer height balance each screen without risking overlap.
     switch model.stage {
-    case .installing: titleTopConstraint?.constant = 40
-    case .complete: titleTopConstraint?.constant = model.accountNeedsAuthorization ? 28 : 48
-    case .welcome, .account: titleTopConstraint?.constant = 28
+    case .installing: titleTopConstraint?.constant = 36
+    case .complete: titleTopConstraint?.constant = model.accountNeedsAuthorization ? 24 : 36
+    case .welcome: titleTopConstraint?.constant = 18
+    case .account: titleTopConstraint?.constant = 20
     }
+    footerHeightConstraint?.constant = model.stage == .account ? 88 : 64
     progressIndicator?.doubleValue = model.progress * 100
     operationLabel?.stringValue = model.currentOperation + "…"
     primaryButton?.isEnabled =
@@ -230,7 +235,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       presentIssue()
     } else if let notice = model.previewNotice, sheets.active == nil {
       let done = RecoveryPrimaryButton(
-        title: "Done", target: self, action: #selector(donePanelPressed))
+        title: "Done", target: self, action: #selector(donePanelPressed), compact: true)
       done.keyEquivalent = "\r"
       present(
         RecoverySheet(
@@ -290,18 +295,25 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       return
     }
     // Finish setup is the password request itself; refresh() fills in the copy.
-    let stack = vertical(spacing: 16)
+    let stack = vertical(spacing: 14)
     let message = label("", size: 13)
-    message.preferredMaxLayoutWidth = 470
+    message.preferredMaxLayoutWidth = 540
     stack.addArrangedSubview(message)
     authorizationMessage = message
     let field = NSSecureTextField()
     field.placeholderString = "Password"
     field.delegate = self
-    style(field)
+    style(field, width: 240, height: 30)
     stack.addArrangedSubview(field)
     authorizationField = field
-    place(stack)
+    content.addSubview(stack)
+    NSLayoutConstraint.activate([
+      stack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+      stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+      stack.topAnchor.constraint(greaterThanOrEqualTo: content.topAnchor),
+      stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor),
+      stack.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor),
+    ])
     focusAuthorizationField()
   }
 
@@ -385,9 +397,9 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
           "Enter the credentials for your macOS account and the recovery account you just created.",
           size: 12))
     } else {
-      stack.addArrangedSubview(label("Restart to start using Omarchy.", size: 12))
+      stack.addArrangedSubview(label("Restart to start using Omarchy.", size: 14))
     }
-    place(stack, top: 16)
+    place(stack, top: 12)
   }
 
   private func buildFooter() {
@@ -460,15 +472,15 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     return row
   }
 
-  private func style(_ field: NSTextField) {
+  private func style(_ field: NSTextField, width: CGFloat = 380, height: CGFloat = 28) {
     field.font = OmarchyTheme.body
     field.textColor = OmarchyTheme.text
     field.isBezeled = true
     field.bezelStyle = .roundedBezel
     field.focusRingType = .exterior
     field.translatesAutoresizingMaskIntoConstraints = false
-    field.widthAnchor.constraint(equalToConstant: 380).isActive = true
-    field.heightAnchor.constraint(equalToConstant: 28).isActive = true
+    field.widthAnchor.constraint(equalToConstant: width).isActive = true
+    field.heightAnchor.constraint(equalToConstant: height).isActive = true
   }
 
   private func vertical(spacing: CGFloat) -> NSStackView {
@@ -631,10 +643,10 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     viewer.widthAnchor.constraint(equalToConstant: 474).isActive = true
     detailsViewer = viewer
     let copy = RecoverySecondaryButton(
-      title: "Copy Log", target: self, action: #selector(copyLogPressed))
+      title: "Copy Log", target: self, action: #selector(copyLogPressed), compact: true)
     copyButton = copy
     let done = RecoveryPrimaryButton(
-      title: "Done", target: self, action: #selector(donePanelPressed))
+      title: "Done", target: self, action: #selector(donePanelPressed), compact: true)
     done.keyEquivalent = "\r"
     let panel = RecoverySheet(
       title: "Installation details",
@@ -680,16 +692,16 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     let buttons: [NSButton]
     if issueRepair {
       let cancel = RecoverySecondaryButton(
-        title: "Cancel", target: self, action: #selector(issueCancelPressed))
+        title: "Cancel", target: self, action: #selector(issueCancelPressed), compact: true)
       cancel.keyEquivalent = "\u{1b}"
       let repair = RecoveryPrimaryButton(
         title: "Set Startup Disk and Shut Down", target: self,
-        action: #selector(issueRepairPressed))
+        action: #selector(issueRepairPressed), compact: true)
       buttons = [cancel, repair]
     } else {
       // The details are in Utilities → Show Details, so OK is the only action.
       let done = RecoveryPrimaryButton(
-        title: "OK", target: self, action: #selector(issueCancelPressed))
+        title: "OK", target: self, action: #selector(issueCancelPressed), compact: true)
       done.keyEquivalent = "\r"
       buttons = [done]
     }
