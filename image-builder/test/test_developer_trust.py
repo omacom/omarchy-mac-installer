@@ -239,7 +239,7 @@ class DeveloperTrustTest(unittest.TestCase):
 
     def test_the_repository_database_lists_exactly_the_staged_archives(self):
         def drop(entries):
-            return {k: v for k, v in entries.items() if not k.startswith("omvm-")}
+            return {k: v for k, v in entries.items() if k != f"omvm-{fixtures.VM_VERSIONS['omvm']}"}
 
         def extra(entries):
             text = fixtures.desc("hook-extra", "1.0-1", "hook-extra-1.0-1-aarch64.pkg.tar.xz",
@@ -253,14 +253,14 @@ class DeveloperTrustTest(unittest.TestCase):
             return dict(entries, **{key: "\n".join(lines) + "\n"})
 
         def twice(entries):
-            key = next(k for k in entries if k.startswith("omvm-"))
+            key = next(k for k in entries if k == f"omvm-{fixtures.VM_VERSIONS['omvm']}")
             other = entries[key].replace("0.1.0.r3.g8dc2b1b-1", "0.1.0.r4.g0000000-1")
             return dict(entries, **{"omvm-0.1.0.r4.g0000000-1": other})
 
         def climb(entries):
             return dict(entries, **{"../escape": "%NAME%\nx\n"})
 
-        cases = {"lists mesa-honeykrisp-vmapple, qemu-vmapple, not exactly": drop,
+        cases = {"lists mesa-honeykrisp-vmapple, omvm-uid1-provider, qemu-vmapple, not exactly": drop,
                  "lists hook-extra": extra, "does not list the set's qemu-vmapple archive": wrong_digest,
                  "lists omvm twice": twice, "unexpected member": climb}
         for message, edit in cases.items():
@@ -278,9 +278,10 @@ class DeveloperTrustTest(unittest.TestCase):
         self.refused("macOS VM packages outside a declared stack: omvm", directory, receipt, self.trust)
 
     def test_extra_missing_and_duplicate_stack_packages(self):
-        names = [*fixtures.VERSIONS, *(n for n in fixtures.VM_VERSIONS if n != "omvm")]
-        directory, receipt = self.vm_variant(names=names)
-        self.refused("the macOS VM stack lacks omvm", directory, receipt, self.trust, True)
+        for missing in ("omvm", "omvm-uid1-provider"):
+            names = [*fixtures.VERSIONS, *(n for n in fixtures.VM_VERSIONS if n != missing)]
+            directory, receipt = self.vm_variant(names=names)
+            self.refused(f"the macOS VM stack lacks {missing}", directory, receipt, self.trust, True)
         directory, receipt = self.vm_variant(manifest_edit=lambda m: m["macos_vm"]["sources"].update(extra=fixtures.VM_SOURCE))
         self.refused("names the macOS VM packages", directory, receipt, self.trust, True)
 
@@ -294,7 +295,7 @@ class DeveloperTrustTest(unittest.TestCase):
         def without_omvm(manifest):
             del manifest["macos_vm"]["sources"]["omvm"]
         directory, receipt = self.vm_variant(manifest_edit=without_omvm,
-                                             vm_db_edit=lambda e: {k: v for k, v in e.items() if not k.startswith("omvm-")})
+                                             vm_db_edit=lambda e: {k: v for k, v in e.items() if k != f"omvm-{fixtures.VM_VERSIONS['omvm']}"})
         self.refused("omarchy-macos-vm-setup installs .*omvm.*, not the staged", directory, receipt, trust, True)
 
     def test_stack_and_runtime_sources_come_from_allowed_repositories_and_commits(self):
@@ -386,7 +387,7 @@ class DeveloperTrustTest(unittest.TestCase):
             with self.subTest(case):
                 trust = self.trust_variant(edit=edit)
                 with self.assertRaisesRegex(ValueError, "omarchy-macos-vm-setup installs mesa-honeykrisp-vmapple, "
-                                                        "omvm, qemu-vmapple, not the staged"):
+                                                        "omvm, omvm-uid1-provider, qemu-vmapple, not the staged"):
                     c.developer_trust(trust, self.production.trust)
                 status, out, err = self.run_main("developer-trust", "--developer-trust", str(trust))
                 self.assertEqual(status, 1)

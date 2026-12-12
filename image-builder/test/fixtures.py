@@ -414,9 +414,10 @@ VM_VERSIONS = {
     "qemu-vmapple": "10.1.50.r1b41f5f5-3",
     "mesa-honeykrisp-vmapple": "26.2.6-1",
     "omvm": "0.1.0.r3.g8dc2b1b-1",
+    "omvm-uid1-provider": "0.1.0.r3.g8dc2b1b-1",
 }
 VM_ARCHES = {"omarchy-macos-vm": "any"}
-VM_STAGED = ["qemu-vmapple", "mesa-honeykrisp-vmapple", "omvm"]
+VM_STAGED = ["qemu-vmapple", "mesa-honeykrisp-vmapple", "omvm", "omvm-uid1-provider"]
 VM_DB = "omarchy-macos-vm.db.tar.gz"
 MACOS_VM_POLICY = {"installed_packages": ["omarchy-macos-vm"], "staged_packages": list(VM_STAGED),
                    "source_repositories": ["omacom/omarchy-mac-pkgs", VM_REPOSITORY], "repository": "omarchy-macos-vm"}
@@ -440,6 +441,7 @@ def vm_contents() -> dict[str, dict[str, bytes]]:
     }
     contents["qemu-vmapple"] = {"usr/lib/qemu-vmapple/qemu-system-aarch64": b"\x7fELF qemu"}
     contents["mesa-honeykrisp-vmapple"] = {"usr/lib/mesa-honeykrisp-vmapple/headless/libvulkan_asahi.so": b"\x7fELF mesa"}
+    contents["omvm-uid1-provider"] = {"usr/lib/omvm-apple-services/omvm-uid1-provider.ko": b"module"}
     contents["omvm"] = {"usr/bin/omvm": b"#!/bin/bash\n"}
     return contents
 

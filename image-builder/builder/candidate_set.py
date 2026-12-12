@@ -43,7 +43,7 @@ signer does.
 
 A developer policy may define the macOS VM stack (macos_vm): the first-boot
 hook omarchy-macos-vm, which the image installs, and the staged packages
-(qemu-vmapple, mesa-honeykrisp-vmapple, omvm), which it puts at
+(qemu-vmapple, mesa-honeykrisp-vmapple, omvm, omvm-uid1-provider), which it puts at
 /var/lib/omarchy/macos-vm/repo for first boot and never installs. A set
 carries the stack, all of it or none, only when its signed manifest declares it
 and the import asks for it (--macos-vm):
@@ -191,14 +191,14 @@ MACOS_VM_STATE = 'var/lib/omarchy/macos-vm'
 MACOS_VM_REPO = MACOS_VM_STATE + '/repo'
 MACOS_VM_SIGNATURES = MACOS_VM_STATE + '/signatures'
 MACOS_VM_KEYS = frozenset({'installed_packages', 'staged_packages', 'source_repositories', 'repository'})
-MACOS_VM_PACKAGES = frozenset({'omarchy-macos-vm', 'qemu-vmapple', 'mesa-honeykrisp-vmapple', 'omvm'})
+MACOS_VM_PACKAGES = frozenset({'omarchy-macos-vm', 'qemu-vmapple', 'mesa-honeykrisp-vmapple', 'omvm', 'omvm-uid1-provider'})
 MACOS_VM_MARKER = b'macos-vm.enabled'
 MACOS_VM_DB = re.compile(r'([a-z0-9][a-z0-9-]*)\.db\.tar\.(gz|xz|zst)')
 DB_NAME = re.compile(r'[a-z0-9@._+-]+')
 DB_VERSION = re.compile(r'([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+(\.[0-9]+)?')
 BAD_VALIDITY = set('rei')
 MACOS_VM_SETUP = '/usr/lib/omarchy-macos-vm/omarchy-macos-vm-setup'
-SETUP_PACKAGES = frozenset({'qemu-vmapple', 'mesa-honeykrisp-vmapple', 'omvm'})
+SETUP_PACKAGES = frozenset({'qemu-vmapple', 'mesa-honeykrisp-vmapple', 'omvm', 'omvm-uid1-provider'})
 SETUP_ARCHIVE = r'-[0-9][^-/]*-[^-/]+-[^-/]+\.pkg\.tar\.[a-z0-9]+'
 FIRST_BOOT_TRUST = 'usr/lib/omarchy/developer-trust'
 FIRST_BOOT_VERIFIER = 'verify-macos-vm'
@@ -855,6 +855,7 @@ def first_boot_contract(candidates):
         '# sha256 the build pinned below. Without the "-" prefix its failure fails the\n'
         '# unit: the setup never runs and nothing falls back to another source.\n'
         '[Service]\n'
+        'Environment=OMARCHY_MACOS_VM_STAGED_UID1=1\n'
         f'ExecStartPre=/usr/bin/python3 -I {verifier} --root / --gpgv /usr/bin/gpgv'
         f" --keyring-sha256 {files['public.gpg']} --policy-sha256 {files['policy.json']}"
         f" --receipt-sha256 {files['signing.json']} --receipt-signature-sha256 {files['signing.json.sig']}"

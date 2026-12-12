@@ -695,7 +695,13 @@ class FirstBootVerifierTest(unittest.TestCase):
         setup = (Path(checkout) / "omarchy-macos-vm/bin/omarchy-macos-vm-setup").read_text()
         packages = re.search(r"^packages=\(([^)]*)\)$", setup, re.M)
         self.assertIsNotNone(packages, "the setup has no packages=() line")
-        self.assertEqual(frozenset(packages[1].split()), v.SETUP_PACKAGES)
+        staged = re.search(
+            r"^if \[\[ \$\{OMARCHY_MACOS_VM_STAGED_UID1:-0\} == 1 \]\]; then\n"
+            r" +packages\+=\(([^)]*)\)\nfi$", setup, re.M)
+        self.assertIsNotNone(staged, "the setup has no staged UID1 package list")
+        self.assertNotIn("omvm-uid1-provider", packages[1].split())
+        self.assertEqual(staged[1].split(), ["omvm-uid1-provider"])
+        self.assertEqual(set(packages[1].split() + staged[1].split()), v.SETUP_PACKAGES)
         self.assertIn('"$dir/$package"-[0-9]*.pkg.tar.*', setup)
         self.assertIn(r"=~ ^$package-[^-]+-[^-]+-[^-]+\.pkg\.tar\.[a-z0-9]+$ ]]", setup)
         self.assertEqual(v.SETUP_ARCHIVE, r"-[0-9][^-/]*-[^-/]+-[^-/]+\.pkg\.tar\.[a-z0-9]+")
@@ -866,7 +872,7 @@ class FirstBootContractTest(unittest.TestCase):
             del manifest["macos_vm"]["sources"]["omvm"]
         with self.assertRaisesRegex(ValueError, "omarchy-macos-vm-setup installs .*omvm.*, not the staged"):
             self.imported(names=names, trust=trust, manifest_edit=without_omvm,
-                          vm_db_edit=lambda e: {k: v for k, v in e.items() if not k.startswith("omvm-")})
+                          vm_db_edit=lambda e: {k: v for k, v in e.items() if k != f"omvm-{fixtures.VM_VERSIONS['omvm']}"})
 
     def test_the_command_line_prints_the_contract(self):
         candidates = self.imported()

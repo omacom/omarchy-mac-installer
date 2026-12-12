@@ -37,6 +37,7 @@ PKGINFO = {
                                                        "opengl-driver", "libgbm.so=1-64"]},
     "vulkan-aurora": {"replaces": ["vulkan-asahi-aurora"], "conflict": ["vulkan-asahi", "vulkan-asahi-aurora"],
                       "provides": ["vulkan-asahi=1:26.3.0_devel.20261031.231483.a1969111475", "vulkan-driver"]},
+    "omvm-uid1-provider": {"depend": ["linux-aurora=7.2.11.aurora14-1"]},
     "qemu-vmapple": {"depend": ["glib2", "pixman", "vulkan-icd-loader"]},
     "mesa-honeykrisp-vmapple": {"depend": ["libdrm", "llvm-libs", "spirv-tools"]},
     "omvm": {"depend": ["libvirt", "vulkan-driver", "hyprland", "qemu-vmapple", "mesa-honeykrisp-vmapple"],
@@ -48,7 +49,8 @@ VERSIONS = {"omarchy": "4.0.0.r8271.g5b87312-1", "omarchy-settings": "4.0.0.r827
             "mesa-aurora": "1:26.3.0_devel.20261031.231483.a1969111475-1",
             "vulkan-aurora": "1:26.3.0_devel.20261031.231483.a1969111475-1", "hyprland": "0.52.0-1",
             "omarchy-macos-vm": "0.1.0-10",
-            "qemu-vmapple": "11.1.50.r1b41f5f5-1", "mesa-honeykrisp-vmapple": "26.2.6-2", "omvm": "0.1.0.r200.c633dde-1"}
+            "qemu-vmapple": "11.1.50.r1b41f5f5-1", "mesa-honeykrisp-vmapple": "26.2.6-2", "omvm": "0.1.0.r200.c633dde-1",
+            "omvm-uid1-provider": "0.1.0.r200.c633dde-1"}
 GROUPS = {"omarchy": ("runtime", "commit"), "omarchy-settings": ("runtime", "commit"),
           "omarchy-mac": ("runtime", "platform " + "e" * 40), "omarchy-mac-boot": ("runtime", "platform " + "e" * 40),
           "linux-aurora": ("boot", "channel"), "m1n1-aurora": ("boot", "channel"), "uboot-aurora": ("boot", "channel"),

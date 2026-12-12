@@ -1444,6 +1444,7 @@ pass "developer trust and the macOS VM stack are named by the record and the bui
 # sha256 the build pinned below. Without the "-" prefix its failure fails the
 # unit: the setup never runs and nothing falls back to another source.
 [Service]
+Environment=OMARCHY_MACOS_VM_STAGED_UID1=1
 ExecStartPre=/usr/bin/python3 -I /usr/lib/omarchy/developer-trust/verify-macos-vm --root / --gpgv /usr/bin/gpgv --keyring-sha256 $developer_keyring --policy-sha256 $(sha256_of "$developer/trust/policy.json") --receipt-sha256 $(sha256_of "$candidates/signing.json") --receipt-signature-sha256 $(sha256_of "$candidates/signing.json.sig") --manifest-sha256 $(sha256_of "$candidates/manifest.json")
 DROPIN
 )
