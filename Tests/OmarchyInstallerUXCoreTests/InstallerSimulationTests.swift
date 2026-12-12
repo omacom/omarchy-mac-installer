@@ -1,6 +1,7 @@
 #if DEBUG && os(macOS)
   import Foundation
   import OmarchyAppleInstallerTrustCore
+  import OmarchyMacOSVM
   import XCTest
   @testable import OmarchyInstallerUXCore
 
@@ -260,6 +261,127 @@
       }
     }
 
+    func testMacOSVMFailureScenarioReachesTheStepsRetryAndSkip() async throws {
+      for skips in [false, true] {
+        let environment = InstallerSimulationEnvironment(scenario: .macOSVMFailure, delay: .zero)
+        let session = InstallerSession(environment: environment)
+        await session.inspect()
+        await session.continueToPlan()
+        session.continueToPlanReview()
+        session.setAcknowledged(true)
+        session.setMacOSVM(true)
+        session.setMacOSVMExperimentalAcknowledged(true)
+        XCTAssertNil(session.planInstallHold)
+        session.approve()
+        XCTAssertTrue(session.macOSVMApproved)
+        session.presentInstallCredentials()
+        await session.submit(
+          try MachineOwnerAuthorization(
+            username: "simulation", password: Data("simulation-only".utf8)))
+        await waitUntil {
+          if case .failed = session.macOSVMStep { return true }
+          return false
+        }
+        guard case .preparingMacOSVM = session.phase,
+          case .failed(let message) = session.macOSVMStep
+        else {
+          return XCTFail("expected the VM step to fail, got \(session.phase)")
+        }
+        XCTAssertTrue(message.contains("packing"), message)
+        XCTAssertFalse(session.blocksQuit)
+        if skips {
+          session.skipMacOSVMStep()
+          XCTAssertEqual(session.macOSVMStep, .skipped)
+        } else {
+          session.retryMacOSVMStep()
+          await waitUntil { session.macOSVMStep == .finished }
+          XCTAssertEqual(session.macOSVMStep, .finished)
+        }
+        guard case .awaitingRecovery = session.phase else {
+          return XCTFail("expected the Recovery steps, got \(session.phase)")
+        }
+      }
+    }
+
+    func testMacOSVMFailureScenarioStartsOverAfterCheckingTheMacAgain() async throws {
+      let environment = InstallerSimulationEnvironment(scenario: .macOSVMFailure, delay: .zero)
+      func stages() async throws -> [MacOSVMProgress.Stage] {
+        let seen = StageLog()
+        try await environment.runMacOSVMStep { seen.append($0.stage) }
+        return seen.stages
+      }
+      _ = try await environment.inspect()
+      do {
+        _ = try await stages()
+        XCTFail("the first run must fail")
+      } catch {}
+      try await environment.downloadMacOSVMImage { _ in }
+      let afterDownload = try await stages()
+      XCTAssertFalse(afterDownload.contains(.downloading))
+
+      _ = try await environment.inspect()
+      do {
+        _ = try await stages()
+        XCTFail("the first run after checking again must fail again")
+      } catch {}
+      let fresh = try await stages()
+      XCTAssertTrue(fresh.contains(.downloading))
+    }
+
+    func testExistingTransferScenarioWaitsForTheResizeAndStops() async throws {
+      let environment = InstallerSimulationEnvironment(
+        scenario: .macOSVMExistingTransfer, delay: .milliseconds(60))
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      session.setAcknowledged(true)
+      guard case .planReview(let plan, _) = session.phase else {
+        return XCTFail("expected the plan review, got \(session.phase)")
+      }
+      XCTAssertNil(plan.fixedMacOSBytes)
+      guard case .available(.reuse(let partition), _) = session.macOSVMAvailability else {
+        return XCTFail(
+          "the VM should reuse VMXFER, got \(String(describing: session.macOSVMAvailability))")
+      }
+      XCTAssertEqual(partition.deviceIdentifier, "disk0s5")
+      session.setMacOSVM(true)
+      session.setMacOSVMExperimentalAcknowledged(true)
+      await waitUntil { session.prefetchState == .verified }
+      XCTAssertNil(session.planInstallHold)
+      session.approve()
+      session.presentInstallCredentials()
+      let submit = Task { @MainActor in
+        await session.submit(
+          try MachineOwnerAuthorization(
+            username: "simulation", password: Data("simulation-only".utf8)))
+      }
+      await waitUntil { session.macOSVMDownload == .waitingForResize }
+      XCTAssertEqual(session.macOSVMDownload, .waitingForResize)
+      await waitUntil {
+        if case .running = session.macOSVMDownload { return true }
+        return session.macOSVMDownload == .finished
+      }
+      _ = await submit.result
+      await waitUntil { session.canCancelMacOSVMStep }
+      XCTAssertTrue(session.canCancelMacOSVMStep)
+      session.cancelMacOSVMStep()
+      XCTAssertTrue(session.blocksQuit)
+      await waitUntil { !session.isStoppingMacOSVMStep }
+      XCTAssertEqual(session.macOSVMStep, .skipped)
+      XCTAssertFalse(session.blocksQuit)
+      guard case .awaitingRecovery = session.phase else {
+        return XCTFail("expected the Recovery steps, got \(session.phase)")
+      }
+    }
+
+    private func waitUntil(_ condition: @MainActor () -> Bool) async {
+      let deadline = ContinuousClock.now + .seconds(30)
+      while ContinuousClock.now < deadline, !condition() {
+        try? await Task.sleep(for: .milliseconds(10))
+      }
+    }
+
     func testFreeExtentCanGrowWithoutChangingMacOSOrTotalCapacity() async throws {
       let environment = InstallerSimulationEnvironment(scenario: .freeSpace, delay: .zero)
       let first = try await environment.preparePlan(omarchyBytes: nil, progress: { _ in })
@@ -472,7 +594,8 @@
 
     func execute(
       operation: InstallOperationKind, authorization: MachineOwnerAuthorization,
-      encryptLinuxDisk: Bool, journal: @escaping @Sendable (Data) -> Void
+      encryptLinuxDisk: Bool, setUpMacOSVM: Bool, macOSVMAccount: MacOSVMAccount?,
+      journal: @escaping @Sendable (Data) -> Void
     ) async throws -> CompletionDisplay {
       for (index, line) in InstallerSimulationEnvironment.journalLines.enumerated() {
         journal(line)
@@ -502,5 +625,11 @@
             "enterOneTrueRecovery", "authenticateMachineOwner",
           ])))
     }
+  }
+  private final class StageLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [MacOSVMProgress.Stage] = []
+    func append(_ stage: MacOSVMProgress.Stage) { lock.withLock { recorded.append(stage) } }
+    var stages: [MacOSVMProgress.Stage] { lock.withLock { recorded } }
   }
 #endif

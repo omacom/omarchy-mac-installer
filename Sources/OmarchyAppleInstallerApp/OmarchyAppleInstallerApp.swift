@@ -9,7 +9,7 @@ private final class InstallerApplicationDelegate: NSObject, NSApplicationDelegat
   static weak var session: InstallerSession?
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    if Self.removalInProgress || Self.session?.isExecutionInProgress == true {
+    if Self.removalInProgress || Self.session?.blocksQuit == true {
       NSSound.beep()
       return .terminateCancel
     }
@@ -137,10 +137,11 @@ struct OmarchyAppleInstallerApp: App {
         NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
       ) { _ in
         liveSession?.cancelPrefetchOnQuit()
+        liveSession?.cancelMacOSVMStepOnQuit()
       }
       .disabled(showsRemoval)
       .windowDismissBehavior(
-        removalInProgress || liveSession?.isExecutionInProgress == true ? .disabled : .enabled
+        removalInProgress || liveSession?.blocksQuit == true ? .disabled : .enabled
       )
       .sheet(isPresented: $showsRemoval, onDismiss: { generation = UUID() }) {
         OmarchyRemovalSheet(

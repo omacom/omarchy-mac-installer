@@ -1,6 +1,7 @@
 #if os(macOS)
   import Foundation
   import OmarchyAppleInstallerTrustCore
+  import OmarchyMacOSVM
 
   /// Every user-visible string in the installer. Screens read from here so the
   /// wording can be reviewed in one place and unit-tested for completeness.
@@ -94,12 +95,100 @@
     /// One help line under the disk card; there is no encryption choice.
     public static let encryptionNote =
       "Your first-boot password encrypts Omarchy. Keep it safe."
+    public static let macOSVMChoice = "macOS VM"
+    public static let macOSVMChoiceNote =
+      "Restores a macOS VM right after Omarchy installs; Omarchy finishes it after its first start."
+    public static let macOSVMModelUnsupported = "macOS VM isn’t available on this Mac model."
+    public static let macOSVMNeedsAuthorization =
+      "The macOS VM step needs this install’s administrator approval. Run the installer again to set up the macOS VM."
+    public static let macOSVMUnverifiedDisclaimer =
+      "macOS VM support has not been verified on this Mac model. The VM may fail to boot or some features may not work. This option does not include SEP integration or guarantee Apple Account or iMessage. Continue only if you want to try an experimental installation."
+    public static let macOSVMUnverifiedOptIn =
+      "I understand and want to try an experimental macOS VM installation."
+    public static let macOSVMUnverifiedHold =
+      "Acknowledge the experimental macOS VM notice above to continue."
+    public static let macOSVMAccountTitle = "Guest VM login"
+    public static let macOSVMUsernameLabel = "Guest VM username"
+    public static let macOSVMPasswordLabel = "Guest VM password"
+    public static let macOSVMShowPassword = "Show guest VM password"
+    public static let macOSVMHidePassword = "Hide guest VM password"
+    public static let macOSVMAccountNote =
+      "Login for the macOS VM inside Linux later, not your Mac password. Signs in automatically on first boot."
+    public static let macOSVMAccountCustomize = "Customize"
+    public static let macOSVMAccountDone = "Done"
+
+    public static func macOSVMAccountSummary(username: String, password: String) -> String {
+      let passwordSummary =
+        password == MacOSVMAccount.defaultPassword
+        ? "password “\(MacOSVMAccount.defaultPassword)”"
+        : "custom password"
+      return "Guest VM login (used inside Linux later): \(username) · \(passwordSummary)"
+    }
+    public static let macOSVMSkip = "Skip the macOS VM"
+    public static let macOSVMStop = "Stop the macOS VM step"
+    public static let macOSVMStopping = "Stopping… waiting for the disk work to finish"
+    public static let macOSVMStopConfirmationTitle = "Stop setting up the macOS VM?"
+    public static let macOSVMStopConfirmationBody =
+      "Omarchy is already installed and nothing it needs is lost. What has downloaded so far stays on this Mac, and `omarchy-macos-vm install` in Omarchy shows the manual macOS step. You’ll continue to the Recovery steps."
+    public static let macOSVMStopConfirmationAction = "Stop and continue"
+    public static func omarchyRemaining(minutes: Int?) -> String {
+      guard let minutes else { return "Omarchy is taking longer than estimated" }
+      return "Omarchy: about \(minutes) min remaining"
+    }
+    public static let macOSVMPlanned =
+      "macOS downloads from Apple while Omarchy installs; then the installer restores the macOS VM before you shut down for Recovery. Omarchy imports it after its first start."
+    public static let macOSVMPlannedAlreadyStaged =
+      "The restored macOS VM is already on VMXFER, so nothing downloads. Omarchy imports it after its first start."
+    public static let installUnifiedHeadline = "Installing Omarchy & macOS VM"
+
+    public static func macOSVMStageStatus(for progress: MacOSVMProgress) -> String {
+      let trimmed = progress.detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let detail = (trimmed?.isEmpty == false) ? trimmed : nil
+      switch progress.stage {
+      case .preparingDisk:
+        return detail.map { "Preparing the VMXFER partition: \($0)" }
+          ?? "Preparing the VMXFER partition…"
+      case .downloading:
+        return detail.map { "Downloading macOS: \($0)" }
+          ?? "Downloading macOS…"
+      case .verifying:
+        return detail.map { "Verifying macOS download: \($0)" }
+          ?? "Verifying macOS download…"
+      case .restoring:
+        return detail.map { "Restoring the macOS VM: \($0)" }
+          ?? "Restoring the macOS VM…"
+      case .finishing:
+        return detail.map { "Finishing the macOS VM: \($0)" }
+          ?? "Finishing the macOS VM…"
+      case .packing:
+        return detail.map { "Packing onto VMXFER: \($0)" }
+          ?? "Packing onto VMXFER…"
+      case .checksumming:
+        return detail.map { "Verifying VMXFER copy: \($0)" }
+          ?? "Verifying VMXFER copy…"
+      case .cleaningUp:
+        return detail.map { "Cleaning up temporary files: \($0)" }
+          ?? "Cleaning up temporary files…"
+      case .done:
+        return detail.map { "The macOS VM is ready (\($0))" }
+          ?? "The macOS VM is ready"
+      }
+    }
+    public static let macOSVMWarning = "Keep this Mac on, plugged in, awake and online."
     public static let encryptionChoiceNotRecorded =
       "The encryption choice wasn’t saved, so Omarchy will encrypt its disk at first boot."
     public static let encryptionOptOutRecorded =
       "Disk encryption is off, and that choice was saved."
     public static let encryptionChoiceUnconfirmed =
       "Encryption was recorded, but the installer could not confirm the disk was unmounted."
+    public static let macOSVMAccountNotSaved =
+      "Your guest VM login wasn’t saved, so the macOS VM will use Omarchy’s default login instead."
+    public static let macOSVMAccountUnconfirmed =
+      "Your guest VM login couldn’t be confirmed, and a copy of it may still be on the disk until Omarchy’s first boot removes it. If the macOS VM doesn’t accept it, use Omarchy’s default login."
+    public static let macOSVMNotRecorded =
+      "The macOS VM choice wasn’t saved for Omarchy’s first boot, so the macOS VM wasn’t set up. \(macOSVMLater)"
+    public static let macOSVMLater =
+      "You can set it up later: `omarchy-macos-vm install` in Omarchy shows the manual macOS step."
     public static let prefetchPaused = "Download paused"
     public static let prefetchVerifying = "Verifying the download…"
     public static let prefetchVerified = "Download complete"
@@ -436,6 +525,10 @@
         encryptionChoiceNotRecorded
       case .unconfirmed(let encrypt):
         encrypt ? encryptionChoiceUnconfirmed : encryptionOptOutRecorded
+      case .macOSVMAccountNotSaved:
+        macOSVMAccountNotSaved
+      case .macOSVMAccountUnconfirmed:
+        macOSVMAccountUnconfirmed
       }
     }
 

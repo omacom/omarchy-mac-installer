@@ -168,7 +168,7 @@ There is no `CONTRIBUTING.md`; the conventions below come from `AGENTS.md` and `
 - Swift package: macOS 15+ and Swift 6.2+ (Xcode 26.2 in CI):
 
   ```bash
-  xcrun swift-format lint --strict --recursive Package.swift Sources Tests
+  xcrun swift-format lint --strict --recursive Package.swift Sources Plugins Tests
   xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug
   xcodebuildmcp swift-package test --package-path "$PWD" --configuration release
   ```

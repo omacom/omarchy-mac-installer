@@ -1,6 +1,7 @@
 #if DEBUG && os(macOS)
   import Foundation
   import OmarchyAppleInstallerTrustCore
+  import OmarchyMacOSVM
   import RecoveryAccountCore
 
   public enum InstallerSimulationScenario: String, CaseIterable, Identifiable, Sendable {
@@ -14,6 +15,7 @@
     case emptyReply, helperFailure, degradedProgress, recoveryRetry, manualRecovery
     case shutdownFailure, completed, installationMedia, spaceChanged, preparedResumeMismatch
     case skippedRecoveryAccount, startedRecoveryAccount
+    case macOSVMFailure, macOSVMExistingTransfer
 
     public var id: String { rawValue }
     public var title: String {
@@ -55,6 +57,8 @@
       case .installationMedia: "Installation media required"
       case .spaceChanged: "Space shrinks before install · engine refuses plan"
       case .preparedResumeMismatch: "Prepared resume target changed"
+      case .macOSVMFailure: "macOS VM step fails once while packing"
+      case .macOSVMExistingTransfer: "macOS VM onto an existing VMXFER · shrink macOS"
       }
     }
 
@@ -96,6 +100,10 @@
         "Recovery finished but the optional recovery account was skipped. The page says Omarchy is already installed with an Optional note. Installation → Set Up Recovery Password… shows the Recovery steps with Shut down, which shows the simulated shutdown message, and Cancel returns."
       case .startedRecoveryAccount:
         "Recovery finished and a recovery account was started but never authorized. The page says Omarchy is already installed with an Optional note about finishing it. Installation → Finish Recovery Password… shows the resume and authorize steps with Shut down, and Cancel returns."
+      case .macOSVMFailure:
+        "Tick macOS VM, acknowledge the experimental notice and install. The VM step fails once while packing onto VMXFER: Retry finishes it, Skip goes straight to the Recovery steps. While it runs, Stop the macOS VM step does the same as Skip."
+      case .macOSVMExistingTransfer:
+        "This Mac already has an empty VMXFER partition and the plan shrinks macOS. Tick macOS VM, acknowledge the notice and install: the restore image's download waits for the macOS resize, then starts. While the VM step runs, Stop the macOS VM step shows Stopping… until the step's work ends, then goes to the Recovery steps."
       case .channelUnreachable:
         "The test channel's catalog address returns 404. Its channel label says Couldn’t load, and Continue reports a server problem, never a missing Mac release."
       default:
@@ -120,13 +128,17 @@
     private var currentPrefetchState: PayloadPrefetchState
     private var prefetchObservers = [UUID: @Sendable (PayloadPrefetchState) -> Void]()
     private var prefetchWaiters = [UUID: CheckedContinuation<Void, any Error>]()
+    private var macOSVMImageDownloaded = false
+    private var macOSVMRuns = 0
     public let channel: ReleaseChannel
     private static let simulatedPayloadBytes: UInt64 = 4_000_000_000
+    public let macOSVMSupport: MacOSVMModelSupport
 
     public init(
       scenario: InstallerSimulationScenario, channel: ReleaseChannel = .edge,
       delay: Duration = .milliseconds(600),
-      simulatesBackgroundDownload: Bool? = nil
+      simulatesBackgroundDownload: Bool? = nil,
+      macOSVMSupport: MacOSVMModelSupport = .unverified
     ) {
       let backgroundDownload = simulatesBackgroundDownload ?? (delay > .zero)
       self.scenario = scenario
@@ -134,6 +146,7 @@
       self.delay = delay
       self.simulatesBackgroundDownload = backgroundDownload
       self.currentPrefetchState = backgroundDownload ? .idle : .verified
+      self.macOSVMSupport = scenario == .unsupported ? .unsupported : macOSVMSupport
     }
 
     public var isSimulation: Bool { true }
@@ -389,6 +402,10 @@
     }
 
     public func inspect() async throws -> HostDisplay {
+      lock.withLock {
+        macOSVMImageDownloaded = false
+        macOSVMRuns = 0
+      }
       try await tick()
       return HostDisplay(
         chipAndSpace: "Simulated Mac · 464 GB free", supported: engineSupported,
@@ -402,6 +419,56 @@
             deviceIdentifier: "apple,j614s", modelIdentifier: "Mac16,8",
             supportedDeviceIdentifiers: Self.simulatedCatalogDevices)
           : nil)
+    }
+
+    public func macOSVMHostFacts() async -> MacOSVMHostFacts? {
+      guard macOSVMSupport != .unsupported else { return nil }
+      if scenario == .macOSVMExistingTransfer {
+        return MacOSVMHostFacts(
+          transferPartition: MacOSVMPartition(
+            deviceIdentifier: "disk0s5", sizeBytes: 50_000_000_000),
+          transferAlreadyStaged: false, macOSFreeBytes: 300_000_000_000,
+          transferAvailableBytes: 49_000_000_000)
+      }
+      return MacOSVMHostFacts(
+        transferPartition: nil, transferAlreadyStaged: false, macOSFreeBytes: 300_000_000_000)
+    }
+
+    public func downloadMacOSVMImage(
+      progress: @escaping @Sendable (MacOSVMProgress) -> Void
+    ) async throws {
+      for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        progress(
+          MacOSVMProgress(
+            stage: .downloading, fraction: fraction, detail: "\(Int(fraction * 18)) of 18 GB"))
+        try await Task.sleep(for: delay / 3)
+      }
+      progress(MacOSVMProgress(stage: .verifying, fraction: 1))
+      lock.withLock { macOSVMImageDownloaded = true }
+    }
+
+    public func prepareMacOSVMTransfer() async throws {
+      try await Task.sleep(for: delay / 3)
+    }
+
+    public func runMacOSVMStep(
+      progress: @escaping @Sendable (MacOSVMProgress) -> Void
+    ) async throws {
+      let (downloaded, run) = lock.withLock {
+        macOSVMRuns += 1
+        return (macOSVMImageDownloaded, macOSVMRuns)
+      }
+      for stage in MacOSVMProgress.Stage.allCases where stage != .done {
+        if downloaded, stage == .downloading || stage == .verifying { continue }
+        for fraction in [0.0, 0.5, 1.0] {
+          progress(MacOSVMProgress(stage: stage, fraction: fraction))
+          try await Task.sleep(for: delay / 3)
+        }
+        if stage == .packing, scenario == .macOSVMFailure, run == 1 {
+          throw AccountSetupFailure("Simulated: packing the VM onto VMXFER failed")
+        }
+      }
+      progress(MacOSVMProgress(stage: .done))
     }
 
     /// Today's channels as a Mac sees them: only edge has a Mac release. The
@@ -487,7 +554,8 @@
             bindingDigest: "simulation-tight-\(chosen)", minimumBytes: 40_000_000_000,
             maximumBytes: maximum,
             macOSFreeBeforeAllocationBytes: 80_000_000_000,
-            recommendedOmarchyBytes: 77_000_000_000))
+            recommendedOmarchyBytes: 77_000_000_000,
+            macOSVMSupport: macOSVMSupport))
       }
       progress(AssetProgressUpdate(stage: .planning))
       try await tick()
@@ -499,13 +567,15 @@
       let requested = min(maximum, max(80_000_000_000, omarchyBytes ?? initial))
       let unit = PinnedAsahiPlanRequest.allocationUnitBytes
       let length = scenario == .allocationAligned ? requested - requested % unit : requested
+      let freeSpacePlan = scenario == .freeSpace || scenario == .macOSVMFailure
       return .plan(
         PlanDisplay(
-          diskTotalBytes: scenario == .freeSpace ? 900_000_000_000 : 994_662_584_320,
+          diskTotalBytes: freeSpacePlan ? 900_000_000_000 : 994_662_584_320,
           omarchyBytes: length,
           bindingDigest: "simulation-\(length)", minimumBytes: 80_000_000_000,
           maximumBytes: maximum,
-          fixedMacOSBytes: scenario == .freeSpace ? 100_000_000_000 : nil))
+          fixedMacOSBytes: freeSpacePlan ? 100_000_000_000 : nil,
+          macOSVMSupport: macOSVMSupport))
     }
 
     public func approve() throws {
@@ -517,9 +587,13 @@
     public func execute(
       operation: InstallOperationKind, authorization: MachineOwnerAuthorization,
       encryptLinuxDisk: Bool,
+      setUpMacOSVM: Bool = false,
+      macOSVMAccount: MacOSVMAccount? = nil,
       journal: @escaping @Sendable (Data) -> Void
     ) async throws -> CompletionDisplay {
       _ = encryptLinuxDisk
+      _ = setUpMacOSVM
+      _ = macOSVMAccount
       // The dummy authorization is deliberately never inspected or retained.
       guard hasApprovedPlan else { throw SimulationError.planChanged }
       let attempt = lock.withLock {

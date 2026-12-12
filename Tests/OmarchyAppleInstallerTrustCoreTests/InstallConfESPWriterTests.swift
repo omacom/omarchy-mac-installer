@@ -125,6 +125,27 @@
       XCTAssertEqual(outcome, .unconfirmed(encrypt: true))
     }
 
+    func testWriterReportsAnUnsavedMacOSVMAccountOnItsOwn() async throws {
+      let helper = MockInstallConfESPHelper(result: .failure(.macOSVMAccountNotSaved))
+      let outcome = await InstallConfESPWriter(helper: helper).record(
+        try InstallConf(encrypt: true, lane: "rc"),
+        storeIdentifier: "disk0", offsetBytes: 1, lengthBytes: 2)
+      XCTAssertEqual(outcome, .macOSVMAccountNotSaved)
+      let data = try InstallConfXPCCodec.encode(.macOSVMAccountNotSaved)
+      XCTAssertEqual(try InstallConfXPCCodec.decode(data), .macOSVMAccountNotSaved)
+
+      let unconfirmedHelper = MockInstallConfESPHelper(
+        result: .failure(.macOSVMAccountUnconfirmed))
+      let unconfirmed = await InstallConfESPWriter(helper: unconfirmedHelper).record(
+        try InstallConf(encrypt: true, lane: "rc"),
+        storeIdentifier: "disk0", offsetBytes: 1, lengthBytes: 2)
+      XCTAssertEqual(unconfirmed, .macOSVMAccountUnconfirmed)
+      let unconfirmedData = try InstallConfXPCCodec.encode(.macOSVMAccountUnconfirmed)
+      XCTAssertNotEqual(unconfirmedData, data)
+      XCTAssertEqual(
+        try InstallConfXPCCodec.decode(unconfirmedData), .macOSVMAccountUnconfirmed)
+    }
+
     func testWriterPreservesTypedOutcomesThroughTheXPCCodec() async throws {
       let conf = try InstallConf(encrypt: false, lane: "rc")
       let unmount = await InstallConfESPWriter(
@@ -138,6 +159,16 @@
         try InstallConf(encrypt: true, lane: "stable"),
         storeIdentifier: "disk0", offsetBytes: 1, lengthBytes: 2)
       XCTAssertEqual(readback, .unconfirmed(encrypt: true))
+
+      let account = await InstallConfESPWriter(
+        helper: XPCCodecInstallConfHelper(helperError: .macOSVMAccountNotSaved)
+      ).record(conf, storeIdentifier: "disk0", offsetBytes: 1, lengthBytes: 2)
+      XCTAssertEqual(account, .macOSVMAccountNotSaved)
+
+      let unconfirmedAccount = await InstallConfESPWriter(
+        helper: XPCCodecInstallConfHelper(helperError: .macOSVMAccountUnconfirmed)
+      ).record(conf, storeIdentifier: "disk0", offsetBytes: 1, lengthBytes: 2)
+      XCTAssertEqual(unconfirmedAccount, .macOSVMAccountUnconfirmed)
 
       let mount = await InstallConfESPWriter(
         helper: XPCCodecInstallConfHelper(helperError: .mountFailed)
