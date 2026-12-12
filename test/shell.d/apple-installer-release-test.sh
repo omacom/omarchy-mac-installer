@@ -184,7 +184,14 @@ case "$1 $2" in
       ls "$GH_SERVER"
     fi
     ;;
-  "release create") ;;
+  "release create")
+    args=("$@")
+    for (( i = 0; i < ${#args[@]}; i++ )); do
+      if [[ ${args[i]} == --notes && -n ${GH_NOTES_OUT:-} ]]; then
+        printf '%s' "${args[i + 1]}" >"$GH_NOTES_OUT"
+      fi
+    done
+    ;;
   "release upload")
     shift 5
     for file in "$@"; do
@@ -224,6 +231,36 @@ cmp -s "$dmg" "$server/${dmg##*/}" && cmp -s "$dmg.sha256" "$server/${dmg##*/}.s
   fail "publish-app uploads the dmg and its sha256"
 grep -q '^release download v2.2.0' "$test_tmp/gh.log" || fail "publish-app downloads its files back"
 pass "publish-app creates a draft prerelease, never latest, and checks what it uploaded"
+
+fresh
+printf '# Release Notes\r\n\r\n## 2.2.0 — Test Release\r\n\r\n- First change (#101).\r\n\r\n```markdown\r\n## Not a section break\r\n```\r\n\r\n- Second change (#102).\r\n\r\n```inline-span```\r\n\r\n##\t2.1.0\r\n\r\n- Older release note.\r\n' >"$test_tmp/CHANGELOG.md"
+output=$(publish env GH_STATE=missing GH_TAGGED=abcdef1234567890 RELEASE_COMMIT=abcdef1234567890 \
+  OMARCHY_CHANGELOG_FILE="$test_tmp/CHANGELOG.md" GH_NOTES_OUT="$test_tmp/notes.txt") ||
+  fail "publish-app uses matching CHANGELOG.md section" "$output"
+notes_body=$(cat "$test_tmp/notes.txt")
+[[ $notes_body == *"Notarized installer app 2.2.0 from main abcdef1."* \
+  && $notes_body == *"- First change (#101)."* \
+  && $notes_body == *"## Not a section break"* \
+  && $notes_body == *"- Second change (#102)."* \
+  && $notes_body != *"Older release note"* \
+  && $notes_body != *$'\r'* ]] ||
+  fail "publish-app extracts only the matching CHANGELOG.md section across CRLF, fences, and tab headings" "$notes_body"
+pass "publish-app populates draft release notes from CHANGELOG.md (CRLF, code fences, tab headings)"
+
+fresh
+printf '# Release Notes\n\n## 2.1.0\n\n- Older release note.\n' >"$test_tmp/CHANGELOG-other.md"
+output=$(publish env GH_STATE=missing OMARCHY_CHANGELOG_FILE="$test_tmp/CHANGELOG-other.md" \
+  GH_NOTES_OUT="$test_tmp/notes-unmatched.txt") ||
+  fail "publish-app falls back when CHANGELOG.md lacks the version" "$output"
+[[ $(cat "$test_tmp/notes-unmatched.txt") == "Draft: notarized installer app 2.2.0."* ]] ||
+  fail "publish-app uses fallback draft notes when no section matches" "$(cat "$test_tmp/notes-unmatched.txt")"
+fresh
+output=$(publish env GH_STATE=missing OMARCHY_CHANGELOG_FILE="$test_tmp/no-such-changelog.md" \
+  GH_NOTES_OUT="$test_tmp/notes-missing.txt") ||
+  fail "publish-app falls back when CHANGELOG.md is absent" "$output"
+[[ $(cat "$test_tmp/notes-missing.txt") == "Draft: notarized installer app 2.2.0."* ]] ||
+  fail "publish-app uses fallback draft notes when file is absent" "$(cat "$test_tmp/notes-missing.txt")"
+pass "publish-app falls back cleanly when CHANGELOG.md is missing or lacks the version"
 
 fresh
 output=$(publish env GH_STATE=missing GH_TAGGED=other) && fail "publish-app refuses a tag that moved" "$output"
