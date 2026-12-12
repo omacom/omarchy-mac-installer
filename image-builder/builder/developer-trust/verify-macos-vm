@@ -371,7 +371,7 @@ def main(argv=None):
         parser.add_argument(f'--{name}-sha256', required=True)
     try:
         files = verify(parser.parse_args(argv))
-    except Exception as error:  # noqa: BLE001 - whatever goes wrong refuses, with the same message.
+    except Exception as error:  # noqa: BLE001
         reason = error if isinstance(error, (Refused, OSError)) else f'unexpected {type(error).__name__}: {error}'
         print(f'omarchy-developer-verify: refused: {reason}', file=sys.stderr)
         print('omarchy-developer-verify: the macOS VM stack is not installed; nothing falls back to another source',
