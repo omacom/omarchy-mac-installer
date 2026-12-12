@@ -367,16 +367,17 @@ class InspectionTest(unittest.TestCase):
                 change()
                 self.assertFails("limine-uki", pattern)
 
-    def limine_cmdline(self, defaults, uki, drop_ins=None, menu_cmdline=None):
+    def limine_cmdline(self, defaults, uki, drop_ins=None, menu_cmdline=None, section=None):
         """Writes /etc/default/limine's command line lines DEFAULTS, the DROP_INS
-        ({path: text}) and a UKI embedding UKI, then validates the Limine artifacts."""
+        ({path: text}) and a UKI embedding UKI (or, given, the .cmdline SECTION
+        as is), then validates the Limine artifacts."""
         limine = inspection.limine
         fixtures.write(self.root, "etc/default/limine", 'ESP_PATH="/boot/efi"\n' + defaults)
         for rel, text in (drop_ins or {}).items():
             fixtures.write(self.root, rel, text)
         path = self.root / "boot/efi/EFI/Linux/omarchy_linux-aurora.efi"
         sections = limine.pe_sections(path)
-        sections[".cmdline"] = uki.encode() + b" \n\0"
+        sections[".cmdline"] = section if section is not None else uki.encode() + b" \n\0"
         data = fixtures.pe_image(sections)
         path.write_bytes(data)
         menu = self.root / "boot/efi/limine.conf"
@@ -514,10 +515,11 @@ class InspectionTest(unittest.TestCase):
                 self.limine_cmdline(extend, f"{base} b=2 a=1", two, menu_cmdline=base)
 
     def test_limine_menu_command_line_is_the_form_limine_entry_tool_writes(self):
-        """Omarchy's drop-in leads its values with a space and repeats words: the
-        UKI keeps the composed line as is (limine-entry-tool 1.40.0's output for
-        these files); --add-uki writes the menu's cmdline: without repeated words
-        or extra spaces."""
+        """Omarchy's drop-in leads its values with a space and repeats words:
+        limine-entry-tool 1.40.0 composes the line with double spaces, and
+        mkinitcpio 42.2 embeds it with each run of spaces squeezed to one and
+        every word kept; --add-uki writes the menu's cmdline: without repeated
+        words or extra spaces."""
         limine = inspection.limine
         base = self.inspect()["uki"]["cmdline"]
         drop_in = {"etc/limine-entry-tool.d/omarchy-defaults.conf":
@@ -526,25 +528,32 @@ class InspectionTest(unittest.TestCase):
                    '# Unpack synchronously.\nKERNEL_CMDLINE[default]+=" initramfs_async=0"\n'}
         defaults = f'KERNEL_CMDLINE[default]+="{base}"\n'
         raw = f"{base}  initramfs_async=0  quiet splash loglevel=0 systemd.show_status=false"
+        squeezed = f"{base} initramfs_async=0 quiet splash loglevel=0 systemd.show_status=false"
         cleaned = f"{base} initramfs_async=0 systemd.show_status=false"
+        self.assertEqual(limine.uki_cmdline_section(raw), squeezed.encode() + b" \n\0")
         for name, menu in (("the menu's form", cleaned), ("no menu override", None)):
             with self.subTest(name):
                 self.setUp()
-                sections = self.limine_cmdline(defaults, raw, drop_in, menu_cmdline=menu)
-                self.assertEqual(sections[".cmdline"], raw.encode() + b" \n\0")
+                sections = self.limine_cmdline(defaults, squeezed, drop_in, menu_cmdline=menu)
+                self.assertEqual(sections[".cmdline"], squeezed.encode() + b" \n\0")
                 self.assertEqual(self.inspect()["checks"]["limine-uki"]["result"], "passed")
-        for name, menu in (("the UKI's raw line", raw), ("a word missing", cleaned.replace(" initramfs_async=0", "")),
+        with self.subTest("the composed line's spaces, which mkinitcpio does not embed"):
+            self.setUp()
+            with self.assertRaisesRegex(limine.ContractError, "differs from finalized defaults and drop-ins"):
+                self.limine_cmdline(defaults, raw, drop_in, menu_cmdline=cleaned)
+        for name, menu in (("the UKI's raw line", raw), ("the UKI's line", squeezed),
+                           ("a word missing", cleaned.replace(" initramfs_async=0", "")),
                            ("an extra word", cleaned + " nomodeset"), ("another order", f"initramfs_async=0 {base}")):
             with self.subTest(name):
                 self.setUp()
                 with self.assertRaisesRegex(limine.ContractError, "overrides the verified"):
-                    self.limine_cmdline(defaults, raw, drop_in, menu_cmdline=menu)
+                    self.limine_cmdline(defaults, squeezed, drop_in, menu_cmdline=menu)
         with self.subTest("a repeated root, which the menu's form would hide"):
             self.setUp()
             root = next(word for word in base.split() if word.startswith("root="))
             repeated = {"etc/limine-entry-tool.d/10-root.conf": f'KERNEL_CMDLINE[default]+=" {root}"\n'}
             with self.assertRaisesRegex(limine.ContractError, "unsafe"):
-                self.limine_cmdline(defaults, f"{base}  {root}", repeated, menu_cmdline=base)
+                self.limine_cmdline(defaults, f"{base} {root}", repeated, menu_cmdline=base)
         self.assertEqual(limine.menu_cmdline(raw), cleaned)
 
     def test_built_command_line_is_limine_entry_tools(self):
@@ -552,9 +561,119 @@ class InspectionTest(unittest.TestCase):
         uki = self.root / "boot/efi/EFI/Linux/omarchy_linux-aurora.efi"
         line = limine.pe_sections(uki)[".cmdline"][:-3].decode()
         limine.check_built_cmdline(uki, line)
-        for expected in ("", line + " a=1", line.replace(" splash", ""), line + "\nother"):
+        limine.check_built_cmdline(uki, line.replace(" ", "  ") + "  ")
+        for expected in ("", line + " a=1", line.replace(" splash", ""), line + "\nother", "#" + line,
+                         line + "\r", line + "\0", line.replace(" ", "\t", 1), line.replace(" splash", "") + " splash"):
             with self.subTest(expected=expected), self.assertRaises(limine.ContractError):
                 limine.check_built_cmdline(uki, expected)
+
+    def test_mkinitcpio_cmdline_section_is_mkinitcpio_42_2s(self):
+        """mkinitcpio 42.2's build_uki (usr/bin/mkinitcpio:610):
+        printf '%s\\n\\0' "$(grep -ha -- '^[^#]' FILE | tr -s '\\n' ' ')"."""
+        section = inspection.limine.mkinitcpio_cmdline_section
+        cases = {
+            "one line": ("a b\n", b"a b \n\0"),
+            "no final newline": ("a b", b"a b \n\0"),
+            "runs of spaces": ("a  b   c\n", b"a b c \n\0"),
+            "trailing spaces": ("a b   \n", b"a b \n\0"),
+            "a leading space": ("  a b\n", b" a b \n\0"),
+            "tabs are not squeezed": ("a\t\tb \tc\n", b"a\t\tb \tc \n\0"),
+            "repeated words": ("quiet a quiet a\n", b"quiet a quiet a \n\0"),
+            "lines": ("a\nb  \n c\n", b"a b c \n\0"),
+            "comments and empty lines": ("# x\n\na\n#b\n\n c#d\n", b"a c#d \n\0"),
+            "nothing": ("# x\n\n", b"\n\0"),
+            "a carriage return": ("a \r\n", b"a \r \n\0"),
+        }
+        for name, (text, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(section(text), expected)
+        with self.assertRaisesRegex(inspection.limine.ContractError, "NUL"):
+            section("a\0b\n")
+
+    CAPTURED_DEFAULTS = (
+        'TARGET_OS_NAME="Omarchy"\nENABLE_UKI=yes\nCUSTOM_UKI_NAME="omarchy"\nFIND_BOOTLOADERS=no\n'
+        'KERNEL_CMDLINE[default]+="root=UUID=4f4d5801-524f-4f54-8000-000000000001 rw '
+        'rootflags=subvol=@,x-systemd.device-timeout=0 zswap.enabled=0 rootfstype=btrfs quiet splash loglevel=0 '
+        'systemd.show_status=false rd.udev.log_level=0 vt.global_cursor_default=0 plymouth.ignore-serial-consoles"\n')
+    CAPTURED_DROP_IN = (
+        'TARGET_OS_NAME="Omarchy"\n\n'
+        'KERNEL_CMDLINE[default]+=" quiet splash loglevel=0 systemd.show_status=false rd.udev.log_level=0 '
+        'vt.global_cursor_default=0"\n\n'
+        '# Unpack synchronously until the race is fixed upstream.\n'
+        'KERNEL_CMDLINE[default]+=" initramfs_async=0"\n\n'
+        '# A dumb $TERM for the console makes systemd skip the query.\n'
+        'KERNEL_CMDLINE[default]+=" systemd.tty.term.console=dumb"\n\nCUSTOM_UKI_NAME="omarchy"\nENABLE_UKI=yes\n')
+    CAPTURED_SECTION = (
+        b"root=UUID=4f4d5801-524f-4f54-8000-000000000001 rw rootflags=subvol=@,x-systemd.device-timeout=0 "
+        b"zswap.enabled=0 rootfstype=btrfs quiet splash loglevel=0 systemd.show_status=false "
+        b"rd.udev.log_level=0 vt.global_cursor_default=0 plymouth.ignore-serial-consoles "
+        b"systemd.tty.term.console=dumb initramfs_async=0 quiet splash loglevel=0 "
+        b"systemd.show_status=false rd.udev.log_level=0 vt.global_cursor_default=0 \n\0")
+
+    def captured_uki(self, section):
+        uki = self.root / "boot/efi/EFI/Linux/omarchy_linux-aurora.efi"
+        sections = inspection.limine.pe_sections(uki)
+        sections[".cmdline"] = section
+        uki.write_bytes(fixtures.pe_image(sections))
+        return uki
+
+    def test_a_real_mkinitcpio_42_2_uki_command_line(self):
+        limine = inspection.limine
+        self.assertEqual(hashlib.sha256(self.CAPTURED_SECTION).hexdigest(),
+                         "5f5df601ab2d3668f4bed2a27d6b4918b568b9bc5ef7d896e7c3b154f13174d9")
+        drop_in = {"etc/limine-entry-tool.d/omarchy-defaults.conf": self.CAPTURED_DROP_IN}
+        fixtures.write(self.root, "etc/default/limine", self.CAPTURED_DEFAULTS)
+        fixtures.write(self.root, "etc/limine-entry-tool.d/omarchy-defaults.conf", self.CAPTURED_DROP_IN)
+        composed = limine.composed_cmdline(self.root, "linux-aurora")
+        self.assertEqual(composed, (
+            "root=UUID=4f4d5801-524f-4f54-8000-000000000001 rw rootflags=subvol=@,x-systemd.device-timeout=0 "
+            "zswap.enabled=0 rootfstype=btrfs quiet splash loglevel=0 systemd.show_status=false rd.udev.log_level=0 "
+            "vt.global_cursor_default=0 plymouth.ignore-serial-consoles  systemd.tty.term.console=dumb  "
+            "initramfs_async=0  quiet splash loglevel=0 systemd.show_status=false rd.udev.log_level=0 "
+            "vt.global_cursor_default=0"))
+        self.assertNotEqual(self.CAPTURED_SECTION, composed.encode() + limine.UKI_CMDLINE_END)
+        self.assertEqual(limine.uki_cmdline_section(composed), self.CAPTURED_SECTION)
+        line = self.CAPTURED_SECTION[:-3].decode()
+        uuid, other = "4f4d5801-524f-4f54-8000-000000000001", "4f4d5801-524f-4f54-8000-000000000002"
+        changed = {
+            "the composed line as is": composed.encode() + limine.UKI_CMDLINE_END,
+            "a wrong word": line.replace("splash", "nosplash", 1).encode() + limine.UKI_CMDLINE_END,
+            "a dropped word": line.replace(" zswap.enabled=0", "").encode() + limine.UKI_CMDLINE_END,
+            "two words swapped": line.replace("rw rootflags", "rootflags", 1).replace(
+                "rootfstype=btrfs", "rootfstype=btrfs rw").encode() + limine.UKI_CMDLINE_END,
+            "another root": line.replace(uuid, other).encode() + limine.UKI_CMDLINE_END,
+            "another subvolume": line.replace("subvol=@,", "subvol=@home,").encode() + limine.UKI_CMDLINE_END,
+            "an encrypted root": (line + " rd.luks.name=x=root").encode() + limine.UKI_CMDLINE_END,
+            "a repeated word removed": line.rsplit(" quiet splash", 1)[0].encode()
+            + b" loglevel=0 systemd.show_status=false rd.udev.log_level=0 vt.global_cursor_default=0"
+            + limine.UKI_CMDLINE_END,
+            "the words deduplicated": limine.menu_cmdline(line).encode() + limine.UKI_CMDLINE_END,
+            "no trailing space": line.encode() + b"\n\0",
+            "no NUL": line.encode() + b" \n",
+            "no newline": line.encode() + b" \0",
+            "two trailing spaces": line.encode() + b"  \n\0",
+            "trailing bytes": self.CAPTURED_SECTION + b"x",
+            "a second NUL": self.CAPTURED_SECTION + b"\0",
+            "a tab for a space": line.replace(" ", "\t", 1).encode() + limine.UKI_CMDLINE_END,
+            "a double space": line.replace(" ", "  ", 1).encode() + limine.UKI_CMDLINE_END,
+            "a leading space": b" " + self.CAPTURED_SECTION,
+        }
+        with self.subTest("the real UKI, at build time"):
+            limine.check_built_cmdline(self.captured_uki(self.CAPTURED_SECTION), composed)
+        with self.subTest("the real UKI, at inspection"):
+            sections = self.limine_cmdline(self.CAPTURED_DEFAULTS, "", drop_in, section=self.CAPTURED_SECTION,
+                                           menu_cmdline=limine.menu_cmdline(composed))
+            self.assertEqual(limine.kernel_cmdline(self.root, "linux-aurora", sections), line)
+            report = self.inspect()
+            self.assertEqual(report["checks"]["limine-uki"]["result"], "passed", report["checks"]["limine-uki"])
+            self.assertEqual(report["uki"]["cmdline"], line)
+        for name, section in changed.items():
+            with self.subTest(name, at="build"), self.assertRaisesRegex(limine.ContractError, "not limine-entry-tool's"):
+                limine.check_built_cmdline(self.captured_uki(section), composed)
+            with self.subTest(name, at="inspection"):
+                self.setUp()
+                with self.assertRaisesRegex(limine.ContractError, "UKI command line differs from finalized defaults"):
+                    self.limine_cmdline(self.CAPTURED_DEFAULTS, "", drop_in, section=section)
 
     def test_embedded_initramfs_without_the_boot_packages_hooks(self):
         limine = inspection.limine

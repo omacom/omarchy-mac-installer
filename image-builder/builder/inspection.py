@@ -522,7 +522,7 @@ def check_limine(root: Path, candidates: Candidates, report: dict) -> str:
     require(sections[".linux"] == candidates.member(KERNEL, f"usr/lib/modules/{release}/vmlinuz"),
             "the UKI's kernel is not the set's")
     report["uki"] = {"release": release, "initramfs_bytes": len(sections[".initrd"]),
-                     "cmdline": sections[".cmdline"].rstrip(b"\0 \n").decode(errors="replace")}
+                     "cmdline": limine.uki_cmdline(sections)}
     return f"Limine at BOOTAA64.EFI boots omarchy_{KERNEL}.efi ({release}) with the set's kernel"
 
 
