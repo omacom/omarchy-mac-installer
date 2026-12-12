@@ -43,6 +43,20 @@ the release profile, no test image pin, and the native Recovery app pinned in
 its inputs, declared in installer_data (recovery_gui) and carried under
 esp/aurora/recovery/, since the installer finishes every public install with it.
 
+A developer build (DEVELOPER IMAGES ONLY: its inputs record pins
+developer_trust_policy_sha256= and developer_trust_key_sha256=, and for the
+macOS VM stack macos_vm_repository_db_sha256=) records developer_only=true in
+IMAGE and PROVENANCE, and PROVENANCE names the developer signer and every stack
+package and the repository database, matched to what INSPECTION read in the
+image (its developer_trust and macos_vm). IMAGE and PROVENANCE both name the
+hold of the matched set (builder/developer_hold.py: developer_retained=,
+developer_guarded=, developer_retention_sha256= for the IgnorePkg block,
+developer_hold_hook= and developer_hold_guard= as path|sha256, and
+developer_hold_channel_database_sha256=, which must be the pinned
+omarchy_db_sha256) that INSPECTION read in @ and @factory. A record that names
+any of it without the others, or a channel build that names any, is refused;
+mac-release-guard refuses every developer build.
+
 image and tree refuse lab access (builder/lab_access.py) in every subvolume,
 @factory and the initramfs, unless --profile lab names an edge lab image; a lab
 image must then carry exactly the lab overlay. IMAGE and PROVENANCE record a
@@ -871,6 +885,9 @@ def check_provenance(lane: str, directory: Path) -> None:
     check_receipt_record(lane, report.get("install_receipt"), fields, payload)
     channel = is_channel(fields, "input.")
     if channel:
+        require(not developer_inputs(fields, "input."), "a channel build names developer trust")
+    check_developer_records(fields, report)
+    if channel:
         # The -dev runtime ships no source revision; the channel database and its archives name it.
         require(report.get("set_kind") == "channel"
                 and [report.get("database_sha256")] == fields.get("input.omarchy_db_sha256")
@@ -890,6 +907,132 @@ def check_provenance(lane: str, directory: Path) -> None:
             "PROVENANCE or INSPECTION records a retired hardware profile")
     check_payload(lane, payload, installer_data, profile,
                   fields.get("input.recovery_app_manifest_sha256", [""])[0])
+
+
+DEVELOPER_INPUTS = ("developer_trust_policy_sha256", "developer_trust_key_sha256")
+MACOS_VM_INPUTS = ("macos_vm_repository_db_sha256",)
+DEVELOPER_RECORDS = ("developer_only", "developer_trust_label", "developer_signer")
+RETENTION_RECORDS = ("developer_retained", "developer_guarded", "developer_retention_sha256", "developer_hold_hook",
+                     "developer_hold_guard", "developer_hold_channel_database_sha256")
+HOLD_HOOK = "/usr/share/libalpm/hooks/00-omarchy-developer-hold.hook"
+HOLD_GUARD = "/usr/lib/omarchy/developer-hold/omarchy-developer-hold"
+MACOS_VM_RECORDS = ("macos_vm_installed", "macos_vm_staged", "macos_vm_repository_db", "macos_vm_staging_directory",
+                    "macos_vm_first_boot_unit", "macos_vm_first_boot_file")
+
+
+def developer_inputs(fields: dict[str, list[str]], prefix: str = "") -> tuple[str, ...]:
+    """The developer inputs a record names: none, the developer trust, or the trust and the macOS VM stack."""
+    named = [key for key in (*DEVELOPER_INPUTS, *MACOS_VM_INPUTS) if f"{prefix}{key}" in fields]
+    require(named in ([], list(DEVELOPER_INPUTS), [*DEVELOPER_INPUTS, *MACOS_VM_INPUTS]),
+            "the record names part of a developer image's inputs")
+    for key in named:
+        values = fields[f"{prefix}{key}"]
+        require(len(values) == 1 and re.fullmatch(r"[0-9a-f]{64}", values[0]) is not None,
+                f"the record names a malformed {key}")
+    return tuple(named)
+
+
+def stack_lines(packages: list[dict]) -> list[str]:
+    keys = ("name", "version", "filename", "sha256", "signature_sha256", "source_repository", "source_commit")
+    return sorted("|".join(str(package.get(key)) for key in keys) for package in packages)
+
+
+def check_developer_records(fields: dict[str, list[str]], report: dict) -> None:
+    """A developer build's PROVENANCE names the developer trust and macOS VM stack its inputs pin, as
+    INSPECTION read them in the image; any other build names none of them."""
+    named = developer_inputs(fields, "input.")
+    trust, stack = report.get("developer_trust"), report.get("macos_vm")
+    if not named:
+        require(not any(key in fields for key in (*DEVELOPER_RECORDS, *RETENTION_RECORDS, *MACOS_VM_RECORDS)),
+                "PROVENANCE records a developer image its inputs do not pin")
+        require(trust is None and stack is None and report.get("developer_retention") is None,
+                "INSPECTION inspected a developer image its inputs do not pin")
+        return
+    require(fields.get("developer_only") == ["true"], "PROVENANCE does not record developer_only=true")
+    require(isinstance(trust, dict) and trust.get("developer_only") is True, "INSPECTION read no developer trust")
+    signer = trust.get("fingerprint")
+    require([trust.get("policy_sha256")] == fields["input.developer_trust_policy_sha256"]
+            and [trust.get("key_sha256")] == fields["input.developer_trust_key_sha256"]
+            and [signer] == fields.get("developer_signer") == fields.get("input.candidate_signer")
+            and [trust.get("label")] == fields.get("developer_trust_label"),
+            "PROVENANCE's developer trust is not the one INSPECTION read and the inputs pin")
+    require(signer not in _module("candidate_set").PRODUCTION_FINGERPRINTS,
+            "a developer build names a production signing key")
+    vm_hook = {line.split("|", 1)[0] for line in fields.get("macos_vm_installed", [])}
+    require(vm_hook <= {value.split("|")[0] for value in fields.get("candidate", [])},
+            "PROVENANCE does not install the macOS VM hook from the candidate set")
+    check_retention_records(fields, report.get("developer_retention"), "PROVENANCE")
+    require(vm_hook <= set(fields["developer_retained"][0].split()),
+            "PROVENANCE's developer retention does not keep the macOS VM hook")
+    if "macos_vm_repository_db_sha256" not in named:
+        require(not any(key in fields for key in MACOS_VM_RECORDS) and stack is None,
+                "PROVENANCE or INSPECTION records a macOS VM stack the inputs do not pin")
+        return
+    require(isinstance(stack, dict), "INSPECTION read no macOS VM stack")
+    database = stack.get("repository_db", {})
+    require([database.get("sha256")] == fields["input.macos_vm_repository_db_sha256"]
+            and fields.get("macos_vm_repository_db") == [
+                f"{database.get('filename')}|{database.get('sha256')}|{database.get('signature_sha256')}"]
+            and fields.get("macos_vm_staging_directory") == [stack.get("staging_directory")],
+            "PROVENANCE's macOS VM repository is not the one INSPECTION read and the inputs pin")
+    for key, group in (("macos_vm_installed", "installed"), ("macos_vm_staged", "staged")):
+        require(sorted(fields.get(key, [])) == stack_lines(stack.get(group, [])) and fields.get(key),
+                f"PROVENANCE's {key} packages are not the ones INSPECTION read")
+    installed = {value.split("|")[1] for value in fields.get("package", [])}
+    staged = {line.split("|", 1)[0] for line in fields["macos_vm_staged"]}
+    require(not staged & installed, "PROVENANCE installs a macOS VM package the image only stages")
+    check_first_boot_records(fields, stack.get("first_boot"))
+
+
+def check_retention_records(fields: dict[str, list[str]], retention: object, where: str) -> None:
+    """A developer image's hold of its matched set, as WHERE records it, is the one INSPECTION read in @ and
+    @factory: the same held and guarded packages, IgnorePkg block, pacman hook and guard, derived from the
+    channel database the inputs pin."""
+    require(isinstance(retention, dict) and isinstance(retention.get("retained"), list)
+            and isinstance(retention.get("guarded"), list) and retention["retained"]
+            and all(isinstance(retention.get(part), dict) for part in ("hook", "guard")),
+            "INSPECTION read no developer update retention")
+    for key in RETENTION_RECORDS:
+        once(fields, key, where)
+    retained, guarded = fields["developer_retained"][0].split(), fields["developer_guarded"][0].split()
+    names = re.compile(r"[a-z0-9@_+][a-z0-9@._+-]*")
+    digest = re.compile(r"[0-9a-f]{64}")
+    require(retained and all(names.fullmatch(name) for name in retained + guarded)
+            and retained == sorted(set(retained)) and guarded == sorted(set(guarded)) and not set(retained) & set(guarded)
+            and digest.fullmatch(fields["developer_retention_sha256"][0]) is not None
+            and digest.fullmatch(fields["developer_hold_channel_database_sha256"][0]) is not None
+            and all(re.fullmatch(re.escape(path) + r"\|[0-9a-f]{64}", fields[key][0]) is not None
+                    for key, path in (("developer_hold_hook", HOLD_HOOK), ("developer_hold_guard", HOLD_GUARD))),
+            f"{where} has a malformed developer update retention")
+    require(retained == retention["retained"] and guarded == retention["guarded"]
+            and fields["developer_retention_sha256"] == [retention.get("sha256")]
+            and fields["developer_hold_channel_database_sha256"] == [retention.get("channel_database_sha256")]
+            and all(fields[f"developer_hold_{part}"] == [f"{retention[part].get('path')}|{retention[part].get('sha256')}"]
+                    for part in ("hook", "guard")),
+            f"{where}'s developer update retention is not the one INSPECTION read")
+    require(fields["developer_hold_channel_database_sha256"] == fields.get("input.omarchy_db_sha256"),
+            f"{where}'s developer hold was not derived from the channel database the inputs pin")
+    installed = {value.split("|")[0] for value in fields.get("candidate", [])}
+    require(not installed or set(retained) <= installed,
+            f"{where}'s developer update retention keeps a package the image does not install from the set")
+
+
+def check_first_boot_records(fields: dict[str, list[str]], gate: object) -> None:
+    """The first-boot gate PROVENANCE records (the setup unit and the sha256 of the verifier, every sealed
+    trust file and the drop-in) is the one INSPECTION read in the image, whole."""
+    candidate_set = _module("candidate_set")
+    require(isinstance(gate, dict) and isinstance(gate.get("files"), dict), "INSPECTION read no first-boot gate")
+    unit = gate.get("unit")
+    trust = f"/{candidate_set.FIRST_BOOT_TRUST}"
+    expected = {f"{trust}/{candidate_set.FIRST_BOOT_VERIFIER}", *(f"{trust}/{name}" for name in candidate_set.FIRST_BOOT_FILES),
+                "/" + candidate_set.dropin_path(str(unit))}
+    require(set(gate["files"]) == expected and gate.get("drop_in") == "/" + candidate_set.dropin_path(str(unit))
+            and all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for v in gate["files"].values()),
+            "INSPECTION's first-boot gate is not whole")
+    require(fields.get("macos_vm_first_boot_unit") == [unit]
+            and sorted(fields.get("macos_vm_first_boot_file", [])) == sorted(f"{path}|{sha256}" for path, sha256
+                                                                          in gate["files"].items()),
+            "PROVENANCE's first-boot gate is not the one INSPECTION read")
 
 
 def check_receipt_record(lane: str, receipt: object, fields: dict[str, list[str]], payload: Path) -> None:
@@ -981,7 +1124,13 @@ def check_descriptor(lane: str, directory: Path) -> None:
     require(fields.get("lane") == [lane], f"IMAGE does not describe a {lane} image")
     require(fields.get("platform") == [PLATFORM], f"IMAGE does not describe an {PLATFORM} image")
     channel = is_channel(fields)
-    image_inputs = (*(CHANNEL_IMAGE_INPUTS if channel else IMAGE_INPUTS), *(RELEASE_INPUTS if lane != "edge" else ()))
+    inputs = directory / "inputs"
+    require(inputs.is_file(), "the inputs record is not beside IMAGE")
+    developer = developer_inputs(parse_fields(inputs))
+    require(developer_inputs(fields) == developer, "IMAGE and the inputs record name different developer inputs")
+    require(not (channel and developer), "a channel build names developer trust")
+    image_inputs = (*(CHANNEL_IMAGE_INPUTS if channel else IMAGE_INPUTS), *developer,
+                    *(RELEASE_INPUTS if lane != "edge" else ()))
     require(lane != "edge" or not set(RELEASE_INPUTS) & set(fields), "an edge IMAGE names no release")
     for key in (*image_inputs, "input_digest", "package_set_sha256", "hardware_setup", "builder_commit",
                 "builder_tree_clean"):
@@ -1003,6 +1152,14 @@ def check_descriptor(lane: str, directory: Path) -> None:
     for key in ("package_set_sha256", "hardware_setup", "builder_commit", "builder_tree_clean"):
         require(provenance_fields.get(key) == fields[key], f"IMAGE {key} does not match PROVENANCE")
     require(provenance_fields.get("built") == fields.get("built"), "IMAGE built does not match PROVENANCE")
+    require(fields.get("developer_only") == (["true"] if developer else None)
+            and provenance_fields.get("developer_only") == fields.get("developer_only"),
+            "IMAGE developer_only does not match the inputs record and PROVENANCE")
+    for key in RETENTION_RECORDS:
+        if developer:
+            once(fields, key, "IMAGE")
+        require(provenance_fields.get(key) == fields.get(key) and (key in fields) == bool(developer),
+                f"IMAGE {key} does not match the inputs record and PROVENANCE")
     profile = check_recorded_profile(lane, fields, "IMAGE")
     for key in ("profile", "lab_access_sha256"):
         require(provenance_fields.get(key) == fields.get(key), f"IMAGE {key} does not match PROVENANCE")

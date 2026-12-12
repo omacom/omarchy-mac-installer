@@ -21,6 +21,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import unicodedata
 import zlib
 
 HERE = Path(__file__).resolve().parent
@@ -76,6 +77,7 @@ candidate_set = _load("candidate_set", "candidate_set.py")
 limine = _load("apple_limine", "apple_limine.py")
 installed_system = _load("verify_installed_system", "verify_installed_system.py")
 test_image_pin = _load("test_image_pin", "test_image_pin.py")
+developer_hold = _load("developer_hold", "developer_hold.py")
 channel_set = _load("channel_set", "channel_set.py")
 
 
@@ -109,8 +111,8 @@ class Candidates:
         require("hardware_profile" not in self.summary, "the set records a retired hardware profile")
         require(self.kind in ("candidate", "channel"), f"the set is of an unknown kind: {self.kind}")
         self.roles = {p.get("role", p["name"]): p["name"] for p in self.summary["packages"]}
-        # The set's packages the image installs: all but a Stage 1 source carried for its archive alone.
-        self.installed = {name: p for name, p in self.packages.items() if p.get("group") != "stage1"}
+        self.installed = {name: p for name, p in self.packages.items()
+                          if p.get("group") not in ("stage1", "macos-vm-staged")}
         self._listings: dict[str, list[str]] = {}
 
     def target_fields(self) -> tuple[str, ...]:
@@ -178,7 +180,9 @@ def check_candidate_versions(root: Path, candidates: Candidates, report: dict) -
         require(versions.get(name) == package["version"],
                 f"{name} is {versions.get(name) or 'not installed'}, the set has {package['version']}")
     for name in sorted(set(candidates.packages) - set(candidates.installed)):
-        require(name not in versions, f"{name} is installed, but the set carries it only for its raw Stage 1")
+        why = ("stages it for first boot only" if candidates.packages[name].get("group") == "macos-vm-staged"
+               else "carries it only for its raw Stage 1")
+        require(name not in versions, f"{name} is installed, but the set {why}")
     return f"all {len(candidates.installed)} candidate packages installed at the set's versions"
 
 
@@ -783,7 +787,8 @@ def pacman_templates(root: Path, channel: str) -> tuple[str, Path, Path]:
     return kind, template, mirrorlist
 
 
-def check_pacman_config(root: Path, channel: str, candidates: Candidates) -> str:
+def check_pacman_config(root: Path, channel: str, candidates: Candidates, factory: Path | None = None,
+                        report: dict | None = None) -> str:
     kind, template, mirrorlist = pacman_templates(root, channel)
     mirrors = "aarch64-apple" if mirrorlist.parent.name == "aarch64-apple" else "aarch64"
     require(template.is_file(), f"the image ships no Apple Silicon pacman configuration for {channel}")
@@ -796,16 +801,97 @@ def check_pacman_config(root: Path, channel: str, candidates: Candidates) -> str
             and bool(drop_helper.stat().st_mode & stat.S_IXUSR)):
         drop_repositories = ("asahi-alarm",)
         stripped_asahi = test_image_pin.drop_repository(raw, "asahi-alarm") != raw
-    require((root / "etc/pacman.conf").read_bytes() == test_image_pin.render(raw, pinned, drop_repositories),
+    hold = developer_hold.derive(candidates.summary,
+                                 lambda name: developer_hold.parse_pkginfo(candidates.member(name, ".PKGINFO")),
+                                 root / developer_hold.CHANNEL_DATABASE)
+    config = (root / "etc/pacman.conf").read_bytes()
+    require(config == test_image_pin.render(raw, pinned, drop_repositories, retained=hold.block if hold else b""),
             f"/etc/pacman.conf is not {kind} {channel} configuration"
             + (" without retired [asahi-alarm]" if stripped_asahi else "")
-            + (" with the test image's pin" if pinned else ""))
+            + (" with the test image's pin" if pinned else "")
+            + (" and the developer image's retention of its matched set" if hold else ""))
     require((root / "etc/pacman.d/mirrorlist").read_bytes() == limine.regular(mirrorlist),
             f"/etc/pacman.d/mirrorlist is not the runtime's {mirrors} {channel} mirror list")
-    return (f"{kind} {channel} pacman.conf"
-            + (" (retired [asahi-alarm] stripped)" if stripped_asahi else "")
-            + f" and the runtime's {mirrors} mirror list"
-            + (f"; test image pin: IgnorePkg = {' '.join(pinned)}" if pinned else ""))
+    detail = (f"{kind} {channel} pacman.conf"
+              + (" (retired [asahi-alarm] stripped)" if stripped_asahi else "")
+              + f" and the runtime's {mirrors} mirror list"
+              + (f"; test image pin: IgnorePkg = {' '.join(pinned)}" if pinned else ""))
+    if hold is None:
+        for tree, where in ((root, "the image"), (factory, "@factory")):
+            if tree is not None:
+                found = developer_hold_traces(tree)
+                require(not found, f"{where} carries a developer hold without a developer set: " + ", ".join(found))
+        return detail
+    installed = installed_versions(root)
+    unkept = [name for name in hold.held if installed.get(name) != candidates.packages[name]["version"]]
+    require(not unkept, "the developer image keeps packages it does not install at the set's version: " + ", ".join(unkept))
+    check_developer_hold(root, config, hold, "the image")
+    if factory is not None:
+        require((factory / "etc/pacman.conf").is_file() and not (factory / "etc/pacman.conf").is_symlink()
+                and (factory / "etc/pacman.conf").read_bytes() == config,
+                "@factory's /etc/pacman.conf is not the image's: a factory reset would drop the developer retention")
+        check_developer_hold(factory, config, hold, "@factory")
+        factory_database = factory / developer_hold.CHANNEL_DATABASE
+        require(factory_database.is_file() and not factory_database.is_symlink()
+                and factory_database.read_bytes() == (root / developer_hold.CHANNEL_DATABASE).read_bytes(),
+                f"@factory's /{developer_hold.CHANNEL_DATABASE} is not the image's")
+    if report is not None:
+        report["developer_retention"] = hold.report()
+    return (detail + f"; developer hold ({len(hold.held)} held, {len(hold.guarded)} guarded): "
+            f"IgnorePkg = {' '.join(hold.held)}; guarded: {' '.join(hold.guarded) or 'none'}; "
+            f"/{developer_hold.HOOK} runs /{developer_hold.GUARD} before any transaction that would change them")
+
+
+def developer_hold_traces(tree: Path) -> list[str]:
+    """Everything of a developer hold in TREE: its hook, its guard, or a hook named like it."""
+    found = [f"/{rel}" for rel in (developer_hold.HOOK, developer_hold.GUARD_DIRECTORY) if os.path.lexists(tree / rel)]
+    for directory in ("usr/share/libalpm/hooks", "etc/pacman.d/hooks"):
+        found += [f"/{path.relative_to(tree)}" for path in sorted((tree / directory).glob("*omarchy-developer-hold*"))
+                  if f"/{path.relative_to(tree)}" not in found]
+    return found
+
+
+def sealed_directories(tree: Path, rel: str, where: str) -> None:
+    """Every directory from TREE down to REL that exists is a real directory, root-owned and writable by root
+    alone, so no one else can replace, add or remove what is in it; the first one missing ends the walk."""
+    parts = PurePosixPath(rel.strip("/")).parts
+    for depth in range(len(parts) + 1):
+        directory = tree.joinpath(*parts[:depth])
+        name = "/" + "/".join(parts[:depth])
+        if depth and not os.path.lexists(directory):
+            return
+        status = directory.lstat()
+        require(stat.S_ISDIR(status.st_mode), f"{where}'s {name} is not a directory")
+        require(status.st_uid == OWNER_UID and status.st_gid == (0 if OWNER_UID == 0 else status.st_gid),
+                f"{where}'s {name} is not owned by root")
+        require(not stat.S_IMODE(status.st_mode) & 0o022, f"{where}'s {name} is writable by others than root")
+
+
+def check_developer_hold(tree: Path, config: bytes, hold, where: str) -> None:
+    """DEVELOPER IMAGES ONLY: TREE carries the hold's hook and guard, byte for byte, root-owned, in root-owned
+    directories only root can write and no link redirects, and no hook directory its pacman.conf (CONFIG) names
+    masks the hook or could be made to."""
+    for rel, data, mode in ((developer_hold.HOOK, hold.hook, 0o644), (developer_hold.GUARD, hold.guard, 0o755)):
+        sealed_directories(tree, str(PurePosixPath(rel).parent), where)
+        parts = PurePosixPath(rel).parts
+        for depth in range(1, len(parts)):
+            directory = tree.joinpath(*parts[:depth])
+            require(directory.is_dir() and not directory.is_symlink(), f"{where}'s /{'/'.join(parts[:depth])} is not a directory")
+        path = tree / rel
+        require(path.is_file() and not path.is_symlink(), f"{where} has no developer hold /{rel}")
+        root_owned(path, mode)
+        require(path.read_bytes() == data, f"{where}'s /{rel} is not the developer hold the set and its channel make")
+    guards = tree / developer_hold.GUARD_DIRECTORY
+    root_owned(guards, 0o755)
+    require(sorted(p.name for p in guards.iterdir()) == [PurePosixPath(developer_hold.GUARD).name],
+            f"{where}'s /{developer_hold.GUARD_DIRECTORY} holds more than the guard")
+    directories = [directory for line in map(str.strip, config.decode().splitlines())
+                   if not line.startswith("#") and "=" in line and line.split("=", 1)[0].strip() == "HookDir"
+                   for directory in line.split("=", 1)[1].split()] or [developer_hold.DEFAULT_HOOK_DIRECTORY]
+    for directory in directories:
+        sealed_directories(tree, directory, where)
+        mask = tree / directory.strip("/") / developer_hold.HOOK_NAME
+        require(not os.path.lexists(mask), f"{where}'s /{mask.relative_to(tree)} masks the developer hold")
 
 
 # What a release lane's image records about where it came from (build-mac-image
@@ -895,6 +981,248 @@ def check_installed_system(root: Path, report: dict, candidates: Candidates) -> 
     return f"{len(verification.checks)} installed-system checks"
 
 
+MACOS_VM_PATHS = ("var/lib/omarchy/macos-vm", "etc/omarchy/macos-vm.enabled", "etc/pacman.d/omarchy-macos-vm.conf",
+                  "usr/lib/omarchy-macos-vm", "usr/bin/omarchy-macos-vm", candidate_set.FIRST_BOOT_TRUST)
+
+
+def macos_vm_traces(root: Path) -> list[str]:
+    """Everything of the macOS VM stack in ROOT: its packages in the local database and its files."""
+    found = [f"/{rel}" for rel in MACOS_VM_PATHS if os.path.lexists(root / rel)]
+    found += [f"/{path.relative_to(root)}" for directory in ("usr/lib/systemd/system-preset", *UNIT_DIRECTORIES)
+              for pattern in ("*omarchy-macos-vm*", "*.wants/*omarchy-macos-vm*", "*.requires/*omarchy-macos-vm*")
+              for path in sorted((root / directory).glob(pattern))]
+    local = root / "var/lib/pacman/local"
+    if local.is_dir():
+        found += [f"the installed {entry.name}" for entry in sorted(local.iterdir())
+                  if entry.name.rsplit("-", 2)[0] in candidate_set.MACOS_VM_PACKAGES]
+    return found
+
+
+def unit_wants(root: Path, unit: str, where: str) -> list[str]:
+    """The targets UNIT's [Install] section names in WantedBy=."""
+    path = root / "usr/lib/systemd/system" / unit
+    require(path.is_file() and not path.is_symlink(), f"{where}'s /usr/lib/systemd/system/{unit} is missing")
+    section, wanted = None, []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line
+        elif section == "[Install]" and line.startswith("WantedBy="):
+            wanted += line.split("=", 1)[1].split()
+    return wanted
+
+
+def staged_tree(root: Path, stack: dict, candidates: Candidates, where: str) -> list[dict]:
+    """The staged repository and its signatures in ROOT, held to the set: exactly the staged archives
+    and the repository database with the set's bytes, root-owned and read-only to others."""
+    repo, signatures = root / stack["staging_directory"], root / stack["signature_directory"]
+    db = stack["repository_db"]
+    expected = {candidates.packages[name]["filename"]: (candidates.packages[name]["sha256"],
+                                                        candidates.packages[name]["signature_sha256"])
+                for name in stack["staged_packages"]}
+    expected[db["filename"]] = (db["sha256"], db["signature_sha256"])
+    for directory in (root / candidate_set.MACOS_VM_STATE, repo, signatures):
+        require(directory.is_dir() and not directory.is_symlink(), f"{where}'s /{directory.relative_to(root)} is missing")
+        root_owned(directory, 0o755)
+    for directory, names in ((repo, set(expected)), (signatures, {name + ".sig" for name in expected})):
+        listed = {path.name for path in directory.iterdir()}
+        require(listed == names, f"{where}'s /{directory.relative_to(root)} holds "
+                + ", ".join(sorted(listed ^ names)) + " beyond or instead of the staged set")
+    staged = []
+    for filename, (sha256, signature_sha256) in sorted(expected.items()):
+        for path, digest in ((repo / filename, sha256), (signatures / (filename + ".sig"), signature_sha256)):
+            root_owned(path, 0o644)
+            require(candidate_set.digest(path) == digest, f"{where}'s /{path.relative_to(root)} is not the set's")
+        staged.append({"filename": filename, "sha256": sha256, "signature_sha256": signature_sha256})
+    return staged
+
+
+UNIT_DIRECTORIES = ("etc/systemd/system.control", "etc/systemd/system", "etc/systemd/system.attached",
+                    "usr/local/lib/systemd/system", "usr/lib/systemd/system")
+
+
+def shared_dropins(unit: str) -> list[str]:
+    name, kind = unit.rsplit(".", 1)
+    parts = name.split("-")
+    return [f"{kind}.d"] + [f"{'-'.join(parts[:n])}-.{kind}.d" for n in range(1, len(parts))]
+
+
+SHARED_DROPIN_KEYS = {"[Service]": {"TimeoutStopFailureMode": {"terminate", "abort", "kill"}}}
+
+
+def shared_dropin_refusal(data: bytes) -> str | None:
+    """Why the shared drop-in DATA might change what a unit runs, or None when every line is a comment, a
+    blank, a section header or a KEY=VALUE of SHARED_DROPIN_KEYS. Anything else, unparseable included, is refused."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "is not UTF-8 text"
+    lines = text.split("\n")
+    for number, raw in enumerate(lines, 1):
+        if any(c != "\t" and unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in raw):
+            return f"has a control character on line {number}"
+    section = None
+    for number, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line
+            if section not in SHARED_DROPIN_KEYS:
+                return f"has a {section} section"
+            continue
+        key, equals, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not equals or section is None or line.endswith("\\"):
+            return f"has a line {number} that is not a [Service] KEY=VALUE"
+        allowed = SHARED_DROPIN_KEYS[section]
+        if key not in allowed:
+            return f"sets {section} {key}=, beyond the keys known to leave what a unit runs alone ({', '.join(sorted(allowed))}=)"
+        if value not in allowed[key]:
+            return f"sets {section} {key}={value}, not one of {', '.join(sorted(allowed[key]))}"
+    return None
+
+
+def in_root(root: Path, rel: str) -> Path | None:
+    """REL as the booted image resolves it, every link followed inside ROOT (an absolute target from ROOT,
+    .. never above it): a path whose components are all real, or None when a link dangles or loops."""
+    pending, resolved, hops = list(PurePosixPath(rel.lstrip("/")).parts), [], 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("/", "."):
+            continue
+        if part == "..":
+            resolved = resolved[:-1]
+            continue
+        path = root.joinpath(*resolved, part)
+        if path.is_symlink():
+            hops += 1
+            if hops > 40:
+                return None
+            target = PurePosixPath(os.readlink(path))
+            if target.is_absolute():
+                resolved = []
+            pending = list(target.parts) + pending
+        elif os.path.lexists(path):
+            resolved.append(part)
+        else:
+            return None
+    return root.joinpath(*resolved)
+
+
+def first_boot_tree(root: Path, contract: dict, candidates: Candidates, where: str) -> dict:
+    """The first-boot gate in ROOT, held to CONTRACT: the hook's setup unit as its archive ships it, the
+    image's drop-in as the only drop-in that applies to it, and the verifier and sealed trust files with
+    the bytes the build pinned, root-owned and writable by root alone, with the programs it runs."""
+    unit = contract["unit"]
+    path = root / candidate_set.SYSTEM_UNITS / unit
+    require(path.is_file() and not path.is_symlink()
+            and path.read_bytes() == candidates.member(candidate_set.MACOS_VM_HOOK, f"{candidate_set.SYSTEM_UNITS}/{unit}"),
+            f"{where}'s /{candidate_set.SYSTEM_UNITS}/{unit}, which the first-boot gate's drop-in is for, is not the hook's")
+    dropin = contract["drop_in"].lstrip("/")
+    for directory in UNIT_DIRECTORIES:
+        require(directory == candidate_set.SYSTEM_UNITS or not os.path.lexists(root / directory / unit),
+                f"{where}'s /{directory}/{unit} overrides the hook's unit")
+        own = root / directory / f"{unit}.d"
+        require(f"{directory}/{unit}.d" == str(PurePosixPath(dropin).parent) or not os.path.lexists(own),
+                f"{where}'s /{directory}/{unit}.d applies to {unit} beside the first-boot gate's drop-in")
+        for name in shared_dropins(unit):
+            shared = root / directory / name
+            if not os.path.lexists(shared):
+                continue
+            require(shared.is_dir() and not shared.is_symlink(), f"{where}'s /{directory}/{name} is not a directory")
+            for conf in sorted(shared.iterdir()):
+                require(stat.S_ISREG(conf.lstat().st_mode),
+                        f"{where}'s /{directory}/{name}/{conf.name} is not a regular file, so what it does to {unit} is unknown")
+                require(conf.name != candidate_set.FIRST_BOOT_DROPIN,
+                        f"{where}'s /{directory}/{name}/{conf.name} has the first-boot gate's drop-in name, so it would replace the gate for {unit}")
+                refusal = shared_dropin_refusal(conf.read_bytes())
+                require(refusal is None, f"{where}'s /{directory}/{name}/{conf.name} {refusal}, so it may change what {unit} runs")
+    for relative, names in ((str(PurePosixPath(dropin).parent), {candidate_set.FIRST_BOOT_DROPIN}),
+                            (candidate_set.FIRST_BOOT_TRUST,
+                             {candidate_set.FIRST_BOOT_VERIFIER, *candidate_set.FIRST_BOOT_FILES})):
+        directory = root / relative
+        require(directory.is_dir() and not directory.is_symlink(), f"{where}'s /{relative} is missing")
+        sealed_directories(root, relative, where)
+        root_owned(directory, 0o755)
+        listed = {entry.name for entry in directory.iterdir()}
+        require(listed == names, f"{where}'s /{relative} holds " + ", ".join(sorted(listed ^ names))
+                + " beyond or instead of the first-boot gate")
+    for image_path, sha256 in sorted(contract["files"].items()):
+        path = root / image_path.lstrip("/")
+        root_owned(path, 0o755 if image_path == contract["verifier"] else 0o644)
+        require(candidate_set.digest(path) == sha256, f"{where}'s {image_path} is not the first-boot gate the build pinned")
+    require((root / dropin).read_text() == contract["drop_in_text"], f"{where}'s /{dropin} is not the first-boot gate's drop-in")
+    for program in ("usr/bin/python3", "usr/bin/gpgv"):
+        found = in_root(root, program)
+        require(found is not None and found.is_file(), f"{where} has no /{program}, which the first-boot gate runs")
+        require(stat.S_IMODE(found.stat().st_mode) & 0o111, f"{where}'s /{program}, which the first-boot gate runs, is not executable")
+    result = candidate_set.run_verifier(root, contract, OWNER_UID)
+    require(result.returncode == 0, f"the first-boot verifier refuses {where}: " + result.stderr.strip())
+    return {"unit": unit, "drop_in": contract["drop_in"], "verifier": contract["verifier"],
+            "files": dict(sorted(contract["files"].items()))}
+
+
+def enabled_units(tree: Path, hook: str, candidates: Candidates, where: str) -> list[str]:
+    """The units the hook's preset in TREE enables, each linked into every target it names, and no
+    first-boot request or private repository baked in: only an installed Mac writes those."""
+    preset = tree / candidate_set.MACOS_VM_PRESET
+    require(preset.is_file() and not preset.is_symlink()
+            and preset.read_bytes() == candidates.member(hook, candidate_set.MACOS_VM_PRESET),
+            f"{where}'s /{candidate_set.MACOS_VM_PRESET} is not {hook}'s")
+    units = [line.split()[1] for line in preset.read_text().splitlines()
+             if len(line.split()) == 2 and line.split()[0] == "enable"]
+    require(units, f"{where}'s /{candidate_set.MACOS_VM_PRESET} enables nothing")
+    for unit in units:
+        for directory in UNIT_DIRECTORIES[:-1]:
+            require(not os.path.lexists(tree / directory / unit), f"{where}'s /{directory}/{unit} masks or overrides the hook's unit")
+        wanted = unit_wants(tree, unit, where)
+        require(wanted, f"{where}'s {unit} names no WantedBy= target")
+        for target in wanted:
+            link = tree / "etc/systemd/system" / f"{target}.wants" / unit
+            require(link.is_symlink() and os.readlink(link) == f"/usr/lib/systemd/system/{unit}",
+                    f"{where}'s {unit} is not enabled for {target} by its preset")
+    for rel in ("etc/omarchy/macos-vm.enabled", "etc/pacman.d/omarchy-macos-vm.conf"):
+        require(not os.path.lexists(tree / rel), f"{where} carries /{rel}, which only an installed Mac may write")
+    return units
+
+
+def check_macos_vm(root: Path, candidates: Candidates, factory: Path | None, report: dict) -> str:
+    """DEVELOPER IMAGES ONLY: the macOS VM hook installed with its units enabled and the staged
+    repository the set signed, in @ and @factory alike. Every other image carries none of it."""
+    stack = candidates.summary.get("macos_vm")
+    trust = candidates.summary.get("developer_trust")
+    trees = [(root, "the image")] + ([(factory, "@factory")] if factory is not None else [])
+    if stack is None:
+        for tree, where in trees:
+            found = macos_vm_traces(tree)
+            require(not found, f"{where} carries the macOS VM stack without a developer set that declares it: "
+                    + ", ".join(found[:8]))
+        return "no macOS VM stack"
+    require(candidates.kind == "candidate" and isinstance(trust, dict) and trust.get("developer_only") is True
+            and trust.get("fingerprint") == candidates.summary["signer"]
+            and trust["fingerprint"] not in candidate_set.PRODUCTION_FINGERPRINTS,
+            "the macOS VM stack comes from a set without developer trust")
+    require(stack["staging_directory"] == candidate_set.MACOS_VM_REPO
+            and stack["signature_directory"] == candidate_set.MACOS_VM_SIGNATURES,
+            "the macOS VM stack is staged somewhere first boot does not look")
+    hook = candidate_set.MACOS_VM_HOOK
+    require(stack["installed_packages"] == [hook], f"the macOS VM stack installs more than {hook}")
+    contract = candidate_set.first_boot_contract(candidates.directory)
+    held = [(enabled_units(tree, hook, candidates, where), staged_tree(tree, stack, candidates, where),
+             first_boot_tree(tree, contract, candidates, where)) for tree, where in trees]
+    units, _, gate = held[0]
+    packages = lambda group: [{key: p[key] for key in ("name", "version", "filename", "sha256", "signature_sha256",
+                                                       "source_repository", "source_commit")}
+                              for p in candidates.summary["packages"] if p.get("group") == group]
+    report["macos_vm"] = {"installed": packages("macos-vm"), "staged": packages("macos-vm-staged"),
+                          "repository_db": dict(stack["repository_db"]), "staging_directory": stack["staging_directory"],
+                          "units": units, "first_boot": gate}
+    return (f"{hook} installed with {', '.join(units)} enabled; {len(stack['staged_packages'])} packages and "
+            f"{stack['repository_db']['filename']} staged at /{stack['staging_directory']} as the set signed them; "
+            f"{gate['unit']} verifies them first ({gate['drop_in']})")
+
+
 def check_factory(factory: Path, root: Path, candidates: Candidates) -> str:
     sealed = factory / "var/lib/omarchy/factory-sealed"
     require(sealed.is_file() and not sealed.is_symlink(), "@factory is not sealed")
@@ -925,6 +1253,8 @@ def inspect(root: Path, candidates_dir: Path, channel: str, factory: Path | None
         "signer": candidates.summary["signer"],
         **({"set_kind": "channel", "database_sha256": candidates.summary["database_sha256"]}
            if candidates.kind == "channel" else {}),
+        **({"developer_trust": dict(candidates.summary["developer_trust"])}
+           if candidates.summary.get("developer_trust") is not None else {}),
         "channel": channel,
         "checks": {},
     }
@@ -949,9 +1279,10 @@ def inspect(root: Path, candidates_dir: Path, channel: str, factory: Path | None
         ("image-target", lambda: check_image_target(root, candidates, profile, report)),
         ("first-boot", lambda: check_first_boot(root, report)),
         ("snapshots", lambda: check_snapshots(root)),
-        ("pacman-config", lambda: check_pacman_config(root, channel, candidates)),
+        ("pacman-config", lambda: check_pacman_config(root, channel, candidates, factory, report)),
         ("installed-system", lambda: check_installed_system(root, report, candidates)),
         ("speaker-routing", lambda: check_speaker_routing(root)),
+        ("macos-vm", lambda: check_macos_vm(root, candidates, factory, report)),
     ]
     if channel != "edge":
         checks += [("lane-channel", lambda: check_lane_channel(root, channel, candidates)),
