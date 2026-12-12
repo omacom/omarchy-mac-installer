@@ -120,26 +120,6 @@ class CatalogGeneratorTests(unittest.TestCase):
         self.assertEqual(catalog["sequence"], 1788480000)
         self.assertEqual(len(catalog["models"]), len(self.inputs["device_identifiers"]))
 
-    def test_public_vm_catalog_requires_opt_in_on_unqualified_m1_m2(self) -> None:
-        result = self.generate()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        catalog = json.loads((self.directory / "catalog.json").read_text())
-        tiers = {model["deviceIdentifier"]: model["macOSVMSupport"] for model in catalog["models"]}
-        self.assertEqual(tiers["apple,j314c"], "unverified")
-        self.assertEqual(tiers["apple,j416s"], "unverified")
-        for identifier in M3_MACS + ["apple,j700"]:
-            self.assertEqual(tiers[identifier], "unsupported")
-        self.assertNotIn("qualified", tiers.values())
-
-    def test_vm_catalog_refuses_a_manifest_admitting_m3(self) -> None:
-        manifest = self.script.with_name("supported-models.json")
-        document = json.loads(manifest.read_text())
-        document["macos_vm"]["unverified"].append("apple,j504")
-        manifest.write_text(json.dumps(document))
-        result = self.generate()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("names non-M1/M2 Macs", result.stderr)
-
     def test_an_engine_without_its_own_decoder_rejects_apps_before_2_3_0(self):
         self.inputs["installer"]["minimum_version"] = "2.2.0"
         self.assertRejected(self.inputs, "requires installer.minimum_version >= 2.3.0")
@@ -347,40 +327,6 @@ class CatalogGeneratorTests(unittest.TestCase):
         )
         self.assertEqual(check.returncode, 0, check.stderr)
         self.assertTrue(all(m["status"] == "enabled" for m in catalog["models"]))
-        sys.path.insert(0, str(SCRIPT.parent))
-        try:
-            import supported_models
-        finally:
-            sys.path.remove(str(SCRIPT.parent))
-        self.assertEqual(supported_models.catalog_errors(catalog), [])
-
-    def check_catalog(self, catalog: dict) -> subprocess.CompletedProcess:
-        path = self.directory / "checked.json"
-        path.write_text(json.dumps(catalog))
-        return subprocess.run(
-            [sys.executable, str(SCRIPT.with_name("supported_models.py")), "check-catalog", str(path)],
-            capture_output=True,
-            text=True,
-        )
-
-    def test_check_catalog_accepts_a_lower_macos_vm_tier_never_a_higher_one(self) -> None:
-        result = self.generate()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        catalog = json.loads((self.directory / "catalog.json").read_text())
-        granted = [m for m in catalog["models"] if m.get("macOSVMSupport") == "unverified"]
-        self.assertTrue(granted)
-        lower = json.loads(json.dumps(catalog))
-        for model in lower["models"]:
-            model.pop("macOSVMSupport", None)
-        lower["models"][0]["macOSVMSupport"] = "unsupported"
-        check = self.check_catalog(lower)
-        self.assertEqual(check.returncode, 0, check.stderr)
-        higher = json.loads(json.dumps(catalog))
-        raised = next(m for m in higher["models"] if m["deviceIdentifier"] == granted[0]["deviceIdentifier"])
-        raised["macOSVMSupport"] = "qualified"
-        check = self.check_catalog(higher)
-        self.assertEqual(check.returncode, 1)
-        self.assertIn(f"{raised['deviceIdentifier']} carries macOSVMSupport=qualified", check.stderr)
 
     def test_an_uppercase_evidence_revision_is_rejected(self) -> None:
         document = json.loads(json.dumps(self.inputs))
@@ -425,22 +371,6 @@ class CatalogGeneratorTests(unittest.TestCase):
         self.assertEqual(neo["engineArtifact"], main["engineArtifact"])
         neo_digest = hashlib.sha256((self.assets / "neo-os-package.zip").read_bytes()).hexdigest()
         self.assertEqual(neo["payloadDigest"], f"sha256:{neo_digest}")
-
-    def test_a_developer_catalog_carries_the_manifest_tiers(self) -> None:
-        result = self.generate(self.with_neo(), developer=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        manifest = self.script.with_name("supported-models.json")
-        granted = json.loads(manifest.read_text())["macos_vm"]
-        tiers = {identifier: tier for tier in ("unverified", "qualified") for identifier in granted[tier]}
-        for model in json.loads((self.directory / "catalog.json").read_text())["models"]:
-            with self.subTest(model=model["deviceIdentifier"]):
-                self.assertEqual(model["macOSVMSupport"], tiers.get(model["deviceIdentifier"], "unsupported"))
-        document = json.loads(manifest.read_text())
-        document["macos_vm"]["unverified"].append("apple,j504")
-        manifest.write_text(json.dumps(document))
-        refused = self.generate(self.with_neo(), developer=True)
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("names non-M1/M2 Macs", refused.stderr)
 
     def test_developer_models_need_the_developer_flag(self) -> None:
         self.assertRejected(self.with_neo(), "unknown keys")

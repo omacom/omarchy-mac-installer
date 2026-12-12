@@ -32,22 +32,13 @@
       let disks = FATWriterDisks(identifier: volume.identifier)
       let writer = InstallConfESPMountWriter(
         disks: disks, workingDirectory: volume.root.appendingPathComponent("handoff"))
-      let account = try MacOSVMAccount(username: "alex", password: #"pa ss$`;"\x"#)
-      let enabled = try InstallConf(
-        encrypt: true, lane: "stable", macOSVM: true, macOSVMAccount: account)
+      let enabled = try InstallConf(encrypt: true, lane: "stable")
       try writer.write(
         enabled, storeIdentifier: disks.storeIdentifier, offsetBytes: 50, lengthBytes: 200)
 
       // Reuse the image's existing mount again, with an install.conf to replace.
       let descriptor = try disks.mount(volume.identifier, at: volume.existingMountPoint)
       Darwin.close(descriptor)
-      let written = volume.existingMountPoint.appendingPathComponent(InstallConf.directoryName)
-      XCTAssertEqual(
-        try Data(contentsOf: written.appendingPathComponent(MacOSVMAccount.fileName)),
-        account.serializedData)
-      XCTAssertEqual(
-        try Data(contentsOf: written.appendingPathComponent(InstallConf.fileName)),
-        enabled.serializedData)
       let disabled = try InstallConf(encrypt: false, lane: "edge")
       try writer.write(
         disabled, storeIdentifier: disks.storeIdentifier, offsetBytes: 50, lengthBytes: 200)

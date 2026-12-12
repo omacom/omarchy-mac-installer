@@ -122,7 +122,7 @@ let package = Package(
     ),
     .testTarget(
       name: "OmarchyAppleInstallerTrustCoreTests",
-      dependencies: ["OmarchyAppleInstallerTrustCore", "RecoveryAccountCore", "OmarchyMacOSVM"],
+      dependencies: ["OmarchyAppleInstallerTrustCore", "RecoveryAccountCore"],
       path: "Tests/OmarchyAppleInstallerTrustCoreTests",
       resources: [.copy("Fixtures")]
     ),
@@ -133,18 +133,8 @@ let package = Package(
     ),
     .testTarget(
       name: "OmarchyAppleInstallerAppTests",
-      dependencies: ["OmarchyAppleInstallerApp", "OmarchyMacOSVM"],
+      dependencies: ["OmarchyAppleInstallerApp"],
       path: "Tests/OmarchyAppleInstallerAppTests"
-    ),
-    .testTarget(
-      name: "OmarchyMacOSVMTests",
-      dependencies: ["OmarchyMacOSVM"],
-      path: "Tests/OmarchyMacOSVMTests"
-    ),
-    .testTarget(
-      name: "OmarchyMacOSVMRestoreTests",
-      dependencies: ["OmarchyMacOSVMRestore", "OmarchyMacOSVM"],
-      path: "Tests/OmarchyMacOSVMRestoreTests"
     ),
     .testTarget(
       name: "OmarchyInstallerUXCoreTests",

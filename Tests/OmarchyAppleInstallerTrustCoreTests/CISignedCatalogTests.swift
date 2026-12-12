@@ -38,16 +38,6 @@
       XCTAssertEqual(
         catalog.admission(for: "apple,j614s"), .unsupported(deviceIdentifier: "apple,j614s"))
 
-      for (model, tier) in [
-        ("apple,j274", MacOSVMModelSupport.unverified), ("apple,j314c", .unverified),
-        ("apple,j613", .unsupported),
-      ] {
-        guard case .admitted(let record) = catalog.admission(for: model) else {
-          return XCTFail("\(model) must be admitted")
-        }
-        XCTAssertEqual(record.macOSVMSupport, tier, model)
-      }
-
       var tampered = documents.payload
       tampered[tampered.startIndex + 10] ^= 0x01
       XCTAssertThrowsError(

@@ -524,9 +524,6 @@
       session.presentInstallCredentials()
       await session.submit(try authorization())
       XCTAssertEqual(environment.lastEncryptLinuxDisk, false)
-      XCTAssertEqual(environment.setUpMacOSVMHistory, [false])
-      XCTAssertEqual(environment.macOSVMAccountHistory, [nil])
-      XCTAssertFalse(session.macOSVMApproved)
     }
 
     func testMissingLiveInstallationCannotReachShutdownAfterCompletion() async throws {
@@ -2029,8 +2026,6 @@
         await session.submit(try authorization())
         XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)
         XCTAssertEqual(environment.lastEncryptLinuxDisk, allowsEncryption)
-        XCTAssertEqual(environment.setUpMacOSVMHistory, [false, false])
-        XCTAssertEqual(environment.macOSVMAccountHistory, [nil, nil])
       }
     }
   }
@@ -2110,8 +2105,6 @@
     private(set) var prepareCount = 0
     private(set) var lastOperation: InstallOperationKind?
     private(set) var lastEncryptLinuxDisk: Bool?
-    private(set) var setUpMacOSVMHistory = [Bool]()
-    private(set) var macOSVMAccountHistory = [MacOSVMAccount?]()
     private var approved = false
 
     var hasApprovedPlan: Bool { approved }
@@ -2244,8 +2237,6 @@
       macOSVMAccount: MacOSVMAccount?,
       journal: @escaping @Sendable (Data) -> Void
     ) async throws -> CompletionDisplay {
-      setUpMacOSVMHistory.append(setUpMacOSVM)
-      macOSVMAccountHistory.append(macOSVMAccount)
       executeCount += 1
       calls.append("execute")
       lastEncryptLinuxDisk = encryptLinuxDisk

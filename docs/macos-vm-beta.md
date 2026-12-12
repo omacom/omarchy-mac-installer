@@ -44,4 +44,4 @@ xcodebuildmcp swift-package test --package-path "$PWD" --configuration release
 
 Building the engine (`python3 Engine/prepare-engine.py --output Engine/artifacts`) downloads its pinned inputs over the network; it is a build step, not a source check.
 
-The Swift gating tests cover signed-catalog tiers, fail-closed handling of an `unsupported` tier, the unchecked default, exact disclaimer and acknowledgment, account handoff, and factory-v2 cache provenance. Rejection of M3 and later or unknown boards is tested where it is enforced, in `scripts/tests/test_supported_models.py`. A complete native restore and clean J314c installation, including guest and host reboot acceptance, remain separate hardware gates. Passing source tests does not qualify a Mac model or authorize a public release.
+A complete native restore and clean J314c installation, including guest and host reboot acceptance, remain separate hardware gates. Passing source tests does not qualify a Mac model or authorize a public release.

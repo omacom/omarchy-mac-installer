@@ -44,7 +44,7 @@ Each write first removes any `macos-vm-credentials` an earlier attempt left on t
 
 ### Credentials file format (version 1)
 
-The file is the contract with first boot (`omarchy-mac-first-boot` in omarchy-mac-pkgs' `omarchy-mac-boot`), pinned by `MacOSVMAccountTests`:
+The file is the contract with first boot (`omarchy-mac-first-boot` in omarchy-mac-pkgs' `omarchy-mac-boot`):
 
 ```
 macos_vm_user=<username>
