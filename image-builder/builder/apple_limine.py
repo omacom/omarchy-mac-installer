@@ -128,6 +128,35 @@ CMDLINE_SOURCES = ("usr/share/limine-entry-tool.d/*.conf", "etc/limine-entry-too
 UKI_CMDLINE_END = b" \n\0"
 
 
+def mkinitcpio_cmdline_section(cmdline_file: str) -> bytes:
+    """The .cmdline section mkinitcpio 42.2 embeds for `--cmdline FILE` when
+    FILE holds CMDLINE_FILE (usr/bin/mkinitcpio:610, build_uki):
+
+        printf '%s\\n\\0' "$(grep -ha -- '^[^#]' FILE | tr -s '\\n' ' ')"
+
+    grep keeps each non-empty line that does not start with '#', each ending in
+    a newline. tr turns every newline into a space, then squeezes every run of
+    spaces, the file's own included, into one: tabs and other blanks stay as
+    written, and no word is dropped, repeated words included, or moved. The
+    command substitution has no newline left to strip; printf adds a newline
+    and a NUL."""
+    if "\0" in cmdline_file:
+        raise ContractError("the kernel command line holds a NUL")
+    lines = cmdline_file.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    grepped = "".join(line + "\n" for line in lines if line and not line.startswith("#"))
+    return re.sub(" {2,}", " ", grepped.replace("\n", " ")).encode() + b"\n\0"
+
+
+def uki_cmdline_section(line: str) -> bytes:
+    """The .cmdline section of the UKI limine-mkinitcpio builds for LINE, the
+    last line of limine-entry-tool --get-cmdline: limine-mkinitcpio-install
+    1.40.0 writes it (`| tail -n 1 >"$cmdline_file"`) and passes the file to
+    mkinitcpio --cmdline."""
+    return mkinitcpio_cmdline_section(line + "\n")
+
+
 def cmdline_settings(text: str, where: str) -> list[tuple[str, str, str]]:
     """Each KERNEL_CMDLINE line in TEXT as (key, operator, value)."""
     settings = []
@@ -209,10 +238,13 @@ def safe_words(cmdline: str) -> list[str]:
     return words
 
 
-def kernel_cmdline(root: Path, kernel: str, verified: str) -> str:
-    """VERIFIED, the UKI's command line, if limine-entry-tool composes exactly
-    it from the finalized defaults and drop-ins and it boots the fstab's root."""
-    if verified != composed_cmdline(root, kernel):
+def kernel_cmdline(root: Path, kernel: str, sections: dict[str, bytes]) -> str:
+    """The command line of the UKI with SECTIONS, if its .cmdline section is
+    byte for byte what mkinitcpio embeds for the line limine-entry-tool
+    composes from the finalized defaults and drop-ins, and it boots the
+    fstab's root."""
+    verified = uki_cmdline(sections)
+    if sections.get(".cmdline") != uki_cmdline_section(composed_cmdline(root, kernel)):
         raise ContractError("UKI command line differs from finalized defaults and drop-ins")
     roots = [word for word in safe_words(verified) if word.startswith("root=")]
     rows = [line.split() for line in regular(root / "etc/fstab").decode().splitlines()
@@ -236,11 +268,14 @@ def uki_cmdline(sections: dict[str, bytes]) -> str:
 
 
 def check_built_cmdline(uki: Path, expected: str) -> None:
-    """At build time: the UKI embeds what the image's limine-entry-tool composes."""
-    if not expected or "\n" in expected:
+    """At build time: the UKI embeds what mkinitcpio makes of the line the
+    image's limine-entry-tool composes."""
+    if not expected or expected.startswith("#") or any(char in expected for char in "\n\r\0"):
         raise ContractError("limine-entry-tool gave no single command line")
-    if pe_sections(uki).get(".cmdline") != expected.encode() + UKI_CMDLINE_END:
-        raise ContractError(f"UKI command line is not limine-entry-tool's: {expected}")
+    wanted, actual = uki_cmdline_section(expected), pe_sections(uki).get(".cmdline")
+    if actual != wanted:
+        raise ContractError(f"UKI command line is not limine-entry-tool's: {expected!r}; "
+                            f"mkinitcpio embeds {wanted!r}, the UKI has {actual!r}")
 
 
 def kernel_release(root: Path, kernel: str) -> Path:
@@ -281,9 +316,7 @@ def validate_artifacts(root: Path, kernel: str) -> dict[str, bytes]:
         if not line.startswith(b"VERSION_ID="))
     if sections.get(".osrel") != expected_release:
         raise ContractError("UKI os-release differs from installed release")
-    # mkinitcpio translates the single input line's newline to a space, then
-    # appends its own newline and NUL. Do not discard arbitrary whitespace.
-    expected_cmdline = kernel_cmdline(root, kernel, uki_cmdline(sections))
+    expected_cmdline = kernel_cmdline(root, kernel, sections)
     menu = regular(esp / "limine.conf").decode()
     entry = re.search(r"^\s*//" + re.escape(kernel) + r"\s*\n((?:(?!\s*/).*(?:\n|$))*)", menu, re.M)
     path_match = re.search(r"^\s*path: boot\(\):/EFI/Linux/omarchy_" + re.escape(kernel)

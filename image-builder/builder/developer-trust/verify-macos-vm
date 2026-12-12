@@ -1,0 +1,385 @@
+#!/usr/bin/python3 -I
+"""DEVELOPER IMAGES ONLY: the first-boot gate of the macOS VM stack.
+
+A developer image (build-mac-image --developer-trust DIR --macos-vm) stages the
+stack's archives and its repository database at /var/lib/omarchy/macos-vm/repo,
+their detached signatures at /var/lib/omarchy/macos-vm/signatures, and seals the
+developer trust here, in /usr/lib/omarchy/developer-trust: the developer key as
+a binary keyring (public.gpg), the developer policy (policy.json), and the
+candidate set's signed inventory (signing.json and signing.json.sig) with the
+signed manifest it pins (manifest.json). The image's systemd drop-in
+/etc/systemd/system/omarchy-macos-vm-setup.service.d/50-omarchy-developer-verify.conf
+runs this as the unit's ExecStartPre= with the sha256 of every trust file as the
+build recorded it, so omarchy-macos-vm-setup, which installs the staged archives
+with pacman -U, runs only after this exits 0. It fails (exit 1) unless:
+
+- every directory from ROOT down to the trust and staged files is a real
+  directory owned by OWNER (root) that nobody else can write, and every file is a
+  regular file owned by OWNER that nobody else can write (no links anywhere);
+- the trust directory holds exactly this verifier and the five trust files, each
+  with the sha256 the drop-in pins;
+- gpgv, with the sealed keyring alone (a scratch home, never a general keyring),
+  accepts signing.json.sig over signing.json with exactly one VALIDSIG from the
+  policy's signing and primary fingerprints;
+- the signed inventory pins manifest.json, the manifest declares
+  "developer_only": true and the policy's macOS VM stack, and the staged
+  packages are exactly the ones omarchy-macos-vm-setup installs;
+- the staged repository holds exactly the staged archives (one per package, named
+  as the setup's archives_in picks them) and the repository database, and the
+  signature directory exactly their .sig files, nothing else;
+- each staged file and each signature has the sha256 the signed inventory
+  records, and gpgv accepts each detached signature over the very file the setup
+  installs, from the same pinned key;
+- /etc and /etc/omarchy are held like the rest, and the first-boot request,
+  when there is one, is empty or exactly one JSON object (UTF-8) with no "repo"
+  key at any depth in any letter case, read in every encoding the setup could
+  open it with: it names no other package source, so the setup takes the
+  verified directory and nothing else.
+
+It reads no environment (only its scratch directory follows TMPDIR) and has no
+fallback: anything missing, malformed or different fails, and so does any error.
+--root and --owner exist for the image builder and the tests (an image root, an
+unprivileged fixture); the drop-in passes --root / and no --owner.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+TRUST_DIR = 'usr/lib/omarchy/developer-trust'
+VERIFIER = 'verify-macos-vm'
+KEYRING, POLICY, RECEIPT, RECEIPT_SIG, MANIFEST = (
+    'public.gpg', 'policy.json', 'signing.json', 'signing.json.sig', 'manifest.json')
+TRUST_FILES = (KEYRING, POLICY, RECEIPT, RECEIPT_SIG, MANIFEST)
+STATE = 'var/lib/omarchy/macos-vm'
+REPO = STATE + '/repo'
+SIGNATURES = STATE + '/signatures'
+MARKER_DIR = 'etc/omarchy'
+MARKER = MARKER_DIR + '/macos-vm.enabled'
+HOOK = 'omarchy-macos-vm'
+SETUP_PACKAGES = frozenset({'qemu-vmapple', 'mesa-honeykrisp-vmapple', 'omvm'})
+KIND = 'omarchy-developer-trust'
+HEX64 = re.compile(r'[0-9a-f]{64}')
+HEX40 = re.compile(r'[0-9A-F]{40}')
+SETUP_ARCHIVE = r'-[0-9][^-/]*-[^-/]+-[^-/]+\.pkg\.tar\.[a-z0-9]+'
+DATABASE = re.compile(r'([a-z0-9][a-z0-9-]*)\.db\.tar\.(gz|xz|zst)')
+BAD_STATUS = re.compile(r'\b(BADSIG|ERRSIG|REVKEYSIG|EXPKEYSIG|EXPSIG|KEYREVOKED|KEYEXPIRED|SIGEXPIRED|NO_PUBKEY)\b')
+
+
+class Refused(Exception):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise Refused(message)
+
+
+class Tree:
+    """ROOT's files as the setup will read them: no links, owned by OWNER, writable by nobody else."""
+
+    def __init__(self, root, owner):
+        require(os.path.isabs(root), f'{root} is not an absolute path')
+        self.root, self.owner = root, owner
+
+    def path(self, relative):
+        return os.path.join(self.root, relative)
+
+    def held(self, status, where, kind):
+        require(status.st_uid == self.owner, f'/{where} is not owned by uid {self.owner}')
+        require(not status.st_mode & 0o022, f'/{where} is writable by others than its owner')
+        require(kind(status.st_mode), f'/{where} is not a {"directory" if kind is stat.S_ISDIR else "regular file"}')
+
+    def directory(self, relative):
+        """RELATIVE and every directory above it up to ROOT, held; returns its entries."""
+        current, where = self.root, ''
+        for part in [''] + relative.split('/'):
+            if part:
+                current, where = os.path.join(current, part), (where + '/' + part).lstrip('/')
+            try:
+                status = os.lstat(current)
+            except FileNotFoundError:
+                raise Refused(f'/{where} is missing') from None
+            require(not stat.S_ISLNK(status.st_mode), f'/{where} is a link')
+            self.held(status, where, stat.S_ISDIR)
+        return set(os.listdir(current))
+
+    def open(self, relative):
+        """A file descriptor of the regular file RELATIVE, held, never through a link."""
+        try:
+            fd = os.open(self.path(relative), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except FileNotFoundError:
+            raise Refused(f'/{relative} is missing') from None
+        except OSError as error:
+            raise Refused(f'/{relative} cannot be opened: {error.strerror}') from None
+        try:
+            self.held(os.fstat(fd), relative, stat.S_ISREG)
+        except Refused:
+            os.close(fd)
+            raise
+        return fd
+
+    def read(self, relative):
+        fd = self.open(relative)
+        with os.fdopen(fd, 'rb') as stream:
+            return stream.read()
+
+
+def sha256_fd(fd):
+    hasher = hashlib.sha256()
+    os.lseek(fd, 0, os.SEEK_SET)
+    while chunk := os.read(fd, 1 << 20):
+        hasher.update(chunk)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return hasher.hexdigest()
+
+
+class Keyring:
+    """gpgv with the sealed developer keyring alone, from a scratch home nothing else reads."""
+
+    def __init__(self, gpgv, key, policy):
+        self.gpgv, self.policy = gpgv, policy
+        self.scratch = tempfile.TemporaryDirectory(prefix='omarchy-developer-verify-')
+        os.chmod(self.scratch.name, 0o700)
+        self.keyring = os.path.join(self.scratch.name, 'trusted.gpg')
+        with open(self.keyring, 'xb') as stream:
+            stream.write(key)
+        self.count = 0
+
+    def close(self):
+        self.scratch.cleanup()
+
+    def verify(self, signature, data_fd, what):
+        """SIGNATURE (bytes) over the open file DATA_FD, by the policy's key alone."""
+        self.count += 1
+        sig = os.path.join(self.scratch.name, f'{self.count}.sig')
+        with open(sig, 'xb') as stream:
+            stream.write(signature)
+        os.lseek(data_fd, 0, os.SEEK_SET)
+        try:
+            result = subprocess.run([self.gpgv, '--homedir', self.scratch.name, '--keyring', self.keyring,
+                                     '--status-fd', '1', sig, f'/dev/fd/{data_fd}'],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                    pass_fds=(data_fd,), env={'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'},
+                                    encoding='utf-8', errors='replace')
+        except OSError as error:
+            raise Refused(f'cannot run {self.gpgv}: {error.strerror}') from None
+        statuses = result.stdout.splitlines()
+        valid = [line.split() for line in statuses if line.startswith('[GNUPG:] VALIDSIG ')]
+        require(result.returncode == 0 and len(valid) == 1, f'invalid signature: {what}')
+        require(not any(BAD_STATUS.search(line) for line in statuses), f'bad, expired or revoked signature: {what}')
+        require(valid[0][2] == self.policy['signing_fingerprint'] and valid[0][-1] == self.policy['primary_fingerprint'],
+                f'unapproved signer: {what}')
+
+
+def load_json(data, what):
+    try:
+        value = json.loads(data)
+    except (ValueError, UnicodeDecodeError):
+        raise Refused(f'{what} is not JSON') from None
+    require(isinstance(value, dict), f'{what} is not a JSON object')
+    return value
+
+
+def check_policy(policy):
+    require(policy.get('schema') == 1 and policy.get('kind') == KIND and policy.get('developer_only') is True,
+            'the sealed policy is not a developer-only omarchy-developer-trust policy')
+    for key in ('primary_fingerprint', 'signing_fingerprint'):
+        require(isinstance(policy.get(key), str) and HEX40.fullmatch(policy[key].upper()) is not None,
+                f'the sealed policy has no {key}')
+        policy[key] = policy[key].upper()
+    stack = policy.get('macos_vm')
+    require(isinstance(stack, dict), 'the sealed policy defines no macOS VM stack')
+    require(stack.get('installed_packages') == [HOOK], f'the sealed policy installs more than {HOOK}')
+    staged = stack.get('staged_packages')
+    require(isinstance(staged, list) and all(isinstance(name, str) for name in staged)
+            and len(set(staged)) == len(staged) and set(staged) == SETUP_PACKAGES,
+            'the sealed policy stages other packages than omarchy-macos-vm-setup installs: '
+            + ', '.join(sorted(map(str, staged if isinstance(staged, list) else []))))
+    require(isinstance(stack.get('repository'), str), 'the sealed policy names no repository')
+    return stack
+
+
+def staged_files(receipt, manifest, stack):
+    """{filename: (sha256, signature sha256)} of every file the staged repository holds, as signed."""
+    require(receipt.get('schema') == 1 and isinstance(receipt.get('signatures'), list),
+            'the sealed inventory is not a candidate receipt')
+    signed = {}
+    for entry in receipt['signatures']:
+        require(isinstance(entry, dict) and isinstance(entry.get('file'), str)
+                and all(isinstance(entry.get(k), str) and HEX64.fullmatch(entry[k]) for k in ('sha256', 'signature_sha256')),
+                'the sealed inventory holds a malformed entry')
+        require(entry['file'] not in signed, f'the sealed inventory names {entry["file"]} twice')
+        signed[entry['file']] = (entry['sha256'], entry['signature_sha256'])
+    require(manifest.get('developer_only') is True, 'the sealed manifest does not declare "developer_only": true')
+    section = manifest.get('macos_vm')
+    require(isinstance(section, dict) and isinstance(section.get('sources'), dict)
+            and isinstance(section.get('repository_db'), dict), 'the sealed manifest declares no macOS VM stack')
+    names = [HOOK, *stack['staged_packages']]
+    require(set(section['sources']) == set(names), 'the sealed manifest declares another macOS VM stack')
+    require(isinstance(manifest.get('packages'), list), 'malformed sealed manifest')
+    packages = {}
+    for package in manifest['packages']:
+        require(isinstance(package, dict) and isinstance(package.get('name'), str), 'malformed sealed manifest')
+        require(package['name'] not in packages, f'the sealed manifest names {package["name"]} twice')
+        packages[package['name']] = package
+    files = {}
+    for name in stack['staged_packages']:
+        package = packages.get(name)
+        require(package is not None, f'the sealed manifest carries no {name}')
+        filename = package.get('filename')
+        require(isinstance(filename, str)
+                and re.fullmatch(re.escape(name) + SETUP_ARCHIVE, filename) is not None,
+                f'{name} is staged under a name omarchy-macos-vm-setup does not take')
+        require(filename in signed and package.get('sha256') == signed[filename][0],
+                f'the sealed inventory does not sign {filename}')
+        files[filename] = signed[filename]
+    db = section['repository_db']
+    match = DATABASE.fullmatch(db.get('filename', '')) if isinstance(db.get('filename'), str) else None
+    require(match is not None and match[1] == stack['repository'], 'the sealed manifest names no repository database')
+    require(db['filename'] in signed and db.get('sha256') == signed[db['filename']][0],
+            f'the sealed inventory does not sign {db["filename"]}')
+    files[db['filename']] = signed[db['filename']]
+    return files
+
+
+def requests_readings(data):
+    """The marker's bytes DATA as the setup could read them, in whatever encoding its locale opens it with."""
+    readings = [data]
+    for encoding in ('utf-8', 'utf-8-sig', 'latin-1', 'utf-16', 'utf-32'):
+        try:
+            readings.append(data.decode(encoding))
+        except UnicodeDecodeError:
+            pass
+    return readings
+
+
+def request_keys(reading):
+    """Every key of every object in the JSON text READING, at any depth (duplicates too), or None."""
+    keys = []
+
+    def pairs(items):
+        keys.extend(key for key, _ in items)
+        return dict(items)
+    try:
+        value = json.loads(reading, object_pairs_hook=pairs)
+    except (ValueError, RecursionError):
+        return None
+    return value, keys
+
+
+def check_request(tree):
+    """The first-boot request names no other package source: the setup tries a marker's "repo" first.
+
+    Only root may write /etc and /etc/omarchy (else a marker could be swapped in after this
+    gate). A marker that exists is empty (the setup reads no options from it) or exactly one
+    JSON object in UTF-8; anything else is refused rather than guessed at, and a "repo" key in
+    any letter case, at any depth, in any reading of its bytes, is refused."""
+    tree.directory('etc')
+    if not os.path.lexists(tree.path(MARKER_DIR)):
+        return
+    tree.directory(MARKER_DIR)
+    path = tree.path(MARKER)
+    if not os.path.lexists(path):
+        return
+    require(not os.path.islink(path), f'/{MARKER} is a link')
+    data = tree.read(MARKER)
+    for reading in requests_readings(data):
+        parsed = request_keys(reading)
+        require(parsed is None or not any(isinstance(key, str) and key.casefold() == 'repo' for key in parsed[1]),
+                f'/{MARKER} names another package source ("repo"); a developer image installs the macOS VM stack '
+                'only from its verified staged repository')
+    if not data.strip(b' \t\r\n'):
+        return
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        text = None
+    parsed = request_keys(text) if text is not None and not text.startswith('\ufeff') else None
+    require(parsed is not None and isinstance(parsed[0], dict),
+            f'/{MARKER} is neither empty nor exactly one JSON object (UTF-8); a developer image refuses a request '
+            'it cannot read the way the setup does')
+
+
+def verify(args):
+    tree = Tree(args.root, args.owner)
+    pins = {KEYRING: args.keyring_sha256, POLICY: args.policy_sha256, RECEIPT: args.receipt_sha256,
+            RECEIPT_SIG: args.receipt_signature_sha256, MANIFEST: args.manifest_sha256}
+    for name, pin in pins.items():
+        require(HEX64.fullmatch(pin or '') is not None, f'no sha256 pin for {name}')
+    listed = tree.directory(TRUST_DIR)
+    require(listed == {VERIFIER, *TRUST_FILES}, f'/{TRUST_DIR} holds '
+            + (', '.join(sorted(listed ^ {VERIFIER, *TRUST_FILES})) or 'nothing') + ' beyond or instead of the sealed trust')
+    tree.read(f'{TRUST_DIR}/{VERIFIER}')
+    trust = {}
+    for name in TRUST_FILES:
+        trust[name] = tree.read(f'{TRUST_DIR}/{name}')
+        require(hashlib.sha256(trust[name]).hexdigest() == pins[name],
+                f'/{TRUST_DIR}/{name} is not the sealed developer trust (sha256 mismatch)')
+    policy = load_json(trust[POLICY], 'the sealed policy')
+    stack = check_policy(policy)
+    keyring = Keyring(args.gpgv, trust[KEYRING], policy)
+    try:
+        with tempfile.TemporaryFile() as receipt_file:
+            receipt_file.write(trust[RECEIPT])
+            receipt_file.flush()
+            keyring.verify(trust[RECEIPT_SIG], receipt_file.fileno(), RECEIPT)
+        receipt = load_json(trust[RECEIPT], 'the sealed inventory')
+        require(receipt.get('manifest_sha256') == hashlib.sha256(trust[MANIFEST]).hexdigest(),
+                'the sealed inventory does not pin the sealed manifest')
+        manifest = load_json(trust[MANIFEST], 'the sealed manifest')
+        files = staged_files(receipt, manifest, stack)
+        tree.directory(STATE)
+        for directory, names in ((REPO, set(files)), (SIGNATURES, {name + '.sig' for name in files})):
+            present = tree.directory(directory)
+            require(present == names, f'/{directory} holds ' + ', '.join(sorted(present ^ names))
+                    + ' beyond or instead of the signed staged set')
+        for filename, (sha256, signature_sha256) in sorted(files.items()):
+            signature = tree.read(f'{SIGNATURES}/{filename}.sig')
+            require(hashlib.sha256(signature).hexdigest() == signature_sha256,
+                    f'/{SIGNATURES}/{filename}.sig is not the signature the inventory signed')
+            fd = tree.open(f'{REPO}/{filename}')
+            try:
+                require(sha256_fd(fd) == sha256, f'/{REPO}/{filename} is not the archive the inventory signed')
+                keyring.verify(signature, fd, filename)
+            finally:
+                os.close(fd)
+    finally:
+        keyring.close()
+    check_request(tree)
+    return files
+
+
+class Parser(argparse.ArgumentParser):
+    """A command line it cannot read (a missing pin, say) refuses like anything else: exit 1."""
+
+    def error(self, message):
+        raise Refused(f'bad command line: {message}')
+
+
+def main(argv=None):
+    parser = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--root', default='/')
+    parser.add_argument('--owner', type=int, default=0)
+    parser.add_argument('--gpgv', default='/usr/bin/gpgv')
+    for name in ('keyring', 'policy', 'receipt', 'receipt-signature', 'manifest'):
+        parser.add_argument(f'--{name}-sha256', required=True)
+    try:
+        files = verify(parser.parse_args(argv))
+    except Exception as error:  # noqa: BLE001
+        reason = error if isinstance(error, (Refused, OSError)) else f'unexpected {type(error).__name__}: {error}'
+        print(f'omarchy-developer-verify: refused: {reason}', file=sys.stderr)
+        print('omarchy-developer-verify: the macOS VM stack is not installed; nothing falls back to another source',
+              file=sys.stderr)
+        return 1
+    print(f'omarchy-developer-verify: {len(files)} staged files verified against the sealed developer trust')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

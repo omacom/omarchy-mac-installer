@@ -93,6 +93,11 @@ else
     timestamp_arguments=(--timestamp=none)
   fi
 fi
+pin_signed_components=false
+if [[ ${OMARCHY_DEVELOPER_BUILD:-0} == "1" && $signing_identity != "-" && $signing_identity != "none" \
+  && $restore_image_requirement != "${developer_id_restore_image_requirement:-}" ]]; then
+  pin_signed_components=true
+fi
 
 release_descriptor="$release_directory/release.json"
 trust_root="$release_directory/trust-root.ed25519.pub"
@@ -249,8 +254,35 @@ trap 'rm -rf "$assembly_root"' EXIT
 # Info.plist: they cannot install their helper and rely on the package.
 helper_plists="$assembly_root/helper-plists"
 mkdir "$helper_plists"
+code_hash() {
+  codesign --display --verbose=4 "$1" 2>&1 | sed -n 's/^CDHash=//p'
+}
+pinned_restore_image_requirement=""
+pinned_recovery_template_requirement=""
+if [[ $pin_signed_components == "true" ]]; then
+  pinned_components="$assembly_root/pinned-components"
+  mkdir "$pinned_components"
+  install -m 0755 "$restore_image_source" "$pinned_components/omarchy-restore-image"
+  codesign --force --sign "$signing_identity" "${timestamp_arguments[@]}" --options runtime \
+    --identifier "$restore_image_identifier" "$pinned_components/omarchy-restore-image"
+  /usr/bin/ditto "$recovery_template" "$pinned_components/$INSTALLER_RECOVERY_APP_NAME.app"
+  codesign --force --sign "$signing_identity" "${timestamp_arguments[@]}" --options runtime \
+    "$pinned_components/$INSTALLER_RECOVERY_APP_NAME.app"
+  pinned_restore_image_hash=$(code_hash "$pinned_components/omarchy-restore-image")
+  pinned_recovery_template_hash=$(code_hash "$pinned_components/$INSTALLER_RECOVERY_APP_NAME.app")
+  [[ $pinned_restore_image_hash =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ \
+    && $pinned_recovery_template_hash =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] \
+    || fail "cannot identify the signed decoder and Recovery template"
+  pinned_restore_image_requirement="identifier \"$restore_image_identifier\" and cdhash H\"$pinned_restore_image_hash\""
+  pinned_recovery_template_requirement="cdhash H\"$pinned_recovery_template_hash\""
+  rm -rf "$pinned_components"
+fi
 if [[ $signing_identity == "-" ]]; then
   "$script_directory/helper-plists" "$helper_plists" "$build_number" "$marketing_version" >/dev/null
+elif [[ $pin_signed_components == "true" ]]; then
+  "$script_directory/helper-plists" "$helper_plists" "$build_number" "$marketing_version" \
+    "$client_requirement" "$pinned_restore_image_requirement" \
+    "$pinned_recovery_template_requirement" >/dev/null
 else
   "$script_directory/helper-plists" "$helper_plists" "$build_number" "$marketing_version" \
     "$client_requirement" >/dev/null
@@ -411,6 +443,12 @@ if [[ $signing_identity != "none" ]]; then
   plutil -replace EnvironmentVariables.OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT \
     -string "cdhash H\"$recovery_hash\"" "$contents/Library/LaunchDaemons/$daemon_plist_name"
 fi
+if [[ $pin_signed_components == "true" ]]; then
+  [[ "cdhash H\"$recovery_hash\"" == "$pinned_recovery_template_requirement" ]] \
+    || fail "the bundled Recovery template is not the one the helper's job pins"
+  plutil -replace EnvironmentVariables.OMARCHY_RESTORE_IMAGE_REQUIREMENT \
+    -string "$pinned_restore_image_requirement" "$contents/Library/LaunchDaemons/$daemon_plist_name"
+fi
 plutil -replace \
   EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
   -string "$client_requirement" \
@@ -449,6 +487,19 @@ if [[ $signing_identity != "none" ]]; then
   codesign --verify --strict \
     -R="$restore_image_requirement" \
     "$restore_image_path"
+fi
+if [[ $pin_signed_components == "true" ]]; then
+  codesign --verify --strict -R="$pinned_restore_image_requirement" "$restore_image_path" \
+    || fail "the bundled decoder is not the one the helper's job pins"
+  codesign --verify --strict -R="$pinned_recovery_template_requirement" \
+    "$resources/RecoveryTemplate/$INSTALLER_RECOVERY_APP_NAME.app" \
+    || fail "the bundled Recovery template is not the one the helper's job pins"
+  embedded_job="$(launchctl plist __TEXT,__launchd_plist "$helper_path" 2>/dev/null)"
+  for pin in "OMARCHY_RESTORE_IMAGE_REQUIREMENT=$pinned_restore_image_requirement" \
+    "OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT=$pinned_recovery_template_requirement"; do
+    grep -Fqx $'\t\t'"\"${pin%%=*}\" = \"${pin#*=}\";" <<<"$embedded_job" \
+      || fail "the helper's SMJobBless job does not pin ${pin#*=}"
+  done
 fi
 embedded_version="$(launchctl plist __TEXT,__info_plist "$helper_path" 2>/dev/null \
   | awk -F'"' '/"CFBundleVersion"/ {print $4}')"
