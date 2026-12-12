@@ -15,15 +15,19 @@ enum OmarchyTheme {
 
   static let cardRadius: CGFloat = 12
   static let controlRadius: CGFloat = 8
-  static let buttonRadius: CGFloat = 6
-  static let buttonHeight: CGFloat = 28
+  static let buttonRadius: CGFloat = 10
+  static let compactButtonRadius: CGFloat = 8
+  static let buttonHeight: CGFloat = 44
+  static let compactButtonHeight: CGFloat = 34
+  static let textButtonHeight: CGFloat = 30
 
   static let title = font(24, .semibold)
   static let heading = font(17, .semibold)
   static let body = font(14)
   static let detail = font(12)
   static let control = font(13, .medium)
-  static let button = font(13, .semibold)
+  static let button = font(16, .semibold)
+  static let compactButton = font(13, .semibold)
 
   static func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
     .systemFont(ofSize: size, weight: weight)

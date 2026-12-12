@@ -20,13 +20,18 @@ struct AuthorizationPrompt: Equatable {
   var title: String { purpose == .repair ? "Authorize startup disk" : "Finish setup" }
 
   var message: String {
-    var text =
-      rejection.map { $0 + " Enter it again, or choose Utilities → Show Details." }
-      ?? "Enter password for \(owner)."
-    if purpose == .install && macOSOwner {
-      text += " Use your existing macOS owner’s password to set up Omarchy."
+    if let rejection {
+      var text = rejection + " Enter it again, or choose Utilities → Show Details."
+      if purpose == .install && macOSOwner {
+        text += "\n\nUse your existing macOS owner’s password to set up Omarchy."
+      }
+      return text
     }
-    return text
+    if purpose == .install && macOSOwner {
+      return
+        "Use your existing macOS owner’s password to set up Omarchy.\n\nEnter password for \(owner)."
+    }
+    return "Enter password for \(owner)."
   }
 
   var action: String { purpose == .repair ? "Shut Down" : "Install" }
