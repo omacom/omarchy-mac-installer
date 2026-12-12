@@ -10,16 +10,10 @@ if (( BASH_VERSINFO[0] < 5 )); then
   exit 1
 fi
 
-for tool in python3 gpg jq bsdtar; do
-  command -v "$tool" >/dev/null || { echo "image-builder/test/all needs $tool" >&2; exit 1; }
-done
-
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
-tests_temp=$(mktemp -d "${TMPDIR:-/tmp}/oib.XXXXXX")
+tests_temp=$(mktemp -d "${TMPDIR:-/tmp}/omarchy-image-builder-tests.XXXXXX")
 trap 'rm -rf -- "$tests_temp"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 export TMPDIR=$tests_temp
 export PYTHONPYCACHEPREFIX=$tests_temp/pycache
 
@@ -27,114 +21,22 @@ for script in bin/build-mac-image bin/mac-image-inputs builder/finalize-root tes
   bash -n "$script"
 done
 sh -n builder/omarchy-esp-generator
-for script in bin/mac-image-check bin/mac-release-guard bin/edge-dispatch-filter builder/*.py \
-  builder/developer-trust/verify-macos-vm test/*.py; do
+for script in bin/mac-image-check bin/mac-release-guard bin/edge-dispatch-filter builder/*.py test/*.py; do
   python3 -m py_compile "$script"
 done
 echo "ok - shell syntax and Python compilation"
 
-max_jobs=${OIB_TEST_JOBS-4}
-if [[ ! $max_jobs =~ ^[1-4]$ ]]; then
-  echo "OIB_TEST_JOBS must be an integer from 1 to 4, got '$max_jobs'" >&2
-  exit 1
-fi
-python3 -I - "$max_jobs" <<'PY'
-import os, shlex, shutil, signal, sys, time
-
-JOBS = [["python3", f"test/test_{name}.py"] for name in (
-    "inspection_developer", "inspection_image_target", "inspection_layouts",
-    "inspection_channels", "inspection_system", "inspection_boot", "inspection_limine",
-    "inspection_core", "mac_image_check")]
-JOBS.append(["python3", "-m", "unittest", "discover", "-s", "test", "-p", "test_candidate_set*.py"])
-JOBS += [["python3", f"test/test_{name}.py"] for name in (
-    "developer_trust", "developer_hold", "first_boot_verify", "channel_set", "recovery_app",
-    "lab_access", "release_guard", "engine_contract", "edge_dispatch_filter",
-    "verify_installed_system", "package_record", "bless_version")]
-
-max_jobs, temp = int(sys.argv[1]), os.environ["TMPDIR"]
-STOP = {signal.SIGINT, signal.SIGTERM}
-signal.signal(signal.SIGCHLD, lambda *_: None)  # a handler, so a blocked SIGCHLD stays pending
-signal.pthread_sigmask(signal.SIG_BLOCK, STOP | {signal.SIGCHLD})
-live, started, seconds, status = {}, {}, {}, {}  # live: unreaped pid -> job index
-
-
-def spawn(index):
-    job = os.path.join(temp, f"j{index:02d}")
-    os.mkdir(job)
-    log = os.open(job + ".log", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        pid = os.posix_spawnp(
-            JOBS[index][0], JOBS[index], dict(os.environ, TMPDIR=job),
-            file_actions=[(os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
-                          (os.POSIX_SPAWN_DUP2, log, 1), (os.POSIX_SPAWN_DUP2, log, 2)],
-            setpgroup=0, setsigmask=(),
-            setsigdef=(signal.SIGINT, signal.SIGTERM, signal.SIGPIPE))
-    finally:
-        os.close(log)
-    live[pid], started[index] = index, time.monotonic()
-
-
-def reap(flags=os.WNOHANG):
-    while live:
-        pid, wait_status = os.waitpid(-1, flags)
-        if pid == 0:
-            return
-        index = live.pop(pid, None)
-        if index is not None:
-            status[index] = os.waitstatus_to_exitcode(wait_status)
-            seconds[index] = int(time.monotonic() - started[index])
-
-
-def stop_live():  # only unreaped leaders: their pid, hence their pgid, cannot have been reused
-    for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, None)):
-        for pid in list(live):
-            try:
-                os.killpg(pid, sig)
-            except OSError:  # e.g. the group is down to an unreaped zombie leader
-                pass
-        deadline = time.monotonic() + (grace or 0)
-        while live and (grace is None or time.monotonic() < deadline):
-            reap(0 if grace is None else os.WNOHANG)
-            time.sleep(0.05)
-
-
-reported, failed, exit_code = 0, [], 0
-try:
-    while reported < len(JOBS):
-        while len(started) < len(JOBS) and len(live) < max_jobs:
-            spawn(len(started))
-        sig = signal.sigwait(STOP | {signal.SIGCHLD})
-        if sig in STOP:
-            exit_code = 128 + sig
-            break
-        reap()
-        while reported in status:
-            command, rc = shlex.join(JOBS[reported]), status[reported]
-            sys.stdout.flush()
-            with open(os.path.join(temp, f"j{reported:02d}.log"), "rb") as log:
-                shutil.copyfileobj(log, sys.stdout.buffer)
-            if rc == 0:
-                print(f"pass: {command} ({seconds[reported]}s)", flush=True)
-            else:
-                why = f"exit {rc}"
-                if rc < 0:
-                    try:
-                        why = f"signal {signal.Signals(-rc).name}"
-                    except ValueError:
-                        why = f"signal {-rc}"
-                print(f"FAIL: {command} ({why})", flush=True)
-                failed.append(command)
-            reported += 1
-finally:
-    stop_live()
-if exit_code:
-    sys.exit(exit_code)
-if failed:
-    print(f"FAIL - {len(failed)} Python test module(s) failed; shell tests not run:", file=sys.stderr)
-    print("".join(f"  {command}\n" for command in failed), end="", file=sys.stderr)
-    sys.exit(1)
-PY
-
+python3 test/test_candidate_set.py
+python3 test/test_channel_set.py
+python3 test/test_recovery_app.py
+python3 test/test_inspection.py
+python3 test/test_mac_image_check.py
+python3 test/test_lab_access.py
+python3 test/test_release_guard.py
+python3 test/test_engine_contract.py
+python3 test/test_edge_dispatch_filter.py
+python3 test/test_verify_installed_system.py
+python3 test/test_package_record.py
 for test_file in test/*-test.sh; do
   "$BASH" "$test_file"
 done

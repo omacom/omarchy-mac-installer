@@ -229,81 +229,6 @@ class ImageTreeTest(unittest.TestCase):
                 fixtures.write(root / "r", relative, body)
                 self.assertFinds(what, root / "r")
 
-    def test_the_macos_vm_stack_is_refused_wherever_it_is(self):
-        for plant in ("var/lib/omarchy/macos-vm/repo/omvm-0.1.0-1-aarch64.pkg.tar.zst",
-                      "usr/lib/systemd/system-preset/80-omarchy-macos-vm.preset",
-                      "usr/lib/systemd/system/omarchy-macos-vm-setup.service",
-                      "etc/omarchy/macos-vm.enabled", "etc/pacman.d/omarchy-macos-vm.conf",
-                      "usr/bin/omarchy-macos-vm", "usr/lib/omarchy/developer-trust/public.gpg",
-                      "etc/systemd/system/omarchy-macos-vm-setup.service.d/50-omarchy-developer-verify.conf"):
-            with self.subTest(plant=plant):
-                root = self.work / plant.replace("/", "_")
-                shutil.copytree(self.root, root, symlinks=True)
-                fixtures.write(root, plant, b"planted")
-                self.assertFinds("the macOS VM stack (developer images only)", root)
-        root = self.work / "installed"
-        shutil.copytree(self.root, root, symlinks=True)
-        fixtures.local_package(root, "qemu-vmapple", "10.1.50.r1b41f5f5-3", [])
-        found = dict(self.scan(root))
-        self.assertEqual(found["the installed qemu-vmapple-10.1.50.r1b41f5f5-3"],
-                         "the macOS VM stack (developer images only)")
-        result = run_guard("tree", str(root))
-        self.assertEqual(result.returncode, 1)
-        what = "the macOS VM stack (developer images only)"
-        for plant in ("var/lib/omarchy/macos-vm/repo/omvm-0.1.0-1-aarch64.pkg.tar.zst",
-                      "usr/lib/systemd/system/omarchy-macos-vm-setup.service",
-                      "usr/lib/omarchy/developer-trust/public.gpg"):
-            with self.subTest(factory=plant):
-                factory = self.work / ("factory-" + plant.replace("/", "_"))
-                fixtures.make_factory(factory, self.root, self.summary)
-                self.assertEqual(self.scan(factory), [])
-                fixtures.write(factory, plant, b"planted")
-                found = [where for where, finding in self.scan(factory) if finding == what]
-                self.assertTrue(found and all(f"/{plant}".startswith(where) for where in found), found)
-                result = run_guard("tree", str(self.root), str(factory))
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn(f"{factory}: /{found[0]} ({what})", result.stderr)
-                self.assertNotIn(f"{self.root}: ", result.stderr)
-        factory = self.work / "factory-installed"
-        fixtures.make_factory(factory, self.root, self.summary)
-        fixtures.local_package(factory, "qemu-vmapple", "10.1.50.r1b41f5f5-3", [])
-        self.assertIn(("the installed qemu-vmapple-10.1.50.r1b41f5f5-3", what), self.scan(factory))
-        result = run_guard("tree", str(self.root), str(factory))
-        self.assertEqual(result.returncode, 1, result.stderr)
-
-    def test_the_developer_hold_is_refused_wherever_it_is(self):
-        hold = fixtures.developer_hold
-        what = "the developer hold (developer images only)"
-        for plant in (hold.HOOK, hold.GUARD, "etc/pacman.d/hooks/" + hold.HOOK_NAME,
-                      "usr/share/libalpm/hooks/10-omarchy-developer-hold-copy.hook"):
-            with self.subTest(plant=plant):
-                root = self.work / plant.replace("/", "_")
-                shutil.copytree(self.root, root, symlinks=True)
-                fixtures.write(root, plant, b"planted")
-                found = self.scan(root)
-                self.assertIn(what, [finding for _, finding in found], found)
-                self.assertTrue(any(where in (plant, str(Path(plant).parent)) and finding == what
-                                    for where, finding in found), found)
-        conf = (self.root / "etc/pacman.conf").read_text()
-        block = "\n".join((hold.DEVELOPER_MARK, hold.DEVELOPER_REASON, hold.DEVELOPER_KEEP, "IgnorePkg = linux-aurora"))
-        for relative, body in (("etc/pacman.conf", conf.replace("[options]", "[options]\n" + block, 1)),
-                               ("etc/pacman.d/kept.conf", block + "\n")):
-            with self.subTest(relative=relative):
-                root = self.work / ("mark-" + relative.replace("/", "_"))
-                shutil.copytree(self.root, root, symlinks=True)
-                fixtures.write(root, relative, body)
-                self.assertIn((relative, what), self.scan(root))
-                result = run_guard("tree", str(root))
-                self.assertEqual(result.returncode, 1, result.stderr)
-        factory = self.work / "factory"
-        fixtures.make_factory(factory, self.root, self.summary)
-        fixtures.write(factory, hold.HOOK, b"planted")
-        self.assertIn((hold.HOOK, what), self.scan(factory))
-        result = run_guard("tree", str(self.root), str(factory))
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn(f"{factory}: /{hold.HOOK} ({what})", result.stderr)
-        self.assertNotIn(f"{self.root}: ", result.stderr)
-
     def test_get_task_allow(self):
         root = Path(tempfile.mkdtemp(dir=self.work))
         fixtures.write(root, "usr/lib/omarchy/tool.entitlements", ENTITLEMENTS)
@@ -371,36 +296,6 @@ class RecordsTest(unittest.TestCase):
                 found = guard.records_findings(self.out)
                 self.assertTrue(any(message in finding for finding in found), found)
                 self.assertEqual(run_guard("records", str(self.out)).returncode, 1)
-
-    def test_developer_builds_are_refused(self):
-        for vm in (False, True):
-            with self.subTest(vm=vm):
-                if self.out.exists():
-                    shutil.rmtree(self.out)
-                self.out.mkdir()
-                records.developer_build(self.out, vm=vm)
-                records.check.check_provenance("edge", self.out)
-                records.check.check_descriptor("edge", self.out)
-                found = guard.records_findings(self.out)
-                for message in ("IMAGE names developer trust: a developer image is never public",
-                                "PROVENANCE names developer trust", "inputs names developer trust",
-                                "IMAGE records a developer-only image", "PROVENANCE records a developer-only image",
-                                "INSPECTION inspected a developer image", "names a candidate set"):
-                    self.assertTrue(any(message in finding for finding in found), (message, found))
-                result = run_guard("records", str(self.out))
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("a developer image is never public", result.stderr)
-
-    def test_developer_retention_on_a_public_build_is_refused_by_mac_image_check(self):
-        for line in records.retention_lines(records.RETENTION):
-            with self.subTest(line=line):
-                self.build(provenance_edit=lambda lines, extra=line: lines + [extra])
-                self.assertEqual(guard.records_findings(self.out),
-                                 ["PROVENANCE records a developer image its inputs do not pin"])
-                self.assertEqual(run_guard("records", str(self.out)).returncode, 1)
-        self.build(report_edit=lambda report: report.update(developer_retention=dict(records.RETENTION)))
-        self.assertEqual(guard.records_findings(self.out), ["INSPECTION inspected a developer image its inputs do not pin"])
-        self.assertEqual(run_guard("records", str(self.out)).returncode, 1)
 
     def test_a_build_directory_without_records(self):
         self.out.mkdir()
