@@ -42,47 +42,6 @@ mkdir "$named"
   fail "the launchd job leaves Program to SMJobBless"
 pass "helper plists declare the helper for SMJobBless"
 
-decoder_pin="identifier \"$INSTALLER_RESTORE_IMAGE_IDENTIFIER\" and cdhash H\"f811a552c44b9dcfe93240607ccd969d2cd72bd1\""
-recovery_pin='cdhash H"07dac32787db18d17b7d6547817042f7c456b15e"'
-pinned=$test_tmp/pinned
-mkdir "$pinned"
-"$ROOT/Packaging/helper-plists" "$pinned" 42 2.1.0 'identifier "client.probe"' "$decoder_pin" "$recovery_pin" >/dev/null
-[[ $(plist_value "$pinned/helper-launchd.plist" EnvironmentVariables.OMARCHY_RESTORE_IMAGE_REQUIREMENT) == "$decoder_pin" ]] ||
-  fail "the pinned job holds the decoder to its exact cdhash"
-[[ $(plist_value "$pinned/helper-launchd.plist" EnvironmentVariables.OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT) == "$recovery_pin" ]] ||
-  fail "the pinned job holds the Recovery template to its exact cdhash"
-! plist_value "$named/helper-launchd.plist" EnvironmentVariables.OMARCHY_RESTORE_IMAGE_REQUIREMENT >/dev/null ||
-  fail "an unpinned job pins no decoder"
-! plist_value "$named/helper-launchd.plist" EnvironmentVariables.OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT >/dev/null ||
-  fail "an unpinned job pins no Recovery template"
-long_decoder_pin="identifier \"$INSTALLER_RESTORE_IMAGE_IDENTIFIER\" and cdhash H\"$(printf '%064d' 0 | tr 0 a)\""
-long_recovery_pin="cdhash H\"$(printf '%064d' 0 | tr 0 b)\""
-long=$test_tmp/long
-mkdir "$long"
-"$ROOT/Packaging/helper-plists" "$long" 42 2.1.0 'identifier "client.probe"' "$long_decoder_pin" "$long_recovery_pin" >/dev/null ||
-  fail "helper-plists accepts a 64-hex cdhash pin"
-[[ $(plist_value "$long/helper-launchd.plist" EnvironmentVariables.OMARCHY_RESTORE_IMAGE_REQUIREMENT) == "$long_decoder_pin" &&
-  $(plist_value "$long/helper-launchd.plist" EnvironmentVariables.OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT) == "$long_recovery_pin" ]] ||
-  fail "the pinned job holds 64-hex cdhashes verbatim"
-refuse_pins() {
-  local description=$1 client=$2 decoder=$3 recovery=$4 output status=0
-  rejected=$test_tmp/rejected
-  rm -rf "$rejected" && mkdir "$rejected"
-  output=$("$ROOT/Packaging/helper-plists" "$rejected" 42 2.1.0 "$client" "$decoder" "$recovery" 2>&1) || status=$?
-  (( status == 64 )) || fail "$description (exit 64, got $status)" "$output"
-  [[ $output == *"pinned component requirements must be an exact identifier and cdhash"* ]] || fail "$description" "$output"
-  [[ -z $(find "$rejected" -mindepth 1) ]] || fail "$description: no plist is written" "$(ls -A "$rejected")"
-}
-team_form="anchor apple generic and identifier \"$INSTALLER_RESTORE_IMAGE_IDENTIFIER\" and certificate leaf[subject.OU] = \"TEAMID1234\""
-for bad in "$team_form|$recovery_pin" "$decoder_pin|anchor apple generic" "$decoder_pin|" "|$recovery_pin" \
-  "${decoder_pin/f811/F811}|$recovery_pin" "$decoder_pin|${recovery_pin}0" "${long_decoder_pin%\"}a\"|$recovery_pin" \
-  "${decoder_pin/"$INSTALLER_RESTORE_IMAGE_IDENTIFIER"/other.component}|$recovery_pin"; do
-  refuse_pins "helper-plists refuses a pin that is not an exact identifier and cdhash: $bad" \
-    'identifier "client.probe"' "${bad%%|*}" "${bad#*|}"
-done
-refuse_pins "an ad hoc helper takes no component pins" '' "$decoder_pin" "$recovery_pin"
-pass "an Apple Development developer job pins its decoder and Recovery template by cdhash"
-
 # An ad hoc build gets only the version: no authorized clients, no job.
 adhoc=$test_tmp/adhoc
 mkdir "$adhoc"

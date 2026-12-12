@@ -55,7 +55,6 @@ def load(name: str, relative: str):
 
 candidate_set = load("candidate_set", "builder/candidate_set.py")
 test_image_pin = load("test_image_pin", "builder/test_image_pin.py")
-developer_hold = load("developer_hold", "builder/developer_hold.py")
 recovery_app = load("recovery_app", "builder/recovery_app.py")
 POLICY = json.loads((ROOT / "builder/candidate-trust/policy.json").read_text())
 
@@ -174,36 +173,10 @@ def depends(name: str, versions: dict[str, str]) -> list[str]:
     return []
 
 
-RELATIONS = {
-    "m1n1-aurora": ["replaces = aura", "conflict = m1n1", "conflict = aura", "conflict = m1n1-neo"],
-    "linux-aurora": ["conflict = linux-asahi"],
-    "mesa-aurora": ["conflict = mesa"],
-    "omarchy": ["conflict = omarchy-dev"],
-    "omarchy-mac-boot": ["replaces = omarchy-apple-boot", "conflict = omarchy-apple-boot"],
-}
-
-
-CHANNEL_ENTRIES = {
-    "linux-aurora-7.3.0.aurora1-1": "%NAME%\nlinux-aurora\n\n%VERSION%\n7.3.0.aurora1-1\n\n"
-                                    "%CONFLICTS%\nmesa-aurora<1:26.3.0_devel.20261120.232519.fb3b11e121c\n\n",
-    "aura-1.0.0b13.r20261118-1": "%NAME%\naura\n\n%VERSION%\n1.0.0b13.r20261118-1\n\n%REPLACES%\nm1n1-aurora\nm1n1-neo\n\n"
-                                 "%CONFLICTS%\nm1n1\nm1n1-aurora\nm1n1-neo\nlinux-aurora<7.3.0\n\n"
-                                 "%PROVIDES%\nm1n1=1.6.1.aurora23\nm1n1-aurora=1.6.1.aurora23\nm1n1-neo=1.6.1.aurora23\n\n",
-    "omarchy-dev-4.0.0.r8269.g94a8c3c-1": "%NAME%\nomarchy-dev\n\n%VERSION%\n4.0.0.r8269.g94a8c3c-1\n\n"
-                                          "%CONFLICTS%\nomarchy\n\n%PROVIDES%\nomarchy\n\n",
-    "linux-aurora-next-7.4.0-1": "%NAME%\nlinux-aurora-next\n\n%VERSION%\n7.4.0-1\n\n%PROVIDES%\nlinux-asahi=7.4.0\n\n",
-    "omarchy-ane-0.5.14-1": "%NAME%\nomarchy-ane\n\n%VERSION%\n0.5.14-1\n\n%CONFLICTS%\nomarchy-mac-boot<20260101-1\n\n",
-    "linux-omarchy-7.3-78": "%NAME%\nlinux-omarchy\n\n%VERSION%\n7.3-78\n\n%PROVIDES%\nWIREGUARD-MODULE\n\n",
-    "hyprland-0.52.1-1": "%NAME%\nhyprland\n\n%VERSION%\n0.52.1-1\n\n",
-}
-DEVELOPER_GUARDED = ["aura", "linux-asahi", "linux-aurora-next", "m1n1", "m1n1-neo", "mesa", "omarchy-apple-boot",
-                     "omarchy-dev"]
-
-
 def write_archive(path: Path, name: str, version: str, files: dict[str, bytes], deps: list[str],
-                  arch: str = "aarch64", relations: list[str] = ()) -> None:
+                  arch: str = "aarch64") -> None:
     pkginfo = "\n".join([f"pkgname = {name}", f"pkgver = {version}", f"arch = {arch}",
-                         *[f"depend = {d}" for d in deps], *relations]) + "\n"
+                         *[f"depend = {d}" for d in deps]]) + "\n"
     with tarfile.open(path, "w:xz") as archive:
         metadata = "#mtree\n" + "".join(
             f"./{name} size={len(data)} sha256digest={hashlib.sha256(data).hexdigest()}\n"
@@ -220,67 +193,21 @@ def write_archive(path: Path, name: str, version: str, files: dict[str, bytes], 
             archive.addfile(info, io.BytesIO(data))
 
 
-SOCKET_ROOM = 104 - 1 - len("/cg-XXXXXXXX/S.gpg-agent.browser")
-PAST = "20200101T000000"
-
-
-def gnupg_home() -> Path:
-    parent = tempfile.gettempdir()
-    return Path(tempfile.mkdtemp(prefix="cg-", dir=parent if len(parent) <= SOCKET_ROOM else "/tmp"))
-
-
-def class_signers(test_class, base: Path, **named) -> None:
-    """Sets each NAME of NAMED ({name: (uid or None, Signer options)}) on TEST_CLASS as a Signer under BASE, each
-    closed when the class is done, even if a later step of setUpClass fails."""
-    for name, (uid, options) in named.items():
-        signer = Signer(base / name, **({"uid": uid} if uid else {}), **options)
-        test_class.addClassCleanup(signer.close)
-        setattr(test_class, name, signer)
-
-
 class Signer:
-    """A throwaway signing key and the trust directory that pins it. SUBKEY "sign" signs with a separate
-    signing subkey (signing_fingerprint), "encrypt" adds a subkey that cannot sign; EXPIRED makes a key
-    that expired long ago (it signs as of then)."""
+    """A throwaway signing key and the trust directory that pins it."""
 
-    def __init__(self, base: Path, uid: str = "Candidate fixture <fixture@example.invalid>", *,
-                 subkey: str | None = None, expired: bool = False) -> None:
-        self.home = gnupg_home()
-        self.faked = ["--faked-system-time", PAST] if expired else []
-        try:
-            base.mkdir(parents=True, exist_ok=True)
-            self.gpg([*self.faked, "--quick-generate-key", uid, "ed25519", "cert" if subkey == "sign" else "sign", "1d"])
-            self.fingerprint = self.fingerprints()[0]
-            if subkey:
-                self.gpg([*self.faked, "--quick-add-key", self.fingerprint,
-                          *(["ed25519", "sign"] if subkey == "sign" else ["cv25519", "encr"]), "1d"])
-            self.subkey = self.fingerprints()[1] if subkey else None
-            self.signing_fingerprint = self.subkey if subkey == "sign" else self.fingerprint
-            self.trust = base / "trust"
-            self.trust.mkdir()
-            self.export()
-            policy = dict(POLICY, primary_fingerprint=self.fingerprint, signing_fingerprint=self.signing_fingerprint,
-                          public_key_sha256=candidate_set.digest(self.trust / "public.asc"))
-            (self.trust / "policy.json").write_text(json.dumps(policy))
-        except BaseException:
-            self.close()
-            raise
-
-    def fingerprints(self) -> list[str]:
-        """The primary key's fingerprint, then each subkey's."""
-        return [line.split(":")[9] for line in self.gpg(["--with-colons", "--list-keys"]).decode().splitlines()
-                if line.startswith("fpr:")]
-
-    def export(self) -> None:
+    def __init__(self, base: Path, uid: str = "Candidate fixture <fixture@example.invalid>") -> None:
+        # gpg-agent's socket lives in the home, and socket paths are short.
+        self.home = Path(tempfile.mkdtemp(prefix="cg-", dir="/tmp"))
+        base.mkdir(parents=True, exist_ok=True)
+        self.gpg(["--quick-generate-key", uid, "ed25519", "sign", "1d"])
+        self.fingerprint = self.gpg(["--with-colons", "--list-keys"]).decode().split("fpr:::::::::")[1].split(":")[0]
+        self.trust = base / "trust"
+        self.trust.mkdir()
         (self.trust / "public.asc").write_bytes(self.gpg(["--armor", "--export", self.fingerprint]))
-
-    def revoke(self) -> None:
-        """Revokes the key with the revocation certificate gpg made for it, and exports it revoked."""
-        certificate = (self.home / "openpgp-revocs.d" / f"{self.fingerprint}.rev").read_text()
-        subprocess.run(["gpg", "--homedir", str(self.home), "--batch", "--import"],
-                       input=certificate.replace(":-----BEGIN", "-----BEGIN").encode(), check=True,
-                       capture_output=True)
-        self.export()
+        policy = dict(POLICY, primary_fingerprint=self.fingerprint, signing_fingerprint=self.fingerprint,
+                      public_key_sha256=candidate_set.digest(self.trust / "public.asc"))
+        (self.trust / "policy.json").write_text(json.dumps(policy))
 
     def gpg(self, args: list[str]) -> bytes:
         return subprocess.check_output(["gpg", "--homedir", str(self.home), "--batch", "--pinentry-mode", "loopback",
@@ -289,12 +216,10 @@ class Signer:
     def sign(self, path: Path) -> None:
         signature = Path(str(path) + ".sig")
         signature.unlink(missing_ok=True)
-        self.gpg([*self.faked, "--local-user", self.fingerprint, "--detach-sign", "--no-armor", "-o", str(signature),
-                  str(path)])
+        self.gpg(["--local-user", self.fingerprint, "--detach-sign", "--no-armor", "-o", str(signature), str(path)])
 
     def close(self) -> None:
-        subprocess.run(["gpgconf", "--homedir", str(self.home), "--kill", "gpg-agent"], check=False,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["gpgconf", "--homedir", str(self.home), "--kill", "gpg-agent"], check=False)
         shutil.rmtree(self.home, ignore_errors=True)
 
 
@@ -305,159 +230,54 @@ def channel_source(filename: str, lane: str = "edge") -> dict:
 
 
 def make_set(directory: Path, signer: Signer, *, versions=None, contents=None, names=None,
-             manifest_edit=None, key_signer: Signer | None = None, channel=(), arches=None,
-             developer=False, vm=False, source_repository=None, platform_sources=None, sources=None,
-             vm_db_edit=None, unsigned=(), signers=None, receipt_edit=None) -> str:
+             manifest_edit=None, key_signer: Signer | None = None, channel=(), arches=None) -> str:
     """Writes a signed set into DIRECTORY; returns its receipt's sha256. Packages
-    named in CHANNEL, and any outside the plan (the closure), come from edge.
-    DEVELOPER declares a developer-only set; VM adds the macOS VM stack (VM_VERSIONS)
-    and its repository database. SOURCE_REPOSITORY names the runtime's repository,
-    PLATFORM_SOURCES {name: (repository, commit)} declares platform packages and
-    SOURCES {name: source} overrides a package's recorded source. VM_DB_EDIT(entries)
-    may rewrite the database's {name: desc} entries; UNSIGNED files get no signature
-    and SIGNERS {file: Signer} sign a file with another key."""
+    named in CHANNEL, and any outside the plan (the closure), come from edge."""
     policy = POLICY
-    versions = {**VERSIONS, **(VM_VERSIONS if vm else {}), **(versions or {})}
-    contents = contents or (vm_contents() if vm else default_contents())
-    names = names or (list(VERSIONS) + (list(VM_VERSIONS) if vm else []))
-    arches = dict(VM_ARCHES if vm else {}, **(arches or {}))
-    platform_sources = platform_sources or {}
-    sources = sources or {}
-    runtime_repository = source_repository or POLICY["source_repositories"][0]
-    contents = dict(contents)
-    for name, (_, commit) in platform_sources.items():
-        contents[name] = dict(contents[name], **{candidate_set.REVISION_FILES[name]: (commit + "\n").encode()})
+    versions = dict(VERSIONS, **(versions or {}))
+    contents = contents or default_contents()
+    names = names or list(VERSIONS)
+    arches = arches or {}
     directory.mkdir(parents=True)
     packages = []
     for name in names:
         version = versions[name]
         arch = arches.get(name, "aarch64")
         filename = f"{name}-{version.replace(':', '.')}-{arch}.pkg.tar.xz"
-        write_archive(directory / filename, name, version, contents.get(name, {}), depends(name, versions), arch,
-                      RELATIONS.get(name, []) if developer else [])
+        write_archive(directory / filename, name, version, contents.get(name, {}), depends(name, versions), arch)
         runtime = name in POLICY["runtime_packages"]
         planned = runtime or name in policy["boot_packages"] + policy["support_packages"]
-        if name in sources:
-            source = sources[name]
-        elif name in platform_sources:
-            source = {"repository": platform_sources[name][0], "commit": platform_sources[name][1]}
-        elif name in VM_VERSIONS and vm:
-            source = {"repository": VM_REPOSITORY, "commit": VM_SOURCE}
-        elif name in channel or not planned:
+        if name in channel or not planned:
             source = channel_source(f"{name}-{version}-{arch}.pkg.tar.xz")
         else:
-            source = {"repository": runtime_repository if runtime else POLICY["boot_repository"],
+            source = {"repository": POLICY["source_repositories"][0] if runtime else POLICY["boot_repository"],
                       "commit": SOURCE if runtime else BOOT_SOURCE}
         packages.append({
             "name": name, "version": version, "arch": arch, "filename": filename,
             "sha256": candidate_set.digest(directory / filename), "source": source,
         })
     manifest = {"schema": 1, "candidate_only": True, "set": "apple-test-fixture",
-                "source": {"repository": runtime_repository, "commit": SOURCE}, "packages": packages}
-    if platform_sources:
-        manifest["platform_sources"] = {name: commit for name, (_, commit) in platform_sources.items()}
-    if developer:
-        manifest["developer_only"] = True
-    files = [p["filename"] for p in packages]
-    if vm:
-        entries = {f"{p['name']}-{p['version']}": desc(p["name"], p["version"], p["filename"], directory / p["filename"],
-                                                       p["arch"]) for p in packages if p["name"] in VM_STAGED}
-        if vm_db_edit:
-            entries = vm_db_edit(entries)
-        write_db(directory / VM_DB, entries)
-        manifest["macos_vm"] = {"sources": {name: VM_SOURCE for name in VM_VERSIONS},
-                                "repository_db": {"filename": VM_DB, "sha256": candidate_set.digest(directory / VM_DB)}}
-        files.append(VM_DB)
+                "source": {"repository": POLICY["source_repositories"][0], "commit": SOURCE}, "packages": packages}
     manifest["set_sha256"] = candidate_set.set_digest(manifest)
     if manifest_edit:
         manifest_edit(manifest)
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
     signing = key_signer or signer
-    for name in files:
-        if name not in unsigned:
-            (signers or {}).get(name, signing).sign(directory / name)
+    for package in packages:
+        signing.sign(directory / package["filename"])
     receipt = {
         "schema": 1, "set": manifest["set"], "manifest_sha256": candidate_set.digest(directory / "manifest.json"),
         "set_sha256": manifest["set_sha256"],
         "signer": {"fingerprint": signing.fingerprint, "key": "candidate-signing-key.asc",
                    "key_sha256": candidate_set.digest(signing.trust / "public.asc")},
-        "signatures": [{"file": name, "sha256": candidate_set.digest(directory / name), "signature": name + ".sig",
-                        "signature_sha256": candidate_set.digest(directory / (name + ".sig"))
-                        if (directory / (name + ".sig")).exists() else "0" * 64}
-                       for name in files],
+        "signatures": [{"file": p["filename"], "sha256": p["sha256"], "signature": p["filename"] + ".sig",
+                        "signature_sha256": candidate_set.digest(directory / (p["filename"] + ".sig"))}
+                       for p in packages],
     }
-    if receipt_edit:
-        receipt_edit(receipt)
     (directory / "signing.json").write_text(json.dumps(receipt, indent=2))
     signing.sign(directory / "signing.json")
     shutil.copy(signing.trust / "public.asc", directory / "candidate-signing-key.asc")
     return candidate_set.digest(directory / "signing.json")
-
-
-def write_db(path: Path, entries: dict[str, str]) -> None:
-    """A pacman repository database holding ENTRIES ({directory: desc text})."""
-    with tarfile.open(path, "w:gz") as archive:
-        for directory, text in entries.items():
-            info = tarfile.TarInfo(f"{directory}/desc")
-            data = text.encode()
-            info.size = len(data)
-            archive.addfile(info, io.BytesIO(data))
-
-
-DEVELOPER_SOURCES = ["example/omarchy-mac"]
-DEVELOPER_PLATFORMS = ["example/omarchy-mac-pkgs", "example/omarchy-mac"]
-VM_REPOSITORY = "example/omarchy-mac-pkgs"
-VM_SOURCE = "d" * 40
-PLATFORM_SOURCE = "e" * 40
-VM_VERSIONS = {
-    "omarchy-macos-vm": "0.1.0-9",
-    "qemu-vmapple": "10.1.50.r1b41f5f5-3",
-    "mesa-honeykrisp-vmapple": "26.2.6-1",
-    "omvm": "0.1.0.r3.g8dc2b1b-1",
-}
-VM_ARCHES = {"omarchy-macos-vm": "any"}
-VM_STAGED = ["qemu-vmapple", "mesa-honeykrisp-vmapple", "omvm"]
-VM_DB = "omarchy-macos-vm.db.tar.gz"
-MACOS_VM_POLICY = {"installed_packages": ["omarchy-macos-vm"], "staged_packages": list(VM_STAGED),
-                   "source_repositories": ["omacom/omarchy-mac-pkgs", VM_REPOSITORY], "repository": "omarchy-macos-vm"}
-VM_UNIT = b"[Unit]\nDescription=%s\n\n[Service]\nType=oneshot\nExecStart=/usr/lib/omarchy-macos-vm/%s\n\n[Install]\nWantedBy=multi-user.target\n"
-
-
-def vm_contents() -> dict[str, dict[str, bytes]]:
-    """default_contents with the macOS VM stack, and an omarchy-mac-boot whose first boot writes its marker."""
-    contents = default_contents()
-    boot = contents["omarchy-mac-boot"]
-    boot["usr/lib/omarchy/mac-first-boot/omarchy-mac-first-boot"] += b"macos_vm_marker=$root/etc/omarchy/macos-vm.enabled\n"
-    contents["omarchy-macos-vm"] = {
-        "usr/lib/systemd/system-preset/80-omarchy-macos-vm.preset":
-            b"# does nothing until /etc/omarchy/macos-vm.enabled exists\nenable omarchy-macos-vm-setup.service\n"
-            b"enable omarchy-macos-vm-vmxfer.service\n",
-        "usr/lib/systemd/system/omarchy-macos-vm-setup.service": VM_UNIT % (b"setup", b"omarchy-macos-vm-setup"),
-        "usr/lib/systemd/system/omarchy-macos-vm-vmxfer.service": VM_UNIT % (b"vmxfer", b"omarchy-macos-vm-vmxfer"),
-        "usr/lib/omarchy-macos-vm/omarchy-macos-vm-setup": b"#!/bin/bash\nstate_dir=$root/var/lib/omarchy/macos-vm\n",
-        "usr/lib/omarchy-macos-vm/omarchy-macos-vm-vmxfer": b"#!/bin/bash\n",
-        "usr/bin/omarchy-macos-vm": b"#!/bin/bash\n",
-    }
-    contents["qemu-vmapple"] = {"usr/lib/qemu-vmapple/qemu-system-aarch64": b"\x7fELF qemu"}
-    contents["mesa-honeykrisp-vmapple"] = {"usr/lib/mesa-honeykrisp-vmapple/headless/libvulkan_asahi.so": b"\x7fELF mesa"}
-    contents["omvm"] = {"usr/bin/omvm": b"#!/bin/bash\n"}
-    return contents
-
-
-def developer_trust(directory: Path, signer: Signer, *, vm=True, edit=None, key: bytes | None = None) -> Path:
-    """An explicit developer trust directory for SIGNER: policy.json and public.asc. EDIT(policy) may change it."""
-    directory.mkdir(parents=True)
-    (directory / "public.asc").write_bytes(key if key is not None else (signer.trust / "public.asc").read_bytes())
-    policy = {"schema": 1, "kind": "omarchy-developer-trust", "developer_only": True, "label": "omarchy-vm-beta-dev",
-              "primary_fingerprint": signer.fingerprint, "signing_fingerprint": signer.signing_fingerprint,
-              "public_key_sha256": candidate_set.digest(directory / "public.asc"),
-              "source_repositories": list(DEVELOPER_SOURCES), "platform_repositories": list(DEVELOPER_PLATFORMS)}
-    if vm:
-        policy["macos_vm"] = json.loads(json.dumps(MACOS_VM_POLICY))
-    if edit:
-        edit(policy)
-    (directory / "policy.json").write_text(json.dumps(policy, indent=2))
-    return directory
 
 
 # ── channel ───────────────────────────────────────────────────────────────
@@ -698,22 +518,9 @@ def good_initramfs(plymouth: dict[str, bytes] | None = None) -> bytes:
     return initramfs(members)
 
 
-def make_parents(path: Path) -> None:
-    """PATH's missing parent directories, each 0755 whatever the umask (the first-boot gate refuses a
-    directory others can write)."""
-    missing = []
-    for parent in path.parents:
-        if parent.exists():
-            break
-        missing.append(parent)
-    for parent in reversed(missing):
-        parent.mkdir()
-        parent.chmod(0o755)
-
-
 def write(root: Path, relative: str, data: bytes | str, mode: int = 0o644) -> Path:
     path = root / relative
-    make_parents(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data if isinstance(data, bytes) else data.encode())
     path.chmod(mode)
     return path
@@ -766,24 +573,11 @@ def install_receipt(lane: str = "rc", tag: str = RC_RELEASE, revision: str = "1"
     return "".join(f"{key}={value}\n" for key, value in fields.items())
 
 
-def make_root(root: Path, candidates: Path, layout: str | None = None, lane: str = "edge",
-              developer: Path | None = None) -> None:
+def make_root(root: Path, candidates: Path, layout: str | None = None, lane: str = "edge") -> None:
     """An image root that passes inspection against the imported set CANDIDATES,
     with the pacman templates of the runtime LAYOUT (RUNTIME_LAYOUTS) for LANE,
-    and, on a release lane, its install receipt. A set with the macOS VM stack is
-    staged and sealed with the developer trust directory DEVELOPER. Built under umask
-    022 whatever the caller's, as the build's root (pacman) lays files out: the
-    directories bsdtar adds and the modes it extracts would otherwise follow the
-    caller's umask, which inspection and the first-boot gate refuse."""
-    previous = os.umask(0o022)
-    try:
-        _make_root(root, candidates, layout, lane, developer)
-    finally:
-        os.umask(previous)
-
-
-def _make_root(root: Path, candidates: Path, layout: str | None, lane: str, developer: Path | None) -> None:
-    summary = imported = json.loads((candidates / "import.json").read_text())
+    and, on a release lane, its install receipt."""
+    summary = json.loads((candidates / "import.json").read_text())
 
     every = summary["packages"]
 
@@ -793,11 +587,10 @@ def _make_root(root: Path, candidates: Path, layout: str | None, lane: str, deve
 
     loader = summary.get("boot_loader", candidate_set.DEFAULT_BOOT_LOADER)
     owners_ = candidate_set.required_owners(loader)
-    summary = dict(summary, packages=[p for p in summary["packages"]
-                                      if p.get("group") not in ("stage1", "macos-vm-staged")])
-    root.mkdir(parents=True, exist_ok=True)
-    root.chmod(0o755)
+    # A Stage 1 source the set carries for its raw Stage 1 alone is never installed.
+    summary = dict(summary, packages=[p for p in summary["packages"] if p.get("group") != "stage1"])
     # Every set package's files, as pacman installed them.
+    root.mkdir(parents=True, exist_ok=True)
     for package in summary["packages"]:
         subprocess.run(["bsdtar", "-xf", str(candidates / package["filename"]), "-C", str(root),
                         "--exclude", ".PKGINFO", "--exclude", ".MTREE"], check=True)
@@ -890,16 +683,7 @@ def _make_root(root: Path, candidates: Path, layout: str | None, lane: str, deve
         write(root, f"usr/share/omarchy/default/pacman/{name}/pacman-{lane}.conf", conf)
         write(root, f"usr/share/omarchy/default/pacman/{name}/mirrorlist-{lane}", mirrors)
     conf, mirrors = RUNTIME_LAYOUTS[layout]["installed"] if layout else ("aarch64", "aarch64")
-    hold = None
-    if developer_hold.developer_image(imported):
-        make_parents(root / developer_hold.CHANNEL_DATABASE)
-        write_db(root / developer_hold.CHANNEL_DATABASE, CHANNEL_ENTRIES)
-        hold = developer_hold.derive(imported, developer_hold.archive_fields(candidates, imported),
-                                     root / developer_hold.CHANNEL_DATABASE)
-    write(root, "etc/pacman.conf", test_image_pin.render(templates[conf][0].encode(), test_image_pin.pinned(summary),
-                                                         retained=hold.block if hold else b""))
-    if hold:
-        developer_hold.install(hold, root)
+    write(root, "etc/pacman.conf", test_image_pin.render(templates[conf][0].encode(), test_image_pin.pinned(summary)))
     write(root, "etc/pacman.d/mirrorlist", templates[mirrors][1])
     # What the installed-system checks read.
     write(root, "usr/lib/NetworkManager/conf.d/20-omarchy-mac-wifi.conf", "[device]\nwifi.backend=iwd\n")
@@ -917,12 +701,6 @@ def _make_root(root: Path, candidates: Path, layout: str | None, lane: str, deve
     # carries as a btrfs subvolume (the tests say which paths count as one).
     write(root, "etc/snapper/configs/root", 'SUBVOLUME="/"\nFSTYPE="btrfs"\n', 0o640)
     (root / ".snapshots").mkdir(mode=0o750)
-    if summary.get("macos_vm"):
-        for unit in ("omarchy-macos-vm-setup.service", "omarchy-macos-vm-vmxfer.service"):
-            (wants / unit).symlink_to(f"/usr/lib/systemd/system/{unit}")
-        for program in ("usr/bin/gpgv", "usr/bin/python3"):
-            write(root, program, b"#!/bin/sh\n", 0o755)
-        candidate_set.stage_macos_vm(candidates, root, developer, chown=False)
 
 
 def make_factory(factory: Path, root: Path, summary: dict) -> None:
