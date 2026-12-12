@@ -145,9 +145,13 @@
       operation: InstallOperationKind,
       authorization: MachineOwnerAuthorization,
       encryptLinuxDisk: Bool,
+      setUpMacOSVM: Bool,
+      macOSVMAccount: MacOSVMAccount?,
       journal: @escaping @Sendable (Data) -> Void
     ) async throws -> CompletionDisplay {
       _ = encryptLinuxDisk
+      _ = setUpMacOSVM
+      _ = macOSVMAccount
       if scenario == .credentialReject {
         let first = lock.withLock { () -> Bool in
           credentialAttempts += 1

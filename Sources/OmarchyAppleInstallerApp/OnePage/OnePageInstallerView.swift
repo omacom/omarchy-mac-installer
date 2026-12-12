@@ -1,6 +1,7 @@
 import AppKit
 import OmarchyAppleInstallerTrustCore
 import OmarchyInstallerUXCore
+import OmarchyMacOSVM
 import SwiftUI
 
 /// Version 2 of the installer: one page. A pinned masthead, a centered or
@@ -11,6 +12,7 @@ struct OnePageInstallerView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var session: InstallerSession
   @State private var showsRecoveryRetryConfirmation = false
+  @State private var showsMacOSVMStopConfirmation = false
   /// The last host seen, so the header stays on the page through the phases
   /// that no longer carry it.
   @State private var host: HostDisplay?
@@ -22,6 +24,8 @@ struct OnePageInstallerView: View {
   /// what to tell the owner if that or the shutdown request fails.
   @State private var preparingShutdown = false
   @State private var shutdownFailure: String?
+  @State private var showsMacOSVMPassword = false
+  @State private var customizesMacOSVMAccount = false
   /// Which channel this Mac reads. Owned by the scene so the banner always
   /// names the channel the next preparation will actually fetch; `nil` when
   /// the bundle has no release descriptor to fetch from.
@@ -84,6 +88,23 @@ struct OnePageInstallerView: View {
         session.continueToPlanReview()
       }
     }
+    .onChange(of: session.setsUpMacOSVM) { _, enabled in
+      if !enabled {
+        customizesMacOSVMAccount = false
+        showsMacOSVMPassword = false
+      } else if macOSVMAccountHasProblem {
+        customizesMacOSVMAccount = true
+      }
+    }
+    .onChange(of: macOSVMAccountHasProblem, initial: true) { _, hasProblem in
+      if hasProblem && session.setsUpMacOSVM { customizesMacOSVMAccount = true }
+    }
+    .onChange(of: session.canCancelMacOSVMStep) { _, canCancel in
+      if !canCancel { showsMacOSVMStopConfirmation = false }
+    }
+    .onChange(of: isPlanReview(session.phase)) { _, onPlan in
+      if !onPlan { showsMacOSVMPassword = false }
+    }
     .sheet(isPresented: credentialSheetBinding) {
       if let context = session.credentialSheet.context {
         CredentialSheet(
@@ -110,6 +131,18 @@ struct OnePageInstallerView: View {
         onCancel: { showsRecoveryRetryConfirmation = false }
       )
     }
+    .sheet(isPresented: $showsMacOSVMStopConfirmation) {
+      ConfirmationSheet(
+        title: PlainLanguage.macOSVMStopConfirmationTitle,
+        message: PlainLanguage.macOSVMStopConfirmationBody,
+        action: PlainLanguage.macOSVMStopConfirmationAction,
+        onConfirm: {
+          showsMacOSVMStopConfirmation = false
+          session.cancelMacOSVMStep()
+        },
+        onCancel: { showsMacOSVMStopConfirmation = false }
+      )
+    }
   }
 
   private var phaseAnimation: Animation? {
@@ -126,7 +159,7 @@ struct OnePageInstallerView: View {
     case .planPrepared: "planPrepared"
     case .planReview: "planReview"
     case .awaitingInstall: "awaitingInstall"
-    case .installing: "installing"
+    case .installing, .preparingMacOSVM: "installing"
     case .awaitingRecovery: "awaitingRecovery"
     case .done: "done"
     case .failed: "failed"
@@ -292,6 +325,17 @@ struct OnePageInstallerView: View {
           plainInstallCaution
         }
       }
+      if session.isMacOSVMModelEligible {
+        macOSVMChoice
+      }
+      if session.requiresMacOSVMExperimentalAcknowledgement,
+        session.setsUpMacOSVM || session.macOSVMAvailability?.isAvailable == true
+      {
+        macOSVMUnverifiedNotice
+      }
+      if session.setsUpMacOSVM {
+        macOSVMAccountFields
+      }
       if let notice = session.allocationNotice {
         CautionCallout(text: notice)
       }
@@ -311,18 +355,38 @@ struct OnePageInstallerView: View {
           plainInstallCaution
         }
       }
+      if session.macOSVMApproved {
+        Text(
+          session.macOSVMFacts?.transferAlreadyStaged == true
+            ? PlainLanguage.macOSVMPlannedAlreadyStaged : PlainLanguage.macOSVMPlanned
+        )
+        .omarchyHelpText()
+        .padding(.horizontal, 4)
+      }
       if !helper.isReady {
         helperNote
       }
 
-    case .installing(let progress):
+    case .installing(let progress) where !session.macOSVMApproved:
       InstallPanel(progress: progress, isSimulation: session.isSimulation)
+
+    case .installing, .preparingMacOSVM:
+      UnifiedInstallPanel(
+        phase: session.phase,
+        macOSVMDownload: session.macOSVMDownload,
+        macOSVMStep: session.macOSVMStep,
+        transferAlreadyStaged: session.macOSVMFacts?.transferAlreadyStaged == true,
+        journalFeed: session.journal.feed,
+        isSimulation: session.isSimulation
+      )
 
     case .awaitingRecovery(let handoff):
       recoveryPanel(handoff)
+      macOSVMStepPanel
 
     case .done(let completion):
       donePanel(completion)
+      macOSVMStepPanel
 
     case .failed(let failure):
       messagePanel(
@@ -419,9 +483,39 @@ struct OnePageInstallerView: View {
       .keyboardShortcut(.defaultAction)
 
     case .installing:
-      Text(PlainLanguage.installWarning)
+      Text(session.macOSVMApproved ? PlainLanguage.macOSVMWarning : PlainLanguage.installWarning)
         .font(OmarchyTheme.detail)
         .foregroundStyle(OmarchyTheme.secondaryText)
+
+    case .preparingMacOSVM:
+      if case .failed = session.macOSVMStep {
+        Button {
+          session.skipMacOSVMStep()
+        } label: {
+          footerLabel(PlainLanguage.macOSVMSkip)
+        }
+        .omarchySecondaryButton()
+        Button {
+          session.retryMacOSVMStep()
+        } label: {
+          footerLabel(PlainLanguage.retry)
+        }
+        .omarchyPrimaryButton()
+        .keyboardShortcut(.defaultAction)
+      } else {
+        Text(PlainLanguage.macOSVMWarning)
+          .font(OmarchyTheme.detail)
+          .foregroundStyle(OmarchyTheme.secondaryText)
+        Button {
+          showsMacOSVMStopConfirmation = true
+        } label: {
+          footerLabel(
+            session.isStoppingMacOSVMStep
+              ? PlainLanguage.macOSVMStopping : PlainLanguage.macOSVMStop)
+        }
+        .omarchySecondaryButton()
+        .disabled(!session.canCancelMacOSVMStep)
+      }
 
     case .awaitingRecovery:
       shutDownButton
@@ -612,6 +706,198 @@ struct OnePageInstallerView: View {
     .padding(.horizontal, Space.xs)
   }
 
+  private var macOSVMChoice: some View {
+    let availability = session.macOSVMAvailability
+    let available = session.isMacOSVMModelEligible && availability?.isAvailable == true
+    let note = availability?.text ?? PlainLanguage.macOSVMChoiceNote
+    return HStack(alignment: .firstTextBaseline, spacing: 12) {
+      Toggle(
+        "",
+        isOn: Binding(get: { session.setsUpMacOSVM }, set: { session.setMacOSVM($0) })
+      )
+      .labelsHidden()
+      .toggleStyle(.checkbox)
+      .controlSize(.large)
+      .tint(OmarchyTheme.accent)
+      .disabled(!session.canToggleMacOSVM)
+      .accessibilityLabel(PlainLanguage.macOSVMChoice)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(PlainLanguage.macOSVMChoice)
+          .font(OmarchyTheme.body.weight(.semibold))
+          .foregroundStyle(
+            available || session.setsUpMacOSVM ? OmarchyTheme.text : OmarchyTheme.secondaryText
+          )
+          .onTapGesture {
+            if session.canToggleMacOSVM {
+              session.setMacOSVM(!session.setsUpMacOSVM)
+            }
+          }
+        Text(note)
+          .font(OmarchyTheme.detail)
+          .foregroundStyle(
+            available ? OmarchyTheme.secondaryText : OmarchyTheme.caution
+          )
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer(minLength: 0)
+    }
+    .disabled(session.isBusy || session.isEditingSize)
+    .padding(.horizontal, 4)
+  }
+
+  private var macOSVMUnverifiedNotice: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(PlainLanguage.macOSVMUnverifiedDisclaimer)
+        .font(OmarchyTheme.detail)
+        .foregroundStyle(OmarchyTheme.caution)
+        .fixedSize(horizontal: false, vertical: true)
+      if session.setsUpMacOSVM {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+          Toggle(
+            "",
+            isOn: Binding(
+              get: { session.macOSVMExperimentalAcknowledged },
+              set: { session.setMacOSVMExperimentalAcknowledged($0) })
+          )
+          .labelsHidden()
+          .toggleStyle(.checkbox)
+          .tint(OmarchyTheme.accent)
+          .accessibilityLabel(PlainLanguage.macOSVMUnverifiedOptIn)
+          Text(PlainLanguage.macOSVMUnverifiedOptIn)
+            .font(OmarchyTheme.detail.weight(.semibold))
+            .foregroundStyle(OmarchyTheme.text)
+            .fixedSize(horizontal: false, vertical: true)
+            .onTapGesture {
+              session.setMacOSVMExperimentalAcknowledged(!session.macOSVMExperimentalAcknowledged)
+            }
+          Spacer(minLength: 0)
+        }
+      }
+    }
+    .disabled(session.isBusy || session.isEditingSize)
+    .padding(.leading, 34)
+    .padding(.trailing, 4)
+  }
+
+  private var macOSVMAccountHasProblem: Bool {
+    session.macOSVMUsernameIssue != nil || session.macOSVMPasswordIssue != nil
+  }
+
+  private var macOSVMAccountFields: some View {
+    let macOSVMAccountProblem = session.macOSVMUsernameIssue ?? session.macOSVMPasswordIssue
+    let expanded = customizesMacOSVMAccount || macOSVMAccountProblem != nil
+    return VStack(alignment: .leading, spacing: 8) {
+      if expanded {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+          Text(PlainLanguage.macOSVMAccountTitle)
+            .font(OmarchyTheme.detail.weight(.semibold))
+            .foregroundStyle(OmarchyTheme.text)
+          Spacer(minLength: 4)
+          Button(PlainLanguage.macOSVMAccountDone) {
+            customizesMacOSVMAccount = false
+            showsMacOSVMPassword = false
+          }
+          .buttonStyle(.borderless)
+          .font(OmarchyTheme.detail.weight(.semibold))
+          .foregroundStyle(OmarchyTheme.accent)
+          .disabled(macOSVMAccountProblem != nil)
+        }
+        macOSVMField(
+          PlainLanguage.macOSVMUsernameLabel, issue: session.macOSVMUsernameIssue
+        ) {
+          TextField(
+            "",
+            text: Binding(
+              get: { session.macOSVMUsername }, set: { session.setMacOSVMUsername($0) })
+          )
+          .textFieldStyle(.roundedBorder)
+          .autocorrectionDisabled()
+          .accessibilityLabel(PlainLanguage.macOSVMUsernameLabel)
+        }
+        macOSVMField(
+          PlainLanguage.macOSVMPasswordLabel, issue: session.macOSVMPasswordIssue
+        ) {
+          HStack(spacing: 6) {
+            let password = Binding(
+              get: { session.macOSVMPassword }, set: { session.setMacOSVMPassword($0) })
+            Group {
+              if showsMacOSVMPassword {
+                TextField("", text: password)
+              } else {
+                SecureField("", text: password)
+              }
+            }
+            .textFieldStyle(.roundedBorder)
+            .autocorrectionDisabled()
+            .privacySensitive()
+            .accessibilityLabel(PlainLanguage.macOSVMPasswordLabel)
+            let toggleLabel =
+              showsMacOSVMPassword
+              ? PlainLanguage.macOSVMHidePassword : PlainLanguage.macOSVMShowPassword
+            Button {
+              showsMacOSVMPassword.toggle()
+            } label: {
+              Image(systemName: showsMacOSVMPassword ? "eye.slash" : "eye")
+            }
+            .buttonStyle(.borderless)
+            .help(toggleLabel)
+            .accessibilityLabel(toggleLabel)
+          }
+        }
+        Text(PlainLanguage.macOSVMAccountNote)
+          .omarchyHelpText()
+          .fixedSize(horizontal: false, vertical: true)
+      } else {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+          Text(
+            PlainLanguage.macOSVMAccountSummary(
+              username: session.macOSVMUsername,
+              password: session.macOSVMPassword)
+          )
+          .font(OmarchyTheme.detail)
+          .foregroundStyle(OmarchyTheme.secondaryText)
+          .fixedSize(horizontal: false, vertical: true)
+          Spacer(minLength: 4)
+          Button(PlainLanguage.macOSVMAccountCustomize) {
+            customizesMacOSVMAccount = true
+          }
+          .buttonStyle(.borderless)
+          .font(OmarchyTheme.detail.weight(.semibold))
+          .foregroundStyle(OmarchyTheme.accent)
+        }
+      }
+    }
+    .disabled(session.isBusy || session.isEditingSize)
+    .padding(.leading, 34)
+    .padding(.trailing, 4)
+  }
+
+  private func macOSVMField<Field: View>(
+    _ label: String, issue: String?, @ViewBuilder field: () -> Field
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 3) {
+      Text(label).font(OmarchyTheme.detail).foregroundStyle(OmarchyTheme.secondaryText)
+      field().frame(maxWidth: 260)
+      if let issue {
+        Text(issue).font(OmarchyTheme.detail).foregroundStyle(OmarchyTheme.caution)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var macOSVMStepPanel: some View {
+    let step = session.macOSVMStep
+    if step != .notRequested {
+      VStack(alignment: .leading, spacing: 6) {
+        Text(step.headline).font(OmarchyTheme.body.weight(.semibold))
+        Text(step.detail)
+          .omarchyHelpText()
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .padding(.top, 8)
+    }
+  }
+
   /// Every build but the private plain-install test encrypts the Omarchy
   /// disk. There is nothing to choose, only the password to keep safe.
   private var encryptionNote: some View {
@@ -670,7 +956,7 @@ struct OnePageInstallerView: View {
       footerLabel(PlainLanguage.recoveryShutDown)
     }
     .omarchyPrimaryButton()
-    .disabled(preparingShutdown)
+    .disabled(preparingShutdown || session.holdsShutdownForMacOSVM)
   }
 
   /// The Recovery steps for an installation that finished but has not been
@@ -764,6 +1050,11 @@ struct OnePageInstallerView: View {
         }
       }
     )
+  }
+
+  private func isPlanReview(_ phase: InstallerSessionPhase) -> Bool {
+    if case .planReview = phase { return true }
+    return false
   }
 
   private func remember(_ phase: InstallerSessionPhase) {
@@ -1268,6 +1559,187 @@ private struct InstallPanel: View {
   }
 
   private func updateEstimate(at date: Date) {
+    let shrinkOrigin = progress.shrinkStartedAt ?? shrinkStartedAt
+    let shrinkStartedElapsed = shrinkOrigin.map {
+      max(0, $0.timeIntervalSince(progress.startedAt))
+    }
+    estimate.update(
+      elapsed: date.timeIntervalSince(progress.startedAt),
+      completedStages: progress.stageFractions.filter { $0 >= 1 }.count,
+      isShrinkingMacOS: progress.isShrinkingMacOS,
+      shrinkStartedElapsed: shrinkStartedElapsed
+    )
+  }
+}
+
+private struct UnifiedInstallPanel: View {
+  let phase: InstallerSessionPhase
+  let macOSVMDownload: MacOSVMDownloadState
+  let macOSVMStep: MacOSVMStepState
+  let transferAlreadyStaged: Bool
+  let journalFeed: [JournalFeedLine]
+  let isSimulation: Bool
+
+  @State private var estimate = InstallationProgressEstimate(
+    expectedSeconds: InstallationTimingHistory.expectedSeconds)
+  @State private var highWaterFraction = 0.0
+  @State private var monitor = ResizeActivityMonitor()
+  @State private var shrinkStartedAt: Date?
+
+  var body: some View {
+    let omarchyProgress = currentOmarchyProgress
+    let isShrinkingMacOS = omarchyProgress?.isShrinkingMacOS == true
+    let unified = UnifiedInstallProgress(
+      phase: omarchyProgress != nil ? .installingOmarchy : .preparingMacOSVM,
+      omarchyFraction: estimate.fraction,
+      omarchyPhaseTitle: omarchyProgress?.phaseTitle,
+      macOSVMDownload: macOSVMDownload,
+      macOSVMStep: macOSVMStep,
+      transferAlreadyStaged: transferAlreadyStaged,
+      minimumFraction: highWaterFraction
+    )
+    let feed = omarchyProgress?.feed ?? journalFeed
+
+    Panel {
+      VStack(alignment: .leading, spacing: Space.s + Space.xxs) {
+        HStack(spacing: Space.s) {
+          if !unified.isFailed {
+            NativeSpinner().controlSize(.small)
+          }
+          Text(unified.headline)
+            .font(OmarchyTheme.heading)
+            .foregroundStyle(unified.isFailed ? OmarchyTheme.danger : OmarchyTheme.text)
+            .lineLimit(1)
+            .truncationMode(.tail)
+        }
+        if unified.showsProgressBar {
+          VStack(alignment: .leading, spacing: Space.s) {
+            ProgressTrack(fraction: isShrinkingMacOS ? nil : unified.overallFraction)
+            if let statusLine = unified.statusLine {
+              Text(statusLine)
+                .font(OmarchyTheme.detail)
+                .foregroundStyle(OmarchyTheme.secondaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            }
+            if let omarchyProgress {
+              TimelineView(.periodic(from: omarchyProgress.startedAt, by: 1)) { context in
+                let elapsed = max(0, context.date.timeIntervalSince(omarchyProgress.startedAt))
+                let shrinkOrigin =
+                  omarchyProgress.shrinkStartedAt ?? shrinkStartedAt ?? omarchyProgress.startedAt
+                let shrinkElapsed = max(0, context.date.timeIntervalSince(shrinkOrigin))
+                VStack(alignment: .leading, spacing: Space.s) {
+                  Group {
+                    if isShrinkingMacOS {
+                      VStack(alignment: .leading, spacing: Space.xs) {
+                        HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+                          Text(PlainLanguage.elapsedTime(shrinkElapsed))
+                            .monospacedDigit()
+                          Spacer(minLength: Space.s)
+                          DiskActivityReadout(
+                            throughputBytesPerSecond: displayedThroughput(
+                              omarchyProgress, at: shrinkElapsed))
+                        }
+                        Text(PlainLanguage.installShrinkingMacOSGuidance)
+                          .fixedSize(horizontal: false, vertical: true)
+                      }
+                    } else {
+                      Text(
+                        PlainLanguage.omarchyRemaining(
+                          minutes: estimate.remainingMinutes(
+                            elapsed: elapsed, isShrinkingMacOS: false))
+                      )
+                      .monospacedDigit()
+                    }
+                  }
+                  .font(OmarchyTheme.detail)
+                  .foregroundStyle(OmarchyTheme.secondaryText)
+                  if isShrinkingMacOS,
+                    PlainLanguage.shouldShowResizeEscalation(elapsed: shrinkElapsed)
+                  {
+                    ResizeExtendedWaitBanner()
+                  }
+                }
+                .onChange(of: context.date, initial: true) { _, date in
+                  updateEstimate(omarchyProgress, at: date)
+                }
+              }
+            }
+          }
+        }
+        if let failureDetail = unified.failureDetail {
+          Text(failureDetail)
+            .omarchyHelpText()
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        if omarchyProgress != nil || !feed.isEmpty {
+          DisclosureGroup("View activity") {
+            VStack(alignment: .leading, spacing: Space.xs) {
+              ForEach(feed) { line in
+                Text(line.text)
+                  .font(OmarchyTheme.technical)
+                  .foregroundStyle(OmarchyTheme.secondaryText)
+                  .textSelection(.enabled)
+              }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, Space.xs)
+          }
+          .font(OmarchyTheme.detail.weight(.medium))
+        }
+        if omarchyProgress?.degraded == true {
+          CautionCallout(text: PlainLanguage.installDegraded)
+        }
+      }
+      .padding(.vertical, Space.xxs)
+    }
+    .onChange(of: isShrinkingMacOS, initial: true) { _, shrinking in
+      if shrinking {
+        if shrinkStartedAt == nil {
+          shrinkStartedAt = omarchyProgress?.shrinkStartedAt ?? Date()
+        }
+        if !isSimulation {
+          monitor.start()
+        }
+      } else {
+        shrinkStartedAt = nil
+        monitor.stop()
+      }
+      if let omarchyProgress {
+        updateEstimate(omarchyProgress, at: Date())
+      }
+    }
+    .onChange(of: omarchyProgress?.stageFractions) { _, _ in
+      if let omarchyProgress {
+        updateEstimate(omarchyProgress, at: Date())
+      }
+    }
+    .onChange(of: unified.overallFraction, initial: true) { _, fraction in
+      if fraction > highWaterFraction {
+        highWaterFraction = fraction
+      }
+    }
+    .onDisappear {
+      monitor.stop()
+    }
+  }
+
+  private var currentOmarchyProgress: InstallProgressDisplay? {
+    if case .installing(let progress) = phase { return progress }
+    return nil
+  }
+
+  private func displayedThroughput(
+    _ progress: InstallProgressDisplay, at shrinkElapsed: TimeInterval
+  ) -> Double? {
+    if let simulated = progress.simulatedShrinkDisplay {
+      return simulated.throughput(atElapsed: shrinkElapsed)
+    }
+    guard !isSimulation else { return nil }
+    return monitor.throughputBytesPerSecond
+  }
+
+  private func updateEstimate(_ progress: InstallProgressDisplay, at date: Date) {
     let shrinkOrigin = progress.shrinkStartedAt ?? shrinkStartedAt
     let shrinkStartedElapsed = shrinkOrigin.map {
       max(0, $0.timeIntervalSince(progress.startedAt))

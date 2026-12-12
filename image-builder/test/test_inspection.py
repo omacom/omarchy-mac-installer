@@ -20,7 +20,8 @@ inspection.OWNER_UID = os.geteuid()
 CHECKS = ("candidate-versions", "runtime-sources", "boot-loader", "minimum-versions", "refused-packages", "apple-packages", "installed-boot-payloads",
           "candidate-files", "package-mtrees",
           "m1n1-stage2", "ctxr-uboot", "aurora-device-trees", "limine-uki", "embedded-initramfs", "display-gate-modules", "boot-splash", "boot-maintenance",
-          "image-target", "first-boot", "snapshots", "pacman-config", "installed-system", "speaker-routing", "factory")
+          "image-target", "first-boot", "snapshots", "pacman-config", "installed-system", "speaker-routing", "macos-vm",
+          "factory")
 # Fixture roots live on whatever filesystem the tests run on: these paths stand in for btrfs subvolumes.
 SUBVOLUMES: set[Path] = set()
 real_is_subvolume = inspection.is_subvolume
@@ -514,10 +515,11 @@ class InspectionTest(unittest.TestCase):
                 self.limine_cmdline(extend, f"{base} b=2 a=1", two, menu_cmdline=base)
 
     def test_limine_menu_command_line_is_the_form_limine_entry_tool_writes(self):
-        """Omarchy's drop-in leads its values with a space and repeats words: the
-        UKI keeps the composed line as is (limine-entry-tool 1.40.0's output for
-        these files); --add-uki writes the menu's cmdline: without repeated words
-        or extra spaces."""
+        """Omarchy's drop-in leads its values with a space and repeats words:
+        limine-entry-tool 1.40.0 composes the line with double spaces, and
+        mkinitcpio 42.2 embeds it with each run of spaces squeezed to one and
+        every word kept; --add-uki writes the menu's cmdline: without repeated
+        words or extra spaces."""
         limine = inspection.limine
         base = self.inspect()["uki"]["cmdline"]
         drop_in = {"etc/limine-entry-tool.d/omarchy-defaults.conf":
@@ -526,25 +528,26 @@ class InspectionTest(unittest.TestCase):
                    '# Unpack synchronously.\nKERNEL_CMDLINE[default]+=" initramfs_async=0"\n'}
         defaults = f'KERNEL_CMDLINE[default]+="{base}"\n'
         raw = f"{base}  initramfs_async=0  quiet splash loglevel=0 systemd.show_status=false"
+        squeezed = f"{base} initramfs_async=0 quiet splash loglevel=0 systemd.show_status=false"
         cleaned = f"{base} initramfs_async=0 systemd.show_status=false"
         for name, menu in (("the menu's form", cleaned), ("no menu override", None)):
             with self.subTest(name):
                 self.setUp()
-                sections = self.limine_cmdline(defaults, raw, drop_in, menu_cmdline=menu)
-                self.assertEqual(sections[".cmdline"], raw.encode() + b" \n\0")
+                sections = self.limine_cmdline(defaults, squeezed, drop_in, menu_cmdline=menu)
+                self.assertEqual(sections[".cmdline"], squeezed.encode() + b" \n\0")
                 self.assertEqual(self.inspect()["checks"]["limine-uki"]["result"], "passed")
         for name, menu in (("the UKI's raw line", raw), ("a word missing", cleaned.replace(" initramfs_async=0", "")),
                            ("an extra word", cleaned + " nomodeset"), ("another order", f"initramfs_async=0 {base}")):
             with self.subTest(name):
                 self.setUp()
                 with self.assertRaisesRegex(limine.ContractError, "overrides the verified"):
-                    self.limine_cmdline(defaults, raw, drop_in, menu_cmdline=menu)
+                    self.limine_cmdline(defaults, squeezed, drop_in, menu_cmdline=menu)
         with self.subTest("a repeated root, which the menu's form would hide"):
             self.setUp()
             root = next(word for word in base.split() if word.startswith("root="))
             repeated = {"etc/limine-entry-tool.d/10-root.conf": f'KERNEL_CMDLINE[default]+=" {root}"\n'}
             with self.assertRaisesRegex(limine.ContractError, "unsafe"):
-                self.limine_cmdline(defaults, f"{base}  {root}", repeated, menu_cmdline=base)
+                self.limine_cmdline(defaults, f"{base} {root}", repeated, menu_cmdline=base)
         self.assertEqual(limine.menu_cmdline(raw), cleaned)
 
     def test_built_command_line_is_limine_entry_tools(self):

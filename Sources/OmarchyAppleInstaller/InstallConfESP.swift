@@ -10,14 +10,29 @@
     case writeFailed
     case readbackMismatch
     case unmountFailed
+    case macOSVMAccountNotSaved
+    case macOSVMAccountUnconfirmed
 
     /// True after the atomic replacement has landed, even if a later step failed.
     var followedConfirmedWrite: Bool {
       switch self {
-      case .readbackMismatch, .unmountFailed:
+      case .readbackMismatch, .unmountFailed, .macOSVMAccountNotSaved, .macOSVMAccountUnconfirmed:
         return true
       case .invalidStoreIdentifier, .notFound, .ambiguous, .mountFailed, .writeFailed:
         return false
+      }
+    }
+
+    func handoff(encrypt: Bool) -> InstallConfHandoff {
+      switch self {
+      case .macOSVMAccountNotSaved:
+        return .macOSVMAccountNotSaved
+      case .macOSVMAccountUnconfirmed:
+        return .macOSVMAccountUnconfirmed
+      case .readbackMismatch, .unmountFailed:
+        return .unconfirmed(encrypt: encrypt)
+      case .invalidStoreIdentifier, .notFound, .ambiguous, .mountFailed, .writeFailed:
+        return .notRecorded
       }
     }
   }
@@ -27,6 +42,17 @@
     /// The document was written, but a later readback or unmount was not confirmed.
     case unconfirmed(encrypt: Bool)
     case notRecorded
+    case macOSVMAccountNotSaved
+    case macOSVMAccountUnconfirmed
+
+    public var recordedMacOSVM: Bool {
+      switch self {
+      case .recorded, .macOSVMAccountNotSaved, .macOSVMAccountUnconfirmed:
+        return true
+      case .unconfirmed, .notRecorded:
+        return false
+      }
+    }
 
     private enum CodingKeys: String, CodingKey {
       case code
@@ -37,6 +63,8 @@
       case recorded = 0
       case unconfirmed = 1
       case notRecorded = 2
+      case macOSVMAccountNotSaved = 3
+      case macOSVMAccountUnconfirmed = 4
     }
 
     public init(from decoder: Decoder) throws {
@@ -48,6 +76,10 @@
         self = .unconfirmed(encrypt: try container.decode(Bool.self, forKey: .encrypt))
       case .notRecorded:
         self = .notRecorded
+      case .macOSVMAccountNotSaved:
+        self = .macOSVMAccountNotSaved
+      case .macOSVMAccountUnconfirmed:
+        self = .macOSVMAccountUnconfirmed
       }
     }
 
@@ -61,6 +93,10 @@
         try container.encode(encrypt, forKey: .encrypt)
       case .notRecorded:
         try container.encode(Code.notRecorded, forKey: .code)
+      case .macOSVMAccountNotSaved:
+        try container.encode(Code.macOSVMAccountNotSaved, forKey: .code)
+      case .macOSVMAccountUnconfirmed:
+        try container.encode(Code.macOSVMAccountUnconfirmed, forKey: .code)
       }
     }
   }
@@ -198,8 +234,8 @@
           offsetBytes: offsetBytes,
           lengthBytes: lengthBytes
         )
-      } catch let error as InstallConfESPError where error.followedConfirmedWrite {
-        return .unconfirmed(encrypt: conf.encrypt)
+      } catch let error as InstallConfESPError {
+        return error.handoff(encrypt: conf.encrypt)
       } catch {
         return .notRecorded
       }
@@ -249,6 +285,7 @@
     private let fileManager: FileManager
     private let contentsOf: @Sendable (Int32) throws -> Data
     private let synchronizeDirectory: @Sendable (Int32) -> Void
+    private let unlinkFile: @Sendable (Int32, String) -> Int32
 
     init(
       disks: any InstallConfESPDiskOperating,
@@ -257,8 +294,10 @@
       contentsOf: @escaping @Sendable (Int32) throws -> Data = {
         try FileHandle(fileDescriptor: $0, closeOnDealloc: false).read(upToCount: 1024) ?? Data()
       },
-      synchronizeDirectory: @escaping @Sendable (Int32) -> Void = Self.bestEffortDirectorySync
+      synchronizeDirectory: @escaping @Sendable (Int32) -> Void = Self.bestEffortDirectorySync,
+      unlinkFile: @escaping @Sendable (Int32, String) -> Int32 = Self.unlinkReturningErrno
     ) {
+      self.unlinkFile = unlinkFile
       self.disks = disks
       self.workingDirectory = workingDirectory
       self.fileManager = fileManager
@@ -315,6 +354,58 @@
 
     private func writeAndVerify(_ conf: InstallConf, on root: Int32) throws {
       defer { Darwin.close(root) }
+      do {
+        try removeMacOSVMAccount(on: root)
+      } catch  where !conf.macOSVM {
+      }
+      try writeAndVerifyInstallConf(conf, on: root)
+      guard let account = conf.macOSVMAccount else { return }
+      do {
+        try writeAndVerify(
+          account.serializedData, named: MacOSVMAccount.fileName, mode: 0o600, on: root,
+          matches: { (try? MacOSVMAccount.parse($0)) == account })
+      } catch {
+        do {
+          try removeMacOSVMAccount(on: root)
+        } catch {
+          throw InstallConfESPError.macOSVMAccountUnconfirmed
+        }
+        throw InstallConfESPError.macOSVMAccountNotSaved
+      }
+    }
+
+    private func removeMacOSVMAccount(on root: Int32) throws {
+      var rootInfo = stat()
+      guard fstat(root, &rootInfo) == 0 else { throw InstallConfESPError.writeFailed }
+      let directory = openat(
+        root, InstallConf.directoryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard directory >= 0 else {
+        if errno == ENOENT { return }
+        throw InstallConfESPError.writeFailed
+      }
+      defer { Darwin.close(directory) }
+      var directoryInfo = stat()
+      guard fstat(directory, &directoryInfo) == 0, directoryInfo.st_dev == rootInfo.st_dev else {
+        throw InstallConfESPError.writeFailed
+      }
+      let result = unlinkFile(directory, MacOSVMAccount.fileName)
+      guard result == 0 else {
+        if result == ENOENT { return }
+        throw InstallConfESPError.writeFailed
+      }
+      synchronizeDirectory(directory)
+    }
+
+    private func writeAndVerifyInstallConf(_ conf: InstallConf, on root: Int32) throws {
+      try writeAndVerify(
+        conf.serializedData, named: InstallConf.fileName, on: root,
+        matches: { (try? InstallConf.parse($0))?.serialized == conf.serialized })
+    }
+
+    private func writeAndVerify(
+      _ document: Data, named fileName: String, mode: mode_t = 0o644, on root: Int32,
+      matches: (Data) -> Bool
+    ) throws {
       var rootInfo = stat()
       guard fstat(root, &rootInfo) == 0 else { throw InstallConfESPError.writeFailed }
       let createdDirectory = mkdirat(root, InstallConf.directoryName, 0o755) == 0
@@ -327,21 +418,21 @@
       guard fstat(directory, &directoryInfo) == 0, directoryInfo.st_dev == rootInfo.st_dev else {
         throw InstallConfESPError.writeFailed
       }
-      let temporary = ".\(InstallConf.fileName).\(UUID().uuidString.lowercased()).tmp"
+      let temporary = ".\(fileName).\(UUID().uuidString.lowercased()).tmp"
       let pending = openat(
-        directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
       guard pending >= 0 else { throw InstallConfESPError.writeFailed }
       defer { _ = unlinkat(directory, temporary, 0) }
       let handle = FileHandle(fileDescriptor: pending, closeOnDealloc: true)
       defer { try? handle.close() }
       do {
-        try handle.write(contentsOf: conf.serializedData)
+        try handle.write(contentsOf: document)
         try handle.synchronize()
         try handle.close()
       } catch {
         throw InstallConfESPError.writeFailed
       }
-      guard renameat(directory, temporary, directory, InstallConf.fileName) == 0 else {
+      guard renameat(directory, temporary, directory, fileName) == 0 else {
         throw InstallConfESPError.writeFailed
       }
       // A busy volume may stay mounted. Flush the rename and any new parent
@@ -349,14 +440,14 @@
       synchronizeDirectory(directory)
       if createdDirectory { synchronizeDirectory(root) }
       let readback = openat(
-        directory, InstallConf.fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        directory, fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
       guard readback >= 0 else { throw InstallConfESPError.readbackMismatch }
       defer { Darwin.close(readback) }
       var observedInfo = stat()
       guard fstat(readback, &observedInfo) == 0,
         (observedInfo.st_mode & S_IFMT) == S_IFREG,
         observedInfo.st_dev == rootInfo.st_dev,
-        observedInfo.st_size == conf.serializedData.count
+        observedInfo.st_size == document.count
       else { throw InstallConfESPError.readbackMismatch }
       let observed: Data
       do {
@@ -364,9 +455,12 @@
       } catch {
         throw InstallConfESPError.readbackMismatch
       }
-      guard observed == conf.serializedData,
-        let parsed = try? InstallConf.parse(observed), parsed == conf
+      guard observed == document, matches(observed)
       else { throw InstallConfESPError.readbackMismatch }
+    }
+
+    private static func unlinkReturningErrno(_ directory: Int32, _ name: String) -> Int32 {
+      unlinkat(directory, name, 0) == 0 ? 0 : errno
     }
 
     private static func bestEffortDirectorySync(_ descriptor: Int32) {

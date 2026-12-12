@@ -472,7 +472,8 @@
 
     func execute(
       operation: InstallOperationKind, authorization: MachineOwnerAuthorization,
-      encryptLinuxDisk: Bool, journal: @escaping @Sendable (Data) -> Void
+      encryptLinuxDisk: Bool, setUpMacOSVM: Bool, macOSVMAccount: MacOSVMAccount?,
+      journal: @escaping @Sendable (Data) -> Void
     ) async throws -> CompletionDisplay {
       for (index, line) in InstallerSimulationEnvironment.journalLines.enumerated() {
         journal(line)

@@ -6,7 +6,9 @@ order) whose database lists that name and version, and the archive in the
 build's cache (or the candidate repository) whose sha256 is the one such a
 database records. Candidates must come from the candidate repository with the
 set's own bytes. A Stage 1 source (group "stage1": an edge set's m1n1-aurora
-beside aura) is carried for its raw Stage 1 alone and must not be installed.
+beside aura) is carried for its raw Stage 1 alone and must not be installed, and
+neither may a developer image's staged macOS VM package (group "macos-vm-staged"),
+which first boot installs.
 Prints name|version|repository|filename|sha256 lines and fails on any package it
 cannot trace.
 """
@@ -64,8 +66,9 @@ def main():
     order = args.order.split(',')
     databases = {name: sync_entries(args.repositories / name / f'{name}.db') for name in order}
     packages = json.loads(args.candidates.read_text())['packages']
-    candidates = {p['name']: p for p in packages if p.get('group') != 'stage1'}
+    candidates = {p['name']: p for p in packages if p.get('group') not in ('stage1', 'macos-vm-staged')}
     stage1_sources = {p['name'] for p in packages if p.get('group') == 'stage1'}
+    staged = {p['name'] for p in packages if p.get('group') == 'macos-vm-staged'}
     digests = {}
 
     def digest_of(path):
@@ -90,6 +93,8 @@ def main():
                 break
         if name in stage1_sources:
             fail(f'{name} is installed, but the set carries it only for its raw Stage 1')
+        if name in staged:
+            fail(f'{name} is installed, but the set stages it for first boot only')
         if found is None:
             fail(f'{name} {version} does not trace to a pinned database and archive')
         if name in candidates:

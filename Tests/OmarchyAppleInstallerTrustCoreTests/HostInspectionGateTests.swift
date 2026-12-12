@@ -1418,5 +1418,14 @@
     ) {
       reply(nil, nil)
     }
+
+    func ensureMacOSVMTransferPartition(
+      physicalStore: String,
+      machineOwner: String,
+      password: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      reply(nil, nil)
+    }
   }
 #endif

@@ -15,7 +15,10 @@ as its own job, so the job that holds the catalog key does nothing but sign:
                   digest (edge is exempt; the signing job runs it)
   sign          sign a catalog with the Ed25519 key in an environment
                   variable or file, wrap it in the channel envelope and verify
-                  the result against the trust root
+                  the result against the trust root. With --promoted-from, the
+                  catalog is a promotion of that signed source: it is held to
+                  the promotion check (a macOS VM tier may sit below today's
+                  manifest, never above) instead of the exact one
   verify-envelope verify a signed envelope against the trust root
   verify          `verify PUBLIC_KEY CATALOG SIGNATURE`, the portable form of
                   `catalog-signing.swift verify`
@@ -491,11 +494,13 @@ def build_catalog(
         ]
     offered = supported_models.boards_for(channel)
     notes = supported_models.notes()
+    macos_vm_tiers = supported_models.macos_vm_support()
     models = []
     for identifier in offered:
         model = {
             "deviceIdentifier": identifier,
             "status": "enabled",
+            "macOSVMSupport": macos_vm_tiers.get(identifier, "unsupported"),
             "asahiInstallerTag": engine["asahiInstallerTag"],
             "asahiInstallerRevision": engine["asahiInstallerRevision"],
             "asahiInstallerDataRevision": engine["asahiInstallerDataRevision"],
@@ -764,7 +769,7 @@ def check_promoted_models(source: dict, promoted: dict, channel: str) -> None:
         # a channel that has one is a mistake, not a withdrawal.
         raise Refusal(f"{channel} would offer no Mac at all: close the channel rather than "
                       "withdraw its last Mac")
-    errors = supported_models.catalog_errors(promoted, channel)
+    errors = supported_models.catalog_errors(promoted, channel, exact_vm=False)
     if errors:
         raise Refusal(f"the promoted catalog is not what {channel} offers: " + "; ".join(errors))
     dropped = sorted(set(before) - set(after))
@@ -1322,9 +1327,20 @@ def command_sign(arguments) -> None:
     if not isinstance(document, dict) or document.get("channel") != channel:
         declared = document.get("channel") if isinstance(document, dict) else None
         raise Refusal(f"{catalog_path.name} says it is for {declared!r}")
-    errors = supported_models.catalog_errors(document, channel)
-    if errors:
-        raise Refusal(f"{catalog_path.name} is not what {channel} offers: " + "; ".join(errors))
+    if arguments.promoted_from is None:
+        errors = supported_models.catalog_errors(document, channel)
+        if errors:
+            raise Refusal(f"{catalog_path.name} is not what {channel} offers: " + "; ".join(errors))
+    else:
+        if channel not in PROMOTED_CHANNELS:
+            raise Refusal(f"a promotion writes {' or '.join(PROMOTED_CHANNELS)}, not {channel}")
+        source_path = arguments.promoted_from
+        if not source_path.is_file() or source_path.is_symlink():
+            raise Refusal(f"missing or unsafe source envelope: {source_path}")
+        source = verify_envelope(source_path.read_bytes(), trust_root, openssl)
+        check_promotion_source(source)
+        check_same_pins(source, document, channel)
+        promotion_artifacts(document)
     signature = openssl_sign(openssl, seed, catalog_path)
     del seed
     if not openssl_verify(openssl, trust_root, catalog, signature):
@@ -1486,7 +1502,7 @@ def command_publish(arguments) -> None:
     document = verify_envelope(data, trust_root, openssl)
     if document.get("channel") != channel:
         raise Refusal(f"the catalog is signed for {document.get('channel')!r}, not the {channel} it would be published to")
-    errors = supported_models.catalog_errors(document, channel)
+    errors = supported_models.catalog_errors(document, channel, exact_vm=False)
     if errors:
         raise Refusal(f"{channel} may not serve this catalog: " + "; ".join(errors))
     # Every host is checked before any is written, so a refusal on the
@@ -1573,6 +1589,8 @@ def parse_arguments(argv: list[str]):
             command.add_argument("--catalog", type=Path, required=True)
             command.add_argument("--trust-root", type=Path, default=DEFAULT_TRUST_ROOT)
             command.add_argument("--out", type=Path, required=True)
+            command.add_argument("--promoted-from", type=Path,
+                                 help="the signed source envelope of a promoted catalog")
         else:
             command.add_argument("--output", type=Path, required=True)
 

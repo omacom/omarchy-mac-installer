@@ -144,6 +144,7 @@
     private let removalDisks: any RemovalDiskOperating
     private let removalAdminValidator: @Sendable (MachineOwnerAuthorization) throws -> Void
     private let espDisks: any InstallConfESPDiskOperating
+    private let vmTransferDisks: any MacOSVMTransferDiskOperating
     private let selfUninstaller: any HelperSelfUninstalling
     /// Holds `kIOPMAssertionTypeNoIdleSleep` during privileged disk work so
     /// idle sleep cannot interrupt long APFS shrinks or removals. Tradeoff: if
@@ -184,6 +185,7 @@
       removalDisks = disks
       removalAdminValidator = requireRemovalAdministrator
       espDisks = DiskutilInstallConfESPOperator()
+      vmTransferDisks = DiskutilMacOSVMTransferOperator()
       self.selfUninstaller = selfUninstaller
       keepAwakeFactory = {
         CompositeInstallerKeepAwake([
@@ -200,6 +202,7 @@
       removalDisks: any RemovalDiskOperating,
       removalAdminValidator: @escaping @Sendable (MachineOwnerAuthorization) throws -> Void,
       espDisks: any InstallConfESPDiskOperating = DiskutilInstallConfESPOperator(),
+      vmTransferDisks: any MacOSVMTransferDiskOperating = DiskutilMacOSVMTransferOperator(),
       selfUninstaller: any HelperSelfUninstalling = NoHelperSelfUninstall(),
       work: HelperWorkState = HelperWorkState(),
       keepAwakeFactory: @escaping @Sendable (String) -> any InstallerKeepAwakeHolding = {
@@ -217,6 +220,7 @@
       self.removalDisks = removalDisks
       self.removalAdminValidator = removalAdminValidator
       self.espDisks = espDisks
+      self.vmTransferDisks = vmTransferDisks
       self.selfUninstaller = selfUninstaller
       self.keepAwakeFactory = keepAwakeFactory
       self.currentBootSessionUUID = currentBootSessionUUID
@@ -571,7 +575,7 @@
       else {
         throw ClosedEngineHelperError.installConfTargetMismatch
       }
-      let conf = try InstallConf.parse(document)
+      let conf = try InstallConf.parseTransport(document)
       let disks = espDisks
       let workingDirectory = self.workingDirectory
       let store = completed.storeIdentifier
@@ -594,6 +598,38 @@
         installConfConsumed = true
         throw error
       }
+    }
+
+    public func ensureMacOSVMTransferPartition(
+      physicalStore: String,
+      authorization: MachineOwnerAuthorization
+    ) async throws -> MacOSVMTransferPartitionReply {
+      guard !isRetiring else { throw ClosedEngineHelperError.retiring }
+      let wholeDisk = try MacOSVMTransferPartitionPlanner.validatePhysicalStore(physicalStore)
+      try work.beginJob()
+      defer { work.endJob() }
+      do {
+        try credentialValidator.validate(authorization)
+      } catch {
+        throw ClosedEngineHelperError.invalidMachineOwnerCredentials
+      }
+      guard let completed = completedInstallPlan else {
+        throw ClosedEngineHelperError.installConfPlanIncomplete
+      }
+      guard completed.storeIdentifier == wholeDisk else {
+        throw ClosedEngineHelperError.installConfTargetMismatch
+      }
+      let disks = vmTransferDisks
+      return try await Task.detached {
+        try MacOSVMTransferPartitionManager(disks: disks).ensure(physicalStore: physicalStore)
+      }.value
+    }
+  }
+
+  extension ClosedEngineHelperServer {
+    func recordCompletedInstall(storeIdentifier: String, offsetBytes: UInt64, lengthBytes: UInt64) {
+      completedInstallPlan = CompletedEngineInstallPlan(
+        storeIdentifier: storeIdentifier, offsetBytes: offsetBytes, lengthBytes: lengthBytes)
     }
   }
 
@@ -828,12 +864,57 @@
           let (data, error) = InstallConfXPCCodec.encodeReply(error: nil, encrypt: true)
           reply(data, error)
         } catch {
-          let encrypt = (try? InstallConf.parse(document))?.encrypt ?? true
+          let encrypt = (try? InstallConf.parseTransport(document))?.encrypt ?? true
           let (data, nsError) = InstallConfXPCCodec.encodeReply(
             error: error,
             encrypt: encrypt
           )
           reply(data, nsError)
+        }
+      }
+    }
+
+    public func ensureMacOSVMTransferPartition(
+      physicalStore: String,
+      machineOwner: String,
+      password: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      let server = server
+      Task {
+        do {
+          let authorization = try MachineOwnerAuthorization(
+            username: machineOwner, password: password)
+          let result = try await server.ensureMacOSVMTransferPartition(
+            physicalStore: physicalStore, authorization: authorization)
+          reply(try JSONEncoder().encode(result), nil)
+        } catch {
+          let message: String
+          if let transferError = error as? MacOSVMTransferPartitionError {
+            message = transferError.localizedDescription
+          } else if let helperError = error as? ClosedEngineHelperError {
+            switch helperError {
+            case .busy:
+              message = "The helper is busy with another operation. Try again in a moment."
+            case .retiring, .beingReplaced:
+              message = "The helper is restarting. Reinstall the helper if needed and try again."
+            case .invalidMachineOwnerCredentials:
+              message = "The administrator name or password wasn’t accepted."
+            case .installConfTargetMismatch:
+              message =
+                "The Omarchy installation this helper finished is on another disk, so it won’t add VMXFER to this one."
+            case .installConfPlanIncomplete:
+              message =
+                "The helper no longer knows the Omarchy installation it finished on this disk, which happens when it restarted since. Retrying won’t help: skip the macOS VM. You can set it up later: `omarchy-macos-vm install` in Omarchy shows the manual macOS step."
+            default:
+              message = "The helper couldn’t create the VMXFER partition."
+            }
+          } else if error is MachineOwnerAuthorizationError {
+            message = "The administrator name or password wasn’t accepted."
+          } else {
+            message = "The helper couldn’t create the VMXFER partition."
+          }
+          reply(try? JSONEncoder().encode(MacOSVMTransferPartitionReply(message: message)), nil)
         }
       }
     }

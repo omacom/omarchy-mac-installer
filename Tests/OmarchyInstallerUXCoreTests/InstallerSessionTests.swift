@@ -2233,6 +2233,8 @@
       operation: InstallOperationKind,
       authorization: MachineOwnerAuthorization,
       encryptLinuxDisk: Bool,
+      setUpMacOSVM: Bool,
+      macOSVMAccount: MacOSVMAccount?,
       journal: @escaping @Sendable (Data) -> Void
     ) async throws -> CompletionDisplay {
       executeCount += 1

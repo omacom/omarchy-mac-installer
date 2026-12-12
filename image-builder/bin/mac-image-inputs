@@ -28,7 +28,8 @@ STABLE_ALARM_SERVER='https://arm-stable-mirror.omarchy.org/$arch/$repo'
 
 usage() {
   cat <<'USAGE'
-Usage: bin/mac-image-inputs resolve FILE (--candidates DIR | --channel-set) [--channel edge|rc|stable] [--recovery-app DIR]
+Usage: bin/mac-image-inputs resolve FILE (--candidates DIR [--developer-trust DIR [--macos-vm]] | --channel-set)
+         [--channel edge|rc|stable] [--recovery-app DIR]
          [--release-tag TAG [--mac-revision N]] [--omarchy-server URL] [--alarm-server URL] [--cache DIR]
        bin/mac-image-inputs check FILE
        bin/mac-image-inputs rootfs FILE DEST [--cache DIR]
@@ -53,6 +54,13 @@ Usage: bin/mac-image-inputs resolve FILE (--candidates DIR | --channel-set) [--c
               policy's channel runtime and boot packages, each archive checked
               against that database and the Omarchy package key
               (builder/channel_set.py); the record names it channel_set=.
+              --developer-trust DIR (DEVELOPER IMAGES ONLY) takes a candidate
+              set signed by a separate developer key, pinned by DIR's
+              policy.json ("developer_only": true) and public.asc
+              (builder/candidate_set.py); the record pins both by sha256.
+              --macos-vm takes the developer policy's macOS VM stack, which
+              the set must then carry. Neither applies to a channel set, and
+              no image built with them is ever public.
               --recovery-app DIR pins the native Recovery build inventory;
               supply that directory again to build-mac-image. A channel set
               requires it: every public image carries the native Recovery app.
@@ -103,6 +111,10 @@ record_body() {
     printf 'candidate_set=%s\ncandidate_source_commit=%s\ncandidate_signer=%s\n' \
       "$candidate_set" "$candidate_source_commit" "$candidate_signer"
     printf 'candidate_receipt_sha256=%s\ncandidate_manifest_sha256=%s\n' "$candidate_receipt" "$candidate_manifest"
+    if [[ -n ${developer_policy:-} ]]; then
+      printf 'developer_trust_policy_sha256=%s\ndeveloper_trust_key_sha256=%s\n' "$developer_policy" "$developer_key"
+    fi
+    [[ -z ${macos_vm_db:-} ]] || printf 'macos_vm_repository_db_sha256=%s\n' "$macos_vm_db"
   fi
   [[ -z ${recovery_app_manifest:-} ]] || printf 'recovery_app_manifest_sha256=%s\n' "$recovery_app_manifest"
   printf 'omarchy_channel=%s\nomarchy_server=%s\nomarchy_db_sha256=%s\n' "$omarchy_channel" "$omarchy_server" "$omarchy_db"
@@ -168,6 +180,9 @@ load_record() {
       candidate_signer) candidate_signer=$value ;;
       candidate_receipt_sha256) candidate_receipt=$value ;;
       candidate_manifest_sha256) candidate_manifest=$value ;;
+      developer_trust_policy_sha256) developer_policy=$value ;;
+      developer_trust_key_sha256) developer_key=$value ;;
+      macos_vm_repository_db_sha256) macos_vm_db=$value ;;
       channel_set) channel_set=$value ;;
       channel_signer) channel_signer=$value ;;
       channel_manifest_sha256) channel_manifest=$value ;;
@@ -198,6 +213,7 @@ load_record() {
   # is named for its channel and the database it was resolved from.
   if [[ -n ${channel_set:-} ]]; then
     [[ -z ${candidate_set:-}${candidate_source_commit:-}${candidate_signer:-}${candidate_receipt:-}${candidate_manifest:-} &&
+      -z ${developer_policy:-}${developer_key:-}${macos_vm_db:-} &&
       $channel_set == "omarchy-$omarchy_channel-${omarchy_db:0:12}" &&
       ${channel_signer:-} =~ ^[0-9A-F]{40}$ && ${channel_manifest:-} =~ $hex ]] || fail "$file is not an inputs record"
   else
@@ -206,6 +222,10 @@ load_record() {
       ${candidate_source_commit:-} =~ ^[0-9a-f]{40}$ &&
       ${candidate_signer:-} =~ ^[0-9A-F]{40}$ &&
       ${candidate_receipt:-} =~ $hex && ${candidate_manifest:-} =~ $hex ]] || fail "$file is not an inputs record"
+    [[ ( -z ${seen[developer_trust_policy_sha256]:-}${seen[developer_trust_key_sha256]:-} ) ||
+      ( ${developer_policy:-} =~ $hex && ${developer_key:-} =~ $hex ) ]] || fail "$file is not an inputs record"
+    [[ -z ${seen[macos_vm_repository_db_sha256]:-} || ( -n ${developer_policy:-} && ${macos_vm_db:-} =~ $hex ) ]] ||
+      fail "$file is not an inputs record"
   fi
   for value in "${omarchy_server:-}" "${alarm_server:-}"; do
     valid_server "$value" || fail "$file is not an inputs record"
@@ -290,13 +310,27 @@ resolve() {
     recovery_app_manifest=$(python3 "$ROOT/builder/recovery_app.py" "$recovery_app") || fail "invalid Recovery app input"
   fi
   if [[ -z $channel_mode ]]; then
-    described=$(python3 "$ROOT/builder/candidate_set.py" describe --input "$candidates") ||
+    described=$(python3 "$ROOT/builder/candidate_set.py" describe --input "$candidates" \
+      ${developer_trust:+--developer-trust "$developer_trust"} ${macos_vm:+--macos-vm}) ||
       fail "the candidate set in $candidates does not verify"
     candidate_set=$(sed -n 's/^set=//p' <<<"$described")
     candidate_source_commit=$(sed -n 's/^source_commit=//p' <<<"$described")
     candidate_signer=$(sed -n 's/^signer=//p' <<<"$described")
     candidate_receipt=$(sed -n 's/^receipt_sha256=//p' <<<"$described")
     candidate_manifest=$(sed -n 's/^manifest_sha256=//p' <<<"$described")
+    developer_policy=$(sed -n 's/^developer_trust_policy_sha256=//p' <<<"$described")
+    developer_key=$(sed -n 's/^developer_trust_key_sha256=//p' <<<"$described")
+    macos_vm_db=$(sed -n 's/^macos_vm_repository_db_sha256=//p' <<<"$described")
+    if [[ -n $developer_trust ]]; then
+      [[ -n $developer_policy && -n $developer_key ]] || fail "the candidate set was not verified with the developer trust"
+    else
+      [[ -z $developer_policy$developer_key$macos_vm_db ]] || fail "the candidate set names developer trust nobody asked for"
+    fi
+    if [[ -n $macos_vm ]]; then
+      [[ -n $macos_vm_db ]] || fail "the candidate set carries no macOS VM stack"
+    else
+      [[ -z $macos_vm_db ]] || fail "the candidate set carries a macOS VM stack nobody asked for"
+    fi
   fi
 
   mkdir "$work/db"
@@ -347,10 +381,10 @@ esac
 positionals=()
 cache="" candidates="" channel_mode="" channel=edge omarchy_server=""
 alarm_server="" release_tag="" mac_revision=""
-recovery_app="" record_format="" asahi_alarm_server="" asahi_alarm_db=""
+recovery_app="" record_format="" asahi_alarm_server="" asahi_alarm_db="" developer_trust="" macos_vm=""
 while (($#)); do
   case $1 in
-    --cache|--candidates|--channel|--recovery-app|--omarchy-server|--alarm-server|--release-tag|--mac-revision)
+    --cache|--candidates|--channel|--recovery-app|--omarchy-server|--alarm-server|--release-tag|--mac-revision|--developer-trust)
       (($# > 1)) && [[ -n $2 ]] || usage_error "$1 requires a value"
       [[ $mode == resolve || ( $1 == --cache && ( $mode == rootfs || $mode == dbs || $mode == packages ) ) ]] ||
         usage_error "$1 does not apply to $mode"
@@ -358,6 +392,7 @@ while (($#)); do
         --cache) cache=$2 ;;
         --candidates) candidates=$2 ;;
         --recovery-app) recovery_app=$2 ;;
+        --developer-trust) developer_trust=$2 ;;
         --channel)
           [[ $2 == edge || $2 == rc || $2 == stable ]] || usage_error "the channel must be edge, rc or stable"
           channel=$2
@@ -372,6 +407,11 @@ while (($#)); do
     --channel-set)
       [[ $mode == resolve ]] || usage_error "$1 does not apply to $mode"
       channel_mode=1
+      shift
+      ;;
+    --macos-vm)
+      [[ $mode == resolve ]] || usage_error "$1 does not apply to $mode"
+      macos_vm=1
       shift
       ;;
     -*) usage_error "unknown option: $1" ;;
@@ -394,9 +434,13 @@ case $mode in
     [[ -z $mac_revision || $mac_revision =~ ^[1-9][0-9]{0,2}$ ]] || usage_error "the Mac revision must be 1 to 999"
     if [[ -n $channel_mode ]]; then
       [[ -z $candidates ]] || usage_error "--candidates and --channel-set exclude each other"
+      [[ -z $developer_trust && -z $macos_vm ]] ||
+        usage_error "a channel set is a public image: it takes no --developer-trust or --macos-vm"
       [[ -n $recovery_app ]] || usage_error "--channel-set requires --recovery-app: every public image carries the native Recovery app"
     else
       [[ -n $candidates && -d $candidates ]] || usage_error "--candidates names no directory"
+      [[ -z $macos_vm || -n $developer_trust ]] || usage_error "--macos-vm needs --developer-trust: the stack is for developer images only"
+      [[ -z $developer_trust || -d $developer_trust ]] || usage_error "--developer-trust names no directory"
     fi
     omarchy_channel=$channel
     # shellcheck disable=SC2059

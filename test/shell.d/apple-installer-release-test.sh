@@ -74,6 +74,11 @@ cat >"$stubs/codesign" <<'STUB'
 #!/bin/bash
 printf '%s\n' "$*" >>"$CODESIGN_LOG"
 case " $* " in
+  *" --display --entitlements - --xml "*)
+    if [[ ${*: -1} == */omarchy-macos-vm-restore ]]; then
+      printf '%s' '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.virtualization</key><true/></dict></plist>'
+    fi
+    ;;
   *" --display "*)
     if [[ $STUB_SIGNATURE == adhoc ]]; then
       printf 'CodeDirectory v=20500 size=1 flags=0x10002(adhoc,runtime) hashes=1+0\nSignature=adhoc\n' >&2
@@ -92,6 +97,9 @@ mkdir -p "$app/Contents/Library/LaunchServices" "$app/Contents/Helpers"
 helper=$app/Contents/Library/LaunchServices/$INSTALLER_HELPER_IDENTIFIER
 decoder=$app/Contents/Helpers/omarchy-restore-image
 : >"$decoder"
+restorer=$app/Contents/Helpers/omarchy-macos-vm-restore
+: >"$restorer"
+restorer_entitlements=$(cd -- "$ROOT/Packaging" && pwd -P)/macos-vm-restore.entitlements.plist
 
 sign() {
   CODESIGN_LOG=$test_tmp/codesign.log PATH="$stubs:$PATH" STUB_TEAM=$INSTALLER_TEAM_ID "$@"
@@ -103,18 +111,25 @@ signing=()
 while IFS= read -r line; do
   signing+=("$line")
 done < <(grep -e '--sign ' "$test_tmp/codesign.log")
-(( ${#signing[@]} == 3 )) || fail "sign-app signs exactly the decoder, the helper and the app" "$(cat "$test_tmp/codesign.log")"
+(( ${#signing[@]} == 4 )) ||
+  fail "sign-app signs exactly the decoder, the restorer, the helper and the app" "$(cat "$test_tmp/codesign.log")"
 [[ ${signing[0]} == *"--identifier $INSTALLER_RESTORE_IMAGE_IDENTIFIER $decoder" ]] ||
   fail "the restore-image decoder is signed first, under its own identifier" "${signing[0]}"
-[[ ${signing[1]} == *"--identifier $INSTALLER_HELPER_IDENTIFIER $helper" ]] ||
-  fail "the helper is signed next, under its own identifier" "${signing[1]}"
-[[ ${signing[2]} == *" $app" && ${signing[2]} != *"--identifier"* ]] || fail "the app is signed last" "${signing[2]}"
+[[ ${signing[1]} == *"--identifier $INSTALLER_MACOS_VM_RESTORE_IDENTIFIER --entitlements $restorer_entitlements $restorer" ]] ||
+  fail "the macOS VM restorer is signed next, under its own identifier, with its entitlements" "${signing[1]}"
+[[ ${signing[2]} == *"--identifier $INSTALLER_HELPER_IDENTIFIER $helper" ]] ||
+  fail "the helper is signed next, under its own identifier" "${signing[2]}"
+[[ ${signing[3]} == *" $app" && ${signing[3]} != *"--identifier"* ]] || fail "the app is signed last" "${signing[3]}"
 for line in "${signing[@]}"; do
   [[ " $line " == *" --options runtime "* && " $line " == *" --timestamp "* ]] ||
     fail "every Developer ID signature has the hardened runtime and a secure timestamp" "$line"
   [[ " $line " == *" --keychain $test_tmp/release.keychain-db "* ]] || fail "signing reads only the given keychain" "$line"
-  [[ " $line " != *" --deep "* && " $line " != *" --entitlements"* ]] ||
-    fail "signing never uses --deep or entitlements" "$line"
+  [[ " $line " != *" --deep "* ]] || fail "signing never uses --deep" "$line"
+  if [[ $line == *" $restorer" ]]; then
+    [[ $(grep -o -e '--entitlements' <<<"$line" | wc -l) -eq 1 ]] || fail "the restorer gets one entitlements file" "$line"
+  else
+    [[ " $line " != *" --entitlements"* ]] || fail "only the restorer is signed with entitlements" "$line"
+  fi
 done
 grep -qF -- "-R=anchor apple generic and identifier \"$INSTALLER_HELPER_IDENTIFIER\" and certificate leaf[subject.OU] = \"$INSTALLER_TEAM_ID\" $helper" \
   "$test_tmp/codesign.log" || fail "the helper is verified against the team's designated requirement"
@@ -124,7 +139,7 @@ grep -qF -- "-R=anchor apple generic and identifier \"$INSTALLER_RESTORE_IMAGE_I
   "$test_tmp/codesign.log" || fail "the decoder is verified against the team's Developer ID Application requirement"
 grep -qF -- "--display --entitlements - --xml $decoder" "$test_tmp/codesign.log" ||
   fail "sign-app checks that the decoder carries no entitlements"
-pass "sign-app signs the decoder, the helper and the app with runtime and timestamps, never --deep, and checks each requirement"
+pass "sign-app signs the decoder, the restorer (with its entitlements), the helper and the app with runtime and timestamps, never --deep, and checks each requirement"
 
 : >"$test_tmp/codesign.log"
 sign env STUB_SIGNATURE=adhoc bash "$release/sign-app" "$app" - >/dev/null || fail "sign-app signs ad hoc"
@@ -317,6 +332,7 @@ plistlib.dump({"EnvironmentVariables": {"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT
 open(os.path.join(c, "MacOS/app"), "wb").write(b"app")
 open(os.path.join(c, f"Library/LaunchServices/{helper_id}"), "wb").write(b"helper")
 open(os.path.join(c, "Helpers/omarchy-restore-image"), "wb").write(b"\xcf\xfa\xed\xfe decoder")
+open(os.path.join(c, "Helpers/omarchy-macos-vm-restore"), "wb").write(b"\xcf\xfa\xed\xfe restorer")
 key = bytes(range(1, 33))
 open(os.path.join(c, "Resources/Release/trust-root.ed25519.pub"), "wb").write(key)
 json.dump({"channels": {ch: {"catalog_url": f"{base}/catalog-{ch}.signed.json"} for ch in ("stable", "rc", "edge")},
@@ -354,6 +370,7 @@ STUB
   steps=$(grep -E -e '--sign |notarytool submit|stapler staple|stapler validate .*/mount/|spctl' "$flow/log" |
     sed -E -e "s|$INSTALLER_APP_NAME.app/Contents/Library/LaunchServices/||" -e "s|$INSTALLER_APP_NAME.app/Contents/Helpers/||" -e 's|/[^ ]*/||g' -e 's/ --(key|key-id|issuer) [^ ]+//g' -e 's/^codesign --force --sign [^(]*\([^)]*\) /codesign /')
   expected="codesign --options runtime --timestamp --keychain k.keychain-db --identifier $INSTALLER_RESTORE_IMAGE_IDENTIFIER omarchy-restore-image
+codesign --options runtime --timestamp --keychain k.keychain-db --identifier $INSTALLER_MACOS_VM_RESTORE_IDENTIFIER --entitlements macos-vm-restore.entitlements.plist omarchy-macos-vm-restore
 codesign --options runtime --timestamp --keychain k.keychain-db --identifier $INSTALLER_HELPER_IDENTIFIER $INSTALLER_HELPER_IDENTIFIER
 codesign --options runtime --timestamp --keychain k.keychain-db $INSTALLER_APP_NAME.app
 xcrun notarytool submit app.zip --wait --timeout 1h --output-format json

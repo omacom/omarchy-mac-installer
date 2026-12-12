@@ -15,6 +15,7 @@ public struct PinnedInstallerRecord: Equatable, Sendable {
   public let repairManifestDigest: String?
   public let evidenceRevision: String
   public let delivery: PinnedInstallerDelivery?
+  public let macOSVMSupport: MacOSVMModelSupport
 
   public init(
     deviceIdentifier: String,
@@ -29,7 +30,8 @@ public struct PinnedInstallerRecord: Equatable, Sendable {
     payloadDigest: String,
     repairManifestDigest: String? = nil,
     evidenceRevision: String,
-    delivery: PinnedInstallerDelivery?
+    delivery: PinnedInstallerDelivery?,
+    macOSVMSupport: MacOSVMModelSupport = .unsupported
   ) {
     self.deviceIdentifier = deviceIdentifier
     self.operation = operation
@@ -44,6 +46,7 @@ public struct PinnedInstallerRecord: Equatable, Sendable {
     self.repairManifestDigest = repairManifestDigest
     self.evidenceRevision = evidenceRevision
     self.delivery = delivery
+    self.macOSVMSupport = macOSVMSupport
   }
 }
 
@@ -282,6 +285,8 @@ struct SignedSupportCatalogVerifier: Sendable {
         engineVersion = nil
       }
 
+      let declaredMacOSVMSupport = MacOSVMModelSupport(catalogValue: model.macOSVMSupport)
+
       guard model.status == .enabled else {
         continue
       }
@@ -305,7 +310,8 @@ struct SignedSupportCatalogVerifier: Sendable {
         payloadDigest: model.payloadDigest,
         repairManifestDigest: repairManifestDigest,
         evidenceRevision: model.evidenceRevision,
-        delivery: delivery
+        delivery: delivery,
+        macOSVMSupport: declaredMacOSVMSupport
       )
     }
 
@@ -516,6 +522,7 @@ private struct ModelRecord: Decodable {
   let metadataArtifact: ModelArtifactRecord?
   let payloadArtifact: ModelArtifactRecord?
   let repairManifestArtifact: ModelArtifactRecord?
+  let macOSVMSupport: String?
 }
 
 private struct ModelArtifactRecord: Decodable {

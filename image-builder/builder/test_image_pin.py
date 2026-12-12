@@ -12,6 +12,11 @@ from the channel (the boot package, the closure) keeps following it. The runtime
 image changes. Keep the marked lines until the channel carries qualified Mac
 packages: without them a pacman -Syu can downgrade and break the Mac.
 
+DEVELOPER IMAGES ONLY: a developer set's image keeps its whole matched set, in
+a second marked block after the pin and in a pacman hook that does not depend
+on this file (builder/developer_hold.py, whose config command writes that
+image's pacman.conf); render refuses a developer set's import.
+
   test_image_pin.py names IMPORT_JSON                                 prints the pinned packages
   test_image_pin.py render [--drop-repository REPO] TEMPLATE IMPORT_JSON
                                                                       prints the installed pacman.conf
@@ -51,17 +56,18 @@ def drop_repository(template: bytes, repository: str) -> bytes:
     return "".join(kept).encode()
 
 
-def render(template: bytes, names: list[str], drop_repositories: tuple[str, ...] = ()) -> bytes:
-    """TEMPLATE with DROP_REPOSITORIES removed and the pin as the first lines of [options]."""
+def render(template: bytes, names: list[str], drop_repositories: tuple[str, ...] = (),
+           retained: bytes = b"") -> bytes:
+    """TEMPLATE with DROP_REPOSITORIES removed, then the pin and a developer image's RETAINED block as the first lines of [options]."""
     for repository in drop_repositories:
         template = drop_repository(template, repository)
-    if not names:
+    if not names and not retained:
         return template
     lines = template.decode().splitlines(keepends=True)
     options = [i for i, line in enumerate(lines) if line.strip() == "[options]"]
     if len(options) != 1:
         raise ValueError("the pacman template has no single [options] section")
-    block = f"{MARK}\n{REASON}\nIgnorePkg = {' '.join(names)}\n"
+    block = (f"{MARK}\n{REASON}\nIgnorePkg = {' '.join(names)}\n" if names else "") + retained.decode()
     return "".join(lines[:options[0] + 1] + [block] + lines[options[0] + 1:]).encode()
 
 
@@ -79,8 +85,11 @@ def main(argv: list[str]) -> int:
             drop.append(args[1])
             args = args[2:]
         if len(args) == 2:
-            names = pinned(json.loads(Path(args[1]).read_text()))
-            sys.stdout.buffer.write(render(Path(args[0]).read_bytes(), names, tuple(drop)))
+            summary = json.loads(Path(args[1]).read_text())
+            if summary.get("developer_trust") is not None:
+                print("a developer image's pacman.conf comes from builder/developer_hold.py config", file=sys.stderr)
+                return 1
+            sys.stdout.buffer.write(render(Path(args[0]).read_bytes(), pinned(summary), tuple(drop)))
             return 0
     print(__doc__, file=sys.stderr)
     return 64

@@ -66,6 +66,7 @@ class ReleaseGuardTest(unittest.TestCase):
         (contents / "MacOS/OmarchyAppleInstallerApp").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64 + b"app code")
         (contents / f"Library/LaunchServices/{HELPER_ID}").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64)
         (contents / "Helpers/omarchy-restore-image").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64 + b"decoder")
+        (contents / "Helpers/omarchy-macos-vm-restore").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64 + b"restorer")
         self.set_trust_root(trust_root or bytes(range(1, 33)))
         self.write_engine({"installer/main.py": b"print('engine')\n"})
 
@@ -170,7 +171,7 @@ class ReleaseGuardTest(unittest.TestCase):
         decoder.unlink()
         decoder.write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64)
         (self.app / "Contents/Helpers/other-tool").write_bytes(b"\xcf\xfa\xed\xfe")
-        self.assertRefused("Contents/Helpers/other-tool is not the restore-image decoder")
+        self.assertRefused("Contents/Helpers/other-tool is not a recognised helper")
 
     def test_an_engine_with_its_own_native_tool_is_refused(self) -> None:
         # The 2.3.0 notarization failure: engine .50 carried the ad hoc

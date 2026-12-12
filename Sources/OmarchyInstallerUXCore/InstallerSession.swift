@@ -2,6 +2,7 @@
   import Foundation
   import Observation
   import OmarchyAppleInstallerTrustCore
+  import OmarchyMacOSVM
   import RecoveryAccountCore
 
   public enum InstallerSessionPhase: Equatable, Sendable {
@@ -22,6 +23,7 @@
       sheet: CredentialSheetState
     )
     case installing(InstallProgressDisplay)
+    case preparingMacOSVM(HandoffDisplay)
     case awaitingRecovery(HandoffDisplay)
     case done(CompletionDisplay)
     case failed(FailureDisplay)
@@ -60,6 +62,22 @@
     /// the private plain-install test profile, which never does. It is not a
     /// choice the person makes.
     public let allowsEncryption: Bool
+    public private(set) var setsUpMacOSVM = false
+    public private(set) var macOSVMExperimentalAcknowledged = false
+    public private(set) var macOSVMUsername = MacOSVMAccount.defaultUsername
+    public private(set) var macOSVMPassword = MacOSVMAccount.defaultPassword
+    public private(set) var macOSVMFacts: MacOSVMHostFacts?
+    public private(set) var macOSVMStep: MacOSVMStepState = .notRequested
+    private var macOSVMTask: Task<Void, Never>?
+    private var macOSVMStepGeneration = UUID()
+    public private(set) var isStoppingMacOSVMStep = false
+    public private(set) var macOSVMDownload: MacOSVMDownloadState = .notStarted
+    private var macOSVMDownloadTask: Task<Void, Never>?
+    private var macOSVMDownloadGeneration = UUID()
+    private var macOSVMStepFollowsDownload = false
+    private var approvedMacOSVMSupport: MacOSVMModelSupport = .unsupported
+    private var approvedMacOSVMAccount: MacOSVMAccount?
+    public var macOSVMApproved: Bool { approvedMacOSVMAccount != nil }
     public private(set) var prefetchState: PayloadPrefetchState = .verified
 
     /// What each channel offers this Mac, for the channel menu. Empty until
@@ -139,6 +157,8 @@
     public func editPlan() {
       guard canEditPlan, case .awaitingInstall(let plan, _, _) = phase else { return }
       environment.discardApproval()
+      approvedMacOSVMSupport = .unsupported
+      approvedMacOSVMAccount = nil
       phase = .planReview(plan, acknowledged: false)
     }
 
@@ -171,7 +191,9 @@
     private var isObservingPrefetch = false
     private var prefetchWatcher: Task<Void, Never>?
 
-    public init(environment: any InstallerEnvironment, allowsEncryption: Bool = true) {
+    public init(
+      environment: any InstallerEnvironment, allowsEncryption: Bool = true
+    ) {
       self.allowsEncryption = allowsEncryption
       self.environment = environment
       prefetchState = environment.payloadPrefetchRequired ? .idle : .verified
@@ -230,11 +252,99 @@
     /// can. The button is disabled exactly when this is set, so the page
     /// always says what is holding it.
     public var planInstallHold: String? {
-      guard case .planReview(_, let acknowledged) = phase else { return nil }
+      guard case .planReview(let plan, let acknowledged) = phase else { return nil }
       if isBusy || isEditingSize { return PlainLanguage.replanning }
       if !acknowledged { return PlainLanguage.installHoldAcknowledgement }
       if prefetchState != .verified { return PlainLanguage.installHoldDownload }
+      if setsUpMacOSVM {
+        if plan.macOSVMSupport == .unsupported {
+          return PlainLanguage.macOSVMModelUnsupported
+        }
+        if let availability = macOSVMAvailability, !availability.isAvailable {
+          return availability.text
+        }
+        if plan.macOSVMSupport == .unverified && !macOSVMExperimentalAcknowledged {
+          return PlainLanguage.macOSVMUnverifiedHold
+        }
+        if let issue = macOSVMUsernameIssue ?? macOSVMPasswordIssue {
+          return issue
+        }
+      }
       return nil
+    }
+
+    public var macOSVMModelSupport: MacOSVMModelSupport {
+      switch phase {
+      case .planReview(let plan, _), .awaitingInstall(let plan, _, _):
+        return plan.macOSVMSupport
+      case .installing, .preparingMacOSVM, .awaitingRecovery, .done:
+        return approvedMacOSVMSupport
+      default:
+        return .unsupported
+      }
+    }
+
+    public var isMacOSVMModelEligible: Bool {
+      macOSVMModelSupport != .unsupported
+    }
+
+    public var requiresMacOSVMExperimentalAcknowledgement: Bool {
+      macOSVMModelSupport == .unverified
+    }
+
+    public var macOSVMUnverifiedDisclaimer: String? {
+      requiresMacOSVMExperimentalAcknowledgement ? PlainLanguage.macOSVMUnverifiedDisclaimer : nil
+    }
+
+    public var canToggleMacOSVM: Bool {
+      guard !isBusy && !isEditingSize, case .planReview(let plan, _) = phase else {
+        return false
+      }
+      guard plan.macOSVMSupport != .unsupported else { return false }
+      return setsUpMacOSVM || macOSVMAvailability?.isAvailable == true
+    }
+
+    public var macOSVMUsernameIssue: String? { MacOSVMAccount.usernameIssue(macOSVMUsername) }
+    public var macOSVMPasswordIssue: String? { MacOSVMAccount.passwordIssue(macOSVMPassword) }
+
+    private var effectiveSetsUpMacOSVM: Bool {
+      guard setsUpMacOSVM else { return false }
+      switch macOSVMModelSupport {
+      case .qualified: return true
+      case .unverified: return macOSVMExperimentalAcknowledged
+      case .unsupported: return false
+      }
+    }
+
+    public var macOSVMAccount: MacOSVMAccount? {
+      guard effectiveSetsUpMacOSVM else { return nil }
+      return try? MacOSVMAccount(username: macOSVMUsername, password: macOSVMPassword)
+    }
+
+    public var macOSVMAvailability: MacOSVMAvailability? {
+      let plan: PlanDisplay
+      switch phase {
+      case .planReview(let shown, _), .awaitingInstall(let shown, _, _): plan = shown
+      default: return nil
+      }
+      guard plan.macOSVMSupport != .unsupported else {
+        return .unavailable(reason: PlainLanguage.macOSVMModelUnsupported)
+      }
+      return Self.macOSVMAvailability(plan: plan, facts: macOSVMFacts)
+    }
+
+    public static func macOSVMAvailability(plan: PlanDisplay, facts: MacOSVMHostFacts?)
+      -> MacOSVMAvailability
+    {
+      let freeSpacePlan = plan.fixedMacOSBytes != nil
+      let macOSFree = plan.macOSFreeBeforeAllocationBytes ?? facts?.macOSFreeBytes ?? 0
+      return MacOSVMSpace.evaluate(
+        host: facts,
+        omarchyBytes: plan.omarchyBytes,
+        freeAfterOmarchyBytes: freeSpacePlan
+          ? plan.maximumBytes - min(plan.maximumBytes, plan.omarchyBytes) : 0,
+        macOSFreeAfterInstallBytes: freeSpacePlan
+          ? macOSFree : macOSFree - min(macOSFree, plan.omarchyBytes))
     }
 
     /// Preserved verbatim from `canRetryRecoveryAuthorization`.
@@ -384,6 +494,21 @@
               lastPrepared?.update ?? AssetProgressUpdate(stage: .planning)
             }
           lastPrepared = (plan, lastUpdate)
+          if plan.macOSVMSupport != .unsupported {
+            let facts = await environment.macOSVMHostFacts()
+            guard operationID == currentOperation else { return }
+            macOSVMFacts = facts
+          } else {
+            macOSVMFacts = nil
+            setsUpMacOSVM = false
+            macOSVMExperimentalAcknowledged = false
+          }
+          if !isReplanning {
+            setsUpMacOSVM = false
+            macOSVMExperimentalAcknowledged = false
+          } else if plan.macOSVMSupport != .unverified {
+            macOSVMExperimentalAcknowledged = false
+          }
           phase = hold ? .planPrepared(plan, lastUpdate) : .planReview(plan, acknowledged: false)
           if isReplanning {
             // The re-plan may have replaced or restarted the download. Watch it
@@ -461,6 +586,41 @@
       phase = .planReview(plan, acknowledged: false)
     }
 
+    public func setMacOSVM(_ value: Bool) {
+      guard !isBusy, !isEditingSize, case .planReview(let plan, _) = phase else {
+        return
+      }
+      if value {
+        guard plan.macOSVMSupport != .unsupported, macOSVMAvailability?.isAvailable == true else {
+          return
+        }
+      } else {
+        macOSVMExperimentalAcknowledged = false
+      }
+      setsUpMacOSVM = value
+    }
+
+    public func setMacOSVMExperimentalAcknowledged(_ value: Bool) {
+      guard !isBusy, !isEditingSize, case .planReview(let plan, _) = phase,
+        plan.macOSVMSupport == .unverified, setsUpMacOSVM
+      else {
+        return
+      }
+      macOSVMExperimentalAcknowledged = value
+    }
+
+    public func setMacOSVMUsername(_ value: String) {
+      guard !isBusy, case .planReview(let plan, _) = phase, plan.macOSVMSupport != .unsupported
+      else { return }
+      macOSVMUsername = value
+    }
+
+    public func setMacOSVMPassword(_ value: String) {
+      guard !isBusy, case .planReview(let plan, _) = phase, plan.macOSVMSupport != .unsupported
+      else { return }
+      macOSVMPassword = value
+    }
+
     public func setAcknowledged(_ value: Bool) {
       guard !isBusy, case .planReview(let plan, _) = phase else {
         return
@@ -475,14 +635,27 @@
       else {
         return
       }
+      if setsUpMacOSVM {
+        guard plan.macOSVMSupport != .unsupported,
+          plan.macOSVMSupport != .unverified || macOSVMExperimentalAcknowledged,
+          macOSVMAvailability?.isAvailable == true,
+          macOSVMAccount != nil
+        else {
+          return
+        }
+      }
       do {
         try environment.approve()
+        approvedMacOSVMSupport = plan.macOSVMSupport
+        approvedMacOSVMAccount = effectiveSetsUpMacOSVM ? macOSVMAccount : nil
         phase = .awaitingInstall(
           plan,
           helper: environment.refreshHelperStatus(),
           sheet: .hidden
         )
       } catch {
+        approvedMacOSVMSupport = .unsupported
+        approvedMacOSVMAccount = nil
         phase = .failed(
           FailureDisplay(
             headline: PlainLanguage.planChangedBeforeApproval,
@@ -640,6 +813,9 @@
         try await environment.ensureHelper(
           authorization, reenablingSwitchedOff: context.helperSwitchedOff)
         isExecutionInProgress = false
+        if context.kind == .install, let plan {
+          beginMacOSVMDownloadIfRequested(plan: plan)
+        }
         do {
           // The environment is authoritative; a verified payload returns immediately.
           try await environment.waitUntilPayloadVerified()
@@ -655,6 +831,8 @@
           operation: context.kind,
           authorization: authorization,
           encryptLinuxDisk: allowsEncryption,
+          setUpMacOSVM: approvedMacOSVMAccount != nil,
+          macOSVMAccount: approvedMacOSVMAccount,
           journal: { [weak self] chunk in
             receivedJournal.append(chunk)
             Task { @MainActor in
@@ -663,7 +841,10 @@
             }
           }
         )
-        guard operationID == currentOperation else { return }
+        guard operationID == currentOperation else {
+          environment.discardMacOSVMAuthorization()
+          return
+        }
         drainJournal(receivedJournal)
         operationID = UUID()
         recoveryRetryAvailable = false
@@ -692,10 +873,12 @@
       plan: PlanDisplay?,
       helper: HelperDisplay
     ) {
+      stopMacOSVMDownload()
       if error is InstallerPreSubmissionFailure {
         if context.kind == .install {
           hasExecutionStarted = false
           environment.discardApproval()
+          clearApprovedMacOSVM()
           recoveryRetryAvailable = false
         }
         retrySheet = .hidden
@@ -766,6 +949,7 @@
         // credentials; any new attempt still needs a new reviewed plan.
         hasExecutionStarted = false
         refusedPlan = plan
+        clearApprovedMacOSVM()
       }
       if case .engineFailed = error as? EngineXPCSubmissionError {
         engineExitedAfterStarting = true
@@ -782,6 +966,12 @@
       )
     }
 
+    private func clearApprovedMacOSVM() {
+      approvedMacOSVMSupport = .unsupported
+      approvedMacOSVMAccount = nil
+      environment.discardMacOSVMAuthorization()
+    }
+
     /// Retain the handoff even when another app rejects shutdown. A successful
     /// Apple Event dispatch is not proof that macOS has shut down. The
     /// recovery account's setup steps shut down the same way.
@@ -789,7 +979,7 @@
     public func shutDown() -> Bool {
       var showsSteps = showsRecoveryAccountSetup
       if case .awaitingRecovery = phase { showsSteps = true }
-      guard showsSteps else { return false }
+      guard showsSteps, !holdsShutdownForMacOSVM else { return false }
       let accepted = environment.requestShutdown()
       shutdownMessage =
         isSimulation
@@ -823,7 +1013,8 @@
     public var powerButtonGuide: MacPowerButtonGuide { lastHost?.powerButtonGuide ?? .generic }
 
     public func prepareRecoveryHandoffAndShutdown() async throws -> Bool {
-      guard !isBusy else { return false }
+      guard !isBusy, !holdsShutdownForMacOSVM else { return false }
+      if case .preparingMacOSVM = phase { return false }
       isBusy = true
       defer { isBusy = false }
       let originalTarget = recoveryAccount?.target
@@ -851,11 +1042,14 @@
     }
 
     private func route(_ completion: CompletionDisplay) async {
+      if !completion.macOSVMRecorded {
+        abandonApprovedMacOSVMStep()
+      }
       switch completion.nextAction {
       case .enterRecovery, .attachInstallationMedia:
         if let handoff = completion.handoff {
           if isSimulation {
-            phase = .awaitingRecovery(handoff)
+            enterRecoveryHandoff(handoff)
             return
           }
           do {
@@ -867,8 +1061,9 @@
               )
             }
             recoveryAccount = found
-            phase = .awaitingRecovery(handoff)
+            enterRecoveryHandoff(handoff)
           } catch {
+            abandonApprovedMacOSVMStep()
             recoveryAccount = nil
             phase = .failed(
               FailureDisplay(
@@ -877,11 +1072,14 @@
                 remedy: "Check the disk again before continuing."))
           }
         } else {
+          abandonApprovedMacOSVMStep()
           phase = .done(completion)
         }
       case .verifyInstalledSystem, .continueInstallation:
+        abandonApprovedMacOSVMStep()
         phase = .done(completion)
       case .manualRecovery:
+        abandonApprovedMacOSVMStep()
         phase = .failed(
           FailureDisplay(
             headline: "The installer encountered an error",
@@ -906,6 +1104,11 @@
       }
       journal.consume(chunk)
       phase = .installing(installProgressDisplay())
+      if case .waitingForResize = macOSVMDownload,
+        journal.checkpoints.contains(where: { $0.phase == Self.resizeCheckpointPhase })
+      {
+        startMacOSVMDownload()
+      }
     }
 
     private func installProgressDisplay() -> InstallProgressDisplay {
@@ -1012,6 +1215,180 @@
       environment.cancelPayloadPrefetch()
     }
 
+    static let resizeCheckpointPhase = "apfs_preparation"
+
+    public var holdsShutdownForMacOSVM: Bool {
+      if isStoppingMacOSVMStep { return true }
+      if case .running = macOSVMStep { return true }
+      return false
+    }
+
+    private func beginMacOSVMDownloadIfRequested(plan: PlanDisplay) {
+      guard approvedMacOSVMAccount != nil, macOSVMFacts?.transferAlreadyStaged != true else {
+        return
+      }
+      if plan.fixedMacOSBytes != nil {
+        startMacOSVMDownload()
+      } else {
+        macOSVMDownload = .waitingForResize
+      }
+    }
+
+    private func startMacOSVMDownload() {
+      let generation = UUID()
+      macOSVMDownloadGeneration = generation
+      macOSVMDownload = .running(MacOSVMProgress(stage: .downloading, fraction: 0))
+      macOSVMDownloadTask = Task { @MainActor [weak self] in
+        guard let self else { return }
+        do {
+          try await self.environment.downloadMacOSVMImage { progress in
+            Task { @MainActor [weak self] in
+              guard let self, self.macOSVMDownloadGeneration == generation,
+                case .running = self.macOSVMDownload, progress.stage != .done
+              else { return }
+              self.macOSVMDownload = .running(progress)
+              if self.macOSVMStepFollowsDownload, case .running = self.macOSVMStep {
+                self.macOSVMStep = .running(progress)
+              }
+            }
+          }
+          guard self.macOSVMDownloadGeneration == generation else { return }
+          if case .running = self.macOSVMDownload { self.macOSVMDownload = .finished }
+        } catch {
+          guard self.macOSVMDownloadGeneration == generation else { return }
+          if case .running = self.macOSVMDownload {
+            self.macOSVMDownload = .failed(error.localizedDescription)
+          }
+        }
+      }
+    }
+
+    private func stopMacOSVMDownload() {
+      macOSVMDownloadGeneration = UUID()
+      macOSVMDownloadTask?.cancel()
+      macOSVMDownloadTask = nil
+      switch macOSVMDownload {
+      case .running, .waitingForResize: macOSVMDownload = .stopped
+      default: break
+      }
+    }
+
+    private func abandonApprovedMacOSVMStep() {
+      stopMacOSVMDownload()
+      if approvedMacOSVMAccount != nil, case .notRequested = macOSVMStep {
+        macOSVMStep = .skipped
+      }
+      environment.discardMacOSVMAuthorization()
+    }
+
+    private func enterRecoveryHandoff(_ handoff: HandoffDisplay) {
+      guard approvedMacOSVMAccount != nil, case .notRequested = macOSVMStep else {
+        phase = .awaitingRecovery(handoff)
+        return
+      }
+      if case .waitingForResize = macOSVMDownload {
+        macOSVMDownload = .notStarted
+      }
+      phase = .preparingMacOSVM(handoff)
+      runMacOSVMStep()
+    }
+
+    private func leaveMacOSVMPhase() {
+      guard case .preparingMacOSVM(let handoff) = phase else { return }
+      phase = .awaitingRecovery(handoff)
+    }
+
+    public func retryMacOSVMStep() {
+      guard case .failed = macOSVMStep, case .preparingMacOSVM = phase else { return }
+      runMacOSVMStep()
+    }
+
+    public func skipMacOSVMStep() {
+      guard case .failed = macOSVMStep else { return }
+      stopMacOSVMDownload()
+      macOSVMStep = .skipped
+      environment.discardMacOSVMAuthorization()
+      leaveMacOSVMPhase()
+    }
+
+    public var canCancelMacOSVMStep: Bool {
+      guard !isStoppingMacOSVMStep, case .preparingMacOSVM = phase, case .running = macOSVMStep
+      else { return false }
+      return true
+    }
+
+    public func cancelMacOSVMStep() {
+      guard canCancelMacOSVMStep else { return }
+      let generation = UUID()
+      macOSVMStepGeneration = generation
+      let stopped = macOSVMTask
+      macOSVMTask = nil
+      stopped?.cancel()
+      macOSVMStepFollowsDownload = false
+      stopMacOSVMDownload()
+      environment.discardMacOSVMAuthorization()
+      isStoppingMacOSVMStep = true
+      Task { @MainActor [weak self] in
+        await stopped?.value
+        guard let self, self.macOSVMStepGeneration == generation else { return }
+        self.isStoppingMacOSVMStep = false
+        self.macOSVMStep = .skipped
+        self.leaveMacOSVMPhase()
+      }
+    }
+
+    private func runMacOSVMStep() {
+      let generation = UUID()
+      macOSVMStepGeneration = generation
+      macOSVMStep = .running(MacOSVMProgress(stage: .preparingDisk))
+      macOSVMTask = Task { @MainActor [weak self] in
+        guard let self else { return }
+        do {
+          try await self.environment.prepareMacOSVMTransfer()
+          try Task.checkCancellation()
+          if let download = self.macOSVMDownloadTask {
+            if case .running(let progress) = self.macOSVMDownload {
+              self.macOSVMStep = .running(progress)
+            }
+            self.macOSVMStepFollowsDownload = true
+            await download.value
+            self.macOSVMStepFollowsDownload = false
+            try Task.checkCancellation()
+          }
+          try await self.environment.runMacOSVMStep { progress in
+            Task { @MainActor [weak self] in
+              guard let self, self.macOSVMStepGeneration == generation,
+                case .running = self.macOSVMStep, progress.stage != .done
+              else {
+                return
+              }
+              self.macOSVMStep = .running(progress)
+            }
+          }
+          guard self.macOSVMStepGeneration == generation else { return }
+          self.macOSVMStep = .finished
+          self.environment.discardMacOSVMAuthorization()
+          self.leaveMacOSVMPhase()
+        } catch {
+          guard self.macOSVMStepGeneration == generation else { return }
+          self.macOSVMStepFollowsDownload = false
+          self.macOSVMStep = .failed(error.localizedDescription)
+        }
+        self.macOSVMTask = nil
+      }
+    }
+
+    public var blocksQuit: Bool {
+      isExecutionInProgress || holdsShutdownForMacOSVM
+    }
+
+    public func cancelMacOSVMStepOnQuit() {
+      macOSVMStepGeneration = UUID()
+      macOSVMTask?.cancel()
+      stopMacOSVMDownload()
+      environment.discardMacOSVMAuthorization()
+    }
+
     // MARK: Reset cascades
 
     /// Mirrors the field resets of `inspectThisMac()`: no approval, plan,
@@ -1030,6 +1407,21 @@
       isExecuting = false
       lastHost = nil
       refusedPlan = nil
+      setsUpMacOSVM = false
+      macOSVMExperimentalAcknowledged = false
+      macOSVMFacts = nil
+      approvedMacOSVMSupport = .unsupported
+      approvedMacOSVMAccount = nil
+      macOSVMUsername = MacOSVMAccount.defaultUsername
+      macOSVMPassword = MacOSVMAccount.defaultPassword
+      macOSVMStepGeneration = UUID()
+      macOSVMTask?.cancel()
+      macOSVMTask = nil
+      isStoppingMacOSVMStep = false
+      macOSVMStep = .notRequested
+      stopMacOSVMDownload()
+      macOSVMDownload = .notStarted
+      environment.discardMacOSVMAuthorization()
       stopPrefetch()
     }
 
@@ -1039,6 +1431,8 @@
     private func resetForPlanPreparation(keepingPrefetch: Bool) {
       isEditingSize = false
       environment.discardApproval()
+      approvedMacOSVMSupport = .unsupported
+      approvedMacOSVMAccount = nil
       stagingProgress = [:]
       journal.reset()
       retrySheet = .hidden

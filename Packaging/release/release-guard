@@ -29,9 +29,10 @@ check off).
 
 Notarization rejects any Mach-O the release signing does not reach, archived
 ones included, and the dry run never notarizes. So every app bundle must
-carry its restore-image decoder in Contents/Helpers (and nothing else there),
-and each bundled engine archive may hold no Mach-O beyond the authenticated
-runtime Engine/runtime-macho.json pins.
+carry exactly its two signed helpers in Contents/Helpers, the restore-image
+decoder and the macOS VM restorer that build-app.sh always ships (and nothing
+else there), and each bundled engine archive may hold no Mach-O beyond the
+authenticated runtime Engine/runtime-macho.json pins.
 
 The guard reads files; it never follows symbolic links (a .dmg's
 /Applications link is expected) and never changes what it scans.
@@ -390,9 +391,14 @@ class Guard:
             self.find(label, "Contents/Helpers/omarchy-restore-image, the restore-image decoder, is missing")
         elif decoder.read_bytes()[:4] not in MACHO:
             self.find(label, "Contents/Helpers/omarchy-restore-image is not a Mach-O executable")
+        restorer = helpers / "omarchy-macos-vm-restore"
+        if not restorer.is_symlink() and not restorer.exists():
+            self.find(label, "Contents/Helpers/omarchy-macos-vm-restore, the macOS VM restorer, is missing")
+        elif restorer.is_symlink() or not restorer.is_file() or restorer.read_bytes()[:4] not in MACHO:
+            self.find(label, "Contents/Helpers/omarchy-macos-vm-restore is not a Mach-O executable")
         for entry in sorted(helpers.iterdir()) if helpers.is_dir() and not helpers.is_symlink() else []:
-            if entry.name != decoder.name:
-                self.find(label, f"Contents/Helpers/{entry.name} is not the restore-image decoder")
+            if entry.name not in (decoder.name, restorer.name):
+                self.find(label, f"Contents/Helpers/{entry.name} is not a recognised helper")
         artifacts = app / "Contents/Resources/Engine/artifacts"
         checker = engine_macho()
         for archive in sorted(artifacts.glob("*.tar.gz")) if artifacts.is_dir() else []:
