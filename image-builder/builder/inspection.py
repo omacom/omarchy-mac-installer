@@ -20,6 +20,7 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import zlib
 
@@ -357,19 +358,27 @@ def check_installed_payloads(root: Path, candidates: Candidates) -> str:
 # the kernel wherever its allocator likes, and the kernel keeps every CPU but
 # the boot CPU offline (a J616s on the confined Stage 2, 2026-11-20).
 CTXR_WINDOW_PROPERTY = b"aurora,ctxr-exec-window"
+CONFINED_STAGE2_MAX_BYTES = 16 << 20
+CONFINED_STAGE2_WARN_BYTES = 15 << 20
 
 
-def check_ctxr_uboot(root: Path, candidates: Candidates) -> str:
+def check_ctxr_uboot(root: Path, candidates: Candidates, report: dict | None = None) -> str:
     """An image that boots M4-and-later Macs through the confined Stage 2
-    (esp/m1n1/boot-ctxr.bin) carries a U-Boot that keeps Linux in the window."""
+    (esp/m1n1/boot-ctxr.bin) carries a U-Boot that keeps Linux in the window
+    and fits inside aura's 16 MiB slot."""
     confined = root / "boot/efi/m1n1/boot-ctxr.bin"
     if not confined.exists() and not confined.is_symlink():
         return "no confined Stage 2: no execute-window Mac boots this image"
     # The staged copies are what an execute-window Mac loads: the confined Stage 2 is the
     # inspected common bundle, and the Mach-O Stage 1 is the authenticated aura's.
-    require(confined.is_file() and not confined.is_symlink()
-            and confined.read_bytes() == (root / "boot/efi/m1n1/boot.bin").read_bytes(),
+    require(confined.is_file() and not confined.is_symlink(),
             "the confined Stage 2 does not match the inspected common bundle")
+    confined_bytes = confined.read_bytes()
+    require(confined_bytes == (root / "boot/efi/m1n1/boot.bin").read_bytes(),
+            "the confined Stage 2 does not match the inspected common bundle")
+    size = len(confined_bytes)
+    require(0 < size <= CONFINED_STAGE2_MAX_BYTES,
+            f"m1n1/boot-ctxr.bin is {size} bytes, over the 16 MiB slot aura keeps for the confined Stage 2")
     require(candidates.loader["stage2"] == "aura",
             f"the image carries the confined Stage 2, but its Stage 2 comes from {candidates.loader['stage2']}, not aura")
     macho, path = root / "boot/efi/aurora/stage1.macho", "usr/share/aura/stage1/aura-boot.macho"
@@ -381,7 +390,27 @@ def check_ctxr_uboot(root: Path, candidates: Candidates) -> str:
     require(CTXR_WINDOW_PROPERTY in uboot,
             "the image boots execute-window Macs, but its U-Boot does not read "
             "aurora,ctxr-exec-window (aurora-silicon/u-boot#32): their kernels would run on the boot CPU alone")
-    return "U-Boot keeps Linux inside the CTXR window (aurora-silicon/u-boot#32)"
+    headroom = CONFINED_STAGE2_MAX_BYTES - size
+    warning = size >= CONFINED_STAGE2_WARN_BYTES
+    if report is not None:
+        report["confined_stage2"] = {
+            "bytes": size,
+            "max_bytes": CONFINED_STAGE2_MAX_BYTES,
+            "warn_bytes": CONFINED_STAGE2_WARN_BYTES,
+            "headroom_bytes": headroom,
+            "warning": warning,
+        }
+    if warning:
+        print(
+            f"inspection: WARNING: m1n1/boot-ctxr.bin is {size} bytes "
+            f"({size / (1 << 20):.2f} MiB >= 15 MiB warning threshold; "
+            f"{headroom} bytes remaining in aura's 16 MiB slot)",
+            file=sys.stderr,
+        )
+        return (f"U-Boot keeps Linux inside the CTXR window (aurora-silicon/u-boot#32); "
+                f"WARNING: confined Stage 2 is {size} bytes ({headroom} bytes left in 16 MiB slot)")
+    return (f"U-Boot keeps Linux inside the CTXR window (aurora-silicon/u-boot#32); "
+            f"confined Stage 2 is {size} bytes ({headroom} bytes left in 16 MiB slot)")
 
 
 def m1n1_stage2(root: Path, candidates: Candidates, report: dict) -> str:
@@ -939,7 +968,7 @@ def inspect(root: Path, candidates_dir: Path, channel: str, factory: Path | None
         ("candidate-files", lambda: check_candidate_files(root, candidates, report)),
         ("package-mtrees", lambda: check_package_mtrees(root, candidates)),
         ("m1n1-stage2", lambda: m1n1_stage2(root, candidates, report)),
-        ("ctxr-uboot", lambda: check_ctxr_uboot(root, candidates)),
+        ("ctxr-uboot", lambda: check_ctxr_uboot(root, candidates, report)),
         ("aurora-device-trees", lambda: check_supported_models(root, candidates, report, policy, channel)),
         ("limine-uki", lambda: check_limine(root, candidates, report)),
         ("embedded-initramfs", lambda: check_embedded_initramfs(root, report)),

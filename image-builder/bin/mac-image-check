@@ -238,6 +238,7 @@ def check_plaintext_root(header: bytes, where: str) -> None:
 MACHO_STAGE1 = "esp/aurora/stage1.macho"
 CONFINED_STAGE2 = re.compile(r"esp/m1n1/boot-ctxr(?:-[jk][0-9]+[a-z]*)?\.bin")
 CONFINED_STAGE2_MAX_BYTES = 16 << 20
+CONFINED_STAGE2_WARN_BYTES = 15 << 20
 
 
 def check_confined_boot_payloads(archive: zipfile.ZipFile, members: dict) -> None:
@@ -274,6 +275,14 @@ def check_confined_boot_payloads(archive: zipfile.ZipFile, members: dict) -> Non
         size = members[member].file_size
         require(0 < size <= CONFINED_STAGE2_MAX_BYTES,
                 f"{member} is {size} bytes, not 1 byte to the 16 MiB slot aura keeps for it")
+        if size >= CONFINED_STAGE2_WARN_BYTES:
+            headroom = CONFINED_STAGE2_MAX_BYTES - size
+            print(
+                f"mac-image-check: WARNING: {member} is {size} bytes "
+                f"({size / (1 << 20):.2f} MiB >= 15 MiB warning threshold; "
+                f"{headroom} bytes remaining in aura's 16 MiB slot)",
+                file=sys.stderr,
+            )
 
 
 def check_payload(lane: str, package: Path, installer_data: Path, profile: str = "release",
