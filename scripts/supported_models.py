@@ -22,8 +22,14 @@ catalog shows for a board that has not reached rc: a developer or edge board
 must carry one, and a board past edge may not. `app_minimum` is the oldest
 installer version that can admit the board at all.
 
+`macos_vm` lists the M1/M2 boards the macOS VM step is `qualified` or
+`unverified` on; every other supported board is `unsupported`. A catalog
+built today must carry exactly that tier per Mac as `macOSVMSupport` (missing
+reads as unsupported). A catalog already signed (check-catalog, a promotion,
+a publish) may carry a lower tier, never a higher one.
+
 Usage:
-  supported_models.py check-catalog FILE                exit 1 unless FILE covers its channel
+  supported_models.py check-catalog FILE                exit 1 unless FILE covers its channel (a macOS VM tier may sit lower)
   supported_models.py check-destination FILE CHANNEL    exit 1 unless CHANNEL may serve FILE
 """
 from __future__ import annotations
@@ -45,6 +51,36 @@ NOTED = ("developer", "edge")
 DEVICE_IDENTIFIER = re.compile(r"^apple,[0-9a-z]+$")
 INSTALLER_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 RECORD_KEYS = {"qualified", "refused", "note", "app_minimum"}
+MACOS_VM_ELIGIBLE_BOARDS = frozenset(
+    {
+        "apple,j274",
+        "apple,j293",
+        "apple,j313",
+        "apple,j456",
+        "apple,j457",
+        "apple,j314s",
+        "apple,j314c",
+        "apple,j316s",
+        "apple,j316c",
+        "apple,j375c",
+        "apple,j375d",
+        "apple,j413",
+        "apple,j415",
+        "apple,j473",
+        "apple,j493",
+        "apple,j414s",
+        "apple,j414c",
+        "apple,j416s",
+        "apple,j416c",
+        "apple,j474s",
+        "apple,j475c",
+        "apple,j475d",
+        "apple,j180d",
+    }
+)
+MACOS_VM_SUPPORT_VALUES = frozenset({"qualified", "unverified", "unsupported"})
+MACOS_VM_SUPPORT_ORDER = ("unsupported", "unverified", "qualified")
+MACOS_VM_KEYS = {"qualified", "unverified"}
 
 
 def _refuse(path: Path, message: str) -> None:
@@ -158,6 +194,53 @@ def app_minimums(path: Path = MANIFEST) -> dict[str, str]:
         identifier: record["app_minimum"]
         for identifier, record in load(path).items()
         if "app_minimum" in record
+    }
+
+
+def macos_vm_support(path: Path = MANIFEST) -> dict[str, str]:
+    """Per-model macOS VM catalog tier ('qualified', 'unverified', or 'unsupported')."""
+    macs = load(path)
+    supported = [identifier for identifier, record in macs.items() if "qualified" in record]
+    document = read_json(path.read_text())
+    section = document.get("macos_vm", {})
+    if not isinstance(section, dict):
+        raise SystemExit(f"{path}: macos_vm must be an object")
+    stray_keys = set(section) - MACOS_VM_KEYS
+    if stray_keys:
+        raise SystemExit(f"{path}: macos_vm carries unknown keys: {', '.join(sorted(stray_keys))}")
+    qualified = section.get("qualified", [])
+    unverified = section.get("unverified", [])
+    for key, entries in (("qualified", qualified), ("unverified", unverified)):
+        if not isinstance(entries, list) or not all(isinstance(x, str) for x in entries):
+            raise SystemExit(f"{path}: macos_vm.{key} must be a list of device identifiers")
+        if len(set(entries)) != len(entries):
+            raise SystemExit(f"{path}: macos_vm.{key} lists a Mac twice")
+        stray = set(entries) - set(supported)
+        if stray:
+            raise SystemExit(
+                f"{path}: macos_vm.{key} names unsupported Macs: {', '.join(sorted(stray))}"
+            )
+        ineligible = set(entries) - MACOS_VM_ELIGIBLE_BOARDS
+        if ineligible:
+            raise SystemExit(
+                f"{path}: macos_vm.{key} names non-M1/M2 Macs: {', '.join(sorted(ineligible))}"
+            )
+    overlap = set(qualified) & set(unverified)
+    if overlap:
+        raise SystemExit(
+            f"{path}: a Mac is both qualified and unverified for macOS VM: {', '.join(sorted(overlap))}"
+        )
+    qualified_set = set(qualified)
+    unverified_set = set(unverified)
+    return {
+        identifier: (
+            "qualified"
+            if identifier in qualified_set
+            else "unverified"
+            if identifier in unverified_set
+            else "unsupported"
+        )
+        for identifier in supported
     }
 
 
@@ -313,14 +396,24 @@ def destination_errors(catalog: dict, channel: str, path: Path = MANIFEST) -> li
     ]
     installer = catalog.get("installer")
     minimum = installer.get("minimumVersion") if isinstance(installer, dict) else None
-    return errors + note_errors(models, channel, path) + app_minimum_errors(minimum, identifiers, path)
+    return (
+        errors
+        + macos_vm_tier_errors(models)
+        + macos_vm_errors(models, path, exact=False)
+        + note_errors(models, channel, path)
+        + app_minimum_errors(minimum, identifiers, path)
+    )
 
 
 def catalog_errors(catalog: dict, channel: str | None = None,
-                   path: Path = MANIFEST) -> list[str]:
+                   path: Path = MANIFEST, *, exact_vm: bool = True) -> list[str]:
     """Why CATALOG does not cover exactly its channel's set. CHANNEL names the
     channel to judge it against; without one the catalog's own `channel` is
-    used, which a catalog published before that field existed does not have."""
+    used, which a catalog published before that field existed does not have.
+    EXACT_VM holds the macOS VM tiers to the manifest's exactly, as a catalog
+    built today must be; without it (a catalog signed earlier, promoted or
+    published as it is) a tier below the manifest's passes and only one above
+    it is refused."""
     if not isinstance(catalog, dict):
         return ["the catalog is not a JSON object"]
     if channel is None:
@@ -344,7 +437,58 @@ def catalog_errors(catalog: dict, channel: str | None = None,
         else private_coverage_errors(enabled, path)
     )
     shown = note_errors(models, channel, path) if channel is not None else []
-    return coverage + shown + app_minimum_errors(minimum, enabled, path)
+    return (
+        macos_vm_tier_errors(models)
+        + macos_vm_errors(models, path, exact=exact_vm)
+        + coverage
+        + shown
+        + app_minimum_errors(minimum, enabled, path)
+    )
+
+
+def _macos_vm_tier(model: dict) -> tuple[object, str | None]:
+    """MODEL's declared macOS VM tier, missing read as unsupported, and why it
+    is malformed (None when it is one of MACOS_VM_SUPPORT_VALUES)."""
+    tier = model.get("macOSVMSupport", "unsupported")
+    if not isinstance(tier, str) or tier not in MACOS_VM_SUPPORT_VALUES:
+        return tier, f"{model.get('deviceIdentifier')} has invalid macOSVMSupport {tier!r}"
+    return tier, None
+
+
+def macos_vm_tier_errors(models: list[dict]) -> list[str]:
+    """Why MODELS' macOS VM tiers are malformed or above what the hardware
+    allows. Applies to every catalog, private ones included."""
+    errors = []
+    for model in models:
+        identifier = model.get("deviceIdentifier")
+        tier, malformed = _macos_vm_tier(model)
+        if malformed:
+            errors.append(malformed)
+        elif tier != "unsupported" and identifier not in MACOS_VM_ELIGIBLE_BOARDS:
+            errors.append(f"{identifier} cannot enable macOSVMSupport={tier} on non-M1/M2 hardware")
+    return errors
+
+
+def macos_vm_errors(models: list[dict], path: Path = MANIFEST, *, exact: bool = True) -> list[str]:
+    """Why MODELS' macOS VM tiers differ from the manifest's macos_vm section;
+    a missing tier reads as unsupported. EXACT refuses any difference; without
+    it only a tier above the manifest's is refused, so a rollback to an older
+    catalog that offers less stays possible."""
+    expected = macos_vm_support(path)
+    errors = []
+    for model in models:
+        identifier = model.get("deviceIdentifier")
+        tier, malformed = _macos_vm_tier(model)
+        if malformed:
+            continue
+        granted = expected.get(identifier, "unsupported")
+        if tier == granted:
+            continue
+        if exact or MACOS_VM_SUPPORT_ORDER.index(tier) > MACOS_VM_SUPPORT_ORDER.index(granted):
+            errors.append(
+                f"{identifier} carries macOSVMSupport={tier}, but the manifest grants {granted}"
+            )
+    return errors
 
 
 def main(arguments: list[str]) -> int:
@@ -361,7 +505,8 @@ def main(arguments: list[str]) -> int:
         print(f"{command}: {arguments[1]} is not valid JSON: {error}", file=sys.stderr)
         return 1
     errors = (
-        catalog_errors(catalog) if command == "check-catalog" else destination_errors(catalog, arguments[2])
+        catalog_errors(catalog, exact_vm=False) if command == "check-catalog"
+        else destination_errors(catalog, arguments[2])
     )
     for error in errors:
         print(f"{command}: {error}", file=sys.stderr)

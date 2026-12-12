@@ -431,8 +431,13 @@ def model_group(inputs: dict, group: dict, assets: Path, base_url: str) -> tuple
         "payloadArtifact": payload_artifact,
     }
     notes = supported_models.notes()
+    macos_vm_tiers = supported_models.macos_vm_support()
     models = [
-        {"deviceIdentifier": device_identifier, **shared}
+        {
+            "deviceIdentifier": device_identifier,
+            "macOSVMSupport": macos_vm_tiers.get(device_identifier, "unsupported"),
+            **shared,
+        }
         | ({"previewNote": notes[device_identifier]} if device_identifier in notes else {})
         for device_identifier in group["device_identifiers"]
     ]

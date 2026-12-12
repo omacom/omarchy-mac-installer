@@ -175,5 +175,33 @@
     "apple,j575d": {
       "refused": "Mac Studio (M3 Ultra, 2025): the pinned v0.9.2 engine has no j575dap device or T6032 chip entry, so it cannot inspect or plan this Mac"
     }
+  },
+  "macos_vm": {
+    "qualified": [],
+    "unverified": [
+      "apple,j274",
+      "apple,j293",
+      "apple,j313",
+      "apple,j456",
+      "apple,j457",
+      "apple,j314s",
+      "apple,j314c",
+      "apple,j316s",
+      "apple,j316c",
+      "apple,j375c",
+      "apple,j375d",
+      "apple,j413",
+      "apple,j415",
+      "apple,j473",
+      "apple,j493",
+      "apple,j414s",
+      "apple,j414c",
+      "apple,j416s",
+      "apple,j416c",
+      "apple,j474s",
+      "apple,j475c",
+      "apple,j475d",
+      "apple,j180d"
+    ]
   }
 }

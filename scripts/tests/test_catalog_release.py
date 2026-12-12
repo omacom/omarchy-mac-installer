@@ -262,6 +262,10 @@ class CatalogReleaseTests(ReleaseTestCase):
         trust_root = (FIXTURE / "trust-root.ed25519.pub").read_bytes()
         document = release.verify_envelope((FIXTURE / "catalog-edge.signed.json").read_bytes(), trust_root, OPENSSL)
         self.assertEqual(release.supported_models.catalog_errors(document), [])
+        tiers = release.supported_models.macos_vm_support()
+        for model in document["models"]:
+            self.assertEqual(model["macOSVMSupport"], tiers.get(model["deviceIdentifier"], "unsupported"))
+        self.assertTrue(any(model["macOSVMSupport"] != "unsupported" for model in document["models"]))
 
     # ── the evidence gate ────────────────────────────────────────────────────
 
@@ -529,6 +533,30 @@ class CatalogReleaseTests(ReleaseTestCase):
                 else:
                     self.assertNotIn("previewNote", model)
 
+    def test_each_mac_carries_the_manifest_macos_vm_tier(self) -> None:
+        tiers = release.supported_models.macos_vm_support()
+        edge = release.build_catalog(
+            "edge", IMAGE, payload_document(), engine_document(),
+            artifact(IMAGE, "installer_data.json", METADATA), evidence_document(), installer_document(),
+            datetime.datetime(2026, 10, 14, tzinfo=datetime.timezone.utc))
+        for channel, catalog in (("edge", edge), ("rc", self.build_rc(*self.rc_inputs())),
+                                 ("stable", self.build_stable(*self.stable_inputs()))):
+            for model in catalog["models"]:
+                with self.subTest(channel=channel, model=model["deviceIdentifier"]):
+                    self.assertEqual(model["macOSVMSupport"], tiers.get(model["deviceIdentifier"], "unsupported"))
+            self.assertEqual(release.supported_models.catalog_errors(catalog), [])
+
+    def test_signing_refuses_a_macos_vm_tier_the_manifest_never_granted(self) -> None:
+        path = self.built_catalog()
+        document = json.loads(path.read_text())
+        model = next(model for model in document["models"]
+                     if model["deviceIdentifier"] in release.supported_models.MACOS_VM_ELIGIBLE_BOARDS
+                     and release.supported_models.macos_vm_support().get(model["deviceIdentifier"]) != "qualified")
+        model["macOSVMSupport"] = "qualified"
+        path.write_text(json.dumps(document))
+        self.assert_refused(self.sign(path), f"{model['deviceIdentifier']} carries macOSVMSupport=qualified")
+        self.assertFalse((self.directory / "signed").exists())
+
     # ── signing ──────────────────────────────────────────────────────────────
 
     def test_refuses_a_key_that_is_not_the_trust_root(self) -> None:
@@ -573,6 +601,38 @@ class CatalogReleaseTests(ReleaseTestCase):
         self.assertEqual(published.returncode, 0, published.stderr)
         self.assertEqual((scratch / "catalog-edge.signed.json").read_bytes(), envelope.read_bytes())
         self.assertEqual(self.calls.read_text(), "", "a dry run must not call any host tool")
+
+    def test_publish_serves_an_envelope_signed_before_macos_vm_tiers(self) -> None:
+        scratch = self.directory / "scratch-host"
+        self.signed_at(NOW, "edge")
+        document = json.loads((self.directory / "edge" / "catalog-edge.json").read_text())
+        for model in document["models"]:
+            model.pop("macOSVMSupport", None)
+        older = self.directory / "older.json"
+        older.write_text(json.dumps(document))
+        signature = release.openssl_sign(OPENSSL, release.decode_private_key(self.key.encode(), "key", raw_allowed=False), older)
+        envelope = self.write("older.signed.json", {
+            "schema_version": 1,
+            "catalog": base64.b64encode(older.read_bytes()).decode(),
+            "signature": base64.b64encode(signature).decode(),
+        })
+        published = self.run_tool("publish", "--channel", "edge", "--envelope", str(envelope),
+                                  "--host", f"scratch:{scratch}", "--trust-root", str(self.trust_root))
+        self.assertEqual(published.returncode, 0, published.stderr)
+        model = next(model for model in document["models"]
+                     if release.supported_models.macos_vm_support().get(model["deviceIdentifier"], "unsupported") != "qualified")
+        model["macOSVMSupport"] = "qualified"
+        raised = self.directory / "raised.json"
+        raised.write_text(json.dumps(document))
+        signature = release.openssl_sign(OPENSSL, release.decode_private_key(self.key.encode(), "key", raw_allowed=False), raised)
+        envelope = self.write("raised.signed.json", {
+            "schema_version": 1,
+            "catalog": base64.b64encode(raised.read_bytes()).decode(),
+            "signature": base64.b64encode(signature).decode(),
+        })
+        self.assert_refused(self.run_tool("publish", "--channel", "edge", "--envelope", str(envelope),
+                                          "--host", f"scratch:{scratch}", "--trust-root", str(self.trust_root)),
+                            f"{model['deviceIdentifier']} carries macOSVMSupport=qualified")
 
     def test_publish_refuses_a_catalog_signed_for_another_channel(self) -> None:
         scratch = self.directory / "scratch-host"
@@ -1307,6 +1367,33 @@ class WithdrawalTests(unittest.TestCase):
         with self.assertRaisesRegex(release.Refusal, "cannot add a Mac the source does not carry"):
             release.check_same_pins(self.source, promoted, "rc")
 
+    def test_a_promotion_refuses_a_macos_vm_tier_the_manifest_no_longer_grants(self) -> None:
+        model = next(model for model in self.source["models"]
+                     if model["deviceIdentifier"] in self.kept
+                     and model["deviceIdentifier"] in release.supported_models.MACOS_VM_ELIGIBLE_BOARDS
+                     and release.supported_models.macos_vm_support().get(model["deviceIdentifier"]) != "qualified")
+        model["macOSVMSupport"] = "qualified"
+        with self.assertRaisesRegex(release.Refusal, f"{model['deviceIdentifier']} carries macOSVMSupport=qualified"):
+            self.promote()
+
+    def test_a_source_signed_before_macos_vm_tiers_still_promotes(self) -> None:
+        for model in self.source["models"]:
+            model.pop("macOSVMSupport", None)
+        promoted = self.promote()
+        self.assertEqual(self.identifiers(promoted), self.kept)
+        self.assertTrue(all("macOSVMSupport" not in model for model in promoted["models"]))
+
+    def test_a_source_carrying_a_lower_macos_vm_tier_still_promotes(self) -> None:
+        granted = release.supported_models.macos_vm_support()
+        lowered = [model for model in self.source["models"]
+                   if model["deviceIdentifier"] in self.kept and granted.get(model["deviceIdentifier"]) == "unverified"]
+        self.assertTrue(lowered)
+        for model in lowered:
+            model["macOSVMSupport"] = "unsupported"
+        promoted = {model["deviceIdentifier"]: model for model in self.promote()["models"]}
+        for model in lowered:
+            self.assertEqual(promoted[model["deviceIdentifier"]]["macOSVMSupport"], "unsupported")
+
     def test_withdrawing_the_last_mac_is_refused_rather_than_published_empty(self) -> None:
         release.supported_models.boards_for = lambda channel, *a, **k: (
             list(self.real("edge")) if channel == "edge" else []
@@ -1401,6 +1488,75 @@ class PromotionTests(ReleaseTestCase):
         self.assertEqual(sorted(path.name for path in self.host.iterdir()),
                          ["catalog-edge.signed.json", "catalog-rc.signed.json", "catalog-stable.signed.json"])
         self.assertEqual(self.calls.read_text(), "", "a dry run must not call any host tool")
+
+    def published_edge_before_macos_vm_tiers(self) -> Path:
+        """An edge envelope signed before catalogs carried macOSVMSupport: the
+        signer of that day held no tier, so it is signed here directly."""
+        result = self.prepare("default", None, "old", "--now", NOW)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        catalog = json.loads((self.directory / "old" / "catalog-edge.json").read_text())
+        for model in catalog["models"]:
+            model.pop("macOSVMSupport", None)
+        path = self.directory / "old" / "catalog-edge.json"
+        path.write_bytes(release.catalog_bytes(catalog))
+        signature = self.directory / "old" / "catalog-edge.json.sig"
+        signature.write_bytes(release.openssl_sign(OPENSSL, base64.b64decode(self.key), path))
+        envelope = self.directory / "old" / "catalog-edge.signed.json"
+        release.make_envelope(path, signature, envelope, self.trust_root)
+        self.assertEqual(self.publish("edge", envelope).returncode, 0)
+        return envelope
+
+    def sign_promoted(self, catalog: Path, source: Path, out: str) -> subprocess.CompletedProcess:
+        environment = dict(self.environment, CATALOG_SIGNING_KEY=self.key)
+        return self.run_tool(
+            "sign", "--key-env", "CATALOG_SIGNING_KEY", "--catalog", str(catalog),
+            "--trust-root", str(self.trust_root), "--out", str(self.directory / out),
+            "--promoted-from", str(source), environment=environment,
+        )
+
+    def test_a_source_signed_before_macos_vm_tiers_promotes_signs_and_publishes(self) -> None:
+        self.published_edge_before_macos_vm_tiers()
+        for channel, source, now in (("rc", "edge", LATER), ("stable", "rc", LATEST)):
+            with self.subTest(channel=channel):
+                result = self.promote(channel, source, now, f"{channel}-unsigned")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                unsigned = self.directory / f"{channel}-unsigned"
+                catalog, source_envelope = unsigned / f"catalog-{channel}.json", unsigned / "source.signed.json"
+                self.assertTrue(all("macOSVMSupport" not in model
+                                    for model in json.loads(catalog.read_text())["models"]))
+                checked = self.run_tool("check-promotion", "--channel", channel, "--source-channel", source,
+                                        "--catalog", str(catalog), "--trust-root", str(self.trust_root),
+                                        "--source", str(source_envelope))
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                self.assert_refused(self.sign(catalog, out=f"{channel}-exact"),
+                                    "carries macOSVMSupport=unsupported, but the manifest grants unverified")
+                signed = self.sign_promoted(catalog, source_envelope, f"{channel}-signed")
+                self.assertEqual(signed.returncode, 0, signed.stderr)
+                envelope = self.directory / f"{channel}-signed" / f"catalog-{channel}.signed.json"
+                published = self.publish(channel, envelope)
+                self.assertEqual(published.returncode, 0, published.stderr)
+        self.assertEqual(self.calls.read_text(), "")
+
+    def test_signing_a_promotion_still_refuses_what_check_promotion_refuses(self) -> None:
+        self.published_edge_before_macos_vm_tiers()
+        self.assertEqual(self.promote().returncode, 0)
+        unsigned = self.directory / "promoted"
+        catalog, source = unsigned / "catalog-rc.json", unsigned / "source.signed.json"
+        document = json.loads(catalog.read_text())
+        granted = release.supported_models.macos_vm_support()
+        raised = next(model for model in document["models"] if granted.get(model["deviceIdentifier"]) == "unverified")
+        raised["macOSVMSupport"] = "qualified"
+        catalog.write_bytes(release.catalog_bytes(document))
+        self.assert_refused(self.sign_promoted(catalog, source, "raised"), "changes what a Mac pins")
+        document = json.loads(source.read_text())
+        signed = base64.b64decode(document["catalog"]).replace(b'"edge"', b'"rc"', 1)
+        document["catalog"] = base64.b64encode(signed).decode()
+        forged = self.write("forged.signed.json", document)
+        self.assertEqual(self.promote(out="again").returncode, 0)
+        self.assert_refused(self.sign_promoted(self.directory / "again" / "catalog-rc.json", forged, "forged"),
+                            "does not verify")
+        self.assertFalse((self.directory / "raised").exists())
+        self.assertFalse((self.directory / "forged").exists())
 
     def test_promotion_rereads_every_pinned_artifact_and_uploads_nothing(self) -> None:
         self.published_edge()
