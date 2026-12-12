@@ -28,6 +28,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var plannedPayload: StagedInstallerArtifact?
   private var planMacOSVMSupport: MacOSVMModelSupport = .unsupported
   private var planMacOSFreeBytes: UInt64?
+  private var macOSVMResumeStore: String?
   private var macOSVMAuthorization: MachineOwnerAuthorization?
   private var macOSVMAuthorizationGeneration = UUID()
 
@@ -89,6 +90,17 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     try await Self.detached { try await MacOSVMStepRunner.download(progress: progress) }
   }
 
+  func authorizeMacOSVMResume(store: String, authorization: MachineOwnerAuthorization) throws {
+    try lock.withLock {
+      guard let host = hostInspection,
+        try MacOSVMTransferPartitionPlanner.validatePhysicalStore(
+          host.storage.physicalStoreIdentifier) == store
+      else { throw InstallerAppError.hostChanged }
+      macOSVMResumeStore = store
+      macOSVMAuthorization = authorization
+    }
+  }
+
   func prepareMacOSVMTransfer() async throws {
     let store = try macOSVMPhysicalStore()
     try await Self.detached { [self] in
@@ -112,6 +124,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   func discardMacOSVMAuthorization() {
     lock.withLock {
+      macOSVMResumeStore = nil
       macOSVMAuthorization = nil
       macOSVMAuthorizationGeneration = UUID()
     }
@@ -192,8 +205,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   private func macOSVMPhysicalStore() throws -> String {
-    let (support, host) = lock.withLock { (planMacOSVMSupport, hostInspection) }
-    guard support != .unsupported, let host else {
+    let (support, host, resuming) = lock.withLock {
+      (planMacOSVMSupport, hostInspection, macOSVMResumeStore != nil && macOSVMAuthorization != nil)
+    }
+    guard support != .unsupported || resuming, let host else {
       throw MacOSVMStepRunner.Failure(message: PlainLanguage.macOSVMModelUnsupported)
     }
     return host.storage.physicalStoreIdentifier

@@ -148,55 +148,18 @@ struct MacOSVMStepRunnerTests {
     #expect(!FileManager.default.fileExists(atPath: missing.path))
   }
 
-  @Test func runTakesAStagedTransferAndReclaimsTheWorkDirectory() async throws {
+  @Test func stagedTransfersStillGoThroughLockedVerification() async throws {
     let volume = try scratch.make()
     try Self.stage(at: volume, recordedModel: "factory")
     let work = try scratch.make()
     let bundle = MacOSVMBundleLayout(workDirectory: work)
-    let ipsw = MacOSVMWorkLayout(workDirectory: work).ipswDirectory
     try FileManager.default.createDirectory(at: bundle.guest, withIntermediateDirectories: true)
-    try Data(count: 64).write(to: bundle.disk)
-    try FileManager.default.createDirectory(at: ipsw, withIntermediateDirectories: true)
-    try Data(count: 64).write(to: MacOSVMWorkLayout(workDirectory: work).ipswPartial)
-    let log = ProgressLog()
     let helperCalls = ArgumentsLog()
     try await MacOSVMStepRunner.run(
-      hardwareModel: .factory,
-      transferDirectory: { volume },
-      workDirectory: { create in
-        #expect(!create, "reclaiming the work directory must not create it")
-        return work
-      },
-      runHelper: { helperCalls.append($0) },
-      progress: log.append)
-    #expect(helperCalls.calls.isEmpty)
-    #expect(!FileManager.default.fileExists(atPath: bundle.root.path))
-    #expect(!FileManager.default.fileExists(atPath: ipsw.path))
-    #expect(
-      log.reports == [
-        MacOSVMProgress(stage: .preparingDisk), MacOSVMProgress(stage: .cleaningUp),
-        MacOSVMProgress(stage: .done, detail: "already on VMXFER"),
-      ])
-  }
-
-  @Test func runTakesAStagedTransferWithNothingToReclaimQuietly() async throws {
-    let volume = try scratch.make()
-    try Self.stage(at: volume, recordedModel: "factory")
-    let work = try scratch.make()
-    let log = ProgressLog()
-    try await MacOSVMStepRunner.run(
-      hardwareModel: .factory, transferDirectory: { volume },
-      workDirectory: { create in
-        #expect(!create, "reclaiming the work directory must not create it")
-        return work
-      },
-      runHelper: { _ in Issue.record("a staged transfer needs no helper") },
-      progress: log.append)
-    #expect(
-      log.reports == [
-        MacOSVMProgress(stage: .preparingDisk),
-        MacOSVMProgress(stage: .done, detail: "already on VMXFER"),
-      ])
+      hardwareModel: .factory, transferDirectory: { volume }, workDirectory: { _ in work },
+      runHelper: { helperCalls.append($0) }, progress: { _ in })
+    #expect(helperCalls.calls.count == 1)
+    #expect(FileManager.default.fileExists(atPath: bundle.root.path))
   }
 
   @Test func runHandsAnUnstagedTransferToTheHelper() async throws {

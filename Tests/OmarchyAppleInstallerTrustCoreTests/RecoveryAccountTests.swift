@@ -550,6 +550,22 @@
         state(#"{"status":"installed","recoveryAccountDeferred":true}"#, pending: true), false)
     }
 
+    func testVMResumeRequiresTheSamePendingJournal() throws {
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy", systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444")
+      var live = CompletedRecoveryInstallation(binding: "approved", target: target, espUUID: "esp")
+      let record = MacOSVMResumeRecord(binding: "approved", storeIdentifier: "disk0")
+      let data = try JSONEncoder().encode(record)
+      let decoded = try JSONDecoder().decode(MacOSVMResumeRecord.self, from: data)
+      XCTAssertEqual(decoded.store(for: live), "disk0")
+      XCTAssertNil(MacOSVMResumeRecord(binding: "old", storeIdentifier: "disk0").store(for: live))
+      live.accountDeferred = true
+      XCTAssertNil(decoded.store(for: live))
+    }
+
     func testAHandoffMatchesItsInstallationWhateverTheReceiptSaid() {
       let target = RecoveryAccountTarget(
         volumeName: "Omarchy", systemUUID: "11111111-1111-4111-8111-111111111111",

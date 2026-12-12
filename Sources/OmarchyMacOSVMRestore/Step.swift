@@ -48,11 +48,7 @@ struct Step {
 
   func run(keepWork: Bool, replaceIncompatible: Bool) async throws {
     guard let transfer else { throw StepError("no VMXFER directory") }
-    if MacOSVMTransfer.isStaged(at: transfer, hardwareModel: hardwareModel) {
-      if !keepWork { try removeWork() }
-      Reporter.emit(MacOSVMProgress(stage: .done, detail: "already on VMXFER"))
-      return
-    }
+    if try reuseStagedTransfer(in: transfer, keepWork: keepWork) { return }
     let incompatible = try MacOSVMTransfer.hasIncompatibleStagedFiles(
       at: transfer, hardwareModel: hardwareModel)
     if !replaceIncompatible, incompatible {
@@ -62,6 +58,26 @@ struct Step {
     }
     try await restoreIfNeeded(replaceIncompatible: replaceIncompatible)
     try await stage(keepWork: keepWork, replaceIncompatible: replaceIncompatible)
+  }
+
+  func reuseStagedTransfer(in transfer: URL, keepWork: Bool) throws -> Bool {
+    if MacOSVMTransfer.isStaged(at: transfer, hardwareModel: hardwareModel) {
+      let roms = try FileManager.default.contentsOfDirectory(atPath: transfer.path)
+        .filter(MacOSVMTransfer.isBootROMFileName)
+      let manifest = transfer.appendingPathComponent(MacOSVMTransfer.checksumFileName)
+      guard roms.count == 1, let rom = roms.first,
+        Files.size(manifest) < 4096,
+        try Data(contentsOf: manifest) == Data(transferChecksums(in: transfer, romName: rom).utf8)
+      else {
+        throw StepError(
+          "VMXFER checksum mismatch. Local work was kept. Move the damaged transfer off VMXFER before retrying."
+        )
+      }
+      if !keepWork { try removeWork() }
+      Reporter.emit(MacOSVMProgress(stage: .done, detail: "already on VMXFER"))
+      return true
+    }
+    return false
   }
 
   func removeWork() throws {
@@ -406,6 +422,19 @@ struct Step {
       try MacOSVMTransfer.removeStagedFiles(at: transfer)
     }
     let checksum = transfer.appendingPathComponent(MacOSVMTransfer.checksumFileName)
+    // Explicit restaging replaces the ROM and model file, but may reuse the packed archive.
+    if Files.exists(checksum), Files.exists(archiveDone), Files.exists(archive) {
+      let digest = try Files.digest(archive, using: SHA256.self) { read in
+        Reporter.emit(
+          MacOSVMProgress(
+            stage: .checksumming,
+            fraction: Double(read) / Double(max(Files.size(archive), 1))))
+      }
+      let line = MacOSVMBundleDocuments.checksumLine(
+        sha256: digest, path: MacOSVMTransfer.archiveFileName)
+      guard Files.size(checksum) < 4096, try Data(contentsOf: checksum).starts(with: line.utf8)
+      else { throw StepError("VMXFER archive checksum mismatch. Local work was kept.") }
+    }
     try Self.removeCommitMarker(checksum)
 
     if Files.exists(archiveDone), !Files.exists(archive) {
@@ -463,6 +492,13 @@ struct Step {
       Data((hardwareModel.rawValue + "\n").utf8),
       to: transfer.appendingPathComponent(MacOSVMTransfer.hardwareModelFileName))
 
+    let checksums = try transferChecksums(in: transfer, romName: romName)
+    try Files.write(Data(checksums.utf8), to: checksum)
+
+    if !keepWork { try removeWork() }
+  }
+
+  func transferChecksums(in transfer: URL, romName: String) throws -> String {
     var checksums = ""
     let names = MacOSVMTransfer.checksummedFileNames(bootROMFileName: romName)
     let total = names.reduce(UInt64(0)) { $0 + Files.size(transfer.appendingPathComponent($1)) }
@@ -478,9 +514,7 @@ struct Step {
       done += Files.size(url)
       checksums += MacOSVMBundleDocuments.checksumLine(sha256: digest, path: name)
     }
-    try Files.write(Data(checksums.utf8), to: checksum)
-
-    if !keepWork { try removeWork() }
+    return checksums
   }
 
   static func removeCommitMarker(_ url: URL) throws {

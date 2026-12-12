@@ -24,6 +24,7 @@ struct OnePageInstallerView: View {
   /// what to tell the owner if that or the shutdown request fails.
   @State private var preparingShutdown = false
   @State private var shutdownFailure: String?
+  @State private var showsVMResumeCredentials = false
   @State private var showsMacOSVMPassword = false
   @State private var customizesMacOSVMAccount = false
   /// Which channel this Mac reads. Owned by the scene so the banner always
@@ -104,6 +105,18 @@ struct OnePageInstallerView: View {
     }
     .onChange(of: isPlanReview(session.phase)) { _, onPlan in
       if !onPlan { showsMacOSVMPassword = false }
+    }
+    .sheet(isPresented: $showsVMResumeCredentials) {
+      if let handoff = pendingRecoveryHandoff, let ticket = session.recoveryAccount?.ticket {
+        CredentialSheet(
+          context: CredentialSheetContext(kind: .install, bindingDigest: ticket),
+          isSimulation: session.isSimulation, approvedSize: nil,
+          onCancel: { showsVMResumeCredentials = false },
+          onSubmit: { authorization in
+            showsVMResumeCredentials = false
+            Task { await session.resumeMacOSVM(authorization, handoff: handoff) }
+          }, resumesVM: true)
+      }
     }
     .sheet(isPresented: credentialSheetBinding) {
       if let context = session.credentialSheet.context {
@@ -428,6 +441,11 @@ struct OnePageInstallerView: View {
 
     case .existingInstallRefused:
       if pendingRecoveryHandoff != nil {
+        if session.canResumeMacOSVM {
+          Button("Resume macOS VM setup") { showsVMResumeCredentials = true }
+            .omarchySecondaryButton()
+            .disabled(preparingShutdown)
+        }
         if session.recoveryAccountDeferred {
           Button {
             shutdownFailure = nil
@@ -496,7 +514,11 @@ struct OnePageInstallerView: View {
         }
         .omarchySecondaryButton()
         Button {
-          session.retryMacOSVMStep()
+          if session.canResumeMacOSVM {
+            showsVMResumeCredentials = true
+          } else {
+            session.retryMacOSVMStep()
+          }
         } label: {
           footerLabel(PlainLanguage.retry)
         }
@@ -956,7 +978,7 @@ struct OnePageInstallerView: View {
       footerLabel(PlainLanguage.recoveryShutDown)
     }
     .omarchyPrimaryButton()
-    .disabled(preparingShutdown || session.holdsShutdownForMacOSVM)
+    .disabled(preparingShutdown || session.isBusy || session.holdsShutdownForMacOSVM)
   }
 
   /// The Recovery steps for an installation that finished but has not been

@@ -253,7 +253,8 @@
         }.value
         return RecoveryAccountReply(
           ticket: id, target: completed.target, record: record,
-          accountDeferred: completed.accountDeferred)
+          accountDeferred: completed.accountDeferred,
+          macOSVMStore: MacOSVMResumeRecord.load(in: directory)?.store(for: completed))
       }
       guard let (approved, expiry) = recoveryAccountTargets[ticket], expiry > Date(),
         let observed = try await Task.detached(operation: {
@@ -536,6 +537,7 @@
       }
       if let plan = transcript.plan {
         let completed = CompletedEngineInstallPlan(
+          binding: SHA256Digest(rawValue: package.bindingDigest)?.hexadecimal,
           storeIdentifier: plan.storeIdentifier,
           offsetBytes: plan.offsetBytes,
           lengthBytes: plan.lengthBytes
@@ -581,6 +583,14 @@
       let store = completed.storeIdentifier
       let offset = completed.offsetBytes
       let length = completed.lengthBytes
+      func cacheVMChoice() {
+        if conf.macOSVM, let binding = completed.binding {
+          // Never persist the account or authorization. Only the helper writes this record.
+          // Failure to cache the optional resume hint cannot undo a confirmed ESP write.
+          try? MacOSVMResumeRecord(binding: binding, storeIdentifier: store)
+            .save(in: workingDirectory)
+        }
+      }
       do {
         try await Task.detached {
           try InstallConfESPMountWriter(
@@ -594,8 +604,10 @@
           )
         }.value
         installConfConsumed = true
+        cacheVMChoice()
       } catch let error as InstallConfESPError where error.followedConfirmedWrite {
         installConfConsumed = true
+        if error.handoff(encrypt: conf.encrypt).recordedMacOSVM { cacheVMChoice() }
         throw error
       }
     }
@@ -613,12 +625,27 @@
       } catch {
         throw ClosedEngineHelperError.invalidMachineOwnerCredentials
       }
-      guard let completed = completedInstallPlan else {
-        throw ClosedEngineHelperError.installConfPlanIncomplete
+      let store: String?
+      if let completed = completedInstallPlan {
+        store = completed.storeIdentifier
+      } else if let record = MacOSVMResumeRecord.load(in: workingDirectory) {
+        let directory = workingDirectory
+        store = try await Task.detached {
+          guard
+            let live = try RecoveryAccountHandoff.discover(in: directory, binding: record.binding)
+          else { return nil as String? }
+          return record.store(for: live)
+        }.value
+      } else {
+        store = nil
       }
-      guard completed.storeIdentifier == wholeDisk else {
+      guard let store else { throw ClosedEngineHelperError.installConfPlanIncomplete }
+      guard store == wholeDisk else {
         throw ClosedEngineHelperError.installConfTargetMismatch
       }
+      let keepAwake = keepAwakeFactory(Self.installKeepAwakeReason)
+      keepAwake.acquire()
+      defer { keepAwake.release() }
       let disks = vmTransferDisks
       return try await Task.detached {
         try MacOSVMTransferPartitionManager(disks: disks).ensure(physicalStore: physicalStore)
@@ -633,7 +660,32 @@
     }
   }
 
+  struct MacOSVMResumeRecord: Codable, Sendable {
+    let binding: String
+    let storeIdentifier: String
+
+    func store(for live: CompletedRecoveryInstallation) -> String? {
+      guard !live.accountDeferred, live.binding == binding else { return nil }
+      return storeIdentifier
+    }
+
+    private static func url(in directory: URL) -> URL {
+      directory.appendingPathComponent("macos-vm-resume.json")
+    }
+
+    func save(in directory: URL) throws {
+      try JSONEncoder().encode(self).write(to: Self.url(in: directory), options: .atomic)
+    }
+
+    static func load(in directory: URL) -> Self? {
+      guard let data = try? RecoveryAccountInstaller.protectedRead(url(in: directory), limit: 4096)
+      else { return nil }
+      return try? JSONDecoder().decode(Self.self, from: data)
+    }
+  }
+
   private struct CompletedEngineInstallPlan: Equatable, Sendable {
+    var binding: String? = nil
     let storeIdentifier: String
     let offsetBytes: UInt64
     let lengthBytes: UInt64

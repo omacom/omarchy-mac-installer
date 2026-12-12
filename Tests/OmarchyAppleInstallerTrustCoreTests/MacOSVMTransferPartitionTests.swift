@@ -343,6 +343,7 @@
         initialMap: initialMap,
         updatedMap: updatedMap,
         mountPointAfterCreation: "/Volumes/VMXFER")
+      let awake = HelperKeepAwakeSpy()
       let server = ClosedEngineHelperServer(
         workingDirectory: root,
         executor: UnusedHandoffExecutor(),
@@ -350,7 +351,8 @@
         removalDisks: UnusedTransferRemovalDisks(),
         removalAdminValidator: { _ in },
         vmTransferDisks: disks,
-        work: work
+        work: work,
+        keepAwakeFactory: { _ in awake }
       )
       let endpoint = ClosedEngineXPCServiceEndpoint(server: server)
 
@@ -393,7 +395,10 @@
       XCTAssertEqual(invalidReply.message, "Unexpected disk identifier (disk0s2;id).")
       XCTAssertTrue(disks.addedCommands.isEmpty)
 
+      XCTAssertEqual(awake.acquireCount, 0)
       let okReply = try await callEndpoint(endpoint, physicalStore: "disk0s2")
+      XCTAssertEqual(awake.acquireCount, 1)
+      XCTAssertEqual(awake.releaseCount, 1)
       XCTAssertEqual(
         okReply, MacOSVMTransferPartitionReply(deviceIdentifier: "disk0s7", created: true))
       XCTAssertEqual(disks.addedCommands.count, 1)

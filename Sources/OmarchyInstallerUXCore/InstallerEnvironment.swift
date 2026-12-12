@@ -764,6 +764,7 @@
     func macOSVMHostFacts() async -> MacOSVMHostFacts?
     func downloadMacOSVMImage(progress: @escaping @Sendable (MacOSVMProgress) -> Void)
       async throws
+    func authorizeMacOSVMResume(store: String, authorization: MachineOwnerAuthorization) throws
     func prepareMacOSVMTransfer() async throws
     func runMacOSVMStep(progress: @escaping @Sendable (MacOSVMProgress) -> Void) async throws
     func discardMacOSVMAuthorization()
@@ -806,6 +807,11 @@
       progress: @escaping @Sendable (MacOSVMProgress) -> Void
     ) async throws {
       throw AccountSetupFailure("The macOS VM step is unavailable in this environment.")
+    }
+    public func authorizeMacOSVMResume(store: String, authorization: MachineOwnerAuthorization)
+      throws
+    {
+      throw AccountSetupFailure("VM resume is unavailable in this environment.")
     }
     public func prepareMacOSVMTransfer() async throws {
       throw AccountSetupFailure("The macOS VM step is unavailable in this environment.")

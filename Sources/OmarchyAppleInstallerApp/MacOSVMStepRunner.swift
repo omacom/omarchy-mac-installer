@@ -287,37 +287,11 @@ enum MacOSVMStepRunner {
   ) async throws {
     progress(MacOSVMProgress(stage: .preparingDisk))
     let transfer = try await transferDirectory()
-    if MacOSVMTransfer.isStaged(at: transfer, hardwareModel: hardwareModel) {
-      if let work = try? workDirectory(false) {
-        reclaimWork(in: work, progress: progress)
-      }
-      progress(MacOSVMProgress(stage: .done, detail: "already on VMXFER"))
-      return
-    }
+    // The restorer verifies any existing transfer under its exclusive work lock.
     try await runHelper(
       runHelperArguments(
         workDirectory: workDirectory(true), transferDirectory: transfer,
         hardwareModel: hardwareModel))
-  }
-
-  static func reclaimWork(
-    in work: URL, progress: @escaping @Sendable (MacOSVMProgress) -> Void
-  ) {
-    let leftovers = [
-      MacOSVMBundleLayout(workDirectory: work).root,
-      MacOSVMWorkLayout(workDirectory: work).ipswDirectory,
-    ].filter { FileManager.default.fileExists(atPath: $0.path) }
-    guard !leftovers.isEmpty else { return }
-    progress(MacOSVMProgress(stage: .cleaningUp))
-    for leftover in leftovers {
-      do {
-        try FileManager.default.removeItem(at: leftover)
-      } catch {
-        logger.error(
-          "Couldn’t remove \(leftover.lastPathComponent, privacy: .public) from the macOS VM work directory: \(error.localizedDescription, privacy: .public)"
-        )
-      }
-    }
   }
 
   static var hardwareModel: MacOSVMHardwareModel {

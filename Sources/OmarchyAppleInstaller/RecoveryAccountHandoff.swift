@@ -12,17 +12,20 @@
     /// Recovery finished the installation and only the optional recovery
     /// account was skipped, so the handoff offers that account alone.
     public let accountDeferred: Bool?
+    /// Only set for a VM opt-in recorded against this live, pending installation.
+    public let macOSVMStore: String?
 
     public init(
       ticket: String? = nil, target: RecoveryAccountTarget? = nil,
       record: RecoveryAccountRecord? = nil, message: String? = nil,
-      accountDeferred: Bool? = nil
+      accountDeferred: Bool? = nil, macOSVMStore: String? = nil
     ) {
       self.ticket = ticket
       self.target = target
       self.record = record
       self.message = message
       self.accountDeferred = accountDeferred
+      self.macOSVMStore = macOSVMStore
     }
   }
 

@@ -11,7 +11,7 @@ struct StepError: Error, CustomStringConvertible, Equatable {
 enum Reporter {
   nonisolated(unsafe) static var lastEmit: ContinuousClock.Instant?
   nonisolated(unsafe) static var lastStage: MacOSVMProgress.Stage?
-  static let child = Mutex<pid_t?>(nil)
+  static let child = Mutex<Process?>(nil)
   static let stopped = Atomic<Bool>(false)
   static let signalQueue = DispatchQueue(label: "omarchy-macos-vm-restore.signals")
 
@@ -40,9 +40,18 @@ enum Reporter {
   }
 
   static func terminateChild() {
-    child.withLock { pid in
-      if let pid { kill(pid, SIGTERM) }
+    child.withLock { process in
+      if let process { terminateAndWait(process) }
     }
+  }
+
+  static func terminateAndWait(_ process: Process, grace: Duration = .seconds(2)) {
+    guard process.isRunning else { return }
+    process.terminate()
+    let deadline = ContinuousClock.now + grace
+    while process.isRunning && ContinuousClock.now < deadline { usleep(20_000) }
+    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+    process.waitUntilExit()
   }
 
   static func stop(_ message: String) -> Never {
@@ -187,13 +196,19 @@ enum Subprocess {
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = FileHandle.standardError
     process.standardError = FileHandle.standardError
-    try process.run()
-    Reporter.child.withLock { $0 = process.processIdentifier }
-    defer { Reporter.child.withLock { $0 = nil } }
+    try Reporter.child.withLock { child in
+      guard !Reporter.stopRequested else { throw StepError("stopped") }
+      try process.run()
+      child = process
+    }
+    defer {
+      Reporter.child.withLock { child in
+        Reporter.terminateAndWait(process)
+        child = nil
+      }
+    }
     while process.isRunning {
       if Reporter.stopRequested {
-        process.terminate()
-        process.waitUntilExit()
         throw StepError("stopped")
       }
       poll()

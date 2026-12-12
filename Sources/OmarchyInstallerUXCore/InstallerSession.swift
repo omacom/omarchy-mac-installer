@@ -10,7 +10,7 @@
     case unsupported(FailureDisplay)
     case welcome(HostDisplay)
     /// Omarchy is already on this Mac. The installer never replaces or adds
-    /// to an existing install; this is a terminal page with a Close button.
+    /// to an existing install. A pending handoff can still finish its VM transfer.
     case existingInstallRefused(host: HostDisplay)
     case preparingPlan(AssetProgressUpdate)
     /// Everything is downloaded and verified; the plan waits for the person to
@@ -1296,6 +1296,43 @@
     private func leaveMacOSVMPhase() {
       guard case .preparingMacOSVM(let handoff) = phase else { return }
       phase = .awaitingRecovery(handoff)
+    }
+
+    public var canResumeMacOSVM: Bool {
+      guard !isBusy, !recoveryAccountDeferred,
+        recoveryAccount?.target != nil, recoveryAccount?.ticket != nil,
+        recoveryAccount?.macOSVMStore != nil
+      else { return false }
+      if case .existingInstallRefused = phase { return true }
+      if case .preparingMacOSVM = phase, case .failed = macOSVMStep {
+        return !macOSVMApproved
+      }
+      return false
+    }
+
+    public func resumeMacOSVM(_ authorization: MachineOwnerAuthorization, handoff: HandoffDisplay)
+      async
+    {
+      guard canResumeMacOSVM, let previous = recoveryAccount, let store = previous.macOSVMStore
+      else { return }
+      isBusy = true
+      defer { isBusy = false }
+      do {
+        guard let live = try await environment.inspectRecoveryAccount(),
+          live.target == previous.target, live.ticket != nil, live.accountDeferred != true,
+          live.macOSVMStore == store
+        else { throw AccountSetupFailure("The installation changed. Inspect the disk again.") }
+        try environment.authorizeMacOSVMResume(store: store, authorization: authorization)
+        recoveryAccount = live
+        phase = .preparingMacOSVM(handoff)
+        runMacOSVMStep()
+      } catch {
+        phase = .failed(
+          FailureDisplay(
+            headline: "Couldn’t resume macOS VM setup",
+            plainDetail: error.localizedDescription,
+            remedy: "Check the disk again before continuing."))
+      }
     }
 
     public func retryMacOSVMStep() {

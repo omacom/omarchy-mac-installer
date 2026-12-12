@@ -471,6 +471,24 @@ struct StageTests {
 @MainActor
 @Suite(.serialized)
 struct RunTests {
+  @Test func damagedTransferPreservesLocalWork() async throws {
+    let scratch = try Scratch()
+    try makeBundle(in: scratch.work)
+    let step = Step(work: scratch.work, transfer: scratch.transfer)
+    try await step.stage(keepWork: true)
+    try FileManager.default.createDirectory(
+      at: step.ipswDirectory, withIntermediateDirectories: true)
+    try Data().write(to: scratch.transfer.appendingPathComponent(MacOSVMTransfer.archiveFileName))
+    await #expect(throws: StepError.self) {
+      try await step.run(keepWork: false, replaceIncompatible: true)
+    }
+    await #expect(throws: StepError.self) {
+      try await step.stage(keepWork: false, replaceIncompatible: true)
+    }
+    #expect(Files.exists(step.layout.root))
+    #expect(Files.exists(step.ipswDirectory))
+  }
+
   @Test func anAlreadyStagedTransferGivesTheWorkSpaceBack() async throws {
     let scratch = try Scratch()
     try makeBundle(in: scratch.work)
@@ -510,6 +528,19 @@ struct RunTests {
 
 @Suite(.serialized)
 struct SupportTests {
+  @Test func stoppingWaitsForAChildIgnoringTermination() throws {
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: "/bin/sh")
+    child.arguments = ["-c", "trap '' TERM; echo ready; exec /bin/sleep 5"]
+    let pipe = Pipe()
+    child.standardOutput = pipe
+    try child.run()
+    _ = pipe.fileHandleForReading.availableData
+    Reporter.terminateAndWait(child, grace: .milliseconds(100))
+    #expect(!child.isRunning)
+    #expect(child.terminationStatus == SIGKILL)
+  }
+
   @Test func theWorkLockIsExclusive() throws {
     let scratch = try Scratch()
     var first: WorkLock? = try WorkLock.acquire(scratch.work)
