@@ -20,7 +20,8 @@
     "staged_packages": [
       "qemu-vmapple",
       "mesa-honeykrisp-vmapple",
-      "omvm"
+      "omvm",
+      "omvm-uid1-provider"
     ],
     "source_repositories": [
       "omacom/omarchy-mac-pkgs",
