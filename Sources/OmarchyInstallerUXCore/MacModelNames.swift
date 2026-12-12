@@ -100,6 +100,7 @@
       "apple,j575c": mac("Mac Studio (M4 Max, 2025)", "Mac Studio", "M4"),
       "apple,j704": mac("MacBook Pro 14-inch (M5, 2025)", "MacBook Pro", "M5"),
       "apple,j815": mac("MacBook Air 15-inch (M5, 2026)", "MacBook Air", "M5"),
+      "apple,j714s": mac("MacBook Pro 14-inch (M5 Pro, 2026)", "MacBook Pro", "M5"),
       "apple,j700": mac("MacBook Neo (A18 Pro, 2026)", "MacBook Neo", "A18 Pro"),
     ]
   }
