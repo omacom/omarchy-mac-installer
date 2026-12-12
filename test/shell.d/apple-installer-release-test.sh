@@ -75,7 +75,6 @@ cat >"$stubs/codesign" <<'STUB'
 printf '%s\n' "$*" >>"$CODESIGN_LOG"
 case " $* " in
   *" --display --entitlements - --xml "*)
-    # Only the restorer has entitlements.
     if [[ ${*: -1} == */omarchy-macos-vm-restore ]]; then
       printf '%s' '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.virtualization</key><true/></dict></plist>'
     fi

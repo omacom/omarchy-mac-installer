@@ -835,8 +835,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let (progress, installConf) = try await holdingMacOSVMAuthorization(
       authorization, setUpMacOSVM: setUpMacOSVM, keep: confirmedMacOSVMLine
     ) { () async throws -> (InstallerExecutionProgress, InstallConfHandoff?) in
-      // Re-inspection identity match: the Mac that is about to be written to
-      // must still be the Mac the plan was bound to.
       let handoffDirectory: URL
       do {
         let currentHost = try AppleSiliconHostInspector().inspect()
