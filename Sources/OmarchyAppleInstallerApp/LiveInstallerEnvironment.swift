@@ -22,6 +22,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var reusableAssets: PreparedInstallerAssets?
   private var releaseConfiguration: InstallerReleaseConfiguration?
   private let buildProfile = InstallerBuildProfile.current
+  private let sideBySide = InstallerBuildProfile.allowsSideBySide(
+    arguments: ProcessInfo.processInfo.arguments,
+    environment: ProcessInfo.processInfo.environment,
+    infoDictionary: Bundle.main.infoDictionary ?? [:])
   private var selectedLane = ReleaseChannel.stable.rawValue
   private let prefetch = PayloadPrefetchOrchestrator()
   private var plannedPayload: StagedInstallerArtifact?
@@ -787,9 +791,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     guard let inventory = engine?.inventory else {
       return []
     }
-    if buildProfile.allowsSideBySide(infoDictionary: Bundle.main.infoDictionary ?? [:]),
-      InstallerAllocationRecommendation.canInstallAlongside(inventory: inventory)
-    {
+    if sideBySide && InstallerAllocationRecommendation.canInstallAlongside(inventory: inventory) {
       return []
     }
     return inventory.candidates
