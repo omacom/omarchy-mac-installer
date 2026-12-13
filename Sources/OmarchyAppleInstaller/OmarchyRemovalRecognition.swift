@@ -285,7 +285,7 @@
   }
 
   /// Target-bound Omarchy Recovery metadata extracted from the stub volume's
-  /// `install-config.json` and `Omarchy Installer.app/Contents/Info.plist`.
+  /// `install-config.json` and the Recovery app bundle's `Contents/Info.plist`.
   struct RemovalOmarchyBinding: Codable, Equatable, Sendable {
     let volumeName: String
     let systemUUID: String
