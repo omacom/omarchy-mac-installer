@@ -4,6 +4,19 @@
   @testable import OmarchyInstallerUXCore
 
   final class InstallerBuildProfileTests: XCTestCase {
+    func testSideBySideRequiresAnExplicitDeveloperBuildFlag() {
+      let enabled = ["OmarchySideBySide": true]
+      XCTAssertTrue(InstallerBuildProfile.developer.allowsSideBySide(infoDictionary: enabled))
+      XCTAssertFalse(InstallerBuildProfile.developer.allowsSideBySide(infoDictionary: [:]))
+      XCTAssertFalse(
+        InstallerBuildProfile.developer.allowsSideBySide(infoDictionary: [
+          "OmarchySideBySide": false
+        ]))
+      for profile in [InstallerBuildProfile.standard, .privatePlain, .privateLimine] {
+        XCTAssertFalse(profile.allowsSideBySide(infoDictionary: enabled))
+      }
+    }
+
     func testStandardProfileBootsLimine() {
       let profile = InstallerBuildProfile.resolve(infoDictionary: [:])
       XCTAssertEqual(profile, .standard)

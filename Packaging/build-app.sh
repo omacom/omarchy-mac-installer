@@ -112,6 +112,9 @@ sealed_catalog_signature="$release_directory/catalog.json.sig"
 [[ ${OMARCHY_DEVELOPER_BUILD:-0} != "1" \
   || ( ${OMARCHY_PRIVATE_PLAIN_TEST:-0} != "1" && ${OMARCHY_PRIVATE_LIMINE_TEST:-0} != "1" ) ]] \
   || fail "the developer build cannot also be a private profile"
+if [[ ${OMARCHY_SIDE_BY_SIDE:-0} == "1" && ${OMARCHY_DEVELOPER_BUILD:-0} != "1" ]]; then
+  fail "side-by-side installation requires a developer build"
+fi
 sealed_catalog_available=false
 if [[ -e $sealed_catalog || -L $sealed_catalog \
   || -e $sealed_catalog_signature || -L $sealed_catalog_signature ]]; then
@@ -374,6 +377,9 @@ if [[ ${OMARCHY_PRIVATE_LIMINE_TEST:-0} == "1" ]]; then
 fi
 if [[ ${OMARCHY_DEVELOPER_BUILD:-0} == "1" ]]; then
   plutil -insert OmarchyDeveloperBuild -bool true "$contents/Info.plist"
+  if [[ ${OMARCHY_SIDE_BY_SIDE:-0} == "1" ]]; then
+    plutil -insert OmarchySideBySide -bool true "$contents/Info.plist"
+  fi
 fi
 if [[ ${OMARCHY_OFFLINE_BUILD:-0} == "1" ]]; then
   python3 "$script_directory/bundle-offline-artifacts.py" \

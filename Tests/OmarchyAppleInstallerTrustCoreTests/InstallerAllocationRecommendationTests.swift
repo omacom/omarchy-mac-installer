@@ -669,6 +669,26 @@ final class InstallerAllocationRecommendationTests: XCTestCase {
     }
   }
 
+  func testSideBySideRequiresUsableFreeSpaceEvenWhenResizeIsAvailable() {
+    let existing = candidate(
+      kind: "replace", source: "disk0s4", length: 200 * gib, minimumInstall: 64 * gib,
+      identityDigest: "sha256:" + String(repeating: "9", count: 64))
+    let resize = candidate(
+      kind: "resize", source: "disk0s2", length: 400 * gib,
+      minimumInstall: 64 * gib, minimumContainer: 100 * gib)
+    let small = candidate(
+      kind: "free", source: "disk0s5", length: 32 * gib, minimumInstall: 64 * gib)
+    let free = candidate(
+      kind: "free", source: "disk0s5", length: 128 * gib, minimumInstall: 64 * gib)
+    for candidates in [[existing], [existing, resize], [existing, resize, small]] {
+      XCTAssertFalse(
+        InstallerAllocationRecommendation.canInstallAlongside(inventory: inventory(candidates)))
+    }
+    XCTAssertTrue(
+      InstallerAllocationRecommendation.canInstallAlongside(
+        inventory: inventory([existing, resize, free])))
+  }
+
   func testReplaceCandidateIsNeverAutoSelected() throws {
     let replace = candidate(
       kind: "replace",

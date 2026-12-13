@@ -102,6 +102,8 @@ existing application bundle.
 
 For a local hardware test, first assemble an explicitly marked `OMARCHY_DEVELOPER_BUILD=1` app with its sealed developer catalog, then run `Packaging/build-developer-pkg.sh APP OUTPUT.pkg`. This verifies the app and embedded client requirement and creates an unsigned local package that installs the app and its helper through PackageKit. It requires the developer marker and does not use the production signing identities. This package is for local testing, not public distribution.
 
+To test a separately named Omarchy image alongside an existing installation, set OMARCHY_SIDE_BY_SIDE=1 when packaging a developer build. The option is off by default. It requires an unallocated extent large enough for the new image. A resize offer alone does not qualify. Verify that the image selects its own boot and encryption volumes before testing on hardware.
+
 A developer build's helper blocks any older build, including a release: `SMJobBless` won't replace a helper with a lower build, and the app reports the service couldn't be set up. To go back to an older release on that Mac, remove the helper first: `sudo launchctl bootout system/org.omarchy.installer.helper`, then delete `/Library/PrivilegedHelperTools/org.omarchy.installer.helper` and `/Library/LaunchDaemons/org.omarchy.installer.helper.plist`.
 
 ## Release workflow

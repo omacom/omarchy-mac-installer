@@ -29,6 +29,10 @@
       return .standard
     }
 
+    public func allowsSideBySide(infoDictionary: [String: Any]) -> Bool {
+      self == .developer && infoDictionary["OmarchySideBySide"] as? Bool == true
+    }
+
     public var allowsEncryption: Bool { self != .privatePlain }
     public var showsReleaseChannels: Bool { self == .standard }
 

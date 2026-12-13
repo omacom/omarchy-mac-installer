@@ -32,6 +32,11 @@ public struct InstallerAllocationRecommendation:
   public let maximumBytes: UInt64
   public let requestedLengthBytes: UInt64
 
+  public static func canInstallAlongside(inventory: ValidatedEngineInventory) -> Bool {
+    let recommendation = try? Self(inventory: inventory)
+    return recommendation?.candidate.kind == "free"
+  }
+
   public init(
     inventory: ValidatedEngineInventory,
     targetBytes: UInt64 = Self.balancedTargetBytes,

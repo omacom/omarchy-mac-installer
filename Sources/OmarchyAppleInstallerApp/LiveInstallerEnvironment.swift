@@ -435,9 +435,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
     progress(AssetProgressUpdate(stage: .planning, rows: collector.rows()))
 
-    // Existing installs are never replaced or joined: report them and let
-    // the session refuse.
-    let existing = Self.existingInstalls(in: signedInspection.validated)
+    let existing = existingInstalls(in: signedInspection.validated)
     if !existing.isEmpty {
       return .existingInstallChoice(existing)
     }
@@ -728,7 +726,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       blocked = false
     }
 
-    let existing = Self.existingInstalls(in: engine)
+    let existing = existingInstalls(in: engine)
     let space = existing.isEmpty ? Self.spaceCheck(engine: engine, host: host) : nil
     let chipAndFreeSpace =
       "\(host.identity.chip) · \(PlainLanguage.bytes(host.storage.containerFreeBytes)) free"
@@ -783,13 +781,15 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
   }
 
-  /// Existing Omarchy installs the bundled engine's inventory reports as
-  /// replace candidates. Read at the welcome stage, so the installer can
-  /// refuse before it fetches the catalog or downloads anything.
-  static func existingInstalls(
+  private func existingInstalls(
     in engine: ValidatedEngineTranscript?
   ) -> [ExistingInstallDisplay] {
     guard let inventory = engine?.inventory else {
+      return []
+    }
+    if buildProfile.allowsSideBySide(infoDictionary: Bundle.main.infoDictionary ?? [:]),
+      InstallerAllocationRecommendation.canInstallAlongside(inventory: inventory)
+    {
       return []
     }
     return inventory.candidates
