@@ -61,6 +61,7 @@ class EngineRuntime:
             values["OMARCHY_ENGINE_JOURNAL"]
         )
         self.device_identifier = None
+        self.existing_install_label = None
 
     @classmethod
     def from_environment(cls, environment=None):
@@ -109,6 +110,9 @@ class EngineRuntime:
         return cls(mode=mode, values=values)
 
     def metadata(self, bundled_metadata):
+        self.existing_install_label = omarchy_planner.existing_install_label(
+            bundled_metadata
+        )
         if self.mode not in (
             "install",
             "retry-recovery-authorization",
@@ -190,6 +194,7 @@ class EngineRuntime:
                 ] if is_gpt else [],
                 stub_size,
                 part_align,
+                existing_install_label=self.existing_install_label,
             )
         live = omarchy_contract.normalized_inventory(
             collected["system_store_identifier"],

@@ -101,12 +101,27 @@ def _resize_offer(installer, part, bounds, floor, part_align):
     return floor, minimum, minimum
 
 
+def existing_install_label(data):
+    os_list = data.get("os_list") if isinstance(data, dict) else None
+    templates = [
+        template
+        for template in (os_list if isinstance(os_list, list) else [])
+        if isinstance(template, dict)
+        and template.get("omarchy_target") == TARGET
+    ]
+    if len(templates) != 1:
+        return None
+    label = templates[0].get("default_os_name")
+    return label if isinstance(label, str) and label else None
+
+
 def collect_inventory(
     installer,
     free_parts,
     resizable_parts,
     stub_size,
     part_align,
+    existing_install_label=None,
 ):
     templates = [
         template
@@ -117,6 +132,8 @@ def collect_inventory(
         raise PlanningError(
             "metadata must contain exactly one Omarchy Apple full-OS target"
         )
+    if existing_install_label is None:
+        existing_install_label = templates[0].get("default_os_name")
 
     os_installer = osinstall.OSInstaller(
         installer.dutil,
@@ -165,7 +182,7 @@ def collect_inventory(
     candidates.extend(
         collect_existing_installs(
             installer,
-            templates[0].get("default_os_name"),
+            existing_install_label,
             floor,
             part_align,
             recommended,

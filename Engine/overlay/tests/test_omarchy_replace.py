@@ -638,5 +638,62 @@ class RemoveExistingInstallTests(unittest.TestCase):
         self.assertEqual(actions, [])
 
 
+class DifferentlyNamedPayloadTests(unittest.TestCase):
+
+    def _installer(self, members, payload_name):
+        installer = FakeInstaller(members)
+        installer.data["os_list"][0]["default_os_name"] = payload_name
+        return installer
+
+    def _digest(self, installer, label):
+        from omarchy_contract import normalized_inventory
+
+        inventory = collect_inventory(
+            installer, [], [], STUB_SIZE, ALIGN, existing_install_label=label
+        )
+        return normalized_inventory(
+            inventory["system_store_identifier"], inventory["candidates"]
+        )
+
+    def test_install_with_a_renamed_payload_keeps_the_planned_layout(self):
+        members = existing_install_parts()
+        planned = self._digest(self._installer(members, "Omarchy"), "Omarchy")
+        installing = self._digest(
+            self._installer(members, "Omarchy Dev"), "Omarchy"
+        )
+        self.assertIn(
+            "replace", [c["kind"] for c in installing["candidates"]]
+        )
+        self.assertEqual(installing["layout_digest"], planned["layout_digest"])
+
+    def test_the_payload_name_alone_used_to_drop_the_existing_install(self):
+        members = existing_install_parts()
+        planned = self._digest(self._installer(members, "Omarchy"), None)
+        renamed = self._digest(self._installer(members, "Omarchy Dev"), None)
+        self.assertNotIn("replace", [c["kind"] for c in renamed["candidates"]])
+        self.assertNotEqual(renamed["layout_digest"], planned["layout_digest"])
+
+    def test_a_real_layout_change_still_changes_the_digest(self):
+        members = existing_install_parts()
+        planned = self._digest(self._installer(members, "Omarchy"), "Omarchy")
+        changed = existing_install_parts()
+        changed[-1].size -= 16 * MIB
+        installing = self._digest(
+            self._installer(changed, "Omarchy Dev"), "Omarchy"
+        )
+        self.assertNotEqual(installing["layout_digest"], planned["layout_digest"])
+
+    def test_bundled_label_comes_from_the_single_omarchy_target(self):
+        from omarchy_planner import existing_install_label
+
+        data = {"os_list": [{"omarchy_target": "apple-silicon-full-os",
+                             "default_os_name": "Omarchy"}]}
+        self.assertEqual(existing_install_label(data), "Omarchy")
+        self.assertIsNone(existing_install_label({"os_list": []}))
+        self.assertIsNone(existing_install_label(None))
+        twice = {"os_list": data["os_list"] * 2}
+        self.assertIsNone(existing_install_label(twice))
+
+
 if __name__ == "__main__":
     unittest.main()
