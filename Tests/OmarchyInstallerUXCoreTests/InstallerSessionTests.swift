@@ -1856,6 +1856,30 @@
 
     // MARK: Existing install
 
+    func testSecondCopyRequiresExplicitConsentOnEachInspection() async {
+      let environment = MockInstallerEnvironment()
+      let session = InstallerSession(environment: environment)
+      for eligible in [false, true] {
+        environment.host = HostDisplay(
+          chipAndSpace: "Mac", supported: true,
+          existingInstalls: [
+            ExistingInstallDisplay(sourceIdentifier: "disk0s3", sizeDescription: "128 GB")
+          ],
+          canInstallAlongside: eligible)
+        await session.inspect()
+        XCTAssertEqual(session.canInstallAlongside, eligible)
+        await session.continueToPlan()
+        XCTAssertEqual(environment.prepareCount, 0)
+        session.setSideBySide(true)
+        XCTAssertEqual(session.sideBySide, eligible)
+        await session.continueToPlan()
+        XCTAssertEqual(environment.plannedAlongside, eligible)
+        XCTAssertEqual(environment.prepareCount, eligible ? 1 : 0)
+      }
+      await session.inspect()
+      XCTAssertFalse(session.sideBySide)
+    }
+
     func testAnExistingInstallIsRefusedBeforeAnythingIsFetched() async {
       let environment = MockInstallerEnvironment()
       let install = ExistingInstallDisplay(
@@ -2103,6 +2127,7 @@
     var ensureHelperError: (any Error)?
     var ensureHelperGate: OperationGate?
     private(set) var prepareCount = 0
+    private(set) var plannedAlongside = false
     private(set) var lastOperation: InstallOperationKind?
     private(set) var lastEncryptLinuxDisk: Bool?
     private var approved = false
@@ -2143,12 +2168,13 @@
     var payloadPrefetchState: PayloadPrefetchState = .idle
 
     func preparePlan(
-      omarchyBytes: UInt64?,
+      sideBySide: Bool, omarchyBytes: UInt64?,
       progress: @escaping @Sendable (AssetProgressUpdate) -> Void
     ) async throws -> PlanPreparationDisplay {
       savedProgress = progress
       await prepareGate?.wait()
       prepareCount += 1
+      plannedAlongside = sideBySide
       cancelsBeforePrepare = prefetchCancelCount
       lastOmarchyBytes = omarchyBytes
       approved = false

@@ -316,11 +316,28 @@
 
     // MARK: Plan preparation
 
+    public private(set) var sideBySide = false
+
+    public var canInstallAlongside: Bool {
+      guard case .existingInstallRefused(let host) = phase else { return false }
+      return host.supported && host.canInstallAlongside && !environment.installationBlocked
+        && !showsRecoveryAccountSetup && !isBusy
+    }
+
+    public func setSideBySide(_ selected: Bool) {
+      guard canInstallAlongside else { return }
+      sideBySide = selected
+    }
+
     public func continueToPlan() async {
-      guard case .welcome(let host) = phase else {
+      switch phase {
+      case .welcome(let host):
+        await preparePlan(host: host)
+      case .existingInstallRefused(let host) where canInstallAlongside && sideBySide:
+        await preparePlan(host: host)
+      default:
         return
       }
-      await preparePlan(host: host)
     }
 
     /// Every returned plan is reviewed anew, even when the engine clamps to
@@ -363,7 +380,9 @@
       defer { isBusy = false }
 
       do {
-        let outcome = try await environment.preparePlan(omarchyBytes: omarchyBytes) {
+        let outcome = try await environment.preparePlan(
+          sideBySide: sideBySide, omarchyBytes: omarchyBytes
+        ) {
           [weak self] update in
           Task { @MainActor in
             guard let self, self.operationID == currentOperation else { return }
@@ -395,8 +414,7 @@
           }
           startPrefetchIfNeeded()
         case .existingInstallChoice(let options):
-          // Never replace, never install alongside: say what was found and
-          // stop. The only way forward is to remove the existing copy first.
+          sideBySide = false
           stopPrefetch()
           guard let host, !options.isEmpty else {
             // A choice without the host context (or without options) has no
@@ -1029,6 +1047,7 @@
       recoveryRetryAvailable = false
       isExecuting = false
       lastHost = nil
+      sideBySide = false
       refusedPlan = nil
       stopPrefetch()
     }

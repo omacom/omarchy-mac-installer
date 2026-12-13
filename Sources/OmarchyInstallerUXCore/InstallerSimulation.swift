@@ -397,6 +397,7 @@
           .contains(scenario)
           ? [ExistingInstallDisplay(sourceIdentifier: "Simulated disk", sizeDescription: "137 GB")]
           : [],
+        canInstallAlongside: scenario == .existingInstall,
         unsupportedModel: scenario == .unsupported
           ? UnsupportedModelDisplay(
             deviceIdentifier: "apple,j614s", modelIdentifier: "Mac16,8",
@@ -437,7 +438,7 @@
     }
 
     public func preparePlan(
-      omarchyBytes: UInt64?,
+      sideBySide: Bool = false, omarchyBytes: UInt64?,
       progress: @escaping @Sendable (AssetProgressUpdate) -> Void
     ) async throws -> PlanPreparationDisplay {
       progress(AssetProgressUpdate(stage: .fetchingCatalog))
@@ -501,11 +502,12 @@
       let length = scenario == .allocationAligned ? requested - requested % unit : requested
       return .plan(
         PlanDisplay(
-          diskTotalBytes: scenario == .freeSpace ? 900_000_000_000 : 994_662_584_320,
+          diskTotalBytes: (scenario == .freeSpace || sideBySide)
+            ? 900_000_000_000 : 994_662_584_320,
           omarchyBytes: length,
           bindingDigest: "simulation-\(length)", minimumBytes: 80_000_000_000,
           maximumBytes: maximum,
-          fixedMacOSBytes: scenario == .freeSpace ? 100_000_000_000 : nil))
+          fixedMacOSBytes: (scenario == .freeSpace || sideBySide) ? 100_000_000_000 : nil))
     }
 
     public func approve() throws {

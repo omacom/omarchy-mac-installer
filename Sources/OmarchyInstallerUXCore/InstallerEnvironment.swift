@@ -19,6 +19,7 @@
     /// Omarchy installs the inspection found on the disk. Known before any
     /// download, from the bundled validation engine's inventory; the session
     /// refuses to go further when this is not empty.
+    public let canInstallAlongside: Bool
     public let existingInstalls: [ExistingInstallDisplay]
     /// Why the bundled engine's inventory cannot hold Omarchy. Known before
     /// any download; the session stops here instead of fetching a release
@@ -46,6 +47,7 @@
       supported: Bool,
       blockingReason: String? = nil,
       existingInstalls: [ExistingInstallDisplay] = [],
+      canInstallAlongside: Bool = false,
       spaceShortfall: InstallerAllocationRecommendationError? = nil,
       unsupportedModel: UnsupportedModelDisplay? = nil,
       activeWork: ActiveWorkDisplay? = nil,
@@ -60,6 +62,7 @@
       self.powerButtonGuide = powerButtonGuide
       self.blockingReason = blockingReason
       self.existingInstalls = existingInstalls
+      self.canInstallAlongside = canInstallAlongside
       self.spaceShortfall = spaceShortfall
       self.unsupportedModel = unsupportedModel
       self.activeWork = activeWork
@@ -701,7 +704,7 @@
     /// keeps the balanced default. The engine still clamps the request to the
     /// candidate's real minimum and maximum.
     func preparePlan(
-      omarchyBytes: UInt64?,
+      sideBySide: Bool, omarchyBytes: UInt64?,
       progress: @escaping @Sendable (AssetProgressUpdate) -> Void
     ) async throws -> PlanPreparationDisplay
     func approve() throws

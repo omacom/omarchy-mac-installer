@@ -243,7 +243,7 @@
     }
 
     func preparePlan(
-      omarchyBytes: UInt64?,
+      sideBySide: Bool, omarchyBytes: UInt64?,
       progress: @escaping @Sendable (AssetProgressUpdate) -> Void
     ) async throws -> PlanPreparationDisplay {
       .existingInstallChoice([

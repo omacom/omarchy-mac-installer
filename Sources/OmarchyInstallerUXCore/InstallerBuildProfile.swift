@@ -29,13 +29,6 @@
       return .standard
     }
 
-    public static func allowsSideBySide(
-      arguments: [String], environment: [String: String], infoDictionary: [String: Any]
-    ) -> Bool {
-      arguments.contains("--side-by-side") || environment["OMARCHY_SIDE_BY_SIDE"] == "1"
-        || infoDictionary["OmarchySideBySide"] as? Bool == true
-    }
-
     public var allowsEncryption: Bool { self != .privatePlain }
     public var showsReleaseChannels: Bool { self == .standard }
 

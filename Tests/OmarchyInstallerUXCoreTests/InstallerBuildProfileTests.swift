@@ -4,24 +4,6 @@
   @testable import OmarchyInstallerUXCore
 
   final class InstallerBuildProfileTests: XCTestCase {
-    func testSideBySideRequiresExplicitOptInOnEveryProfile() {
-      for key in [
-        "", "OmarchyDeveloperBuild", "OmarchyPrivatePlainTest", "OmarchyPrivateLimineTest",
-      ] {
-        var info = key.isEmpty ? [:] : [key: true]
-        func enabled(_ arguments: [String] = [], _ environment: [String: String] = [:]) -> Bool {
-          InstallerBuildProfile.allowsSideBySide(
-            arguments: arguments, environment: environment, infoDictionary: info)
-        }
-        XCTAssertFalse(enabled())
-        XCTAssertFalse(enabled(["--side-by-side=false"], ["OMARCHY_SIDE_BY_SIDE": "0"]))
-        XCTAssertTrue(enabled(["--side-by-side"]))
-        XCTAssertTrue(enabled([], ["OMARCHY_SIDE_BY_SIDE": "1"]))
-        info["OmarchySideBySide"] = true
-        XCTAssertTrue(enabled())
-      }
-    }
-
     func testStandardProfileBootsLimine() {
       let profile = InstallerBuildProfile.resolve(infoDictionary: [:])
       XCTAssertEqual(profile, .standard)

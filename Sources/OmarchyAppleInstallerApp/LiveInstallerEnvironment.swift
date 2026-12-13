@@ -22,10 +22,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var reusableAssets: PreparedInstallerAssets?
   private var releaseConfiguration: InstallerReleaseConfiguration?
   private let buildProfile = InstallerBuildProfile.current
-  private let sideBySide = InstallerBuildProfile.allowsSideBySide(
-    arguments: ProcessInfo.processInfo.arguments,
-    environment: ProcessInfo.processInfo.environment,
-    infoDictionary: Bundle.main.infoDictionary ?? [:])
   private var selectedLane = ReleaseChannel.stable.rawValue
   private let prefetch = PayloadPrefetchOrchestrator()
   private var plannedPayload: StagedInstallerArtifact?
@@ -343,7 +339,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   // MARK: Plan preparation
 
   func preparePlan(
-    omarchyBytes: UInt64?,
+    sideBySide: Bool, omarchyBytes: UInt64?,
     progress: @escaping @Sendable (AssetProgressUpdate) -> Void
   ) async throws -> PlanPreparationDisplay {
     let (host, hasTranscript) = lock.withLock {
@@ -439,8 +435,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
     progress(AssetProgressUpdate(stage: .planning, rows: collector.rows()))
 
-    let existing = existingInstalls(in: signedInspection.validated)
-    if !existing.isEmpty {
+    let existing = Self.existingInstalls(in: signedInspection.validated)
+    if !existing.isEmpty && !sideBySide {
       return .existingInstallChoice(existing)
     }
     let recommendation = try InstallerAllocationRecommendation(
@@ -452,6 +448,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       }
     )
     let candidate = recommendation.candidate
+    guard !sideBySide || (!existing.isEmpty && candidate.kind == "free") else {
+      throw InstallerAllocationRecommendationError.noEligibleCandidate
+    }
     let requestedLengthBytes = recommendation.requestedLengthBytes
 
     let prepared = try await InstallerPlanPreparationCoordinator()
@@ -730,7 +729,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       blocked = false
     }
 
-    let existing = existingInstalls(in: engine)
+    let existing = Self.existingInstalls(in: engine)
     let space = existing.isEmpty ? Self.spaceCheck(engine: engine, host: host) : nil
     let chipAndFreeSpace =
       "\(host.identity.chip) · \(PlainLanguage.bytes(host.storage.containerFreeBytes)) free"
@@ -745,6 +744,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       supported: !blocked && engine?.support == .supported,
       blockingReason: blockingReason(host: host, engineFailure: engineFailure),
       existingInstalls: existing,
+      canInstallAlongside: !existing.isEmpty
+        && engine?.inventory.map {
+          InstallerAllocationRecommendation.canInstallAlongside(inventory: $0)
+        } == true,
       spaceShortfall: space?.shortfall,
       unsupportedModel: unsupportedModel,
       powerButtonGuide: MacPowerButtonGuide(
@@ -785,13 +788,13 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
   }
 
-  private func existingInstalls(
+  /// Existing Omarchy installs the bundled engine's inventory reports as
+  /// replace candidates. Read at the welcome stage, so the installer can
+  /// refuse before it fetches the catalog or downloads anything.
+  static func existingInstalls(
     in engine: ValidatedEngineTranscript?
   ) -> [ExistingInstallDisplay] {
     guard let inventory = engine?.inventory else {
-      return []
-    }
-    if sideBySide && InstallerAllocationRecommendation.canInstallAlongside(inventory: inventory) {
       return []
     }
     return inventory.candidates

@@ -443,9 +443,11 @@
     }
     func inspect() async throws -> HostDisplay { try await base.inspect() }
     func preparePlan(
-      omarchyBytes: UInt64?, progress: @escaping @Sendable (AssetProgressUpdate) -> Void
+      sideBySide: Bool, omarchyBytes: UInt64?,
+      progress: @escaping @Sendable (AssetProgressUpdate) -> Void
     ) async throws -> PlanPreparationDisplay {
-      try await base.preparePlan(omarchyBytes: omarchyBytes, progress: progress)
+      try await base.preparePlan(
+        sideBySide: sideBySide, omarchyBytes: omarchyBytes, progress: progress)
     }
     func approve() throws { try base.approve() }
     func discardApproval() { base.discardApproval() }

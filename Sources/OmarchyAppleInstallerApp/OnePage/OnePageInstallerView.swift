@@ -376,6 +376,14 @@ struct OnePageInstallerView: View {
           .keyboardShortcut(.cancelAction)
         }
         shutDownButton
+      } else if session.canInstallAlongside && session.sideBySide {
+        Button {
+          Task { await session.continueToPlan() }
+        } label: {
+          footerLabel(PlainLanguage.checkContinue)
+        }
+        .omarchyPrimaryButton()
+        .keyboardShortcut(.defaultAction)
       } else {
         Button {
           NSApplication.shared.terminate(nil)
@@ -581,6 +589,17 @@ struct OnePageInstallerView: View {
       .font(OmarchyTheme.body)
       .foregroundStyle(OmarchyTheme.secondaryText)
       .fixedSize(horizontal: false, vertical: true)
+      if session.canInstallAlongside {
+        Toggle(
+          "Install a second copy of Omarchy",
+          isOn: Binding(get: { session.sideBySide }, set: session.setSideBySide)
+        )
+        .toggleStyle(.checkbox)
+        Text("The new copy uses unallocated space. Your existing installation stays in place.")
+          .font(OmarchyTheme.body)
+          .foregroundStyle(OmarchyTheme.secondaryText)
+          .fixedSize(horizontal: false, vertical: true)
+      }
       if let note = Self.existingInstallRecoveryNote(for: session) {
         Label(note, systemImage: "info.circle")
           .omarchyHelpText()

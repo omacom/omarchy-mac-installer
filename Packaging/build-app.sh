@@ -375,9 +375,6 @@ fi
 if [[ ${OMARCHY_DEVELOPER_BUILD:-0} == "1" ]]; then
   plutil -insert OmarchyDeveloperBuild -bool true "$contents/Info.plist"
 fi
-if [[ ${OMARCHY_SIDE_BY_SIDE:-0} == "1" ]]; then
-  plutil -insert OmarchySideBySide -bool true "$contents/Info.plist"
-fi
 if [[ ${OMARCHY_OFFLINE_BUILD:-0} == "1" ]]; then
   python3 "$script_directory/bundle-offline-artifacts.py" \
     "$sealed_catalog" "$release_directory/offline-artifacts" "$resources/Artifacts"
