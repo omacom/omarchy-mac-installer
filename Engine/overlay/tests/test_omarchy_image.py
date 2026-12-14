@@ -101,6 +101,33 @@ class ImageTests(unittest.TestCase):
         with self.assertRaisesRegex(OSError, 'flush failure'):
             self.run_write(flush=fail)
 
+    def test_a_transform_restamps_what_is_written_and_hashed(self):
+        class Restamp:
+            def __init__(self):
+                self.offsets, self.finished = [], False
+            def __call__(self, offset, chunk):
+                self.offsets.append(offset)
+                return chunk.replace(b'x', b'y', 1) if offset == 0 else chunk
+            def finish(self):
+                self.finished = True
+        transform = Restamp()
+        receipt = write_image(self.package(), 'root.img', self.info, opener=self.opener,
+                              flush=lambda target: self.flushed.append(True), transform=transform)
+        written = b'y' + self.data[1:]
+        self.assertEqual(self.target.getvalue(), written)
+        self.assertEqual(receipt['content_sha256'], hashlib.sha256(written).hexdigest())
+        self.assertEqual(transform.offsets, [0])
+        self.assertTrue(transform.finished)
+        self.assertEqual(self.flushed, [True])
+
+    def test_a_transform_that_changes_length_or_fails_never_flushes(self):
+        for transform in (lambda offset, chunk: chunk[1:], lambda offset, chunk: 1 / 0):
+            self.target = io.BytesIO()
+            with self.subTest(transform=transform), self.assertRaises((ValueError, ZeroDivisionError)):
+                write_image(self.package(), 'root.img', self.info, opener=self.opener,
+                            flush=lambda target: self.flushed.append(True), transform=transform)
+        self.assertEqual(self.flushed, [])
+
     def test_darwin_device_flush_uses_media_sync_not_barrier(self):
         target = SimpleNamespace(flush=lambda: None, fileno=lambda: 55)
         with patch('omarchy_image.sys.platform', 'darwin'), \

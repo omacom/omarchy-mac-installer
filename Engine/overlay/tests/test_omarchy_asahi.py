@@ -2040,6 +2040,230 @@ class AsahiStage1AdapterTests(unittest.TestCase):
         self.assertEqual((self.installed_esp / "m1n1/boot.bin").read_bytes(), b"m1n1 neo")
 
 
+def fat32_boot_sector(volume_id):
+    sector = bytearray(4096)
+    sector[67:71] = volume_id.to_bytes(4, "little")
+    sector[82:87] = b"FAT32"
+    sector[510:512] = b"\x55\xaa"
+    return bytes(sector)
+
+
+class PerInstallIdentityTests(unittest.TestCase):
+    """An image under the per-install identity contract (omarchy_identity)."""
+
+    _adapter = AsahiStage1AdapterTests._adapter
+    _retry_adapter = AsahiStage1AdapterTests._retry_adapter
+    _target_metadata = AsahiStage1AdapterTests._target_metadata
+    _write_metadata = AsahiStage1AdapterTests._write_metadata
+
+    def setUp(self):
+        from test_omarchy_identity import btrfs_superblock, ext4_image
+        import omarchy_identity
+
+        self.identity_module = omarchy_identity
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.metadata = self.root / "installer_data.json"
+        self.payload = self.root / "payload.zip"
+        self.legacy_root = omarchy_identity.LEGACY_ROOT_UUID
+        self.target = self._target_metadata()
+        self.target["filesystem_identity"] = "omarchy-per-install-v1"
+        self.target["partitions"][0]["volume_id"] = "0x4f4d5801"
+        self._write_metadata([self.target])
+        root = bytearray(0x20000)
+        root[0x10000:0x11000] = btrfs_superblock(0x10000)
+        self.images = {"boot.img": bytes(ext4_image()), "root.img": bytes(root)}
+        self.uki = b"MZ .cmdline root=UUID=" + self.legacy_root.encode() + b" rw quiet .linux"
+        self.esp_files = {
+            "esp/m1n1/boot.bin": b"m1n1",
+            "esp/EFI/BOOT/BOOTAA64.EFI": b"limine",
+            "esp/limine.conf": f"/Omarchy\n  path: boot():/EFI/Linux/omarchy_linux-aurora.efi\n"
+                               f"  cmdline: root=UUID={self.legacy_root} rw\n".encode(),
+            "esp/EFI/Linux/omarchy_linux-aurora.efi": self.uki,
+        }
+        self._write_payload()
+        self.installed_esp = self.root / "installed-esp"
+        self.installed_esp.mkdir()
+        self.installed_stub_icon = self.root / ".VolumeIcon.icns"
+        self.raw_images = {}
+        self.free = FakePart("disk0s3", offset=400 * GIB, size=100 * GIB, free=True, part_type="Free space")
+        self.plan = SimpleNamespace(
+            plan_digest="a" * 64, candidate_kind="free", source_identifier="disk0s3",
+            offset_bytes=self.free.offset, length_bytes=80 * GIB, minimum_container_bytes=0)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _write_payload(self):
+        with zipfile.ZipFile(self.payload, "w") as archive:
+            archive.writestr("omarchy-volume.icns", b"omarchy-icon")
+            for name, data in {**self.esp_files, **self.images}.items():
+                archive.writestr(name, data)
+
+    @contextmanager
+    def _installing(self, formatted_serial=None):
+        """The upstream install: newfs_msdos formats the ESP with the serial
+        the template names, then the ESP tree is copied, then the images."""
+        installed_esp, raw_images = self.installed_esp, self.raw_images
+        original_install = FakeOSInstaller.install
+
+        def copy_tree(instance, source, destination):
+            for name in instance.pkg.namelist():
+                if name.startswith(source + "/"):
+                    target = Path(destination, name[len(source) + 1:])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(instance.pkg.read(name))
+
+        def install(instance, stub):
+            raw_images["disk0s5"] = fat32_boot_sector(formatted_serial or instance.identity.esp_volume_id)
+            instance.extract_tree("esp", str(installed_esp))
+            original_install(instance, stub)
+
+        with patch.object(FakeOSInstaller, "extract_tree", copy_tree, create=True), patch.object(
+            FakeOSInstaller, "path", lambda instance, name: name, create=True
+        ), patch.object(FakeOSInstaller, "install", install):
+            yield
+
+    def _install(self, adapter):
+        adapter.preflight(self.plan)
+        target = adapter.prepare_target(self.plan)
+        with self._installing():
+            installed = adapter.install_stub_and_esp(self.plan)
+        return target, installed
+
+    def test_every_file_system_gets_this_installs_own_identity(self):
+        adapter = self._adapter(FakeInstaller(FakeDiskUtil([[self.free]])))
+        target, installed = self._install(adapter)
+        identity = adapter.osins.identity
+        expected = self.identity_module.derive_identity("EFI-UUID", "BOOT-UUID", "ROOT-UUID",
+                                                        esp_volume_id=identity.esp_volume_id)
+        self.assertEqual(identity, expected)
+        self.assertEqual(self.identity_module.read_partition_identity(io.BytesIO(self.raw_images["disk0s6"])),
+                         identity.boot_uuid)
+        self.assertEqual(self.identity_module.read_partition_identity(io.BytesIO(self.raw_images["disk0s7"])),
+                         identity.root_uuid)
+        uki = (self.installed_esp / "EFI/Linux/omarchy_linux-aurora.efi").read_bytes()
+        self.assertEqual(uki, self.uki.replace(self.legacy_root.encode(), identity.root_uuid.encode()))
+        self.assertIn(f"root=UUID={identity.root_uuid} rw", (self.installed_esp / "limine.conf").read_text())
+        self.assertEqual((self.installed_esp / "omarchy/identity.conf").read_bytes(), identity.record())
+        populated = {item["name"]: item for item in json.loads(installed)["populated_partitions"]}
+        self.assertEqual(populated["Boot"]["content_sha256"], hashlib.sha256(self.raw_images["disk0s6"]).hexdigest())
+        self.assertEqual(populated["Root"]["content_sha256"], hashlib.sha256(self.raw_images["disk0s7"]).hexdigest())
+
+        retry = self._retry_adapter(target, installed)
+        retry.preflight(self.plan)
+        retry.validate_installed_checkpoint(self.plan, target, installed)
+        self.assertEqual(retry.osins.identity, identity)
+
+        (self.installed_esp / "omarchy/identity.conf").write_bytes(b"format=1\n")
+        retry = self._retry_adapter(target, installed)
+        retry.preflight(self.plan)
+        with self.assertRaisesRegex(AsahiAdapterError, "identity record changed"):
+            retry.validate_installed_checkpoint(self.plan, target, installed)
+
+    def test_an_esp_formatted_with_another_serial_is_refused(self):
+        adapter = self._adapter(FakeInstaller(FakeDiskUtil([[self.free]])))
+        adapter.preflight(self.plan)
+        adapter.prepare_target(self.plan)
+        with self._installing(formatted_serial=0x4F4D5801), self.assertRaisesRegex(
+            AsahiAdapterError, "not formatted with this install's serial"
+        ):
+            adapter.install_stub_and_esp(self.plan)
+
+    def test_the_esp_serial_is_chosen_when_newfs_msdos_formats_it(self):
+        adapter = self._adapter(FakeInstaller(FakeDiskUtil([[self.free]])))
+        adapter.preflight(self.plan)
+        dutil, formatted, made = adapter.installer.dutil, [], iter(("EFI", "BOOT", "ROOT"))
+        adapter.osins.dutil = dutil
+
+        def add_partition(prev, part_type, label, size):
+            return FakePart(f"disk0s{len(formatted) + 5}", offset=0, size=size, free=False,
+                            part_type=part_type, uuid=f"{next(made)}-UUID")
+
+        def partition_disk(instance, prev, total_size=None):
+            instance.part_info = []
+            for part in instance.template["partitions"]:
+                info = instance.dutil.addPartition(prev, f"%{part['type']}%", "%noformat%", 1)
+                formatted.append(part.get("volume_id"))
+                instance.part_info.append(info)
+
+        for own in (False, True):
+            with self.subTest(own_attribute=own):
+                made = iter(("EFI", "BOOT", "ROOT"))
+                formatted.clear()
+                if own:
+                    dutil.addPartition = add_partition
+                with patch.object(FakeOSInstaller, "partition_disk", partition_disk), patch.object(
+                    FakeDiskUtil, "addPartition", lambda self, *args: add_partition(*args)
+                ):
+                    adapter.osins.partition_disk("disk0s4", 10)
+                serial = adapter.osins.identity.esp_volume_id
+                self.assertEqual(formatted, ["0x%08x" % serial, None, None])
+                self.assertEqual(serial, self.identity_module.derive_esp_volume_id("EFI-UUID"))
+                self.assertEqual(adapter.osins.identity.root_partuuid, "root-uuid")
+                self.assertEqual(adapter.template["partitions"][0]["volume_id"], "0x4f4d5801")
+                if own:
+                    self.assertIs(vars(dutil)["addPartition"], add_partition)
+                else:
+                    self.assertNotIn("addPartition", vars(dutil))
+
+    def test_a_kernel_image_that_does_not_name_the_image_root_stops_the_install(self):
+        self.esp_files["esp/EFI/Linux/omarchy_linux-aurora.efi"] = b"MZ root=PARTUUID=abc"
+        self._write_payload()
+        adapter = self._adapter(FakeInstaller(FakeDiskUtil([[self.free]])))
+        with self.assertRaisesRegex(AsahiAdapterError, "does not boot the image's root"):
+            self._install(adapter)
+
+    def test_an_unknown_identity_contract_is_refused(self):
+        self.target["filesystem_identity"] = "omarchy-per-install-v2"
+        self._write_metadata([self.target])
+        adapter = self._adapter(FakeInstaller(FakeDiskUtil([[self.free]])))
+        with self.assertRaisesRegex(AsahiAdapterError, "unknown file system identity contract"):
+            adapter.preflight(self.plan)
+
+    def _legacy_adapter(self, existing, content):
+        self.target.pop("filesystem_identity", None)
+        self._write_metadata([self.target])
+        installer = FakeInstaller(FakeDiskUtil([[self.free]]))
+        installer.parts = [existing, self.free]
+        self.raw_images[existing.name] = content
+        return self._adapter(installer)
+
+    def test_an_older_image_is_refused_beside_another_omarchy(self):
+        for part_type, content in (("EFI", fat32_boot_sector(0x4F4D5801)),
+                                   ("Linux Filesystem", self.images["boot.img"][:0x11000]),
+                                   ("Linux Filesystem", self.images["root.img"]),
+                                   ("Linux Filesystem", None)):
+            with self.subTest(part_type=part_type, readable=content is not None):
+                existing = FakePart("disk0s2", offset=10 * GIB, size=GIB, free=False, part_type=part_type)
+                adapter = self._legacy_adapter(existing, content)
+                if content is None:
+                    del self.raw_images["disk0s2"]
+                    adapter.raw_partition_opener = lambda name: open(self.root / "missing", "rb")
+                with self.assertRaisesRegex(AsahiAdapterError, "another Omarchy install"):
+                    adapter.preflight(self.plan)
+                self.assertFalse(adapter.preflight_complete)
+
+    def test_an_older_image_still_replaces_or_installs_beside_other_systems(self):
+        inside = FakePart("disk0s9", offset=self.free.offset + GIB, size=GIB, free=False, part_type="EFI")
+        adapter = self._legacy_adapter(inside, fat32_boot_sector(0x4F4D5801))
+        adapter.preflight(self.plan)
+        self.assertIsNone(adapter.osins.identity_plan)
+        other = FakePart("disk0s2", offset=10 * GIB, size=GIB, free=False, part_type="EFI")
+        adapter = self._legacy_adapter(other, fat32_boot_sector(0x12345678))
+        adapter.preflight(self.plan)
+        self.assertTrue(adapter.preflight_complete)
+
+    def test_identities_already_on_the_disk_are_never_derived(self):
+        adapter = self._adapter(FakeInstaller(FakeDiskUtil([[self.free]])))
+        first = self.identity_module.derive_identity("EFI-UUID", "BOOT-UUID", "ROOT-UUID")
+        other = FakePart("disk0s2", offset=10 * GIB, size=GIB, free=False, part_type="EFI")
+        adapter.installer.parts = [other, self.free]
+        self.raw_images["disk0s2"] = fat32_boot_sector(first.esp_volume_id)
+        self._install(adapter)
+        self.assertNotEqual(adapter.osins.identity.esp_volume_id, first.esp_volume_id)
+
+
 class AsahiInPlaceRepairAdapterTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -2108,6 +2332,16 @@ class AsahiInPlaceRepairAdapterTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_repair_never_rewrites_an_install_with_its_own_identities(self):
+        for item, uuid in zip(self.manifest["partitions"],
+                              (None, "1a2b-3c4d", "11111111-2222-4333-8444-555555555555", None)):
+            item["filesystem"] = {"type": {"efi": "fat32", "boot": "ext4"}.get(item["role"], "apfs"),
+                                  "uuid": uuid, "label": ""}
+        before = {name: bytes(value) for name, value in self.content.items()}
+        with self.assertRaisesRegex(AsahiAdapterError, "own file system identities"):
+            self.adapter.rewrite_existing_content(self.plan)
+        self.assertEqual({name: bytes(value) for name, value in self.content.items()}, before)
 
     def test_repair_rewrites_only_declared_content_without_partitioning(self):
         existing = json.loads(
