@@ -184,7 +184,7 @@ jobs:
       # runs) so an edge or dry-run acceptance job never evicts a pending rc or
       # stable run, while keeping the legacy mac-acceptance-vm lock for custom
       # self-hosted hosts across rollouts.
-      group: mac-acceptance-vm${{ needs.guard.outputs.runner != '["namespace-profile-arm64-linux-apple-12x32"]' && '' || format('-{0}', inputs.dry-run && format('dryrun-{0}', github.run_id) || (startsWith(inputs.image-artifact, 'omarchy-mac-edge-') && 'edge' || (contains(inputs.image-artifact, '-rc') && 'rc' || 'stable'))) }}
+      group: mac-acceptance-vm${{ needs.guard.outputs.runner == '["namespace-profile-arm64-linux-apple-12x32"]' && format('-{0}', inputs.dry-run && format('dryrun-{0}', github.run_id) || (startsWith(inputs.image-artifact, 'omarchy-mac-edge-') && 'edge' || (contains(inputs.image-artifact, '-rc') && 'rc' || 'stable'))) || '' }}
       cancel-in-progress: false
     permissions:
       contents: read

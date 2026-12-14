@@ -216,11 +216,70 @@ class Ordering(unittest.TestCase):
         )
         self.assertIn("cancel-in-progress: false", upload_job)
         acceptance_job = jobs(ACCEPTANCE)["acceptance"]
-        self.assertIn("group: mac-acceptance-vm${{", acceptance_job)
-        self.assertIn("&& '' || format('-{0}'", acceptance_job)
-        self.assertIn("inputs.dry-run && format('dryrun-{0}', github.run_id)", acceptance_job)
-        self.assertIn("startsWith(inputs.image-artifact, 'omarchy-mac-edge-') && 'edge'", acceptance_job)
-        self.assertIn("contains(inputs.image-artifact, '-rc') && 'rc'", acceptance_job)
+        group_match = re.search(r"^\s*group:\s*(.+)$", acceptance_job, re.M)
+        self.assertIsNotNone(group_match)
+        group_template = group_match.group(1).strip()
+        self.assertTrue(group_template.startswith("mac-acceptance-vm${{"))
+        expr_match = re.fullmatch(r"mac-acceptance-vm\$\{\{\s*(.+?)\s*\}\}", group_template)
+        self.assertIsNotNone(expr_match)
+
+        def eval_gha_expr(expr: str, runner: str, dry_run: bool, artifact: str, run_id: str) -> str:
+            # Evaluate the workflow's actual GitHub Actions expression using GHA
+            # truthiness (empty string is falsy) so faulty `cond && '' || x` fails.
+            py_expr = expr
+            py_expr = py_expr.replace("needs.guard.outputs.runner", "runner")
+            py_expr = py_expr.replace("inputs.dry-run", "dry_run")
+            py_expr = py_expr.replace("inputs.image-artifact", "artifact")
+            py_expr = py_expr.replace("github.run_id", "run_id")
+            py_expr = py_expr.replace("&&", " and ").replace("||", " or ")
+            return "mac-acceptance-vm" + str(
+                eval(
+                    py_expr,
+                    {"__builtins__": {}},
+                    {
+                        "runner": runner,
+                        "dry_run": dry_run,
+                        "artifact": artifact,
+                        "run_id": run_id,
+                        "format": lambda fmt, *args: fmt.format(*args),
+                        "startsWith": lambda s, prefix: s.lower().startswith(prefix.lower()),
+                        "contains": lambda s, needle: needle.lower() in s.lower(),
+                    },
+                )
+            )
+
+        ns = '["namespace-profile-arm64-linux-apple-12x32"]'
+        custom = '["self-hosted","linux","arm64","mac-acceptance"]'
+        self.assertEqual(
+            eval_gha_expr(expr_match.group(1), ns, False, "omarchy-mac-edge-2026.12.14", "99"),
+            "mac-acceptance-vm-edge",
+        )
+        self.assertEqual(
+            eval_gha_expr(expr_match.group(1), ns, False, "omarchy-mac-4.6.1-rc1-2026.12.14", "99"),
+            "mac-acceptance-vm-rc",
+        )
+        self.assertEqual(
+            eval_gha_expr(expr_match.group(1), ns, False, "omarchy-mac-4.6.1-r1-2026.12.14", "99"),
+            "mac-acceptance-vm-stable",
+        )
+        self.assertEqual(
+            eval_gha_expr(expr_match.group(1), ns, True, "omarchy-mac-edge-2026.12.14", "99"),
+            "mac-acceptance-vm-dryrun-99",
+        )
+        self.assertEqual(
+            eval_gha_expr(expr_match.group(1), ns, True, "omarchy-mac-edge-2026.12.14", "100"),
+            "mac-acceptance-vm-dryrun-100",
+        )
+        for dry_run in (False, True):
+            for artifact in (
+                "omarchy-mac-edge-2026.12.14",
+                "omarchy-mac-4.6.1-rc1-2026.12.14",
+                "omarchy-mac-4.6.1-r1-2026.12.14",
+            ):
+                self.assertEqual(
+                    eval_gha_expr(expr_match.group(1), custom, dry_run, artifact, "99"),
+                    "mac-acceptance-vm",
+                )
         prepare_job = jobs(WORKFLOWS / "mac-catalog.yml")["prepare"]
         self.assertIn(
             "group: mac-catalog-prepare-${{ inputs.channel }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
