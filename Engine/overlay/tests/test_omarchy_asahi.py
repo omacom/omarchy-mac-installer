@@ -838,6 +838,34 @@ class AsahiStage1AdapterTests(unittest.TestCase):
         )
         self.assertEqual(dutil.add_calls[0][0], "disk0s3")
 
+    def test_first_copy_keeps_the_plain_name(self):
+        dutil = FakeDiskUtil([[self.free]])
+        adapter = self._adapter(FakeInstaller(dutil))
+
+        adapter.preflight(self.plan)
+        adapter.prepare_target(self.plan)
+
+        self.assertEqual(dutil.add_calls[0][2], "Omarchy")
+
+    def test_side_by_side_copy_gets_the_next_free_name(self):
+        existing = FakePart(
+            "disk0s5",
+            offset=self.free.offset + self.free.size,
+            size=2 * GIB,
+            free=False,
+            uuid="44444444-4444-4444-8444-444444444444",
+        )
+        existing.label = "Omarchy"
+        existing.os = [SimpleNamespace(stub=True, label="Omarchy")]
+        dutil = FakeDiskUtil([[self.free, existing]])
+        adapter = self._adapter(FakeInstaller(dutil))
+
+        adapter.preflight(self.plan)
+        adapter.prepare_target(self.plan)
+
+        self.assertEqual(dutil.add_calls[0][2], "Omarchy 2")
+        self.assertEqual(adapter.osins.name, "Omarchy 2")
+
     def test_preflight_stage_runs_validation_once_and_hands_off_to_prepare_target(self):
         source = FakePart(
             "disk0s2",
@@ -2262,6 +2290,35 @@ class PerInstallIdentityTests(unittest.TestCase):
         self.raw_images["disk0s2"] = fat32_boot_sector(first.esp_volume_id)
         self._install(adapter)
         self.assertNotEqual(adapter.osins.identity.esp_volume_id, first.esp_volume_id)
+
+    def test_a_resumed_side_by_side_copy_keeps_its_name_and_gets_its_own_identity(self):
+        kept_stub = FakePart("disk0s2", offset=10 * GIB, size=2 * GIB, free=False,
+                             uuid="44444444-4444-4444-8444-444444444444")
+        kept_stub.label = "Omarchy"
+        kept_stub.os = [SimpleNamespace(stub=True, label="Omarchy")]
+        kept_esp = FakePart("disk0s9", offset=12 * GIB, size=GIB, free=False, part_type="EFI")
+        self.raw_images["disk0s9"] = fat32_boot_sector(0x4F4D5801)
+
+        first = self._adapter(FakeInstaller(FakeDiskUtil([[self.free, kept_stub, kept_esp]])))
+        first.preflight(self.plan)
+        first.prepare_target(self.plan)
+        self.assertEqual(first.installer.dutil.add_calls[0][2], "Omarchy 2")
+
+        # A new process resumes after prepare_target: the stub is on the disk.
+        prepared = FakePart("disk0s4", offset=self.free.offset, size=2 * GIB, free=False,
+                            uuid="55555555-5555-4555-8555-555555555555")
+        prepared.label = "Omarchy 2"
+        resumed = self._adapter(FakeInstaller(FakeDiskUtil([[prepared, kept_stub, kept_esp]])))
+        resumed.preflight(self.plan)
+        with self._installing():
+            resumed.install_stub_and_esp(self.plan)
+
+        self.assertEqual(resumed.osins.name, "Omarchy 2")
+        identity = resumed.osins.identity
+        self.assertNotEqual(identity.esp_volume_id, 0x4F4D5801)
+        self.assertNotEqual(identity.root_uuid, self.legacy_root)
+        self.assertEqual(self.identity_module.read_partition_identity(io.BytesIO(self.raw_images["disk0s7"])),
+                         identity.root_uuid)
 
 
 class AsahiInPlaceRepairAdapterTests(unittest.TestCase):

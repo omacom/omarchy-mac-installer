@@ -228,6 +228,90 @@ class DetectionTests(unittest.TestCase):
         )
 
 
+class NumberedCopyTests(unittest.TestCase):
+    def test_install_labels_are_the_base_name_or_a_numbered_copy(self):
+        from omarchy_planner import is_install_label
+
+        for label in ("Omarchy", "Omarchy 2", "Omarchy 3", "Omarchy 10"):
+            self.assertTrue(is_install_label(label, "Omarchy"), label)
+        for label in (
+            "Omarchy 1", "Omarchy 0", "Omarchy 02", "Omarchy  2",
+            "Omarchy2", "Omarchy Dev", "Omarchy 2 - Data", "omarchy",
+            "Omarchy \u0662", "Asahi Linux", "", None,
+        ):
+            self.assertFalse(is_install_label(label, "Omarchy"), label)
+        self.assertFalse(is_install_label("Omarchy", None))
+
+    def test_next_install_name_skips_every_name_in_use(self):
+        from omarchy_planner import next_install_name
+
+        def with_labels(*labels):
+            return [part(f"disk0s{index}", 0, 1, os=[stub_os(label)])
+                    for index, label in enumerate(labels)]
+
+        self.assertEqual(next_install_name([], "Omarchy"), "Omarchy")
+        self.assertEqual(
+            next_install_name(with_labels("Macintosh HD"), "Omarchy"),
+            "Omarchy",
+        )
+        self.assertEqual(
+            next_install_name(with_labels("Omarchy"), "Omarchy"), "Omarchy 2"
+        )
+        self.assertEqual(
+            next_install_name(with_labels("Omarchy", "Omarchy 2"), "Omarchy"),
+            "Omarchy 3",
+        )
+        self.assertEqual(
+            next_install_name(with_labels("Omarchy 2"), "Omarchy"), "Omarchy"
+        )
+        self.assertEqual(
+            next_install_name(with_labels("Omarchy", "Omarchy 3"), "Omarchy"),
+            "Omarchy 2",
+        )
+        # A partition label alone (no stub OS record yet) still counts.
+        self.assertEqual(
+            next_install_name([part("disk0s3", 0, 1, label="Omarchy")],
+                              "Omarchy"),
+            "Omarchy 2",
+        )
+
+    def test_a_numbered_copy_is_detected_next_to_the_first(self):
+        first = existing_install_parts(start=500 * GIB)
+        second = existing_install_parts(start=700 * GIB)
+        for index, item in enumerate(second):
+            item.name = f"disk0s{7 + index}"
+            item.uuid += "-B"
+        second[0].os = [stub_os(label="Omarchy 2", vgid="VGID-2")]
+        installer = FakeInstaller(first + second)
+        candidates = collect_existing_installs(
+            installer, "Omarchy", STUB_SIZE, ALIGN
+        )
+        self.assertEqual(
+            [candidate["source_identifier"] for candidate in candidates],
+            ["disk0s3", "disk0s7"],
+        )
+        self.assertEqual(
+            candidates[0]["identity_digest"],
+            replace_identity_digest(first, "Omarchy", "VGID-1"),
+        )
+        self.assertEqual(
+            candidates[1]["identity_digest"],
+            replace_identity_digest(second, "Omarchy 2", "VGID-2"),
+        )
+
+    def test_lookalike_labels_are_not_detected(self):
+        for label in ("Omarchy 02", "Omarchy 1", "Omarchy Dev", "Omarchy2"):
+            members = existing_install_parts()
+            members[0].os = [stub_os(label=label)]
+            self.assertEqual(
+                collect_existing_installs(
+                    FakeInstaller(members), "Omarchy", STUB_SIZE, ALIGN
+                ),
+                [],
+                label,
+            )
+
+
 class ReplacePlanTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -516,8 +600,9 @@ class ReplaceStageSequenceTests(unittest.TestCase):
 
 
 class RemoveExistingInstallTests(unittest.TestCase):
-    def _adapter_and_plan(self):
+    def _adapter_and_plan(self, label="Omarchy"):
         members = existing_install_parts()
+        members[0].os = [stub_os(label=label)]
         installer = FakeInstaller(members)
         actions = []
 
@@ -558,11 +643,27 @@ class RemoveExistingInstallTests(unittest.TestCase):
             length_bytes=span // ALIGN * ALIGN,
             minimum_install_bytes=STUB_SIZE + 64 * GIB,
             candidate_identity_digest=replace_identity_digest(
-                members, "Omarchy", "VGID-1"
+                members, label, "VGID-1"
             ),
             plan_digest="d" * 64,
         )
         return adapter, plan, actions, members
+
+    def test_removal_recognizes_a_numbered_side_by_side_copy(self):
+        adapter, plan, actions, _ = self._adapter_and_plan(label="Omarchy 2")
+        adapter.remove_existing_install(plan)
+        self.assertEqual(actions[0], ("apfs", "deleteContainer", "disk4"))
+
+    def test_removal_binds_the_numbered_label_into_the_identity(self):
+        adapter, plan, actions, members = self._adapter_and_plan(
+            label="Omarchy 2"
+        )
+        plan.candidate_identity_digest = replace_identity_digest(
+            members, "Omarchy", "VGID-1"
+        )
+        with self.assertRaises(omarchy_asahi.AsahiAdapterError):
+            adapter.remove_existing_install(plan)
+        self.assertEqual(actions, [])
 
     def test_removal_erases_by_uuid_and_verifies_the_freed_extent(self):
         adapter, plan, actions, members = self._adapter_and_plan()

@@ -1926,15 +1926,20 @@ class AsahiStage1Adapter:
             if not part.free and part.name == plan.source_identifier
         )
         members = self.installer.parts[stub_index : stub_index + 4]
+        # A side-by-side copy carries a numbered label ("Omarchy 2"); bind the
+        # digest to the stub's own label, exactly as detection did.
+        stub_os = next(
+            os_info
+            for os_info in members[0].os
+            if getattr(os_info, "stub", False)
+            and omarchy_planner.is_install_label(
+                getattr(os_info, "label", None), os_label
+            )
+        )
         observed = omarchy_planner.replace_identity_digest(
             members,
-            os_label,
-            next(
-                getattr(os_info, "vgid", None)
-                for os_info in members[0].os
-                if getattr(os_info, "stub", False)
-                and getattr(os_info, "label", None) == os_label
-            ),
+            stub_os.label,
+            getattr(stub_os, "vgid", None),
         )
         if observed != plan.candidate_identity_digest:
             raise AsahiAdapterError("approved existing install changed")
@@ -2186,6 +2191,11 @@ class AsahiStage1Adapter:
                 self.installer.dutil.resizeContainer(source.name, new_size)
                 self._refresh_parts()
             free = self._find_free_extent(plan)
+            # A second copy must not share its name with an existing one:
+            # Startup Options and asahi-bless list stubs by volume name.
+            self.osins.name = omarchy_planner.next_install_name(
+                self.installer.parts, self.template["default_os_name"]
+            )
             mutation_attempted = True
             target_part = self.installer.dutil.addPartition(
                 free.name,
@@ -2221,6 +2231,9 @@ class AsahiStage1Adapter:
             self._refresh_parts()
             self.target_part = self._find_prepared_target(plan)
             self.installer.part = self.target_part
+            # A resumed process must reuse the name prepare_target gave the stub.
+            if getattr(self.target_part, "label", None):
+                self.osins.name = self.target_part.label
 
         self.installer.ins.prepare_volume(self.target_part)
         self.installer.ins.check_volume()
