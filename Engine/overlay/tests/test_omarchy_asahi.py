@@ -2105,8 +2105,10 @@ class PerInstallIdentityTests(unittest.TestCase):
         self.esp_files = {
             "esp/m1n1/boot.bin": b"m1n1",
             "esp/EFI/BOOT/BOOTAA64.EFI": b"limine",
-            "esp/limine.conf": f"/Omarchy\n  path: boot():/EFI/Linux/omarchy_linux-aurora.efi\n"
-                               f"  cmdline: root=UUID={self.legacy_root} rw\n".encode(),
+            # Limine refuses a pinned kernel image whose BLAKE2b differs.
+            "esp/limine.conf": (f"/Omarchy\n  path: boot():/EFI/Linux/omarchy_linux-aurora.efi"
+                                f"#{hashlib.blake2b(self.uki).hexdigest()}\n"
+                                f"  cmdline: root=UUID={self.legacy_root} rw\n").encode(),
             "esp/EFI/Linux/omarchy_linux-aurora.efi": self.uki,
         }
         self._write_payload()
@@ -2172,7 +2174,10 @@ class PerInstallIdentityTests(unittest.TestCase):
                          identity.root_uuid)
         uki = (self.installed_esp / "EFI/Linux/omarchy_linux-aurora.efi").read_bytes()
         self.assertEqual(uki, self.uki.replace(self.legacy_root.encode(), identity.root_uuid.encode()))
-        self.assertIn(f"root=UUID={identity.root_uuid} rw", (self.installed_esp / "limine.conf").read_text())
+        menu = (self.installed_esp / "limine.conf").read_text()
+        self.assertIn(f"root=UUID={identity.root_uuid} rw", menu)
+        self.assertIn(f"omarchy_linux-aurora.efi#{hashlib.blake2b(uki).hexdigest()}\n", menu)
+        self.assertNotIn(hashlib.blake2b(self.uki).hexdigest(), menu)
         self.assertEqual((self.installed_esp / "omarchy/identity.conf").read_bytes(), identity.record())
         populated = {item["name"]: item for item in json.loads(installed)["populated_partitions"]}
         self.assertEqual(populated["Boot"]["content_sha256"], hashlib.sha256(self.raw_images["disk0s6"]).hexdigest())
@@ -2235,12 +2240,38 @@ class PerInstallIdentityTests(unittest.TestCase):
                 else:
                     self.assertNotIn("addPartition", vars(dutil))
 
-    def test_a_kernel_image_that_does_not_name_the_image_root_stops_the_install(self):
-        self.esp_files["esp/EFI/Linux/omarchy_linux-aurora.efi"] = b"MZ root=PARTUUID=abc"
-        self._write_payload()
+    def _refused_at_preflight(self, message):
         adapter = self._adapter(FakeInstaller(FakeDiskUtil([[self.free]])))
-        with self.assertRaisesRegex(AsahiAdapterError, "does not boot the image's root"):
-            self._install(adapter)
+        with self.assertRaisesRegex(AsahiAdapterError, message):
+            adapter.preflight(self.plan)
+        self.assertFalse(adapter.preflight_complete)
+        self.assertEqual(adapter.installer.dutil.add_calls, [])
+
+    def test_a_kernel_image_that_does_not_name_the_image_root_is_refused_before_disk_changes(self):
+        uki = b"MZ root=PARTUUID=abc"
+        self.esp_files["esp/EFI/Linux/omarchy_linux-aurora.efi"] = uki
+        self.esp_files["esp/limine.conf"] = (
+            f"/Omarchy\n  path: boot():/EFI/Linux/omarchy_linux-aurora.efi#{hashlib.blake2b(uki).hexdigest()}\n"
+        ).encode()
+        self._write_payload()
+        self._refused_at_preflight("does not boot the image's root")
+
+    def test_a_stale_kernel_image_pin_is_refused_before_disk_changes(self):
+        self.esp_files["esp/limine.conf"] = (
+            f"/Omarchy\n  path: boot():/EFI/Linux/omarchy_linux-aurora.efi#{hashlib.blake2b(b'x').hexdigest()}\n"
+        ).encode()
+        self._write_payload()
+        self._refused_at_preflight("hash for efi/linux/omarchy_linux-aurora.efi does not match")
+
+    def test_an_image_layout_the_restamp_cannot_handle_is_refused_before_disk_changes(self):
+        from test_omarchy_identity import ext4_image
+
+        for name, image in (("meta_bg", ext4_image(incompat=0x2D2)),
+                            ("gdt_csum", ext4_image(ro_compat=0x13))):
+            with self.subTest(name):
+                self.images["boot.img"] = bytes(image)
+                self._write_payload()
+                self._refused_at_preflight("can't be given their own identities")
 
     def test_an_unknown_identity_contract_is_refused(self):
         self.target["filesystem_identity"] = "omarchy-per-install-v2"
@@ -2268,7 +2299,9 @@ class PerInstallIdentityTests(unittest.TestCase):
                 if content is None:
                     del self.raw_images["disk0s2"]
                     adapter.raw_partition_opener = lambda name: open(self.root / "missing", "rb")
-                with self.assertRaisesRegex(AsahiAdapterError, "another Omarchy install"):
+                message = "can't be read, so the installer can't rule out" if content is None else (
+                    "holds another Omarchy install's file systems, and")
+                with self.assertRaisesRegex(AsahiAdapterError, message):
                     adapter.preflight(self.plan)
                 self.assertFalse(adapter.preflight_complete)
 

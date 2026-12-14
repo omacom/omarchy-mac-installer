@@ -1288,7 +1288,9 @@ class AsahiInPlaceRepairAdapter:
             if (filesystem.get("type") in ("fat32", "ext4", "btrfs")
                     and not omarchy_identity.is_legacy(filesystem.get("uuid"))):
                 raise AsahiAdapterError(
-                    "in-place repair can't rewrite an install with its own file system identities")
+                    "in-place repair can't rewrite an install with its own file system "
+                    "identities (a second copy, or one installed from a per-install image): "
+                    "the repair image would give it the shared ones; reinstall it instead")
         rewritten = []
         try:
             payload = zipfile.ZipFile(self.payload_path)
@@ -1556,17 +1558,43 @@ class OmarchyOSInstaller(osinstall.OSInstaller):
         except omarchy_identity.IdentityError as error:
             raise AsahiAdapterError(str(error)) from error
 
-    def esp_rewriter(self):
+    def esp_rewriter(self, identity=None, prefix=ESP_SOURCE + "/"):
+        """The rewriter for the payload's ESP boot files under IDENTITY
+        (this install's by default), every kernel image already rewritten
+        once so limine.conf's hash pins can name the written bytes; the
+        menu is rewritten too, so any refusal happens here."""
+        identity = self.identity if identity is None else identity
+        cached = getattr(self, "_esp_rewriter_cache", None)
+        if cached is not None and cached[0] == identity and cached[1] == prefix:
+            return cached[2]
         plan = self.identity_plan
         try:
-            return omarchy_identity.EspRewriter(
-                self.identity,
+            rewriter = omarchy_identity.EspRewriter(
+                identity,
                 original_root=plan.root_uuid,
                 original_boot=plan.boot_uuid,
                 original_esp_volume_id=plan.esp_volume_id,
             )
+            members = [
+                member for member in self.pkg.infolist()
+                if not member.is_dir() and member.filename.startswith(prefix)
+                and omarchy_identity.is_rewritten_esp_file(member.filename[len(prefix):])
+            ]
+            kernels = 0
+            for member in members:
+                relative = member.filename[len(prefix):]
+                if relative != "limine.conf":
+                    rewriter.add_kernel_image(relative, self.pkg.read(member))
+                    kernels += 1
+            if kernels == 0:
+                raise AsahiAdapterError("the payload's ESP has no kernel image to bind to this install")
+            for member in members:
+                if member.filename[len(prefix):] == "limine.conf":
+                    rewriter.rewrite("limine.conf", self.pkg.read(member))
         except omarchy_identity.IdentityError as error:
             raise AsahiAdapterError(str(error)) from error
+        self._esp_rewriter_cache = (identity, prefix, rewriter)
+        return rewriter
 
     def image_restamper(self, image, size):
         kind = omarchy_identity.image_kind(image)
@@ -1596,8 +1624,7 @@ class OmarchyOSInstaller(osinstall.OSInstaller):
         record them on the ESP, before anything can boot from it."""
         if self.identity is None:
             raise AsahiAdapterError("the install's identity is not derived")
-        rewriter = self.esp_rewriter()
-        rewritten = 0
+        rewriter = self.esp_rewriter(prefix=prefix)
         for member in self.pkg.infolist():
             if member.is_dir() or not member.filename.startswith(prefix):
                 continue
@@ -1610,9 +1637,6 @@ class OmarchyOSInstaller(osinstall.OSInstaller):
             except omarchy_identity.IdentityError as error:
                 raise AsahiAdapterError(str(error)) from error
             _write_file_durably(path, data)
-            rewritten += relative != "limine.conf"
-        if rewritten == 0:
-            raise AsahiAdapterError("the payload's ESP has no kernel image to bind to this install")
         record = os.path.join(destination, *omarchy_identity.RECORD_PATH)
         os.makedirs(os.path.dirname(record), exist_ok=True)
         _write_file_durably(record, self.identity.record())
@@ -1645,6 +1669,13 @@ def _write_file_durably(path, data):
 
 
 _UNREADABLE = object()
+
+# Stand-in GPT PARTUUIDs preflight rehearses the identity rewrite with.
+PREFLIGHT_PARTUUIDS = (
+    "00000000-0000-4000-8000-0000000000e5",
+    "00000000-0000-4000-8000-0000000000b0",
+    "00000000-0000-4000-8000-0000000000f5",
+)
 
 
 class IdentityPlan:
@@ -1833,12 +1864,19 @@ class AsahiStage1Adapter:
         contract = self.template.get(omarchy_identity.TEMPLATE_KEY)
         if contract is None:
             for name, value in existing:
-                if value is _UNREADABLE or omarchy_identity.is_legacy(value):
+                if value is not _UNREADABLE and omarchy_identity.is_legacy(value):
                     raise AsahiAdapterError(
-                        f"{name} holds another Omarchy install's file systems (or can't be read), "
+                        f"{name} holds another Omarchy install's file systems, "
                         "and this image gives every install the same file system UUIDs, so each "
                         "would boot the other's partitions; install an image with per-install "
                         "identities, or replace that install"
+                    )
+            for name, value in existing:
+                if value is _UNREADABLE:
+                    raise AsahiAdapterError(
+                        f"{name} can't be read, so the installer can't rule out another Omarchy "
+                        "install there, and this image gives every install the same file system "
+                        "UUIDs; install an image with per-install identities"
                     )
             self.osins.identity_plan = None
             return
@@ -1859,6 +1897,28 @@ class AsahiStage1Adapter:
             esp_volume_id=esp_volume_id,
             existing=[value for _, value in existing if value is not _UNREADABLE],
         )
+        self._rehearse_identity()
+
+    def _rehearse_identity(self):
+        """Restamp the payload's images and rewrite its ESP boot files under a
+        stand-in identity, writing nothing, so a layout or kernel image the
+        install could not bind is refused before any disk changes."""
+        plan = self.osins.identity_plan
+        try:
+            stand_in = omarchy_identity.derive_identity(
+                *PREFLIGHT_PARTUUIDS, existing=plan.existing)
+            for image, new_uuid in (("boot.img", stand_in.boot_uuid),
+                                    ("root.img", stand_in.root_uuid)):
+                with self.osins.pkg.open(image) as stream:
+                    omarchy_identity.dry_run_restamp(
+                        omarchy_identity.image_kind(image), stream,
+                        self.osins.pkg.getinfo(image).file_size, new_uuid)
+        except omarchy_identity.IdentityError as error:
+            raise AsahiAdapterError(
+                f"this image's file systems can't be given their own identities: {error}") from error
+        except (OSError, zipfile.BadZipFile) as error:
+            raise AsahiAdapterError("the payload's file system images can't be read") from error
+        self.osins.esp_rewriter(stand_in)
 
     def _disk_identities(self, plan):
         """(name, identity) of every non-Apple partition outside the extent
@@ -2881,6 +2941,7 @@ class AsahiStage1Adapter:
             tree_digest.update(bytes.fromhex(member_digest))
             installed_bytes += member.file_size
         if source == ESP_SOURCE and self.osins.identity_plan is not None:
+            self._verify_kernel_pins(prefix)
             record = self._verify_identity_record(mountpoint)
             name = "/".join(omarchy_identity.RECORD_PATH).encode("utf-8")
             tree_digest.update(len(name).to_bytes(8, "big"))
@@ -2901,6 +2962,19 @@ class AsahiStage1Adapter:
         except omarchy_identity.IdentityError as error:
             raise AsahiAdapterError(str(error)) from error
         return io.BytesIO(data)
+
+    def _verify_kernel_pins(self, prefix):
+        """Every hash limine.conf pins names the kernel image as written
+        (the copied tree matched those bytes above)."""
+        rewriter = self.osins.esp_rewriter(prefix=prefix)
+        try:
+            menu = self.osins.pkg.read(prefix + "limine.conf")
+        except KeyError:
+            return
+        try:
+            rewriter.verify_menu(rewriter.rewrite("limine.conf", menu))
+        except omarchy_identity.IdentityError as error:
+            raise AsahiAdapterError(str(error)) from error
 
     def _verify_identity_record(self, mountpoint):
         if self.osins.identity is None:

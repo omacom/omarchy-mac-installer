@@ -24,6 +24,7 @@ at random, so a retry re-derives the same values from the same partitions.
 """
 
 import hashlib
+import re
 import struct
 import uuid as uuid_module
 
@@ -397,27 +398,29 @@ def read_image_uuid(kind, prefix):
     return ext4_uuid(prefix[1024:2048])
 
 
-class IdentityStreamReader:
-    """A read-only stream of an image as restamping writes it."""
-
-    def __init__(self, stream, transform, chunk=1024 * 1024):
-        self.stream = stream
-        self.transform = transform
-        self.offset = 0
-        self.buffer = b""
-        self.chunk = chunk
-
-    def read(self, size=-1):
-        while size < 0 or len(self.buffer) < size:
-            data = self.stream.read(self.chunk)
-            if not data:
-                break
-            self.buffer += self.transform(self.offset, data)
-            self.offset += len(data)
-        if size < 0:
-            size = len(self.buffer)
-        result, self.buffer = self.buffer[:size], self.buffer[size:]
-        return result
+def dry_run_restamp(kind, stream, size, new_uuid):
+    """Restamp every superblock copy of an image read from STREAM without
+    writing anything, so a layout the restamp can't handle is refused before
+    any disk changes. Reads (or skips over) only up to the last copy."""
+    restamper = ImageRestamper(kind, new_uuid, size)
+    position = 0
+    while restamper.pending:
+        region = min(restamper.pending)
+        length = restamper.pending[region]
+        if region < position:
+            raise IdentityError("the image's superblock copies overlap")
+        while position < region:
+            skipped = stream.read(min(1 << 20, region - position))
+            if not skipped:
+                raise IdentityError("the image ended before every superblock was restamped")
+            position += len(skipped)
+        data = stream.read(length)
+        if len(data) != length:
+            raise IdentityError("the image ended before every superblock was restamped")
+        restamper(region, data)
+        position += length
+    restamper.finish()
+    return restamper
 
 
 # ── ESP files ────────────────────────────────────────────────────────────
@@ -432,8 +435,29 @@ def is_rewritten_esp_file(relative):
             and parts[2].lower().endswith(".efi"))
 
 
+# Limine pins a file with "<path>#<BLAKE2b-512 hex>" and refuses one whose
+# hash differs, so a pinned kernel image that is rewritten is re-pinned.
+LIMINE_PIN = re.compile(rb"(?P<uri>[^\s#]+)#(?P<hash>[0-9A-Fa-f]{128})(?![0-9A-Za-z])")
+LIMINE_RESOURCE = re.compile(rb"^[A-Za-z_]+\([^)]*\):/*")
+
+
+def limine_hash(data):
+    """The hash Limine verifies a pinned file against: BLAKE2b-512, hex."""
+    return hashlib.blake2b(data, digest_size=64).hexdigest()
+
+
+def _pinned_relative(uri):
+    path = LIMINE_RESOURCE.sub(b"", uri, count=1)
+    return path.decode("ascii", "replace").lower()
+
+
 class EspRewriter:
-    """Same-length replacement of the image's identities in boot files."""
+    """Same-length replacement of the image's identities in boot files.
+
+    limine.conf may pin a kernel image by hash; each rewritten kernel image
+    must be added (add_kernel_image) before the menu is rewritten, so its
+    pin can name the bytes the install actually writes.
+    """
 
     def __init__(self, identity, *, original_root, original_boot, original_esp_volume_id):
         pairs = [
@@ -443,6 +467,7 @@ class EspRewriter:
         ]
         self.root_argument = f"root=UUID={original_root.lower()}".encode("ascii")
         self.replacements = []
+        self.kernel_hashes = {}
         for old, new in pairs:
             for transform in (str.lower, str.upper):
                 old_bytes, new_bytes = transform(old).encode("ascii"), transform(new).encode("ascii")
@@ -450,19 +475,58 @@ class EspRewriter:
                     raise IdentityError("identity replacement changes length")
                 self.replacements.append((old_bytes, new_bytes))
 
-    def rewrite(self, relative, data):
-        if not is_rewritten_esp_file(relative):
-            return data
-        if len(data) > MAXIMUM_REWRITTEN_FILE:
-            raise IdentityError(f"{relative} is too large to rewrite")
-        if relative != "limine.conf" and self.root_argument not in data:
-            raise IdentityError(f"{relative} does not boot the image's root by UUID")
+    def add_kernel_image(self, relative, data):
+        """Rewrite one kernel image and remember its hash before and after."""
+        rewritten = self.rewrite(relative, data)
+        if relative != "limine.conf" and is_rewritten_esp_file(relative):
+            self.kernel_hashes[relative.lower()] = (limine_hash(data), limine_hash(rewritten))
+        return rewritten
+
+    def _replace(self, relative, data):
         for old, new in self.replacements:
             data = data.replace(old, new)
         for old, _ in self.replacements:
             if old in data:
                 raise IdentityError(f"{relative} still names the image's identity")
         return data
+
+    def _repin(self, data):
+        def repin(match):
+            relative = _pinned_relative(match["uri"])
+            hashes = self.kernel_hashes.get(relative)
+            if hashes is None:
+                raise IdentityError(f"limine.conf pins {relative}, which is not a kernel image of the payload")
+            old, new = hashes
+            if match["hash"].decode("ascii").lower() != old:
+                raise IdentityError(f"limine.conf's hash for {relative} does not match the payload")
+            return match["uri"] + b"#" + new.encode("ascii")
+
+        return LIMINE_PIN.sub(repin, data)
+
+    def pins(self, data):
+        """(relative path, hash) of every file a Limine menu pins."""
+        return [(_pinned_relative(match["uri"]), match["hash"].decode("ascii").lower())
+                for match in LIMINE_PIN.finditer(data)]
+
+    def verify_menu(self, data):
+        """Fail unless every pin in a rewritten menu names its rewritten kernel image."""
+        for relative, pinned in self.pins(data):
+            hashes = self.kernel_hashes.get(relative)
+            if hashes is None or hashes[1] != pinned:
+                raise IdentityError(f"limine.conf's hash for {relative} does not match the kernel image written")
+
+    def rewrite(self, relative, data):
+        if not is_rewritten_esp_file(relative):
+            return data
+        if len(data) > MAXIMUM_REWRITTEN_FILE:
+            raise IdentityError(f"{relative} is too large to rewrite")
+        if relative == "limine.conf":
+            rewritten = self._replace(relative, self._repin(data))
+            self.verify_menu(rewritten)
+            return rewritten
+        if self.root_argument not in data:
+            raise IdentityError(f"{relative} does not boot the image's root by UUID")
+        return self._replace(relative, data)
 
 
 # ── what is already on the disk ──────────────────────────────────────────

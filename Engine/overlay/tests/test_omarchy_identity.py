@@ -230,13 +230,26 @@ class Ext4Tests(unittest.TestCase):
         with self.assertRaisesRegex(IdentityError, "disagree"):
             stream_restamp(identity.ImageRestamper("ext4", NEW_BOOT, len(image)), chunked(image, 4096))
 
-    def test_stream_reader_serves_the_restamped_bytes(self):
+    def test_a_dry_run_restamps_every_copy_without_writing(self):
         image = ext4_image()
-        written = stream_restamp(identity.ImageRestamper("ext4", NEW_BOOT, len(image)), chunked(image, 1 << 20))
-        reader = identity.IdentityStreamReader(
-            io.BytesIO(bytes(image)), identity.ImageRestamper("ext4", NEW_BOOT, len(image)), chunk=8192)
-        served = b"".join(iter(lambda: reader.read(3000), b""))
-        self.assertEqual(served, written)
+        restamper = identity.dry_run_restamp("ext4", io.BytesIO(bytes(image)), len(image), NEW_BOOT)
+        self.assertEqual(sorted(restamper.done), [1024] + [(g * 256 + 1) * 1024 for g in (1, 3, 5, 7, 9)])
+        root = bytearray(0x4001000)
+        root[0x10000:0x11000] = btrfs_superblock(0x10000)
+        root[0x4000000:0x4001000] = btrfs_superblock(0x4000000)
+        restamper = identity.dry_run_restamp("btrfs", io.BytesIO(bytes(root)), len(root), NEW_ROOT)
+        self.assertEqual(restamper.done, [0x10000, 0x4000000])
+
+    def test_a_dry_run_refuses_what_the_install_would_refuse(self):
+        cases = {
+            "meta_bg": (ext4_image(incompat=0x2D2), "unsupported ext4"),
+            "gdt_csum": (ext4_image(ro_compat=0x13), "group descriptor"),
+            "truncated": (ext4_image()[:200 * 1024], "ended before"),
+        }
+        for name, (image, message) in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(IdentityError, message):
+                size = 2560 * 1024 if name == "truncated" else len(image)
+                identity.dry_run_restamp("ext4", io.BytesIO(bytes(image)), size, NEW_BOOT)
 
 
 class DerivationTests(unittest.TestCase):
@@ -305,6 +318,41 @@ class EspRewriterTests(unittest.TestCase):
         self.assertIs(self.rewriter.rewrite("EFI/BOOT/BOOTAA64.EFI", data), data)
         self.assertIs(self.rewriter.rewrite("m1n1/boot.bin", data), data)
         self.assertFalse(identity.is_rewritten_esp_file("EFI/Linux/sub/x.efi"))
+
+    UKI = b"MZ\0\0.cmdline\0root=UUID=" + LEGACY_ROOT.encode() + b" rw quiet\0initrd..."
+
+    def _pinned_menu(self, uki, path="boot():/EFI/Linux/omarchy_linux-aurora.efi"):
+        return (f"/Omarchy\n//linux-aurora\n    protocol: efi\n    path: {path}#{hashlib.blake2b(uki).hexdigest()}\n"
+                f"    cmdline: root=UUID={LEGACY_ROOT} rw\n").encode()
+
+    def test_a_pinned_kernel_image_is_re_pinned_to_the_bytes_written(self):
+        uki = self.UKI
+        written = self.rewriter.add_kernel_image("EFI/Linux/omarchy_linux-aurora.efi", uki)
+        self.assertEqual(identity.limine_hash(uki), hashlib.blake2b(uki, digest_size=64).hexdigest())
+        menu = self._pinned_menu(uki)
+        rewritten = self.rewriter.rewrite("limine.conf", menu)
+        self.assertEqual(len(rewritten), len(menu))
+        self.assertEqual(self.rewriter.pins(rewritten),
+                         [("efi/linux/omarchy_linux-aurora.efi", hashlib.blake2b(written).hexdigest())])
+        self.assertNotIn(hashlib.blake2b(uki).hexdigest().encode(), rewritten)
+        self.rewriter.verify_menu(rewritten)
+        with self.assertRaisesRegex(IdentityError, "does not match the kernel image written"):
+            self.rewriter.verify_menu(menu.replace(LEGACY_ROOT.encode(), self.value.root_uuid.encode()))
+
+    def test_a_pin_that_names_no_payload_kernel_image_is_refused(self):
+        self.rewriter.add_kernel_image("EFI/Linux/omarchy_linux-aurora.efi", self.UKI)
+        cases = {
+            "unknown file": self._pinned_menu(self.UKI, "boot():/EFI/Linux/other.efi"),
+            "stale hash": self._pinned_menu(b"another kernel image"),
+        }
+        for name, menu in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(IdentityError, "limine.conf"):
+                self.rewriter.rewrite("limine.conf", menu)
+        with self.assertRaisesRegex(IdentityError, "not a kernel image of the payload"):
+            identity.EspRewriter(
+                self.value, original_root=LEGACY_ROOT, original_boot=LEGACY_BOOT,
+                original_esp_volume_id=identity.LEGACY_ESP_VOLUME_ID,
+            ).rewrite("limine.conf", self._pinned_menu(self.UKI))
 
     def test_a_kernel_image_that_does_not_boot_the_image_root_is_refused(self):
         with self.assertRaisesRegex(IdentityError, "does not boot"):
