@@ -29,8 +29,18 @@
     /// APFS container `CapacityCeiling` does not match its physical store GPT
     /// partition `Size` (`PlanningError: inconsistent macOS resize metrics`).
     case inconsistentMacOSResizeMetrics = 7
+    /// The image gives every install the same file system identities, so the
+    /// engine refused to put it beside another Omarchy install
+    /// (`AsahiStage1Adapter._prepare_identity`, no `omarchy-per-install-v1`).
+    case secondCopyNeedsNewerImage = 8
 
     static let firmwareTooOldPrefix = "system firmware is older than macOS "
+    /// The fixed parts of the shared-identity refusal; a partition name such
+    /// as `disk0s6` comes before them.
+    static let sharedIdentityRefusalMiddle =
+      " holds another Omarchy install's file systems (or can't be read), "
+    static let sharedIdentityRefusalSuffix =
+      "and this image gives every install the same file system UUIDs, so each would boot the other's partitions; install an image with per-install identities, or replace that install"
 
     /// Exact final-exception messages raised by admission or resume checks in
     /// `omarchy_execution.admit_execution`, `omarchy_runtime` and the Asahi
@@ -48,6 +58,9 @@
       if exception == "PlanningError" {
         return message == "inconsistent macOS resize metrics"
           ? .inconsistentMacOSResizeMetrics : .unclassified
+      }
+      if exception == "AsahiAdapterError", isSharedIdentityRefusal(message) {
+        return .secondCopyNeedsNewerImage
       }
       switch message {
       case "approved extent changed", "approved extent is too small",
@@ -73,6 +86,16 @@
       "ExecutionAdmissionError", "EngineRuntimeError", "AsahiAdapterError",
       "ContractError", "FirmwareRequirementError", "PlanningError",
     ]
+
+    /// `<partition> holds another Omarchy install's file systems ...`, with a
+    /// plain partition name and the rest of the message exactly as raised.
+    static func isSharedIdentityRefusal(_ message: String) -> Bool {
+      let tail = sharedIdentityRefusalMiddle + sharedIdentityRefusalSuffix
+      guard message.hasSuffix(tail) else { return false }
+      let name = message.dropLast(tail.count)
+      return !name.isEmpty && name.count <= 64
+        && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == " ") }
+    }
 
     /// The macOS version a firmware-too-old message names, e.g. "26.6.2".
     static func requiredMacOSVersion(inMessage message: String) -> String? {

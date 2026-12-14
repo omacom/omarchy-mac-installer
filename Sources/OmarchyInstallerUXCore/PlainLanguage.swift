@@ -752,6 +752,16 @@
           remedy:
             "If an earlier resize stalled, restart macOS and choose Installation → Remove Omarchy… from the menu bar to check for and reclaim trapped space. Otherwise copy the error details and check macOS Disk Utility before trying again. \(engineDiagnosticsLocation)"
         )
+      case .secondCopyNeedsNewerImage:
+        return FailureDisplay(
+          headline: "This Omarchy release can’t install a second copy",
+          plainDetail:
+            "Its image gives every installation the same file system identities, so two copies on this Mac could start each other’s files. The installer stopped instead of installing next to your existing Omarchy. \(diskState)",
+          technicalDetail: technicalDetail,
+          remedy: unchanged
+            ? "Install the second copy with a newer Omarchy release. To use this release instead, first select Installation → Remove Omarchy from the menu bar to remove your existing installation."
+            : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)"
+        )
       case .unclassified:
         return FailureDisplay(
           headline: "The installer engine stopped with an error",

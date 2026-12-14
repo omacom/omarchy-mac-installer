@@ -59,6 +59,25 @@
       XCTAssertTrue(try XCTUnwrap(changed.remedy).hasPrefix("Save the error details"))
     }
 
+    func testASecondCopyRefusedForSharedIdentitiesSaysHowToGoOn() throws {
+      let notice = EngineFailureNotice(
+        reason: EngineFailureReason(rawValue: 8) ?? .unclassified,
+        exitStatus: 1, diskUnchanged: true,
+        summary:
+          "omarchy_asahi.AsahiAdapterError: disk0s6 holds another Omarchy install's file systems")
+      let failure = PlainLanguage.failure(for: EngineXPCSubmissionError.engineFailed(notice))
+      XCTAssertEqual(failure.headline, "This Omarchy release can’t install a second copy")
+      XCTAssertTrue(failure.plainDetail.contains("No disk changes were made."))
+      XCTAssertTrue(try XCTUnwrap(failure.remedy).contains("newer Omarchy release"))
+      XCTAssertTrue(try XCTUnwrap(failure.remedy).contains("Remove Omarchy"))
+      XCTAssertFalse(failure.replanAvailable)
+      let changed = PlainLanguage.failure(
+        for: EngineXPCSubmissionError.engineFailed(
+          EngineFailureNotice(
+            reason: notice.reason, exitStatus: 1, diskUnchanged: false, summary: notice.summary)))
+      XCTAssertTrue(try XCTUnwrap(changed.remedy).hasPrefix("Save the error details"))
+    }
+
     func testSpaceCautionsFollowAllocationAndReserveBoundary() {
       let plan = PlanDisplay(
         diskTotalBytes: 245_000_000_000, omarchyBytes: 40_000_000_000,
