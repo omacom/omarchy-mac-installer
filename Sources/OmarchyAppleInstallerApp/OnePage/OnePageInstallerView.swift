@@ -592,7 +592,7 @@ struct OnePageInstallerView: View {
       if session.canInstallAlongside {
         Toggle(
           "Install a second copy of Omarchy",
-          isOn: Binding(get: { session.sideBySide }, set: session.setSideBySide)
+          isOn: Binding(get: { session.sideBySide }, set: { session.setSideBySide($0) })
         )
         .toggleStyle(.checkbox)
         Text("The new copy uses unallocated space. Your existing installation stays in place.")
