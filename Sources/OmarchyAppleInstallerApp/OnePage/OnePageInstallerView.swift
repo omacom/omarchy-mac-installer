@@ -596,6 +596,8 @@ struct OnePageInstallerView: View {
         )
         .toggleStyle(.checkbox)
         .disabled(!session.canInstallAlongside)
+        // The dark theme barely dims a disabled checkbox's label.
+        .opacity(session.canInstallAlongside ? 1 : 0.5)
         Text(
           session.secondCopyUnavailableNote
             ?? ("The new copy uses unallocated space. Your existing installation stays in place."
