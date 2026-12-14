@@ -33,14 +33,18 @@
     /// engine refused to put it beside another Omarchy install
     /// (`AsahiStage1Adapter._prepare_identity`, no `omarchy-per-install-v1`).
     case secondCopyNeedsNewerImage = 8
+    /// The image gives every install the same file system identities and a
+    /// partition outside the target couldn't be read, so the engine couldn't
+    /// rule out another Omarchy install there. May be a first install.
+    case unreadablePartitionBlocksSharedImage = 9
 
     static let firmwareTooOldPrefix = "system firmware is older than macOS "
     /// The fixed parts of the shared-identity refusal; a partition name such
     /// as `disk0s6` comes before them.
-    static let sharedIdentityRefusalMiddle =
-      " holds another Omarchy install's file systems (or can't be read), "
-    static let sharedIdentityRefusalSuffix =
-      "and this image gives every install the same file system UUIDs, so each would boot the other's partitions; install an image with per-install identities, or replace that install"
+    static let sharedIdentityRefusalTail =
+      " holds another Omarchy install's file systems, and this image gives every install the same file system UUIDs, so each would boot the other's partitions; install an image with per-install identities, or replace that install"
+    static let unreadablePartitionRefusalTail =
+      " can't be read, so the installer can't rule out another Omarchy install there, and this image gives every install the same file system UUIDs; install an image with per-install identities"
 
     /// Exact final-exception messages raised by admission or resume checks in
     /// `omarchy_execution.admit_execution`, `omarchy_runtime` and the Asahi
@@ -59,8 +63,13 @@
         return message == "inconsistent macOS resize metrics"
           ? .inconsistentMacOSResizeMetrics : .unclassified
       }
-      if exception == "AsahiAdapterError", isSharedIdentityRefusal(message) {
-        return .secondCopyNeedsNewerImage
+      if exception == "AsahiAdapterError" {
+        if isPartitionRefusal(message, tail: sharedIdentityRefusalTail) {
+          return .secondCopyNeedsNewerImage
+        }
+        if isPartitionRefusal(message, tail: unreadablePartitionRefusalTail) {
+          return .unreadablePartitionBlocksSharedImage
+        }
       }
       switch message {
       case "approved extent changed", "approved extent is too small",
@@ -87,10 +96,9 @@
       "ContractError", "FirmwareRequirementError", "PlanningError",
     ]
 
-    /// `<partition> holds another Omarchy install's file systems ...`, with a
-    /// plain partition name and the rest of the message exactly as raised.
-    static func isSharedIdentityRefusal(_ message: String) -> Bool {
-      let tail = sharedIdentityRefusalMiddle + sharedIdentityRefusalSuffix
+    /// `<partition><tail>`, with a plain partition name and the rest of the
+    /// message exactly as `_prepare_identity` raises it.
+    static func isPartitionRefusal(_ message: String, tail: String) -> Bool {
       guard message.hasSuffix(tail) else { return false }
       let name = message.dropLast(tail.count)
       return !name.isEmpty && name.count <= 64

@@ -134,10 +134,53 @@
       XCTAssertEqual(resize.installName, "Omarchy")
     }
 
-    func testSideBySideNameIsTheNextNumberedCopy() {
-      XCTAssertNil(PlanDisplay.sideBySideName(existingInstallCount: 0))
-      XCTAssertEqual(PlanDisplay.sideBySideName(existingInstallCount: 1), "Omarchy 2")
-      XCTAssertEqual(PlanDisplay.sideBySideName(existingInstallCount: 2), "Omarchy 3")
+    func testSideBySideNameFollowsTheEnginesRuleOverTheReportedNames() {
+      func installs(_ names: [String?]) -> [ExistingInstallDisplay] {
+        names.enumerated().map {
+          ExistingInstallDisplay(
+            sourceIdentifier: "disk0s\($0.offset + 3)", sizeDescription: "1 GB", name: $0.element)
+        }
+      }
+      XCTAssertNil(PlanDisplay.sideBySideName(existing: []))
+      // The cases omarchy_planner.next_install_name is tested with
+      // (test_the_inventory_names_each_install_so_the_app_can_name_the_next).
+      XCTAssertEqual(PlanDisplay.sideBySideName(existing: installs(["Omarchy"])), "Omarchy 2")
+      XCTAssertEqual(
+        PlanDisplay.sideBySideName(existing: installs(["Omarchy", "Omarchy"])), "Omarchy 2")
+      XCTAssertEqual(PlanDisplay.sideBySideName(existing: installs(["Omarchy 2"])), "Omarchy")
+      XCTAssertEqual(
+        PlanDisplay.sideBySideName(existing: installs(["Omarchy", "Omarchy 3"])), "Omarchy 2")
+      XCTAssertEqual(
+        PlanDisplay.sideBySideName(existing: installs(["Omarchy", "Omarchy 2"])), "Omarchy 3")
+      // An engine that reported no name: counted as the first copy.
+      XCTAssertEqual(PlanDisplay.sideBySideName(existing: installs([nil])), "Omarchy 2")
+    }
+
+    func testFinishSetupNamesTheInstallToChoose() {
+      let steps = PlainLanguage.recoverySteps(
+        for: ["enterOneTrueRecovery", "authenticateMachineOwner"], installName: "Omarchy 2")
+      XCTAssertEqual(
+        steps.last?.detail,
+        "Choose Omarchy 2, click Continue, then sign in with your macOS account.")
+      XCTAssertEqual(
+        PlainLanguage.recoverySteps(for: ["authenticateMachineOwner"]).last?.detail,
+        "Choose Omarchy, click Continue, then sign in with your macOS account.")
+    }
+
+    func testASecondCopyFromAReleaseWithSharedIdentitiesIsExplained() {
+      let failure = PlainLanguage.failure(for: InstallerPlanPreparationError.secondCopyUnsupported)
+      XCTAssertEqual(failure.headline, "This Omarchy release can’t install a second copy")
+      XCTAssertTrue(failure.plainDetail.contains("nothing on the disk changed"))
+      XCTAssertEqual(
+        PlainLanguage.secondCopyUnsupportedNote,
+        "This release can’t install a second copy yet. A newer Omarchy release will.")
+      let unreadable = PlainLanguage.failure(
+        for: EngineXPCSubmissionError.engineFailed(
+          EngineFailureNotice(
+            reason: .unreadablePartitionBlocksSharedImage, exitStatus: 1, diskUnchanged: true,
+            summary: "omarchy_asahi.AsahiAdapterError: disk0s4 can't be read")))
+      XCTAssertEqual(unreadable.headline, "The installer couldn’t read a partition on this disk")
+      XCTAssertFalse(unreadable.headline.contains("second copy"))
     }
 
     func testHeaderNamesTheChosenSizeOnceThereIsOne() {

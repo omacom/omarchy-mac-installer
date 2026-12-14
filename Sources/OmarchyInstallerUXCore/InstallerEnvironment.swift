@@ -220,12 +220,16 @@
   public struct ExistingInstallDisplay: Equatable, Sendable, Identifiable {
     public let sourceIdentifier: String
     public let sizeDescription: String
+    /// The install's startup volume name ("Omarchy", "Omarchy 2") as the
+    /// engine's inventory reports it; nil when it reported none.
+    public let name: String?
 
     public var id: String { sourceIdentifier }
 
-    public init(sourceIdentifier: String, sizeDescription: String) {
+    public init(sourceIdentifier: String, sizeDescription: String, name: String? = nil) {
       self.sourceIdentifier = sourceIdentifier
       self.sizeDescription = sizeDescription
+      self.name = name
     }
   }
 
@@ -325,17 +329,12 @@
       return remaining - min(remaining, allocation)
     }
 
-    /// The name a side-by-side copy is expected to take next to
-    /// `existingInstallCount` installs. The engine picks the first free
-    /// "Omarchy N" from the real volume names; this assumes the existing
-    /// copies are "Omarchy" through "Omarchy <count>".
-    public static func sideBySideName(existingInstallCount: Int) -> String? {
-      guard existingInstallCount > 0 else { return nil }
-      let taken = Set(
-        (1...existingInstallCount).map {
-          $0 == 1 ? OmarchyInstallName.base : "\(OmarchyInstallName.base) \($0)"
-        })
-      return OmarchyInstallName.next(taken: taken)
+    /// The name a side-by-side copy takes next to `existing`: the engine's
+    /// rule (the first free "Omarchy N") over the names its inventory
+    /// reported, so the app says what the engine will make.
+    public static func sideBySideName(existing: [ExistingInstallDisplay]) -> String? {
+      guard !existing.isEmpty else { return nil }
+      return OmarchyInstallName.next(existing: existing.map(\.name))
     }
   }
 
@@ -782,9 +781,27 @@
     /// What each release channel's verified catalog offers this Mac. Read
     /// only: it never records a catalog or starts a download.
     func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability]
+    /// Whether the release this Mac would install can go beside an existing
+    /// Omarchy install: its image must give each install its own file system
+    /// identities. Fetches the signed catalog and the image's small metadata,
+    /// never the payload, and records nothing.
+    func secondCopyAvailability() async -> SecondCopyAvailability
+  }
+
+  /// What the pinned image says about installing a second copy.
+  public enum SecondCopyAvailability: Equatable, Sendable {
+    /// The image declares per-install file system identities.
+    case available
+    /// The image gives every install the same identities; the engine would
+    /// refuse a second copy, so the app doesn't offer one.
+    case releaseUnsupported
+    /// Not known (offline, catalog unreadable). The checkbox stays offered and
+    /// plan preparation checks the image again before any download.
+    case unknown
   }
 
   extension InstallerEnvironment {
+    public func secondCopyAvailability() async -> SecondCopyAvailability { .unknown }
     public func inspectRecoveryAccount() async throws -> RecoveryAccountReply? { nil }
     public func prepareRecoveryHandoff(ticket: String) async throws -> RecoveryAccountReply {
       throw AccountSetupFailure("Recovery handoff is unavailable in this environment.")

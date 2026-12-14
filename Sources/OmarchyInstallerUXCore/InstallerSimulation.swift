@@ -6,7 +6,7 @@
   public enum InstallerSimulationScenario: String, CaseIterable, Identifiable, Sendable {
     case success, freeSpace
     case apfsShrinkActive, apfsShrinkExtendedWaitActive, apfsShrinkExtendedWaitQuiet
-    case unsupported, engineUnavailable, existingInstall, missingHelper
+    case unsupported, engineUnavailable, existingInstall, secondCopyUnsupported, missingHelper
     case downloadFailure, invalidDownload, outdatedInstaller, planFailure, insufficientSpace,
       tightDisk, reserveColorPreview, lowReserve
     case noMacRelease, modelNotOnChannel, channelUnreachable
@@ -26,6 +26,7 @@
       case .unsupported: "Unsupported Mac"
       case .engineUnavailable: "Engine unavailable"
       case .existingInstall: "Existing installation"
+      case .secondCopyUnsupported: "Existing installation · release can’t install a second copy"
       case .skippedRecoveryAccount: "Existing installation · recovery account skipped"
       case .startedRecoveryAccount: "Existing installation · recovery account unfinished"
       case .missingHelper: "Installation service missing"
@@ -96,6 +97,8 @@
         "Recovery finished but the optional recovery account was skipped. The page says Omarchy is already installed without an inline recovery-password note. Installation → Set Up Recovery Password… shows the Recovery steps with Shut down, which shows the simulated shutdown message, and Cancel returns."
       case .startedRecoveryAccount:
         "Recovery finished and a recovery account was started but never authorized. The page says Omarchy is already installed with an Optional note about finishing it. Installation → Finish Recovery Password… shows the resume and authorize steps with Shut down, and Cancel returns."
+      case .secondCopyUnsupported:
+        "The pinned image gives every install the same file system identities. The Install a second copy checkbox is shown but disabled, with a short explanation, and nothing is downloaded."
       case .channelUnreachable:
         "The test channel's catalog address returns 404. Its channel label says Couldn’t load, and Continue reports a server problem, never a missing Mac release."
       default:
@@ -114,6 +117,7 @@
     private let lock = NSLock()
     private var approved = false
     private var attempts = 0
+    private var plannedInstallName = OmarchyInstallName.base
     private var cancelled = false
     private var prefetchGeneration = UUID()
     private var prefetchTask: Task<Void, Never>?
@@ -388,20 +392,24 @@
       }
     }
 
+    private var offersSecondCopy: Bool {
+      [.existingInstall, .secondCopyUnsupported].contains(scenario)
+    }
+
     public func inspect() async throws -> HostDisplay {
       try await tick()
+      let existing =
+        offersSecondCopy || [.skippedRecoveryAccount, .startedRecoveryAccount].contains(scenario)
       return HostDisplay(
-        chipAndSpace: "Simulated Mac · 464 GB free", supported: engineSupported,
+        // Beside an existing install the free space is the side-by-side
+        // layout's unallocated space, the same the Plan Review bar shows.
+        chipAndSpace: existing
+          ? "Simulated Mac · \(PlainLanguage.bytes(Self.sideBySideFreeBytes)) free"
+          : "Simulated Mac · 464 GB free",
+        supported: engineSupported,
         blockingReason: scenario == .engineUnavailable ? PlainLanguage.engineUnavailable : nil,
-        existingInstalls: [.existingInstall, .skippedRecoveryAccount, .startedRecoveryAccount]
-          .contains(scenario)
-          ? [
-            ExistingInstallDisplay(
-              sourceIdentifier: "Simulated disk",
-              sizeDescription: PlainLanguage.bytes(Self.sideBySideKeptBytes))
-          ]
-          : [],
-        canInstallAlongside: scenario == .existingInstall,
+        existingInstalls: existing ? Self.sideBySideExisting : [],
+        canInstallAlongside: offersSecondCopy,
         unsupportedModel: scenario == .unsupported
           ? UnsupportedModelDisplay(
             deviceIdentifier: "apple,j614s", modelIdentifier: "Mac16,8",
@@ -498,8 +506,14 @@
       try await tick()
       beginSimulatedPrefetchIfNeeded()
       if sideBySide {
-        return .plan(sideBySidePlan(omarchyBytes: omarchyBytes))
+        if scenario == .secondCopyUnsupported {
+          throw InstallerPlanPreparationError.secondCopyUnsupported
+        }
+        let plan = sideBySidePlan(omarchyBytes: omarchyBytes)
+        lock.withLock { plannedInstallName = plan.installName }
+        return .plan(plan)
       }
+      lock.withLock { plannedInstallName = OmarchyInstallName.base }
       let initial: UInt64 = 137_438_953_472
       let maximum: UInt64 =
         scenario == .allocationClamped && omarchyBytes != nil
@@ -515,6 +529,16 @@
           maximumBytes: maximum,
           fixedMacOSBytes: scenario == .freeSpace ? 100_000_000_000 : nil))
     }
+
+    public func secondCopyAvailability() async -> SecondCopyAvailability {
+      scenario == .secondCopyUnsupported ? .releaseUnsupported : .available
+    }
+
+    static let sideBySideExisting = [
+      ExistingInstallDisplay(
+        sourceIdentifier: "Simulated disk",
+        sizeDescription: PlainLanguage.bytes(sideBySideKeptBytes), name: OmarchyInstallName.base)
+    ]
 
     /// A 1 TB Mac with macOS, an existing (encrypted) Omarchy, and 245 GB
     /// left unallocated: the layout a second copy installs into.
@@ -532,7 +556,7 @@
         maximumBytes: maximum,
         fixedMacOSBytes: Self.sideBySideMacOSBytes,
         keptOmarchyBytes: [Self.sideBySideKeptBytes],
-        newInstallName: PlanDisplay.sideBySideName(existingInstallCount: 1))
+        newInstallName: PlanDisplay.sideBySideName(existing: Self.sideBySideExisting))
     }
 
     public func approve() throws {
@@ -605,9 +629,9 @@
         ? HandoffDisplay(
           headline: next == .enterRecovery
             ? PlainLanguage.recoveryHeadline : PlainLanguage.mediaHeadline,
-          steps: PlainLanguage.recoverySteps(for: [
-            "enterOneTrueRecovery", "authenticateMachineOwner",
-          ])) : nil
+          steps: PlainLanguage.recoverySteps(
+            for: ["enterOneTrueRecovery", "authenticateMachineOwner"],
+            installName: lock.withLock { plannedInstallName })) : nil
       return CompletionDisplay(
         nextAction: next, headline: PlainLanguage.doneHeadline,
         subheadline: PlainLanguage.nextActionMessage(next), verified: [], handoff: handoff)

@@ -54,6 +54,9 @@ struct EngineInstallCandidate: Codable, Equatable, Sendable {
   let identityDigest: String?
   let recommendedInstallBytes: UInt64?
   let recommendedContainerBytes: UInt64?
+  /// A replace candidate's stub volume name ("Omarchy 2"): display data the
+  /// engine reports so the app names a side-by-side copy as it will.
+  let installName: String?
 }
 
 struct EnginePlanMessage: Codable, Equatable, Sendable {
@@ -217,6 +220,14 @@ struct EngineTranscriptDecoder: Sendable {
             candidateKeys.formUnion([
               "recommended_install_bytes", "recommended_container_bytes",
             ])
+          }
+          if candidate["kind"] as? String == "replace", candidate["install_name"] != nil {
+            guard let name = candidate["install_name"] as? String,
+              Self.isInstallNameText(name)
+            else {
+              throw EngineContractError.invalidMessage(lineNumber)
+            }
+            candidateKeys.insert("install_name")
           }
           try requireKeys(
             candidate,
@@ -444,6 +455,15 @@ struct EngineTranscriptDecoder: Sendable {
       return false
     }
     return plan.offsetBytes == candidateEnd - plan.lengthBytes
+  }
+
+  /// Same rule as the engine's `omarchy_contract.is_install_name_text`.
+  static func isInstallNameText(_ value: String) -> Bool {
+    !value.isEmpty && value.count <= 127
+      && value == value.trimmingCharacters(in: .whitespacesAndNewlines)
+      && value.unicodeScalars.allSatisfy {
+        !CharacterSet.controlCharacters.contains($0)
+      }
   }
 
   private func requireKeys(

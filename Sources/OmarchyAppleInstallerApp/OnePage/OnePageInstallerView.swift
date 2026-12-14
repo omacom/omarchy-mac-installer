@@ -589,16 +589,20 @@ struct OnePageInstallerView: View {
       .font(OmarchyTheme.body)
       .foregroundStyle(OmarchyTheme.secondaryText)
       .fixedSize(horizontal: false, vertical: true)
-      if session.canInstallAlongside {
+      if session.offersSecondCopy {
         Toggle(
           "Install a second copy of Omarchy",
           isOn: Binding(get: { session.sideBySide }, set: { session.setSideBySide($0) })
         )
         .toggleStyle(.checkbox)
+        .disabled(!session.canInstallAlongside)
         Text(
-          "The new copy uses unallocated space. Your existing installation stays in place."
-            + (session.sideBySideName.map { " The new copy appears as “\($0)” in Startup Options." }
-              ?? "")
+          session.secondCopyUnavailableNote
+            ?? ("The new copy uses unallocated space. Your existing installation stays in place."
+              + (session.sideBySideName.map {
+                " The new copy appears as “\($0)” in Startup Options."
+              }
+                ?? ""))
         )
         .font(OmarchyTheme.body)
         .foregroundStyle(OmarchyTheme.secondaryText)

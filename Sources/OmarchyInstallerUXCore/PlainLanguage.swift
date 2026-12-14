@@ -24,6 +24,10 @@
     // MARK: Screen A2 — Existing install
 
     public static let existingInstallHeadline = "Omarchy is already installed"
+    /// Beside the disabled "Install a second copy" checkbox when the pinned
+    /// image gives every install the same file system identities.
+    public static let secondCopyUnsupportedNote =
+      "This release can’t install a second copy yet. A newer Omarchy release will."
     public static let setUpRecoveryAccount = "Set Up Recovery Password…"
     public static let recoveryAccountSetupHeadline = "Set up a recovery password"
     public static let finishRecoveryAccount = "Finish Recovery Password…"
@@ -322,9 +326,12 @@
     public static let mediaHeadline = "Connect the installation media"
 
     /// Numbered plain-language steps for the signed `requiredHumanSteps`
-    /// tokens. Unknown tokens are surfaced rather than dropped.
+    /// tokens. Unknown tokens are surfaced rather than dropped. `installName`
+    /// is the Startup Options name of the install to finish ("Omarchy 2" for
+    /// a second copy), so the owner doesn't pick the existing one.
     public static func recoverySteps(
-      for requiredHumanSteps: [String]
+      for requiredHumanSteps: [String],
+      installName: String = OmarchyInstallName.base
     ) -> [RecoveryStep] {
       var steps = [RecoveryStep]()
       var number = 1
@@ -343,7 +350,7 @@
       func authenticate() {
         append(
           "Finish installation",
-          "Choose Omarchy, click Continue, then sign in with your macOS account.")
+          "Choose \(installName), click Continue, then sign in with your macOS account.")
       }
       for token in requiredHumanSteps {
         switch token {
@@ -762,6 +769,16 @@
             ? "Install the second copy with a newer Omarchy release. To use this release instead, first select Installation → Remove Omarchy from the menu bar to remove your existing installation."
             : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)"
         )
+      case .unreadablePartitionBlocksSharedImage:
+        return FailureDisplay(
+          headline: "The installer couldn’t read a partition on this disk",
+          plainDetail:
+            "This release gives every installation the same file system identities, so it only installs where it can confirm no other Omarchy is on the disk, and one partition couldn’t be read. \(diskState)",
+          technicalDetail: technicalDetail,
+          remedy: unchanged
+            ? "Check the partition named in the error details with Disk Utility, or install with a newer Omarchy release."
+            : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)"
+        )
       case .unclassified:
         return FailureDisplay(
           headline: "The installer engine stopped with an error",
@@ -1064,6 +1081,15 @@
             technicalDetail: technical,
             remedy:
               "If an earlier resize stalled, restart macOS first. Then choose Check again to inspect whether Installation → Remove Omarchy… can reclaim the trapped space, or review the disk layout in Disk Utility."
+          )
+        case .secondCopyUnsupported:
+          return FailureDisplay(
+            headline: "This Omarchy release can’t install a second copy",
+            plainDetail:
+              "Its image gives every installation the same file system identities, so two copies on this Mac could start each other’s files. Installation has not started, and nothing on the disk changed.",
+            technicalDetail: technical,
+            remedy:
+              "Install the second copy with a newer Omarchy release. To use this release instead, first select Installation → Remove Omarchy from the menu bar to remove your existing installation."
           )
         default:
           return FailureDisplay(

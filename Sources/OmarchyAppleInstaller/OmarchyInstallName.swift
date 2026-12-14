@@ -20,6 +20,14 @@ public enum OmarchyInstallName {
     return value >= 2
   }
 
+  /// The name the engine gives a new install beside existing ones named
+  /// `existing` (the inventory's `install_name`s; nil for an engine that
+  /// didn't report one, counted as "Omarchy"). Duplicates count once, as in
+  /// `next_install_name`: two installs both named "Omarchy" make "Omarchy 2".
+  public static func next(existing: [String?]) -> String {
+    next(taken: Set(existing.map { $0 ?? base }))
+  }
+
   /// "Omarchy", or the first "Omarchy N" (N >= 2) not in `taken`.
   public static func next(taken: Set<String>) -> String {
     guard taken.contains(base) else { return base }

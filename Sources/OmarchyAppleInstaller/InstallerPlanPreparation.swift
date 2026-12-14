@@ -8,6 +8,9 @@
     case inventoryUnavailable
     case engineVersionUnavailable
     case trappedMacOSContainer(partitionSizeBytes: UInt64, containerCeilingBytes: UInt64)
+    /// A second copy was asked for, but the pinned image gives every install
+    /// the same file system identities (no `omarchy-per-install-v1`).
+    case secondCopyUnsupported
   }
 
   public protocol InstallerPlanExecuting: Sendable {

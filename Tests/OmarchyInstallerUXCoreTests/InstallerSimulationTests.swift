@@ -42,6 +42,55 @@
       XCTAssertEqual(plan.diskTotalBytes, 994_662_584_320)
     }
 
+    func testAReleaseWithSharedIdentitiesShowsTheSecondCopyCheckboxDisabled() async {
+      let session = InstallerSession(
+        environment: InstallerSimulationEnvironment(
+          scenario: .secondCopyUnsupported, delay: .zero))
+      await session.inspect()
+      guard case .existingInstallRefused = session.phase else {
+        return XCTFail("Expected the existing install page")
+      }
+      XCTAssertEqual(session.secondCopyAvailability, .releaseUnsupported)
+      XCTAssertTrue(session.offersSecondCopy)
+      XCTAssertFalse(session.canInstallAlongside)
+      XCTAssertEqual(session.secondCopyUnavailableNote, PlainLanguage.secondCopyUnsupportedNote)
+      session.setSideBySide(true)
+      XCTAssertFalse(session.sideBySide)
+      await session.continueToPlan()
+      guard case .existingInstallRefused = session.phase else {
+        return XCTFail("Nothing may be fetched for a second copy the release refuses")
+      }
+
+      let supported = InstallerSession(
+        environment: InstallerSimulationEnvironment(scenario: .existingInstall, delay: .zero))
+      await supported.inspect()
+      XCTAssertEqual(supported.secondCopyAvailability, .available)
+      XCTAssertTrue(supported.canInstallAlongside)
+      XCTAssertNil(supported.secondCopyUnavailableNote)
+    }
+
+    func testTheSimulatedHeaderFreeSpaceIsTheSideBySideBarsFreeSpace() async throws {
+      let environment = InstallerSimulationEnvironment(scenario: .existingInstall, delay: .zero)
+      let host = try await environment.inspect()
+      XCTAssertEqual(
+        host.chipAndSpace,
+        "Simulated Mac · \(PlainLanguage.bytes(InstallerSimulationEnvironment.sideBySideFreeBytes)) free"
+      )
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      session.setSideBySide(true)
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      guard case .planReview(let plan, _) = session.phase else {
+        return XCTFail("Expected disk review")
+      }
+      // Before the copy takes any of it, the bar's unallocated space is the
+      // header's free space.
+      XCTAssertEqual(
+        plan.diskTotalBytes - plan.macOSBytes(for: 0) - plan.keptBytes,
+        InstallerSimulationEnvironment.sideBySideFreeBytes)
+    }
+
     func testMacOSAlreadyBelowItsReserveIsRefusedWithTheDeficit() async {
       // As in the planner: no space can be taken from macOS, so the shortfall
       // is Omarchy's 40 GB minimum plus the 3 GB below the 38 GB reserve.
@@ -167,11 +216,13 @@
           }
           XCTAssertFalse(session.canStartInstallation)
           continue
-        case .existingInstall, .skippedRecoveryAccount, .startedRecoveryAccount:
+        case .existingInstall, .secondCopyUnsupported, .skippedRecoveryAccount,
+          .startedRecoveryAccount:
           guard case .existingInstallRefused = session.phase else { return XCTFail(scenario.title) }
-          XCTAssertEqual(session.canSetUpRecoveryAccount, scenario != .existingInstall)
+          let offersCopy = [.existingInstall, .secondCopyUnsupported].contains(scenario)
+          XCTAssertEqual(session.canSetUpRecoveryAccount, !offersCopy)
           XCTAssertEqual(session.recoveryAccountStarted, scenario == .startedRecoveryAccount)
-          if scenario != .existingInstall {
+          if !offersCopy {
             session.setUpRecoveryAccount()
             XCTAssertTrue(session.shutDown())
             XCTAssertTrue(
