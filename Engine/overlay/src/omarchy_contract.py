@@ -560,6 +560,16 @@ def _validate_inspection(payload):
         raise ContractError("invalid inspection")
 
 
+def is_install_name_text(value):
+    """A volume name an existing install's stub carries ("Omarchy 2")."""
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 127
+        and value == value.strip()
+        and all(character.isprintable() for character in value)
+    )
+
+
 def normalized_inventory(system_store_identifier, candidates):
     return _inventory_payload(system_store_identifier, candidates)
 
@@ -626,7 +636,17 @@ def _validate_candidate(candidate):
         "replace",
     ):
         keys.add("identity_digest")
+    if (
+        isinstance(candidate, dict)
+        and candidate.get("kind") == "replace"
+        and "install_name" in candidate
+    ):
+        keys.add("install_name")
     _require_exact_keys(candidate, keys)
+    if "install_name" in keys and not is_install_name_text(
+        candidate["install_name"]
+    ):
+        raise ContractError("invalid candidate install name")
     if (
         candidate["kind"] not in ("free", "resize", "repair", "replace")
         or not PARTITION_IDENTIFIER.fullmatch(

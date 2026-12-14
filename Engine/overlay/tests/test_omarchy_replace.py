@@ -36,7 +36,7 @@ sys.path.insert(
 import omarchy_asahi  # noqa: E402
 import omarchy_execution  # noqa: E402
 import omarchy_stage1  # noqa: E402
-from omarchy_contract import ContractError, Journal  # noqa: E402
+from omarchy_contract import ContractError, Journal, normalized_inventory  # noqa: E402
 from omarchy_planner import (  # noqa: E402
     PlanningError,
     collect_existing_installs,
@@ -298,6 +298,43 @@ class NumberedCopyTests(unittest.TestCase):
             candidates[1]["identity_digest"],
             replace_identity_digest(second, "Omarchy 2", "VGID-2"),
         )
+        self.assertEqual(
+            [candidate["install_name"] for candidate in candidates],
+            ["Omarchy", "Omarchy 2"],
+        )
+
+    def test_the_inventory_names_each_install_so_the_app_can_name_the_next(self):
+        # The app's OmarchyInstallName.next (Swift) must agree with
+        # next_install_name over the names the inventory reports, including
+        # two installs that share a name.
+        from omarchy_planner import next_install_name
+
+        cases = {
+            ("Omarchy",): "Omarchy 2",
+            ("Omarchy", "Omarchy"): "Omarchy 2",
+            ("Omarchy 2",): "Omarchy",
+            ("Omarchy", "Omarchy 3"): "Omarchy 2",
+        }
+        for labels, expected in cases.items():
+            with self.subTest(labels=labels):
+                parts = []
+                for index, label in enumerate(labels):
+                    members = existing_install_parts(start=(500 + 200 * index) * GIB)
+                    for offset, item in enumerate(members):
+                        item.name = f"disk0s{3 + 4 * index + offset}"
+                        item.uuid += f"-{index}"
+                    members[0].os = [stub_os(label=label, vgid=f"VGID-{index}")]
+                    parts.extend(members)
+                installer = FakeInstaller(parts)
+                inventory = collect_inventory(installer, [], [], STUB_SIZE, ALIGN)
+                names = [candidate["install_name"] for candidate in inventory["candidates"]
+                         if candidate["kind"] == "replace"]
+                self.assertEqual(sorted(names), sorted(labels))
+                self.assertEqual(next_install_name(installer.parts, "Omarchy"), expected)
+                normalized = normalized_inventory(
+                    inventory["system_store_identifier"], inventory["candidates"])
+                self.assertEqual(sorted(candidate["install_name"] for candidate in normalized["candidates"]),
+                                 sorted(labels))
 
     def test_lookalike_labels_are_not_detected(self):
         for label in ("Omarchy 02", "Omarchy 1", "Omarchy Dev", "Omarchy2"):

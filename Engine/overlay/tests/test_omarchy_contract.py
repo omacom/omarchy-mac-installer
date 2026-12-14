@@ -60,6 +60,20 @@ class ResumableJournalTests(unittest.TestCase):
             with self.assertRaises(ContractError):
                 normalized_inventory("disk0", [incomplete])
 
+    def test_a_replace_candidate_may_name_its_install(self):
+        candidate = dict(
+            self.candidate, kind="replace", identity_digest="sha256:" + "a" * 64)
+        plain = normalized_inventory("disk0", [candidate])
+        named = normalized_inventory("disk0", [dict(candidate, install_name="Omarchy 2")])
+        self.assertEqual(named["candidates"][0]["install_name"], "Omarchy 2")
+        # The name is display data: it never changes the layout identity.
+        self.assertEqual(named["layout_digest"], plain["layout_digest"])
+        for value in ("", " Omarchy", "Omarchy\n", 2, None, "x" * 128):
+            with self.subTest(value=value), self.assertRaises(ContractError):
+                normalized_inventory("disk0", [dict(candidate, install_name=value)])
+        with self.assertRaises(ContractError):
+            normalized_inventory("disk0", [dict(self.candidate, install_name="Omarchy")])
+
     def test_resume_keeps_recommendations_above_retained_safety_limits(self):
         candidate = dict(
             self.candidate,

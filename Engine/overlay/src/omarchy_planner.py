@@ -316,6 +316,9 @@ def collect_existing_installs(
                     stub_label,
                     getattr(stubs[0], "vgid", None),
                 ),
+                # The app names a side-by-side copy by next_install_name's
+                # rule over these, so it says what the engine will make.
+                "install_name": stub_label,
             }
         )
     return candidates

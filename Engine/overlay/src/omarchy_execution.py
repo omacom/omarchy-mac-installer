@@ -305,6 +305,16 @@ def _validate_inventory(inventory):
     }
 
 
+def _is_install_name_text(value):
+    # Same rule as omarchy_contract.is_install_name_text.
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 127
+        and value == value.strip()
+        and all(character.isprintable() for character in value)
+    )
+
+
 def _validate_candidate(candidate):
     keys = set(COMMON_CANDIDATE_KEYS)
     recommendation_keys = {
@@ -321,7 +331,17 @@ def _validate_candidate(candidate):
         "replace",
     ):
         keys.add("identity_digest")
+    if (
+        isinstance(candidate, dict)
+        and candidate.get("kind") == "replace"
+        and "install_name" in candidate
+    ):
+        keys.add("install_name")
     if not isinstance(candidate, dict) or set(candidate) != keys:
+        raise ExecutionAdmissionError("invalid live candidate")
+    if "install_name" in keys and not _is_install_name_text(
+        candidate["install_name"]
+    ):
         raise ExecutionAdmissionError("invalid live candidate")
     if (
         candidate["kind"] not in ("free", "resize", "repair", "replace")
