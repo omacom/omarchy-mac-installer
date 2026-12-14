@@ -477,7 +477,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     return .plan(
       Self.planDisplay(
         review: prepared.review, host: freshHost, recommendation: recommendation,
-        reservedBytes: planningReserve
+        reservedBytes: planningReserve,
+        keptOmarchyBytes: sideBySide
+          ? InstallerAllocationRecommendation.keptInstallBytes(inventory: inventory) : []
       ))
   }
 
@@ -821,12 +823,17 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     review: InstallerPlanReview,
     host: AppleSiliconHostInspection,
     recommendation: InstallerAllocationRecommendation,
-    reservedBytes: UInt64 = 0
+    reservedBytes: UInt64 = 0,
+    keptOmarchyBytes: [UInt64] = []
   ) -> PlanDisplay {
     let length = review.plan.lengthBytes
+    // A side-by-side copy only uses free space, so the existing installs it
+    // keeps are drawn beside it and counted in the disk's total.
+    let kept = review.plan.candidateKind == "free" ? keptOmarchyBytes : []
     let total =
       review.plan.candidateKind == "free"
       ? host.storage.containerSizeBytes + recommendation.candidate.lengthBytes
+        + kept.reduce(0, +)
       : max(host.storage.containerSizeBytes, length)
 
     return PlanDisplay(
@@ -842,7 +849,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         && recommendation.candidate.sourceIdentifier == host.storage.physicalStoreIdentifier
         ? host.storage.containerFreeBytes - min(host.storage.containerFreeBytes, reservedBytes)
         : nil,
-      recommendedOmarchyBytes: recommendation.candidate.recommendedInstallBytes
+      recommendedOmarchyBytes: recommendation.candidate.recommendedInstallBytes,
+      keptOmarchyBytes: kept,
+      newInstallName: PlanDisplay.sideBySideName(existingInstallCount: kept.count)
     )
   }
 

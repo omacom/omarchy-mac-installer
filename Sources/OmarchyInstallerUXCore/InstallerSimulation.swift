@@ -395,7 +395,11 @@
         blockingReason: scenario == .engineUnavailable ? PlainLanguage.engineUnavailable : nil,
         existingInstalls: [.existingInstall, .skippedRecoveryAccount, .startedRecoveryAccount]
           .contains(scenario)
-          ? [ExistingInstallDisplay(sourceIdentifier: "Simulated disk", sizeDescription: "137 GB")]
+          ? [
+            ExistingInstallDisplay(
+              sourceIdentifier: "Simulated disk",
+              sizeDescription: PlainLanguage.bytes(Self.sideBySideKeptBytes))
+          ]
           : [],
         canInstallAlongside: scenario == .existingInstall,
         unsupportedModel: scenario == .unsupported
@@ -493,6 +497,9 @@
       progress(AssetProgressUpdate(stage: .planning))
       try await tick()
       beginSimulatedPrefetchIfNeeded()
+      if sideBySide {
+        return .plan(sideBySidePlan(omarchyBytes: omarchyBytes))
+      }
       let initial: UInt64 = 137_438_953_472
       let maximum: UInt64 =
         scenario == .allocationClamped && omarchyBytes != nil
@@ -502,12 +509,30 @@
       let length = scenario == .allocationAligned ? requested - requested % unit : requested
       return .plan(
         PlanDisplay(
-          diskTotalBytes: (scenario == .freeSpace || sideBySide)
-            ? 900_000_000_000 : 994_662_584_320,
+          diskTotalBytes: scenario == .freeSpace ? 900_000_000_000 : 994_662_584_320,
           omarchyBytes: length,
           bindingDigest: "simulation-\(length)", minimumBytes: 80_000_000_000,
           maximumBytes: maximum,
-          fixedMacOSBytes: (scenario == .freeSpace || sideBySide) ? 100_000_000_000 : nil))
+          fixedMacOSBytes: scenario == .freeSpace ? 100_000_000_000 : nil))
+    }
+
+    /// A 1 TB Mac with macOS, an existing (encrypted) Omarchy, and 245 GB
+    /// left unallocated: the layout a second copy installs into.
+    static let sideBySideKeptBytes: UInt64 = 545_000_000_000
+    static let sideBySideMacOSBytes: UInt64 = 204_662_584_320
+    static let sideBySideFreeBytes: UInt64 = 245_000_000_000
+
+    private func sideBySidePlan(omarchyBytes: UInt64?) -> PlanDisplay {
+      let maximum = Self.sideBySideFreeBytes
+      let length = min(maximum, max(80_000_000_000, omarchyBytes ?? 137_438_953_472))
+      return PlanDisplay(
+        diskTotalBytes: Self.sideBySideMacOSBytes + Self.sideBySideKeptBytes + maximum,
+        omarchyBytes: length,
+        bindingDigest: "simulation-side-by-side-\(length)", minimumBytes: 80_000_000_000,
+        maximumBytes: maximum,
+        fixedMacOSBytes: Self.sideBySideMacOSBytes,
+        keptOmarchyBytes: [Self.sideBySideKeptBytes],
+        newInstallName: PlanDisplay.sideBySideName(existingInstallCount: 1))
     }
 
     public func approve() throws {

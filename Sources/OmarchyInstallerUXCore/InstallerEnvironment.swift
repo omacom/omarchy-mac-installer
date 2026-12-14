@@ -252,6 +252,11 @@
     /// existing install and reuses its exact extent, so there is nothing to
     /// drag; showing a divider there invites a re-plan the engine refuses.
     public let isResizable: Bool
+    /// Existing Omarchy installs a side-by-side plan leaves in place. Part of
+    /// `diskTotalBytes`, so the bar's segments add up to the real disk.
+    public let keptOmarchyBytes: [UInt64]
+    /// The Startup Options name of a side-by-side copy, such as "Omarchy 2".
+    public let newInstallName: String?
 
     public init(
       diskTotalBytes: UInt64,
@@ -262,8 +267,12 @@
       maximumBytes: UInt64? = nil,
       fixedMacOSBytes: UInt64? = nil,
       macOSFreeBeforeAllocationBytes: UInt64? = nil,
-      recommendedOmarchyBytes: UInt64? = nil
+      recommendedOmarchyBytes: UInt64? = nil,
+      keptOmarchyBytes: [UInt64] = [],
+      newInstallName: String? = nil
     ) {
+      self.keptOmarchyBytes = keptOmarchyBytes
+      self.newInstallName = newInstallName
       self.diskTotalBytes = diskTotalBytes
       self.omarchyBytes = omarchyBytes
       self.bindingDigest = bindingDigest
@@ -302,12 +311,31 @@
       return cautions
     }
 
+    public var keptBytes: UInt64 { keptOmarchyBytes.reduce(0, +) }
+
+    /// The name the new install shows in Startup Options.
+    public var installName: String { newInstallName ?? OmarchyInstallName.base }
+
     public func macOSBytes(for allocation: UInt64) -> UInt64 {
-      fixedMacOSBytes ?? (diskTotalBytes - min(diskTotalBytes, allocation))
+      fixedMacOSBytes ?? (diskTotalBytes - min(diskTotalBytes, allocation + keptBytes))
     }
     public func unallocatedBytes(for allocation: UInt64) -> UInt64 {
-      let remaining = diskTotalBytes - min(diskTotalBytes, macOSBytes(for: allocation))
+      let used = macOSBytes(for: allocation) + keptBytes
+      let remaining = diskTotalBytes - min(diskTotalBytes, used)
       return remaining - min(remaining, allocation)
+    }
+
+    /// The name a side-by-side copy is expected to take next to
+    /// `existingInstallCount` installs. The engine picks the first free
+    /// "Omarchy N" from the real volume names; this assumes the existing
+    /// copies are "Omarchy" through "Omarchy <count>".
+    public static func sideBySideName(existingInstallCount: Int) -> String? {
+      guard existingInstallCount > 0 else { return nil }
+      let taken = Set(
+        (1...existingInstallCount).map {
+          $0 == 1 ? OmarchyInstallName.base : "\(OmarchyInstallName.base) \($0)"
+        })
+      return OmarchyInstallName.next(taken: taken)
     }
   }
 

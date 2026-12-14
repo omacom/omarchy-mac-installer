@@ -22,6 +22,26 @@
       }
     }
 
+    func testSecondCopyReviewDrawsTheKeptInstallAndTheNewName() async {
+      let session = InstallerSession(
+        environment: InstallerSimulationEnvironment(scenario: .existingInstall, delay: .zero))
+      await session.inspect()
+      XCTAssertEqual(session.sideBySideName, "Omarchy 2")
+      session.setSideBySide(true)
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      guard case .planReview(let plan, _) = session.phase else {
+        return XCTFail("Expected disk review")
+      }
+      XCTAssertEqual(plan.keptOmarchyBytes, [545_000_000_000])
+      XCTAssertEqual(plan.installName, "Omarchy 2")
+      let size = plan.omarchyBytes
+      XCTAssertEqual(
+        plan.macOSBytes(for: size) + plan.keptBytes + plan.unallocatedBytes(for: size) + size,
+        plan.diskTotalBytes)
+      XCTAssertEqual(plan.diskTotalBytes, 994_662_584_320)
+    }
+
     func testMacOSAlreadyBelowItsReserveIsRefusedWithTheDeficit() async {
       // As in the planner: no space can be taken from macOS, so the shortfall
       // is Omarchy's 40 GB minimum plus the 3 GB below the 38 GB reserve.

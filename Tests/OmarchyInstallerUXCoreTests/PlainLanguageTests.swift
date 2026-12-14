@@ -93,6 +93,34 @@
       XCTAssertTrue(free.spaceCautions(for: 77_000_000_000).isEmpty)
     }
 
+    func testSideBySidePlanKeepsTheExistingInstallInTheDiskTotal() {
+      // The reviewer's 1 TB Mac: macOS, a 545 GB Omarchy, 245 GB free.
+      let plan = PlanDisplay(
+        diskTotalBytes: 994_662_584_320, omarchyBytes: 137_000_000_000,
+        bindingDigest: "side-by-side", fixedMacOSBytes: 204_662_584_320,
+        keptOmarchyBytes: [545_000_000_000], newInstallName: "Omarchy 2")
+      XCTAssertEqual(plan.keptBytes, 545_000_000_000)
+      XCTAssertEqual(plan.macOSBytes(for: 137_000_000_000), 204_662_584_320)
+      XCTAssertEqual(plan.unallocatedBytes(for: 137_000_000_000), 108_000_000_000)
+      XCTAssertEqual(
+        plan.macOSBytes(for: 137_000_000_000) + plan.keptBytes
+          + plan.unallocatedBytes(for: 137_000_000_000) + 137_000_000_000,
+        plan.diskTotalBytes)
+      XCTAssertEqual(plan.installName, "Omarchy 2")
+
+      let resize = PlanDisplay(
+        diskTotalBytes: 994_662_584_320, omarchyBytes: 137_000_000_000, bindingDigest: "resize")
+      XCTAssertEqual(resize.keptBytes, 0)
+      XCTAssertEqual(resize.unallocatedBytes(for: 137_000_000_000), 0)
+      XCTAssertEqual(resize.installName, "Omarchy")
+    }
+
+    func testSideBySideNameIsTheNextNumberedCopy() {
+      XCTAssertNil(PlanDisplay.sideBySideName(existingInstallCount: 0))
+      XCTAssertEqual(PlanDisplay.sideBySideName(existingInstallCount: 1), "Omarchy 2")
+      XCTAssertEqual(PlanDisplay.sideBySideName(existingInstallCount: 2), "Omarchy 3")
+    }
+
     func testHeaderNamesTheChosenSizeOnceThereIsOne() {
       let host = HostDisplay(
         chipAndSpace: "Apple M2 Max · 375 GB free · up to 314 GB for Omarchy",

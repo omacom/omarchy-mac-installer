@@ -595,10 +595,14 @@ struct OnePageInstallerView: View {
           isOn: Binding(get: { session.sideBySide }, set: { session.setSideBySide($0) })
         )
         .toggleStyle(.checkbox)
-        Text("The new copy uses unallocated space. Your existing installation stays in place.")
-          .font(OmarchyTheme.body)
-          .foregroundStyle(OmarchyTheme.secondaryText)
-          .fixedSize(horizontal: false, vertical: true)
+        Text(
+          "The new copy uses unallocated space. Your existing installation stays in place."
+            + (session.sideBySideName.map { " The new copy appears as “\($0)” in Startup Options." }
+              ?? "")
+        )
+        .font(OmarchyTheme.body)
+        .foregroundStyle(OmarchyTheme.secondaryText)
+        .fixedSize(horizontal: false, vertical: true)
       }
       if let note = Self.existingInstallRecoveryNote(for: session) {
         Label(note, systemImage: "info.circle")
@@ -988,8 +992,12 @@ private struct DiskSplitPanel: View {
               bytes: plan.macOSBytes(for: displayedOmarchyBytes),
               highlighted: false
             )
+            if plan.keptBytes > 0 {
+              Spacer(minLength: Space.s)
+              capacity("Omarchy (kept)", bytes: plan.keptBytes, highlighted: false)
+            }
             Spacer(minLength: Space.s)
-            capacity("Omarchy", bytes: displayedOmarchyBytes, highlighted: true)
+            capacity(plan.installName, bytes: displayedOmarchyBytes, highlighted: true)
           }
           .overlay(alignment: .center) {
             HStack(spacing: Space.xs) {
@@ -1005,6 +1013,8 @@ private struct DiskSplitPanel: View {
             macOSBytes: plan.macOSBytes(for: displayedOmarchyBytes),
             omarchyBytes: displayedOmarchyBytes,
             unallocatedBytes: plan.unallocatedBytes(for: displayedOmarchyBytes),
+            keptOmarchyBytes: plan.keptOmarchyBytes,
+            omarchyName: plan.installName,
             macOSSpaceCaution: plan.macOSSpaceCaution(for: displayedOmarchyBytes),
             onAdjustOmarchyFraction: editable ? { adjust($0) } : nil,
             onCommitOmarchyFraction: editable ? { commit($0) } : nil,
@@ -1014,6 +1024,9 @@ private struct DiskSplitPanel: View {
           if plan.fixedMacOSBytes != nil {
             Text(
               "\(PlainLanguage.bytes(plan.unallocatedBytes(for: displayedOmarchyBytes))) remains unallocated. macOS keeps its current size."
+                + (plan.keptBytes > 0
+                  ? " Your existing Omarchy stays in place; the new copy appears as “\(plan.installName)” in Startup Options."
+                  : "")
             )
             .font(OmarchyTheme.caption)
             .foregroundStyle(OmarchyTheme.secondaryText)

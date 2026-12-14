@@ -107,6 +107,9 @@ struct DiskBar: View {
   let macOSBytes: UInt64
   let omarchyBytes: UInt64
   var unallocatedBytes: UInt64 = 0
+  /// Existing Omarchy installs a side-by-side plan keeps, drawn after macOS.
+  var keptOmarchyBytes: [UInt64] = []
+  var omarchyName = "Omarchy"
   var macOSSpaceCaution: String?
   /// When set, the divider between the segments is draggable and reports the
   /// Omarchy share of the disk (0...1) as it moves.
@@ -119,7 +122,7 @@ struct DiskBar: View {
 
   var body: some View {
     GeometryReader { geometry in
-      let total = max(1, Double(macOSBytes) + Double(omarchyBytes) + Double(unallocatedBytes))
+      let total = totalBytes
       let width = geometry.size.width
       let omarchyWidth = width * Double(omarchyBytes) / total
       ZStack(alignment: .leading) {
@@ -137,13 +140,10 @@ struct DiskBar: View {
     .frame(height: 38)
     .accessibilityElement(children: .combine)
     .accessibilityLabel("Disk space")
-    .accessibilityValue(
-      "macOS \(PlainLanguage.bytes(macOSBytes)), Omarchy \(PlainLanguage.bytes(omarchyBytes)), free \(PlainLanguage.bytes(unallocatedBytes))"
-        + (macOSSpaceCaution.map { ". " + $0 } ?? "")
-    )
+    .accessibilityValue(accessibilityDescription)
     .accessibilityAdjustableAction { direction in
       guard !isFrozen else { return }
-      let total = max(1, Double(macOSBytes) + Double(omarchyBytes) + Double(unallocatedBytes))
+      let total = totalBytes
       let change: Double
       switch direction {
       case .increment: change = 1_000_000_000
@@ -152,6 +152,25 @@ struct DiskBar: View {
       }
       onCommitOmarchyFraction?(min(1, max(0, (Double(omarchyBytes) + change) / total)))
     }
+  }
+
+  private var accessibilityDescription: String {
+    var parts = ["macOS \(PlainLanguage.bytes(macOSBytes))"]
+    for bytes in keptOmarchyBytes {
+      parts.append("Omarchy kept \(PlainLanguage.bytes(bytes))")
+    }
+    parts.append("\(omarchyName) \(PlainLanguage.bytes(omarchyBytes))")
+    parts.append("free \(PlainLanguage.bytes(unallocatedBytes))")
+    let description = parts.joined(separator: ", ")
+    guard let macOSSpaceCaution else { return description }
+    return description + ". " + macOSSpaceCaution
+  }
+
+  private var totalBytes: Double {
+    max(
+      1,
+      Double(macOSBytes) + Double(omarchyBytes) + Double(unallocatedBytes)
+        + keptOmarchyBytes.reduce(0) { $0 + Double($1) })
   }
 
   private func barSegments(width: CGFloat, total: Double, omarchyWidth: CGFloat) -> some View {
@@ -166,6 +185,14 @@ struct DiskBar: View {
         background: macOSBackground,
         foreground: macOSForeground
       )
+      ForEach(Array(keptOmarchyBytes.enumerated()), id: \.offset) { _, bytes in
+        segment(
+          name: "Omarchy (kept)",
+          width: width * Double(bytes) / total,
+          background: OmarchyTheme.accent.opacity(0.3),
+          foreground: OmarchyTheme.text
+        )
+      }
       if unallocatedBytes > 0 {
         segment(
           name: "Free",
@@ -175,7 +202,7 @@ struct DiskBar: View {
         )
       }
       segment(
-        name: "Omarchy",
+        name: omarchyName,
         width: omarchyWidth,
         background: OmarchyTheme.accent,
         foreground: OmarchyTheme.accentText

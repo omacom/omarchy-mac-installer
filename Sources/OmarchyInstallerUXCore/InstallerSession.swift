@@ -324,6 +324,12 @@
         && !showsRecoveryAccountSetup && !isBusy
     }
 
+    /// The Startup Options name the second copy is expected to take.
+    public var sideBySideName: String? {
+      guard case .existingInstallRefused(let host) = phase else { return nil }
+      return PlanDisplay.sideBySideName(existingInstallCount: host.existingInstalls.count)
+    }
+
     public func setSideBySide(_ selected: Bool) {
       guard canInstallAlongside else { return }
       sideBySide = selected
