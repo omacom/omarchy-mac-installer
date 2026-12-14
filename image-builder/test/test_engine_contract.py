@@ -87,6 +87,7 @@ sys.modules["stub"] = SimpleNamespace(StubInstaller=StubInstaller)
 sys.modules["util"] = SimpleNamespace(align_down=lambda value, align=16384: value & ~(align - 1))
 sys.path.insert(0, str(ENGINE / "overlay/src"))
 import omarchy_asahi  # noqa: E402
+import omarchy_identity  # noqa: E402
 
 
 def engine_metadata(package: str) -> dict:
@@ -130,6 +131,22 @@ def engine_admits(metadata: Path, payload: Path, device_class: str = "j314sap", 
         if adapter.osins is not None and getattr(adapter.osins, "pkg", None) is not None:
             adapter.osins.pkg.close()
     return chosen
+
+
+def restampable_images() -> dict[str, bytes]:
+    """Boot and Root images whose superblocks the engine can restamp: the
+    engine's own synthetic ext4 (metadata_csum, sparse_super backups) and
+    btrfs superblocks, with the image's fixed UUIDs and labels."""
+    sys.path.insert(0, str(ENGINE / "overlay/tests"))
+    try:
+        from test_omarchy_identity import btrfs_superblock, ext4_image
+    finally:
+        sys.path.remove(str(ENGINE / "overlay/tests"))
+    assert check.BOOT_UUID == omarchy_identity.LEGACY_BOOT_UUID
+    assert check.ROOT_UUID == omarchy_identity.LEGACY_ROOT_UUID
+    root = bytearray(0x20000)
+    root[0x10000:0x11000] = btrfs_superblock(0x10000)
+    return {"boot.img": bytes(ext4_image()), "root.img": bytes(root)}
 
 
 def engine_firmware_table():
@@ -224,7 +241,19 @@ class EngineContractTest(unittest.TestCase):
         build = (ROOT / "bin/build-mac-image").read_text()
         self.assertIn(f"FILESYSTEM_IDENTITY={check.FILESYSTEM_IDENTITY}\n", build)
         payload = self.out / NAME
+        # Preflight rehearses the restamp and the ESP rewrite, so the stand-in
+        # images (no ext4 geometry) and a kernel image that doesn't boot root
+        # by UUID are refused before any disk change.
         fixtures.write_payload(payload, check.BOOT_UUID, check.ROOT_UUID)
+        check.check_payload("edge", payload, metadata)
+        with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "can't be given their own identities"):
+            engine_admits(metadata, payload, "j314sap")
+        fixtures.write_payload(payload, check.BOOT_UUID, check.ROOT_UUID, extra=restampable_images())
+        with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "does not boot the image's root"):
+            engine_admits(metadata, payload, "j314sap")
+        uki = fixtures.payload_pe(f".linux\0.cmdline\0root=UUID={check.ROOT_UUID} rw\0.initrd\0".encode())
+        fixtures.write_payload(payload, check.BOOT_UUID, check.ROOT_UUID, extra={
+            **restampable_images(), "esp/EFI/Linux/omarchy_linux-aurora.efi": uki})
         check.check_payload("edge", payload, metadata)
         self.assertEqual(engine_admits(metadata, payload, "j314sap"), [["13.5", "14.8.3", "26.5.1", "26.6.2"]])
         template = json.loads(metadata.read_text())["os_list"][0]
