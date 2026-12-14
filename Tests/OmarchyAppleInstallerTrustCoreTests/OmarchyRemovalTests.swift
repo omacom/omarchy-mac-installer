@@ -348,6 +348,85 @@
         try OmarchyRemovalPlan(disks: alarmWithMarker).ticket(id: UUID()).verifiedOmarchy)
     }
 
+    func testNumberedSideBySideCopyKeepsItsOmarchyProvenance() throws {
+      let copy = F.Install(
+        name: "Omarchy 2", stub: F.convergedInstall.stub, esp: F.convergedInstall.esp,
+        linux: F.convergedInstall.linux, group: F.convergedInstall.group)
+      let state = F.snapshot(
+        macOSSize: 674_663_403_520,
+        [
+          .part(copy.stub, "Apple_APFS", 2_499_805_184),
+          .part(copy.esp, "EFI", 524_288_000, name: "EFI - OMARC"),
+          .part(copy.linux[0], "Linux Filesystem", 2_147_483_648),
+          .part(copy.linux[1], "Linux Filesystem", 314_827_603_968),
+        ], installs: [copy])
+      let systemUUID = try XCTUnwrap(
+        state.containers.first { $0.storeUUID == copy.stub }?.volumes
+          .first { $0.roles == ["System"] }?.uuid)
+      let recoveryPlist = Data(
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>CFBundleIdentifier</key>
+          <string>\(RecoveryTemplateIdentity.identifier)</string>
+        </dict>
+        </plist>
+        """.utf8)
+      func config(_ volumeName: String) -> Data {
+        Data(
+          """
+          {
+            "schema": 2,
+            "volumeName": "\(volumeName)",
+            "systemUUID": "\(systemUUID)",
+            "groupUUID": "\(copy.group)",
+            "prebootUUID": "\(F.id(714))",
+            "espUUID": "\(copy.esp)",
+            "bootMode": "raw",
+            "stage2Path": "m1n1/boot.bin",
+            "bootstrap": null
+          }
+          """.utf8)
+      }
+
+      let marked = FakeRemovalDisk(state, install: copy)
+      marked.files?.espOmarchyInstallConf = try InstallConf(encrypt: true, lane: "stable")
+        .serializedData
+      let plan = try OmarchyRemovalPlan(disks: marked)
+      XCTAssertEqual(plan.installation?.name, "Omarchy 2")
+      XCTAssertEqual(plan.ticket(id: UUID()).verifiedOmarchy, true)
+
+      let bound = FakeRemovalDisk(state, install: copy)
+      bound.files?.stubInstallConfig = config("Omarchy 2")
+      bound.files?.stubRecoveryAppInfoPlist = recoveryPlist
+      XCTAssertEqual(try OmarchyRemovalPlan(disks: bound).ticket(id: UUID()).verifiedOmarchy, true)
+
+      // A Recovery config naming another copy is not this installation's.
+      let otherCopy = FakeRemovalDisk(state, install: copy)
+      otherCopy.files?.stubInstallConfig = config("Omarchy")
+      otherCopy.files?.stubRecoveryAppInfoPlist = recoveryPlist
+      XCTAssertNil(try OmarchyRemovalPlan(disks: otherCopy).ticket(id: UUID()).verifiedOmarchy)
+    }
+
+    func testOmarchyInstallNamesAreTheBaseOrANumberedCopy() {
+      for name in ["Omarchy", "Omarchy 2", "Omarchy 3", "Omarchy 10"] {
+        XCTAssertTrue(OmarchyInstallName.isInstallName(name), name)
+      }
+      for name in [
+        "Omarchy 1", "Omarchy 0", "Omarchy 02", "Omarchy  2", "Omarchy2", "Omarchy Dev",
+        "Omarchy 2 - Data", "omarchy", "Omarchy \u{0662}", "Omarchy ", "",
+      ] {
+        XCTAssertFalse(OmarchyInstallName.isInstallName(name), name)
+      }
+      XCTAssertEqual(OmarchyInstallName.next(taken: []), "Omarchy")
+      XCTAssertEqual(OmarchyInstallName.next(taken: ["Omarchy"]), "Omarchy 2")
+      XCTAssertEqual(OmarchyInstallName.next(taken: ["Omarchy", "Omarchy 2"]), "Omarchy 3")
+      XCTAssertEqual(OmarchyInstallName.next(taken: ["Omarchy 2"]), "Omarchy")
+      XCTAssertEqual(OmarchyInstallName.next(taken: ["Omarchy", "Omarchy 3"]), "Omarchy 2")
+    }
+
     func testUEFIOnlyInstallIsRemovableAndWarnsAboutExternalSystems() throws {
       let plan = try OmarchyRemovalPlan(
         disks: FakeRemovalDisk(F.uefiOnly(), install: F.uefiInstall))
