@@ -191,6 +191,20 @@ import Foundation
       unverifiedCollidingMessage.contains(
         "If Mount Point is different, cd into that Mount Point and run:\n'./Omarchy Installer.app/Contents/MacOS/OmarchyRecovery'"
       ))
+    // A second copy is named in every step, so the owner never picks the
+    // existing install in Startup Options.
+    for issue in [
+      EnrollmentGateIssue.notRecovery, .wrongPair, .powerButtonRequired, .optionsRecoveryRequired,
+    ] {
+      let second = issue.message(
+        volumePath: "/Volumes/Omarchy 2", volumeName: "Omarchy 2", systemUUID: "UUID-2")
+      precondition(second.contains("Omarchy 2"), "\(issue) does not name the install")
+      precondition(
+        second.replacingOccurrences(of: "Omarchy 2", with: "").range(
+          of: #"(?i)select Omarchy|not Omarchy\)|Omarchy is already|Omarchy’s"#,
+          options: .regularExpression) == nil,
+        "\(issue) still names the first install: \(second)")
+    }
     // Default `.message` fails closed to the bundle executable too.
     precondition(!EnrollmentGateIssue.optionsRecoveryRequired.message.contains("/setup"))
     precondition(
