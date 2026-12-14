@@ -152,7 +152,10 @@ def require(condition: bool, message: str) -> None:
         raise CheckError(message)
 
 
-def expected_metadata(package: str, native_recovery: bool = False) -> dict:
+FILESYSTEM_IDENTITY = "omarchy-per-install-v1"
+
+
+def expected_metadata(package: str, native_recovery: bool = False, filesystem_identity: bool = False) -> dict:
     """The one Omarchy target every Mac installs: no board restriction (the
     catalog and the engine refuse the Macs it does not support), and every
     Mac's OS firmware, of which the engine's per-device table picks each
@@ -161,6 +164,10 @@ def expected_metadata(package: str, native_recovery: bool = False) -> dict:
         "os_list": [
             {
                 **({"recovery_gui": "omarchy-native-v1"} if native_recovery else {}),
+                # The engine gives every install its own ESP serial and Boot
+                # and Root UUIDs (Engine/overlay/src/omarchy_identity.py) only
+                # for an image whose system binds to them.
+                **({"filesystem_identity": FILESYSTEM_IDENTITY} if filesystem_identity else {}),
                 "boot_object": "m1n1.bin",
                 "default_os_name": "Omarchy",
                 "icon": ICON,
@@ -294,7 +301,9 @@ def check_payload(lane: str, package: Path, installer_data: Path, profile: str =
     native_recovery = metadata.get("os_list", [{}])[0].get("recovery_gui") == "omarchy-native-v1"
     require(recovery_digest is None or native_recovery == bool(recovery_digest),
             "Recovery metadata does not match the pinned inputs")
-    require(metadata == expected_metadata(name, native_recovery), f"{installer_data} is not the installer_data for {name}")
+    filesystem_identity = metadata["os_list"][0].get("filesystem_identity") == FILESYSTEM_IDENTITY
+    require(metadata == expected_metadata(name, native_recovery, filesystem_identity),
+            f"{installer_data} is not the installer_data for {name}")
 
     try:
         archive = zipfile.ZipFile(package)
