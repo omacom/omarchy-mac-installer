@@ -18,8 +18,8 @@ fail() { echo "FAIL $1" >&2; failures=$((failures + 1)); }
 
 # run NAME BYTES: run the generator with BYTES as the device-tree property
 # (no property when BYTES is "-"); its early directory is $work/NAME/early.
-# It reads $work/NAME/sys/block as /sys/class/block and $work/NAME/dev as /dev,
-# empty unless `disk` built them first.
+# It reads $work/NAME/sys/block as /sys/class/block, $work/NAME/dev as /dev and
+# $work/NAME/fstab as /etc/fstab, empty unless `disk` built them first.
 run() {
   local name=$1 bytes=$2 dir=$work/$1 node
   mkdir -p "$dir/normal" "$dir/early" "$dir/late"
@@ -30,7 +30,7 @@ run() {
     printf '%b' "$bytes" >"$node"
   fi
   # A normal user can't write /dev/kmsg, so the log lines land in stderr.
-  OMARCHY_ESP_PARTUUID_FILE=$node OMARCHY_SYSFS_BLOCK=$dir/sys/block OMARCHY_DEV_DIR=$dir/dev \
+  OMARCHY_ESP_PARTUUID_FILE=$node OMARCHY_SYSFS_BLOCK=$dir/sys/block OMARCHY_DEV_DIR=$dir/dev OMARCHY_FSTAB=$dir/fstab \
     sh "$generator" "$dir/normal" "$dir/early" "$dir/late" 2>"$dir/log" ||
     { rc=$?; fail "$name: generator exited $rc"; cat "$dir/log" >&2; }
 }
@@ -203,6 +203,19 @@ else
   fail "boot: no boot.mount written"
   cat "$work/boot/log" >&2
 fi
+
+# An install with its own identities: the Boot UUID is the one fstab names
+# (written by the initramfs from the ESP's identity.conf), never the shared one.
+disk own-identity other-fs
+printf 'UUID=01234567-89ab-cdef-0123-456789abcdef  /boot  ext4  defaults,noatime  0 2\n' >"$work/own-identity/fstab"
+run own-identity "$ESP\0"
+grep -qx "What=/dev/disk/by-partuuid/$BOOT" "$work/own-identity/early/boot.mount" 2>/dev/null ||
+  fail "own-identity: didn't mount the Boot partition fstab names"
+disk shared-after-own boot
+printf '# comment /boot\nUUID=01234567-89AB-CDEF-0123-456789ABCDEF  /boot  ext4  defaults 0 2\n' >"$work/shared-after-own/fstab"
+run shared-after-own "$ESP\0"
+[[ ! -e $work/shared-after-own/early/boot.mount ]] ||
+  fail "shared-after-own: mounted a partition with the shared Boot UUID for an install that has its own"
 
 # Slot numbers needn't follow position: the partition that starts next wins.
 disk reused-slot reused-slot
