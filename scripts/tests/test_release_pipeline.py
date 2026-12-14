@@ -148,7 +148,7 @@ class Ordering(unittest.TestCase):
         self.assertEqual(list(self.jobs), ["plan", "build", "acceptance", "catalog-inputs", "upload", "catalog"])
         self.assertEqual(field(self.jobs["build"], "needs"), "plan")
         self.assertEqual(field(self.jobs["acceptance"], "needs"), "build")
-        self.assertEqual(field(self.jobs["upload"], "needs"), "[build, acceptance, catalog-inputs]")
+        self.assertEqual(field(self.jobs["upload"], "needs"), "[plan, build, acceptance, catalog-inputs]")
         self.assertEqual(field(self.jobs["catalog-inputs"], "needs"), "[plan, acceptance]")
         self.assertEqual(field(self.jobs["catalog"], "needs"), "[plan, build, acceptance, upload, catalog-inputs]")
         for job, workflow in (("build", "mac-image"), ("acceptance", "mac-acceptance"), ("upload", "mac-upload"),
@@ -182,17 +182,54 @@ class Ordering(unittest.TestCase):
         for line in ("image: ${{ needs.build.outputs.name }}", "payload: ${{ needs.upload.outputs.payload }}",
                      "installer-data: ${{ needs.upload.outputs.installer-data }}",
                      "evidence: ${{ needs.upload.outputs.evidence }}", "channel: ${{ needs.plan.outputs.lane }}",
-                     "dry-run: false"):
+                     "sequence: ${{ needs.build.outputs.built-at }}", "dry-run: false"):
             self.assertIn(line, catalog_job)
 
     def test_called_workflows_declare_what_the_pipeline_reads(self):
-        for workflow, outputs in (("mac-image.yml", ("name", "payload", "sha256")),
+        for workflow, outputs in (("mac-image.yml", ("name", "payload", "sha256", "built-at")),
                                   ("mac-acceptance.yml", ("result", "evidence-artifact", "evidence-run-id")),
                                   ("mac-upload.yml", ("payload", "installer-data", "evidence"))):
             for output in outputs:
                 with self.subTest(f"{workflow} {output}"):
                     self.assertRegex(text(WORKFLOWS / workflow),
                                      rf"\n      {re.escape(output)}:\n        description: [^\n]*\n        value: \$\{{\{{ jobs\.")
+
+    def test_pipeline_concurrency_is_job_scoped_so_catalog_approval_never_blocks_builds(self):
+        # Workflow-level concurrency holds the lane while a run sits waiting on
+        # catalog-release approval, starving newer runs on that lane.
+        self.assertNotRegex("\n".join(lines(PIPELINE)), r"""(?m)^["']?concurrency["']?\s*:""")
+        build_job = self.jobs["build"]
+        self.assertIn(
+            "group: mac-release-pipeline-build-${{ needs.plan.outputs.lane }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
+            build_job,
+        )
+        self.assertIn("dry-run: ${{ inputs.dry-run }}", build_job)
+        self.assertIn("cancel-in-progress: false", build_job)
+        self.assertIn(
+            "group: mac-image-${{ inputs.lane || 'edge' }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
+            text(IMAGE),
+        )
+        upload_job = self.jobs["upload"]
+        self.assertIn(
+            "group: mac-release-pipeline-upload-${{ needs.plan.outputs.lane }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
+            upload_job,
+        )
+        self.assertIn("cancel-in-progress: false", upload_job)
+        acceptance_job = jobs(ACCEPTANCE)["acceptance"]
+        self.assertIn("group: mac-acceptance-vm${{", acceptance_job)
+        self.assertIn("&& '' || format('-{0}'", acceptance_job)
+        self.assertIn("inputs.dry-run && format('dryrun-{0}', github.run_id)", acceptance_job)
+        self.assertIn("startsWith(inputs.image-artifact, 'omarchy-mac-edge-') && 'edge'", acceptance_job)
+        self.assertIn("contains(inputs.image-artifact, '-rc') && 'rc'", acceptance_job)
+        prepare_job = jobs(WORKFLOWS / "mac-catalog.yml")["prepare"]
+        self.assertIn(
+            "group: mac-catalog-prepare-${{ inputs.channel }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
+            prepare_job,
+        )
+        self.assertIn("cancel-in-progress: false", prepare_job)
+        sign_jobs = jobs(WORKFLOWS / "mac-catalog-sign.yml")
+        self.assertIn("group: mac-catalog-sign-${{ inputs.channel }}", sign_jobs["sign"])
+        self.assertIn("group: mac-catalog-publish-${{ inputs.channel }}", sign_jobs["publish"])
 
 
 class Lanes(unittest.TestCase):
