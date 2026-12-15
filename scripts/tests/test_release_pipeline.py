@@ -46,6 +46,12 @@ def load(name: str, path: Path):
 
 upload = load("mac_upload", SCRIPTS / "mac-upload.py")
 catalog = load("catalog_release", SCRIPTS / "catalog_release.py")
+# The oldest app the pinned engine runs under, and the app the catalog-inputs
+# fixtures name: 2.3.17, the Neo's and the M4 Macs' floor, or the engine's
+# floor when that is newer.
+ENGINE_FLOOR = json.loads((ROOT / "Engine" / "source-lock.json").read_text())[
+    "downstream_overlay"].get("minimum_app_version", "2.1.0")
+FIXTURE_APP = max("2.3.17", ENGINE_FLOOR, key=catalog.version_tuple)
 fixture = load("mac_upload_fixture", SCRIPTS / "tests" / "make-mac-upload-fixture.py")
 image_fixtures = load("image_builder_fixtures", ROOT / "image-builder" / "test" / "fixtures.py")
 
@@ -1206,8 +1212,8 @@ class CatalogInputs(unittest.TestCase):
         return result.returncode, output.read_text() + result.stdout + result.stderr
 
     def installer(self) -> dict:
-        return {"minimumVersion": "2.3.17", "latestVersion": "2.3.17",
-                "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.3.17/app.dmg"}
+        return {"minimumVersion": FIXTURE_APP, "latestVersion": FIXTURE_APP,
+                "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v{FIXTURE_APP}/app.dmg"}
 
     def test_a_real_run_without_an_app_release_stops_before_the_upload(self):
         status, output = self.run_step(None, "false")
@@ -1230,24 +1236,32 @@ class CatalogInputs(unittest.TestCase):
     def test_the_app_floor_survives_the_catalogs_engine_normalization(self):
         # build_catalog passes check_engine's output, whose digest sits under artifact.
         normalized = catalog.check_engine(self.pinned)
-        self.assertEqual(catalog.engine_app_floor(normalized), (2, 3, 0))
-        with self.assertRaisesRegex(catalog.Refusal, "needs app 2.3.0 or later"):
-            catalog.check_installer({**self.installer(), "minimumVersion": "2.2.0"}, normalized)
-        self.assertEqual(catalog.check_installer({**self.installer(), "minimumVersion": "2.3.0"}, normalized)["minimumVersion"], "2.3.0")
+        floor = catalog.version_tuple(ENGINE_FLOOR)
+        self.assertEqual(catalog.engine_app_floor(normalized), floor)
+        below = ".".join(map(str, (floor[0], floor[1] - 1, 0) if floor[1] else (floor[0] - 1, 99, 0)))
+        with self.assertRaisesRegex(catalog.Refusal, f"needs app {re.escape(ENGINE_FLOOR)} or later"):
+            catalog.check_installer({**self.installer(), "minimumVersion": below}, normalized)
+        self.assertEqual(catalog.check_installer({**self.installer(), "minimumVersion": ENGINE_FLOOR}, normalized)["minimumVersion"], ENGINE_FLOOR)
 
     def test_an_edge_run_needs_its_macs_app_floor_before_the_upload(self):
         # Every lane offers the MacBook Neo (apple,j700), and edge also offers
         # the M4 Macs; all of them require app 2.3.17 or newer.
         older = {"minimumVersion": "2.3.16", "latestVersion": "2.3.17",
                  "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.3.17/app.dmg"}
+        # An engine floor above theirs refuses 2.3.16 first, and says so.
+        engine_first = catalog.version_tuple(ENGINE_FLOOR) > (2, 3, 16)
         status, output = self.run_step(older, "false", lane="edge")
         self.assertNotEqual(status, 0)
-        self.assertIn("apple,j616s needs app 2.3.17 or newer", output)
-        self.assertIn("apple,j700 needs app 2.3.17 or newer", output)
+        if engine_first:
+            self.assertIn(f"this engine needs app {ENGINE_FLOOR} or later", output)
+        else:
+            self.assertIn("apple,j616s needs app 2.3.17 or newer", output)
+            self.assertIn("apple,j700 needs app 2.3.17 or newer", output)
         for lane in ("rc", "stable"):
             status, output = self.run_step(older, "false", lane=lane)
             self.assertNotEqual(status, 0, lane)
-            self.assertIn("apple,j700 needs app 2.3.17 or newer", output)
+            self.assertIn(f"this engine needs app {ENGINE_FLOOR} or later" if engine_first
+                          else "apple,j700 needs app 2.3.17 or newer", output)
         for lane in ("edge", "rc", "stable"):
             status, output = self.run_step(self.installer(), "false", lane=lane)
             self.assertEqual(status, 0, output)

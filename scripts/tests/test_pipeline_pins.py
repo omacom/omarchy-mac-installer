@@ -39,6 +39,13 @@ LOCK = json.loads(catalog.SOURCE_LOCK.read_text())
 NAMES = catalog.identity()
 ENGINE = LOCK["downstream_overlay"]["version"]
 ARCHIVE = LOCK["validation_artifact"]
+# The oldest app the pinned engine runs under; the fixtures' apps are never
+# older, so the catalog's checks reach what each test is about.
+FLOOR = LOCK["downstream_overlay"].get("minimum_app_version", "2.1.0")
+APP = max("2.3.8", FLOOR, key=catalog.version_tuple)
+_major, _minor, _patch = catalog.version_tuple(APP)
+NEXT_APP = f"{_major}.{_minor}.{_patch + 1}"
+LATER_APP = f"{_major}.{_minor + 1}.0"
 COMMIT = "b" * 40
 DMG_SHA = "c" * 64
 LOCKED_DIGEST = f"sha256:{ARCHIVE['sha256']}"
@@ -93,7 +100,7 @@ def sign(document: dict, seed: bytes, directory: Path) -> bytes:
     return json.dumps(envelope).encode()
 
 
-def app_release(version: str = "2.3.9", **changes) -> dict:
+def app_release(version: str = NEXT_APP, **changes) -> dict:
     dmg = f"{NAMES['INSTALLER_FILE_STEM']}-{version}.dmg"
     release = {
         "tag_name": f"v{version}",
@@ -120,7 +127,7 @@ def engine_release(version: str = ENGINE, **changes) -> dict:
     return {**release, **changes}
 
 
-def config(minimum: str = "2.3.8", latest: str = "2.3.8", revision: str = "a" * 40) -> dict:
+def config(minimum: str = APP, latest: str = APP, revision: str = "a" * 40) -> dict:
     return {
         "engine": {"downstreamRevision": revision},
         "installer": {
@@ -144,7 +151,7 @@ class Kind(unittest.TestCase):
 
 class AppPin(unittest.TestCase):
     def test_the_pin_is_the_dmg_under_the_catalog_base(self):
-        pin = pins.app_pin(app_release())
+        pin = pins.app_pin(app_release("2.3.9"))
         self.assertEqual((pin["version"], pin["digest"]), ("2.3.9", DMG_SHA))
         self.assertEqual(pin["downloadURL"],
                          f"{NAMES['INSTALLER_CATALOG_BASE']}/installer/2.3.9/{NAMES['INSTALLER_FILE_STEM']}-2.3.9.dmg")
@@ -186,16 +193,17 @@ class Bump(unittest.TestCase):
     def test_an_app_moves_latest_and_its_url_only(self):
         old = {**config(), "extra": {"minimumAppVersion": "2.3.0"}}
         new = pins.bump(old, pins.app_pin(app_release()))
-        self.assertEqual(new["installer"]["latestVersion"], "2.3.9")
-        self.assertTrue(new["installer"]["downloadURL"].endswith(f"/installer/2.3.9/{NAMES['INSTALLER_FILE_STEM']}-2.3.9.dmg"))
+        self.assertEqual(new["installer"]["latestVersion"], NEXT_APP)
+        self.assertTrue(new["installer"]["downloadURL"].endswith(
+            f"/installer/{NEXT_APP}/{NAMES['INSTALLER_FILE_STEM']}-{NEXT_APP}.dmg"))
         self.assertEqual(new["installer"]["minimumVersion"], old["installer"]["minimumVersion"])
         self.assertEqual(new["engine"], old["engine"])
         self.assertEqual(new["extra"], old["extra"])
         self.assertEqual(old, {**config(), "extra": {"minimumAppVersion": "2.3.0"}})
 
     def test_an_older_app_moves_nothing(self):
-        old = config(latest="2.4.0")
-        self.assertEqual(pins.bump(old, pins.app_pin(app_release("2.3.9"))), old)
+        old = config(latest=LATER_APP)
+        self.assertEqual(pins.bump(old, pins.app_pin(app_release(NEXT_APP))), old)
 
     def test_an_app_needs_a_floor_set_by_hand(self):
         with self.assertRaises(pins.Refusal):
@@ -208,7 +216,7 @@ class Bump(unittest.TestCase):
 
     def test_the_catalog_refuses_a_bump_under_the_engines_floor(self):
         # The floor stays where it is, so a bump the catalog refuses opens nothing.
-        floor = LOCK["downstream_overlay"].get("minimum_app_version", "2.1.0")
+        floor = FLOOR
         if catalog.version_tuple(floor) <= (2, 1, 0):
             self.skipTest("the pinned engine has no floor above every catalog's")
         new = pins.bump(config(minimum="2.1.0"), pins.app_pin(app_release()))
@@ -216,6 +224,19 @@ class Bump(unittest.TestCase):
                                                   "minimumVersion moves only in a pull request of its own"):
             pins.check(new)
         pins.check(pins.bump(config(minimum=floor), pins.app_pin(app_release())))
+
+    def test_the_repository_floor_holds_back_the_pins_until_it_is_raised(self):
+        # The engine's floor carries into every catalog: while the
+        # repository's installer.minimumVersion is below it, neither an app
+        # nor an engine pin opens a pull request toward a catalog that older
+        # apps would accept and then fail on.
+        real = json.loads((ROOT / pins.CONFIG).read_text())
+        if catalog.version_tuple(real["installer"]["minimumVersion"]) >= catalog.version_tuple(FLOOR):
+            self.skipTest("the repository's floor already admits the pinned engine")
+        for pin in (pins.app_pin(app_release(LATER_APP)), pins.engine_pin(engine_release(), COMMIT, LOCK)):
+            with self.subTest(pin["kind"]), self.assertRaisesRegex(
+                    pins.Refusal, rf"needs app {re.escape(FLOOR)} or later"):
+                pins.check(pins.bump(real, pin))
 
 
 class PublishedChannels(unittest.TestCase):
@@ -397,6 +418,18 @@ class Main(unittest.TestCase):
         (self.root / ".github").mkdir()
         (self.root / "scripts").mkdir()
         self.config = json.loads((ROOT / pins.CONFIG).read_text())
+        installer = self.config["installer"]
+        if catalog.version_tuple(installer["minimumVersion"]) < catalog.version_tuple(FLOOR):
+            # The repository's floor moves by hand once an app the pinned engine
+            # runs under is published; until then its pins PRs refuse
+            # (test_the_repository_floor_holds_back_the_pins_until_it_is_raised).
+            # These tests are about the pins themselves, so start at the floor.
+            latest = max(installer["latestVersion"], FLOOR, key=catalog.version_tuple)
+            self.config["installer"] = {
+                "minimumVersion": FLOOR, "latestVersion": latest,
+                "downloadURL": f"{NAMES['INSTALLER_CATALOG_BASE']}/installer/{latest}/"
+                               f"{NAMES['INSTALLER_FILE_STEM']}-{latest}.dmg",
+            }
         (self.root / pins.CONFIG).write_text(json.dumps(self.config, indent=2) + "\n")
         for name in pins.TEMPLATES:
             shutil.copy(ROOT / name, self.root / name)

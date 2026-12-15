@@ -111,5 +111,36 @@ class EnginePinTests(unittest.TestCase):
         self.assertEqual(PIN.check(other), [])
 
 
+class AppFloorTests(unittest.TestCase):
+    """The engine's app floor covers every field it sends. The app decodes
+    the engine's inventory with an exact key set, so a released app rejects
+    a field it predates (unknownFields) before plan review; the catalog's
+    installer.minimumVersion, held at or above the lock's
+    minimum_app_version, turns those apps away with an update prompt
+    instead."""
+
+    # Inventory fields and the first app that reads them. Apps through 2.4.2
+    # reject both; the side-by-side app ships as 2.5.0.
+    FIELDS = {
+        "new_install_name": "2.5.0",
+        "install_name": "2.5.0",
+    }
+
+    @staticmethod
+    def version(value):
+        return tuple(int(part) for part in value.split("."))
+
+    def test_the_lock_floor_admits_only_apps_that_read_what_the_engine_sends(self):
+        lock = PIN.load_lock()
+        floor = lock["downstream_overlay"].get("minimum_app_version", "2.1.0")
+        source = (PIN.ROOT / "Engine" / "overlay" / "src" / "omarchy_planner.py").read_text()
+        sent = [field for field in self.FIELDS if f'"{field}"' in source]
+        self.assertEqual(sorted(sent), sorted(self.FIELDS), "a field left the planner; update FIELDS")
+        for field in sent:
+            with self.subTest(field):
+                self.assertGreaterEqual(self.version(floor), self.version(self.FIELDS[field]),
+                                        f"the engine sends {field}; raise minimum_app_version")
+
+
 if __name__ == "__main__":
     unittest.main()
