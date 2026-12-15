@@ -155,6 +155,9 @@
         capturedIdentity?.engineVersion,
         "v0.9.0-omarchy.2"
       )
+      // Planning reads the release's metadata, as the install will.
+      let capturedMetadataURL = await planner.capturedMetadataURL()
+      XCTAssertEqual(capturedMetadataURL, base.release.assets.metadata.fileURL)
       XCTAssertEqual(review.plan.lengthBytes, candidate.lengthBytes)
       XCTAssertEqual(
         prepared.candidateRequest.planningTranscript,
@@ -419,6 +422,7 @@
     private let transcript: Data
     private var request: PinnedAsahiPlanRequest?
     private var identity: PinnedAsahiPlanIdentity?
+    private var metadataURL: URL?
 
     init(transcript: Data) {
       self.transcript = transcript
@@ -429,10 +433,12 @@
       request: PinnedAsahiPlanRequest,
       identity: PinnedAsahiPlanIdentity,
       repairManifestURL: URL?,
+      metadataURL: URL?,
       in scratchDirectory: URL
     ) async throws -> Data {
       self.request = request
       self.identity = identity
+      self.metadataURL = metadataURL
       return transcript
     }
 
@@ -442,6 +448,10 @@
 
     func capturedIdentity() -> PinnedAsahiPlanIdentity? {
       identity
+    }
+
+    func capturedMetadataURL() -> URL? {
+      metadataURL
     }
   }
 

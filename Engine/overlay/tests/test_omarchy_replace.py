@@ -4,6 +4,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 import sys
 import tempfile
 import unittest
@@ -810,48 +811,92 @@ class RemoveExistingInstallTests(unittest.TestCase):
 
 
 class DifferentlyNamedPayloadTests(unittest.TestCase):
+    """A payload whose default_os_name differs from the engine bundle's
+    ("Omarchy Dev"): existing installs are still found by the bundled name,
+    and the new install's name, which the layout digest binds, comes from
+    the payload's metadata in every phase."""
 
-    def _installer(self, members, payload_name):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def _metadata(self, name):
+        data = FakeInstaller([]).data
+        data["os_list"][0]["default_os_name"] = name
+        return data
+
+    def _installer(self, members, data):
         installer = FakeInstaller(members)
-        installer.data["os_list"][0]["default_os_name"] = payload_name
+        installer.data = data
         return installer
 
     def _digest(self, installer, label):
-        from omarchy_contract import normalized_inventory
-
         inventory = collect_inventory(
             installer, [], [], STUB_SIZE, ALIGN, existing_install_label=label
         )
+        # The whole record the runtime journals, new_install_name included:
+        # it is part of the layout digest both phases must agree on.
         return normalized_inventory(
-            inventory["system_store_identifier"], inventory["candidates"]
+            inventory["system_store_identifier"],
+            inventory["candidates"],
+            inventory.get("new_install_name"),
         )
 
-    def test_install_with_a_renamed_payload_keeps_the_planned_layout(self):
+    def _phase(self, mode, members, *, payload_metadata=True):
+        from omarchy_runtime import EngineRuntime
+
+        values = {"OMARCHY_ENGINE_JOURNAL": str(self.root / f"{mode}.jsonl")}
+        if payload_metadata:
+            values["OMARCHY_ENGINE_METADATA"] = str(self.root / "metadata.json")
+        runtime = EngineRuntime(mode=mode, values=values)
+        with patch(
+            "omarchy_runtime.omarchy_asahi.load_metadata",
+            return_value=self._metadata("Omarchy Dev"),
+        ):
+            data = runtime.metadata(self._metadata("Omarchy"))
+        return self._digest(
+            self._installer(members, data), runtime.existing_install_label
+        )
+
+    def test_plan_and_install_approve_the_same_name_for_a_renamed_payload(self):
         members = existing_install_parts()
-        planned = self._digest(self._installer(members, "Omarchy"), "Omarchy")
-        installing = self._digest(
-            self._installer(members, "Omarchy Dev"), "Omarchy"
-        )
-        self.assertIn(
-            "replace", [c["kind"] for c in installing["candidates"]]
-        )
+        inspected = self._phase("inspect", members)
+        planned = self._phase("plan", members)
+        installing = self._phase("install", members)
+        self.assertIn("replace", [c["kind"] for c in installing["candidates"]])
+        self.assertEqual(installing["new_install_name"], "Omarchy Dev")
+        self.assertEqual(planned["new_install_name"], "Omarchy Dev")
+        self.assertEqual(planned["layout_digest"], inspected["layout_digest"])
         self.assertEqual(installing["layout_digest"], planned["layout_digest"])
+
+    def test_planning_from_the_bundled_metadata_binds_another_name(self):
+        # An app that supplies no metadata to planning: the bundled name is
+        # planned and the install computes the payload's, so the unchanged
+        # disk would be refused as changed. Apps that predate the field are
+        # turned away by the engine's minimum_app_version.
+        members = existing_install_parts()
+        planned = self._phase("plan", members, payload_metadata=False)
+        installing = self._phase("install", members)
+        self.assertEqual(planned["new_install_name"], "Omarchy 2")
+        self.assertNotEqual(installing["layout_digest"], planned["layout_digest"])
 
     def test_the_payload_name_alone_used_to_drop_the_existing_install(self):
         members = existing_install_parts()
-        planned = self._digest(self._installer(members, "Omarchy"), None)
-        renamed = self._digest(self._installer(members, "Omarchy Dev"), None)
+        planned = self._digest(
+            self._installer(members, self._metadata("Omarchy")), None
+        )
+        renamed = self._digest(
+            self._installer(members, self._metadata("Omarchy Dev")), None
+        )
         self.assertNotIn("replace", [c["kind"] for c in renamed["candidates"]])
         self.assertNotEqual(renamed["layout_digest"], planned["layout_digest"])
 
     def test_a_real_layout_change_still_changes_the_digest(self):
-        members = existing_install_parts()
-        planned = self._digest(self._installer(members, "Omarchy"), "Omarchy")
+        planned = self._phase("plan", existing_install_parts())
         changed = existing_install_parts()
         changed[-1].size -= 16 * MIB
-        installing = self._digest(
-            self._installer(changed, "Omarchy Dev"), "Omarchy"
-        )
+        installing = self._phase("install", changed)
         self.assertNotEqual(installing["layout_digest"], planned["layout_digest"])
 
     def test_bundled_label_comes_from_the_single_omarchy_target(self):

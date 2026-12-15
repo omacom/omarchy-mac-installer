@@ -780,6 +780,36 @@ class BundledExistingInstallLabelTests(EngineRuntimeTests):
             collect.call_args.kwargs["existing_install_label"], "Omarchy"
         )
 
+    def test_inspect_and_plan_read_the_supplied_payload_metadata(self):
+        # The new install's name is bound into the layout digest, so the
+        # phases that approve it read the metadata the install will.
+        bundled = {"os_list": [{"omarchy_target": "apple-silicon-full-os",
+                                "default_os_name": "Omarchy"}]}
+        payload = {"os_list": [{"omarchy_target": "apple-silicon-full-os",
+                                "default_os_name": "Omarchy Dev"}]}
+        metadata_path = str(self.root / "metadata.json")
+        for mode, extra in (
+            ("inspect", {}),
+            ("plan", {
+                "OMARCHY_ENGINE_REQUEST": str(self.root / "request.json"),
+                "OMARCHY_ENGINE_IDENTITY": str(self.root / "identity.json"),
+            }),
+        ):
+            with self.subTest(mode=mode):
+                runtime = EngineRuntime.from_environment({
+                    "OMARCHY_ENGINE_MODE": mode,
+                    "OMARCHY_ENGINE_JOURNAL": str(self.journal_path),
+                    "OMARCHY_ENGINE_METADATA": metadata_path,
+                    **extra,
+                })
+                with patch(
+                    "omarchy_runtime.omarchy_asahi.load_metadata",
+                    return_value=payload,
+                ) as load:
+                    self.assertEqual(runtime.metadata(bundled), payload)
+                load.assert_called_once_with(metadata_path)
+                self.assertEqual(runtime.existing_install_label, "Omarchy")
+
 
 if __name__ == "__main__":
     unittest.main()

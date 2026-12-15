@@ -434,7 +434,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       expectedDigest: stagedEngine.artifact.expectedDigest,
       expectedSizeBytes: stagedEngine.artifact.expectedSizeBytes
     )
-    let signedInspection = try await EngineInspectionRunner().inspect(archive)
+    // The inventory's layout digest binds the new install's name, which the
+    // engine takes from this release's metadata in every phase.
+    let signedInspection = try await EngineInspectionRunner().inspect(
+      archive, metadataURL: release.assets.metadata.fileURL)
     guard
       signedInspection.validated.deviceIdentifier
         == host.identity.deviceIdentifier,

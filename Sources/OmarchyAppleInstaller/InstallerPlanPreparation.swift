@@ -19,6 +19,7 @@
       request: PinnedAsahiPlanRequest,
       identity: PinnedAsahiPlanIdentity,
       repairManifestURL: URL?,
+      metadataURL: URL?,
       in scratchDirectory: URL
     ) async throws -> Data
   }
@@ -137,6 +138,9 @@
         request: planRequest,
         identity: planIdentity,
         repairManifestURL: request.release.assets.repairManifest?.fileURL,
+        // The install reads this release's metadata; planning must too, or
+        // the new install's name in the layout digest differs between them.
+        metadataURL: request.release.assets.metadata.fileURL,
         in: request.scratchDirectory
       )
       let review = try reviewCoordinator.prepare(

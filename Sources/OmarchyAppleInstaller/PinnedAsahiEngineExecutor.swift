@@ -155,9 +155,15 @@
       )
     }
 
+    /// `metadataURL` is the selected release's verified `installer_data.json`,
+    /// the metadata the install reads. The engine names the new install from
+    /// it and binds that name into the layout digest, so inspection, planning
+    /// and the install must all read it. Without it the engine uses its
+    /// bundled copy.
     public func inspect(
       _ archive: PinnedAsahiEngineArchive,
       repairManifestURL: URL? = nil,
+      metadataURL: URL? = nil,
       in scratchDirectory: URL
     ) async throws -> Data {
       try validateJournalDirectory(scratchDirectory)
@@ -169,7 +175,8 @@
         journal: nil,
         additionalEnvironment: repairEnvironment(
           mode: "inspect",
-          repairManifestURL: repairManifestURL
+          repairManifestURL: repairManifestURL,
+          metadataURL: metadataURL
         )
       )
     }
@@ -179,6 +186,7 @@
       request: PinnedAsahiPlanRequest,
       identity: PinnedAsahiPlanIdentity,
       repairManifestURL: URL? = nil,
+      metadataURL: URL? = nil,
       in scratchDirectory: URL
     ) async throws -> Data {
       try validateJournalDirectory(scratchDirectory)
@@ -206,6 +214,7 @@
         additionalEnvironment: repairEnvironment(
           mode: "plan",
           repairManifestURL: repairManifestURL,
+          metadataURL: metadataURL,
           additional: [
             "OMARCHY_ENGINE_MODE": "plan",
             "OMARCHY_ENGINE_REQUEST": requestURL.path,
@@ -510,6 +519,7 @@
     private func repairEnvironment(
       mode: String,
       repairManifestURL: URL?,
+      metadataURL: URL? = nil,
       additional: [String: String] = [:]
     ) -> [String: String] {
       var environment = additional
@@ -517,6 +527,9 @@
       if let repairManifestURL {
         environment["OMARCHY_ENGINE_REPAIR_MANIFEST"] =
           repairManifestURL.path
+      }
+      if let metadataURL {
+        environment["OMARCHY_ENGINE_METADATA"] = metadataURL.path
       }
       return environment
     }

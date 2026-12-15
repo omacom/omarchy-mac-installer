@@ -110,17 +110,23 @@ class EngineRuntime:
         return cls(mode=mode, values=values)
 
     def metadata(self, bundled_metadata):
+        """The metadata this run inventories and installs with.
+
+        Existing installs are always recognized by the bundled name. The
+        payload's metadata names the new install, and that name is bound into
+        the layout digest, so inspection and planning read the same metadata
+        the install will when the app supplies it: an "Omarchy Dev" payload
+        must not be planned as "Omarchy" and then refused as a changed disk.
+        """
         self.existing_install_label = omarchy_planner.existing_install_label(
             bundled_metadata
         )
-        if self.mode not in (
-            "install",
-            "retry-recovery-authorization",
-        ):
+        path = self.values.get("OMARCHY_ENGINE_METADATA")
+        if self.mode in ("install", "retry-recovery-authorization"):
+            return omarchy_asahi.load_metadata(path)
+        if path is None:
             return bundled_metadata
-        return omarchy_asahi.load_metadata(
-            self.values["OMARCHY_ENGINE_METADATA"]
-        )
+        return omarchy_asahi.load_metadata(path)
 
     def inspect(self, device_class, supported):
         self.device_identifier = (
