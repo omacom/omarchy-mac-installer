@@ -347,7 +347,8 @@
     /// The Startup Options name the second copy is expected to take.
     public var sideBySideName: String? {
       guard case .existingInstallRefused(let host) = phase else { return nil }
-      return PlanDisplay.sideBySideName(existing: host.existingInstalls)
+      return PlanDisplay.sideBySideName(
+        existing: host.existingInstalls, engineName: host.newInstallName)
     }
 
     public func setSideBySide(_ selected: Bool) {

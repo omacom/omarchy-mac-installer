@@ -492,7 +492,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       reservedBytes: planningReserve,
       keptOmarchyBytes: sideBySide
         ? InstallerAllocationRecommendation.keptInstallBytes(inventory: inventory) : [],
-      existingInstalls: sideBySide ? existing : []
+      existingInstalls: sideBySide ? existing : [],
+      engineInstallName: inventory.newInstallName
     )
     lock.withLock { plannedInstallName = display.installName }
     return .plan(display)
@@ -762,9 +763,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         InstallationTimingHistory.recordCompleted(seconds: nonShrinkSeconds)
       }
     }
+    // The engine's journal names what this run created; the plan's name
+    // only stands in for an engine that doesn't report one.
     return Self.completionDisplay(
       progress, installConf: installConf,
-      installName: lock.withLock { plannedInstallName })
+      installName: progress.installName ?? lock.withLock { plannedInstallName })
   }
 
   // MARK: Display mapping
@@ -797,6 +800,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       supported: !blocked && engine?.support == .supported,
       blockingReason: blockingReason(host: host, engineFailure: engineFailure),
       existingInstalls: existing,
+      newInstallName: engine?.inventory?.newInstallName,
       canInstallAlongside: !existing.isEmpty
         && engine?.inventory.map {
           InstallerAllocationRecommendation.canInstallAlongside(inventory: $0)
@@ -877,7 +881,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     recommendation: InstallerAllocationRecommendation,
     reservedBytes: UInt64 = 0,
     keptOmarchyBytes: [UInt64] = [],
-    existingInstalls: [ExistingInstallDisplay] = []
+    existingInstalls: [ExistingInstallDisplay] = [],
+    engineInstallName: String? = nil
   ) -> PlanDisplay {
     let length = review.plan.lengthBytes
     // A side-by-side copy only uses free space, so the existing installs it
@@ -904,7 +909,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         : nil,
       recommendedOmarchyBytes: recommendation.candidate.recommendedInstallBytes,
       keptOmarchyBytes: kept,
-      newInstallName: kept.isEmpty ? nil : PlanDisplay.sideBySideName(existing: existingInstalls)
+      // The engine names a new install in free or resized space; the app's
+      // approximation stands in only for an engine that doesn't.
+      newInstallName: review.plan.candidateKind == "replace"
+        ? nil
+        : engineInstallName
+          ?? (kept.isEmpty ? nil : PlanDisplay.sideBySideName(existing: existingInstalls))
     )
   }
 

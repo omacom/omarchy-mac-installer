@@ -409,6 +409,7 @@
         supported: engineSupported,
         blockingReason: scenario == .engineUnavailable ? PlainLanguage.engineUnavailable : nil,
         existingInstalls: existing ? Self.sideBySideExisting : [],
+        newInstallName: existing ? Self.sideBySideNewName : nil,
         canInstallAlongside: offersSecondCopy,
         unsupportedModel: scenario == .unsupported
           ? UnsupportedModelDisplay(
@@ -540,6 +541,10 @@
         sizeDescription: PlainLanguage.bytes(sideBySideKeptBytes), name: OmarchyInstallName.base)
     ]
 
+    /// The name the simulated engine's inventory reports for the new copy,
+    /// as the live engine does.
+    static let sideBySideNewName = "Omarchy 2"
+
     /// A 1 TB Mac with macOS, an existing (encrypted) Omarchy, and 245 GB
     /// left unallocated: the layout a second copy installs into.
     static let sideBySideKeptBytes: UInt64 = 545_000_000_000
@@ -556,7 +561,7 @@
         maximumBytes: maximum,
         fixedMacOSBytes: Self.sideBySideMacOSBytes,
         keptOmarchyBytes: [Self.sideBySideKeptBytes],
-        newInstallName: PlanDisplay.sideBySideName(existing: Self.sideBySideExisting))
+        newInstallName: Self.sideBySideNewName)
     }
 
     public func approve() throws {

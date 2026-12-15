@@ -1911,6 +1911,34 @@
       XCTAssertFalse(session.canStartInstallation)
     }
 
+    /// The caption under the second-copy checkbox names what the engine
+    /// will create, not what the complete installs alone suggest: beside a
+    /// leftover "Omarchy 2" stub the engine makes "Omarchy 3".
+    func testTheSecondCopyCaptionUsesTheEnginesName() async {
+      let environment = MockInstallerEnvironment()
+      let install = ExistingInstallDisplay(
+        sourceIdentifier: "disk0s3", sizeDescription: "128 GB", name: "Omarchy")
+      environment.host = HostDisplay(
+        chipAndSpace: MockInstallerEnvironment.supportedHost.chipAndSpace,
+        supported: true,
+        existingInstalls: [install],
+        newInstallName: "Omarchy 3"
+      )
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      XCTAssertEqual(session.sideBySideName, "Omarchy 3")
+
+      // An engine that predates the field: the app's approximation.
+      environment.host = HostDisplay(
+        chipAndSpace: MockInstallerEnvironment.supportedHost.chipAndSpace,
+        supported: true,
+        existingInstalls: [install]
+      )
+      let older = InstallerSession(environment: environment)
+      await older.inspect()
+      XCTAssertEqual(older.sideBySideName, "Omarchy 2")
+    }
+
     func testAnExistingInstallFoundWhilePlanningIsRefusedToo() async {
       let environment = MockInstallerEnvironment()
       let install = ExistingInstallDisplay(

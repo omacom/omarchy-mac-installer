@@ -154,6 +154,12 @@
         PlanDisplay.sideBySideName(existing: installs(["Omarchy", "Omarchy 2"])), "Omarchy 3")
       // An engine that reported no name: counted as the first copy.
       XCTAssertEqual(PlanDisplay.sideBySideName(existing: installs([nil])), "Omarchy 2")
+      // The engine's own name wins: a leftover "Omarchy 2" stub or an
+      // unrelated "Omarchy 2" volume is no install, yet the engine skips it.
+      XCTAssertEqual(
+        PlanDisplay.sideBySideName(existing: installs(["Omarchy"]), engineName: "Omarchy 3"),
+        "Omarchy 3")
+      XCTAssertNil(PlanDisplay.sideBySideName(existing: [], engineName: "Omarchy 3"))
     }
 
     func testFinishSetupNamesTheInstallToChoose() {

@@ -21,6 +21,9 @@
     /// refuses to go further when this is not empty.
     public let canInstallAlongside: Bool
     public let existingInstalls: [ExistingInstallDisplay]
+    /// The Startup Options name the engine's inventory says a new install
+    /// takes ("Omarchy 3"); nil from an engine that doesn't report it.
+    public let newInstallName: String?
     /// Why the bundled engine's inventory cannot hold Omarchy. Known before
     /// any download; the session stops here instead of fetching a release
     /// that could not be installed.
@@ -47,6 +50,7 @@
       supported: Bool,
       blockingReason: String? = nil,
       existingInstalls: [ExistingInstallDisplay] = [],
+      newInstallName: String? = nil,
       canInstallAlongside: Bool = false,
       spaceShortfall: InstallerAllocationRecommendationError? = nil,
       unsupportedModel: UnsupportedModelDisplay? = nil,
@@ -62,6 +66,7 @@
       self.powerButtonGuide = powerButtonGuide
       self.blockingReason = blockingReason
       self.existingInstalls = existingInstalls
+      self.newInstallName = newInstallName
       self.canInstallAlongside = canInstallAlongside
       self.spaceShortfall = spaceShortfall
       self.unsupportedModel = unsupportedModel
@@ -329,12 +334,15 @@
       return remaining - min(remaining, allocation)
     }
 
-    /// The name a side-by-side copy takes next to `existing`: the engine's
-    /// rule (the first free "Omarchy N") over the names its inventory
-    /// reported, so the app says what the engine will make.
-    public static func sideBySideName(existing: [ExistingInstallDisplay]) -> String? {
+    /// The name a side-by-side copy takes next to `existing`. The engine
+    /// decides it over every partition and OS label and reports it as
+    /// `engineName`, which wins. Only an engine that predates that field
+    /// leaves the app to approximate it from the complete installs alone.
+    public static func sideBySideName(
+      existing: [ExistingInstallDisplay], engineName: String? = nil
+    ) -> String? {
       guard !existing.isEmpty else { return nil }
-      return OmarchyInstallName.next(existing: existing.map(\.name))
+      return engineName ?? OmarchyInstallName.next(existing: existing.map(\.name))
     }
   }
 

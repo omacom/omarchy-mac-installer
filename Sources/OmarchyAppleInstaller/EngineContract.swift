@@ -24,6 +24,11 @@ struct EngineInventoryMessage: Codable, Equatable, Sendable {
   let layoutDigest: String
   let systemStoreIdentifier: String
   let candidates: [EngineInstallCandidate]
+  /// The Startup Options name a new install in free or resized space takes
+  /// ("Omarchy 3"), chosen by the engine over every partition and OS label.
+  /// Part of the layout digest, so the approved plan creates this name or
+  /// nothing. Nil from an engine that predates the field.
+  var newInstallName: String? = nil
 
   var computedLayoutDigest: String {
     var fields = [systemStoreIdentifier]
@@ -39,6 +44,9 @@ struct EngineInventoryMessage: Codable, Equatable, Sendable {
       {
         fields.append(identity)
       }
+    }
+    if let newInstallName {
+      fields.append(contentsOf: ["new_install_name", newInstallName])
     }
     return InstallerDigest.lengthPrefixedSHA256(fields).rawValue
   }
@@ -188,11 +196,16 @@ struct EngineTranscriptDecoder: Sendable {
         try requireKeys(payload, ["device_identifier", "support"], lineNumber)
         message = .inspection(try decoder.decode(EngineInspectionMessage.self, from: payloadData))
       case "inventory":
-        try requireKeys(
-          payload,
-          ["layout_digest", "system_store_identifier", "candidates"],
-          lineNumber
-        )
+        var inventoryKeys: Set<String> = ["layout_digest", "system_store_identifier", "candidates"]
+        if payload["new_install_name"] != nil {
+          guard let name = payload["new_install_name"] as? String,
+            Self.isInstallNameText(name)
+          else {
+            throw EngineContractError.invalidMessage(lineNumber)
+          }
+          inventoryKeys.insert("new_install_name")
+        }
+        try requireKeys(payload, inventoryKeys, lineNumber)
         guard let candidates = payload["candidates"] as? [[String: Any]] else {
           throw EngineContractError.invalidMessage(lineNumber)
         }
