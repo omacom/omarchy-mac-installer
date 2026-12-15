@@ -16,7 +16,9 @@
   ///    inventory-to-plan matching), ends at `apfs_preparation_started` for
   ///    this exact admitted `resize` or `free` plan, and has no unexpected
   ///    companion files (only `<journal>.performance.jsonl` is allowed).
-  /// 2. No active APFS resize process is running (process inspection succeeds),
+  /// 2. No active APFS preparation mutation (`diskutil apfs resizeContainer`,
+  ///    `diskutil addPartition`, or `diskutil apfs updatePreboot`) is running
+  ///    (and process inspection succeeds with no unreadable `(diskutil)`),
   ///    verified both before and after reading the live disk snapshot.
   /// 3. The live disk snapshot still has the untouched 3-partition macOS frame
   ///    (`Apple_APFS_ISC`, macOS `Apple_APFS`, `Apple_APFS_Recovery`) on the
@@ -202,7 +204,7 @@
         throw RetirementError.unsafeOrUnverifiableJournal
       }
 
-      guard !disks.hasActiveResizeProcess() else {
+      guard !disks.hasActiveAPFSPreparationProcess() else {
         return .leftInPlace
       }
 
@@ -217,8 +219,9 @@
         return .leftInPlace
       }
 
-      // Re-verify no active resize started while reading the disk snapshot.
-      guard !disks.hasActiveResizeProcess() else {
+      // Re-verify no active APFS preparation mutation started while reading the
+      // disk snapshot.
+      guard !disks.hasActiveAPFSPreparationProcess() else {
         return .leftInPlace
       }
 
@@ -669,7 +672,7 @@
         return hasOtherCompanion ? .unsafeOrUnreadable : .absentOrEmpty
       }
 
-      let fileFD = openat(dirFD, filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      let fileFD = openat(dirFD, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
       guard fileFD >= 0 else { return .unsafeOrUnreadable }
       defer { Darwin.close(fileFD) }
 

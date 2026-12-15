@@ -848,6 +848,151 @@
       }
     }
 
+    func testRejectsFIFOJournalWithoutBlocking() throws {
+      let root = try makeWorkingDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let journalsDir = root.appendingPathComponent("execution-journals", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: journalsDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      let fifoURL = journalsDir.appendingPathComponent("\(Self.bindingHex).jsonl")
+      XCTAssertEqual(Darwin.mkfifo(fifoURL.path, 0o600), 0)
+
+      let built = makeValidResizeJournal()
+      XCTAssertThrowsError(
+        try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+          package: makePackage(in: root, planDigest: built.planDigest),
+          workingDirectory: root,
+          disks: ReconcilerTestDisks(snapshotValue: makeUntouchedResizeSnapshot())
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? UncommittedAPFSJournalReconciler.RetirementError,
+          .unsafeOrUnverifiableJournal
+        )
+      }
+    }
+
+    func testLeavesJournalInPlaceWhenAddPartitionOrUpdatePrebootIsActive() throws {
+      let activeAddPartitionPS = """
+          1 Mon Dec 14 10:00:00 2026 /sbin/launchd
+        420 Mon Dec 14 10:05:00 2026 /usr/sbin/diskutil addPartition disk0s2 apfs Omarchy 2500000000
+        """
+      let activeQuietAddPartitionPS = """
+          1 Mon Dec 14 10:00:00 2026 /sbin/launchd
+        421 Mon Dec 14 10:05:00 2026 diskutil quiet addPartition disk0s2 apfs Omarchy 2500000000
+        """
+      let activeUpdatePrebootPS = """
+          1 Mon Dec 14 10:00:00 2026 /sbin/launchd
+        422 Mon Dec 14 10:05:00 2026 /usr/sbin/diskutil apfs updatePreboot /
+        """
+      let readOnlyDiskutilPS = """
+          1 Mon Dec 14 10:00:00 2026 /sbin/launchd
+        423 Mon Dec 14 10:05:00 2026 /usr/sbin/diskutil list -plist
+        424 Mon Dec 14 10:05:00 2026 /usr/sbin/diskutil apfs resizeContainer disk0s2 limits
+        """
+
+      let shrunkMacOSSize = Self.macOSSize - Self.resizeLength
+      let exactFreeOffset = Self.macOSOffset + shrunkMacOSSize
+      let freeSnapshot = RemovalSnapshot(
+        disk: Self.storeIdentifier,
+        devicePath: "/dev/\(Self.storeIdentifier)",
+        diskSize: Self.diskSize,
+        macOSStoreUUID: Self.macOSStoreUUID,
+        macOSContainerUUID: Self.macOSContainerUUID,
+        partitions: [
+          RemovalPartition(
+            identifier: "disk0s1", uuid: Self.iscUUID, type: "Apple_APFS_ISC",
+            offset: Self.iscOffset, size: Self.iscSize, name: ""),
+          RemovalPartition(
+            identifier: "disk0s2", uuid: Self.macOSStoreUUID, type: "Apple_APFS",
+            offset: Self.macOSOffset, size: shrunkMacOSSize, name: ""),
+          RemovalPartition(
+            identifier: "disk0s3", uuid: Self.recoveryUUID, type: "Apple_APFS_Recovery",
+            offset: Self.recoveryOffset, size: Self.recoverySize, name: ""),
+        ],
+        containers: [
+          RemovalContainer(
+            uuid: Self.macOSContainerUUID,
+            storeUUID: Self.macOSStoreUUID,
+            volumes: [
+              RemovalVolume(uuid: UUID().uuidString, name: "Macintosh HD", roles: ["System"])
+            ]
+          )
+        ],
+        macOSContainerCeiling: shrunkMacOSSize
+      )
+
+      for psOutput in [activeAddPartitionPS, activeQuietAddPartitionPS, activeUpdatePrebootPS] {
+        let root = try makeWorkingDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let built = makeValidJournal(
+          candidateKind: "free",
+          sourceIdentifier: "disk0s2",
+          candidateOffset: exactFreeOffset,
+          candidateLength: Self.resizeLength,
+          planOffset: exactFreeOffset,
+          planLength: Self.resizeLength
+        )
+        let journalURL = try writeJournal(built.data, in: root)
+        let detector = ActiveAPFSResizeDetector(runPS: { psOutput })
+        XCTAssertFalse(detector.hasActiveResizeProcess())
+        XCTAssertTrue(detector.hasActiveAPFSPreparationProcess())
+
+        let probe = SystemRemovalHostSafetyProbe(
+          workingDirectory: root,
+          activeResizeDetector: detector
+        )
+        let outcome = try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+          package: makePackage(in: root, planDigest: built.planDigest),
+          workingDirectory: root,
+          disks: ReconcilerTestDisks(
+            snapshotValue: freeSnapshot,
+            safetyProbe: probe
+          )
+        )
+        XCTAssertEqual(outcome, .leftInPlace)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journalURL.path))
+      }
+
+      // Benign read-only diskutil commands must still allow free-space retirement.
+      do {
+        let root = try makeWorkingDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let built = makeValidJournal(
+          candidateKind: "free",
+          sourceIdentifier: "disk0s2",
+          candidateOffset: exactFreeOffset,
+          candidateLength: Self.resizeLength,
+          planOffset: exactFreeOffset,
+          planLength: Self.resizeLength
+        )
+        let journalURL = try writeJournal(built.data, in: root)
+        let detector = ActiveAPFSResizeDetector(runPS: { readOnlyDiskutilPS })
+        XCTAssertFalse(detector.hasActiveAPFSPreparationProcess())
+
+        let probe = SystemRemovalHostSafetyProbe(
+          workingDirectory: root,
+          activeResizeDetector: detector
+        )
+        let outcome = try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+          package: makePackage(in: root, planDigest: built.planDigest),
+          workingDirectory: root,
+          disks: ReconcilerTestDisks(
+            snapshotValue: freeSnapshot,
+            safetyProbe: probe
+          )
+        )
+        XCTAssertEqual(outcome, .reconciled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journalURL.path))
+      }
+    }
+
     func testEmptyZeroByteJournalReturnsNotApplicableAndRecordsBootMarkerInSubmit() async throws {
       let fixture = try makeSubmitFixture()
       defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -1912,6 +2057,13 @@
         activeResizeIndex += 1
         return activeResizeSequence[idx]
       }
+    }
+
+    func hasActiveAPFSPreparationProcess() -> Bool {
+      if let safetyProbe {
+        return safetyProbe.hasActiveAPFSPreparationProcess()
+      }
+      return hasActiveResizeProcess()
     }
 
     func interruptedTightNotchState(
