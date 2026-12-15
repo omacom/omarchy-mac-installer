@@ -78,10 +78,14 @@
     }
 
     /// The header line. Before the owner chooses a size it says the most
-    /// Omarchy could take; afterwards it names the size they chose.
+    /// Omarchy could take; afterwards it names the size they chose, and for
+    /// a second copy the name it takes in Startup Options.
     public func header(chosenOmarchyBytes: UInt64?) -> String {
       guard let chosenOmarchyBytes else { return chipAndSpace }
-      return "\(chipAndFreeSpace) · \(PlainLanguage.bytes(chosenOmarchyBytes)) for Omarchy"
+      let name =
+        PlanDisplay.sideBySideName(existing: existingInstalls, engineName: newInstallName)
+        ?? OmarchyInstallName.base
+      return "\(chipAndFreeSpace) · \(PlainLanguage.bytes(chosenOmarchyBytes)) for \(name)"
     }
   }
 

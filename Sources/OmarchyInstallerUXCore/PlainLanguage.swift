@@ -24,10 +24,33 @@
     // MARK: Screen A2 — Existing install
 
     public static let existingInstallHeadline = "Omarchy is already installed"
+    /// The one choice the existing-install card offers. Every screen after it
+    /// calls the result "the second copy" and shows its Startup Options name.
+    public static let secondCopyToggle = "Install a second copy of Omarchy"
+    /// Under the checkbox: where the second copy goes, what it is called and
+    /// what happens to everything already on the disk. `name` is the Startup
+    /// Options name the engine reported for it, when there is one.
+    public static func secondCopyDetail(name: String?) -> String {
+      let appears = name.map { " and appears as “\($0)” in Startup Options" } ?? ""
+      return
+        "It goes in this Mac’s free space\(appears). macOS and your existing Omarchy stay as they are."
+    }
     /// Beside the disabled "Install a second copy" checkbox when the pinned
     /// image gives every install the same file system identities.
     public static let secondCopyUnsupportedNote =
-      "This release can’t install a second copy yet. A newer Omarchy release will."
+      "This Omarchy release can’t install a second copy. To add one, download a newer Omarchy installer when it’s released."
+    /// Below the second-copy choice, or alone when no second copy is offered.
+    public static let existingInstallRemovalHint =
+      "To remove Omarchy and return its space to macOS, choose Installation → Remove Omarchy… from the menu bar."
+    /// Under the Plan Review disk bar of a second copy. The sizes are in the
+    /// bar's legend, so this only tells the story.
+    public static func secondCopyPlanNote(name: String) -> String {
+      "The second copy, “\(name)”, goes in the free space. macOS and your existing Omarchy keep their size."
+    }
+    /// The size row of the sheets ("Space for Omarchy 2").
+    public static func spaceTitle(installName: String = OmarchyInstallName.base) -> String {
+      "Space for \(installName)"
+    }
     public static let setUpRecoveryAccount = "Set Up Recovery Password…"
     public static let recoveryAccountSetupHeadline = "Set up a recovery password"
     public static let finishRecoveryAccount = "Finish Recovery Password…"
@@ -350,7 +373,10 @@
       func authenticate() {
         append(
           "Finish installation",
-          "Choose \(installName), click Continue, then sign in with your macOS account.")
+          installName == OmarchyInstallName.base
+            ? "Choose \(installName), click Continue, then sign in with your macOS account."
+            : "Choose \(installName), the second copy you just installed. Click Continue, then sign in with your macOS account."
+        )
       }
       for token in requiredHumanSteps {
         switch token {
@@ -766,7 +792,7 @@
             "Its image gives every installation the same file system identities, so two copies on this Mac could start each other’s files. The installer stopped instead of installing next to your existing Omarchy. \(diskState)",
           technicalDetail: technicalDetail,
           remedy: unchanged
-            ? "Install the second copy with a newer Omarchy release. To use this release instead, first select Installation → Remove Omarchy from the menu bar to remove your existing installation."
+            ? "Install the second copy with a newer Omarchy release. To use this release instead, first choose Installation → Remove Omarchy… from the menu bar to remove your existing Omarchy."
             : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)"
         )
       case .unreadablePartitionBlocksSharedImage:
@@ -1089,7 +1115,7 @@
               "Its image gives every installation the same file system identities, so two copies on this Mac could start each other’s files. Installation has not started, and nothing on the disk changed.",
             technicalDetail: technical,
             remedy:
-              "Install the second copy with a newer Omarchy release. To use this release instead, first select Installation → Remove Omarchy from the menu bar to remove your existing installation."
+              "Install the second copy with a newer Omarchy release. To use this release instead, first choose Installation → Remove Omarchy… from the menu bar to remove your existing Omarchy."
           )
         default:
           return FailureDisplay(

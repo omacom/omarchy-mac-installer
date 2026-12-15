@@ -167,10 +167,47 @@
         for: ["enterOneTrueRecovery", "authenticateMachineOwner"], installName: "Omarchy 2")
       XCTAssertEqual(
         steps.last?.detail,
-        "Choose Omarchy 2, click Continue, then sign in with your macOS account.")
+        "Choose Omarchy 2, the second copy you just installed. Click Continue, then sign in with your macOS account."
+      )
       XCTAssertEqual(
         PlainLanguage.recoverySteps(for: ["authenticateMachineOwner"]).last?.detail,
         "Choose Omarchy, click Continue, then sign in with your macOS account.")
+    }
+
+    /// One story from the checkbox to Plan Review: "second copy" for what is
+    /// installed, its engine-reported name, "free space" for where it goes
+    /// and "your existing Omarchy" for what stays.
+    func testTheSecondCopyIsDescribedTheSameWayOnEveryScreen() {
+      XCTAssertEqual(PlainLanguage.secondCopyToggle, "Install a second copy of Omarchy")
+      XCTAssertEqual(
+        PlainLanguage.secondCopyDetail(name: "Omarchy 2"),
+        "It goes in this Mac’s free space and appears as “Omarchy 2” in Startup Options. macOS and your existing Omarchy stay as they are."
+      )
+      XCTAssertEqual(
+        PlainLanguage.secondCopyDetail(name: nil),
+        "It goes in this Mac’s free space. macOS and your existing Omarchy stay as they are.")
+      XCTAssertEqual(
+        PlainLanguage.secondCopyPlanNote(name: "Omarchy 3"),
+        "The second copy, “Omarchy 3”, goes in the free space. macOS and your existing Omarchy keep their size."
+      )
+      XCTAssertEqual(PlainLanguage.spaceTitle(), "Space for Omarchy")
+      XCTAssertEqual(PlainLanguage.spaceTitle(installName: "Omarchy 2"), "Space for Omarchy 2")
+      let wording = [
+        PlainLanguage.secondCopyDetail(name: "Omarchy 2"),
+        PlainLanguage.secondCopyPlanNote(name: "Omarchy 2"),
+        PlainLanguage.secondCopyUnsupportedNote,
+        PlainLanguage.existingInstallRemovalHint,
+        PlainLanguage.recoverySteps(for: [], installName: "Omarchy 2").last?.detail ?? "",
+      ]
+      for text in wording {
+        XCTAssertFalse(text.contains("new copy"), text)
+        XCTAssertFalse(text.contains("unallocated"), text)
+        XCTAssertFalse(text.contains("existing installation"), text)
+      }
+      XCTAssertEqual(
+        PlainLanguage.existingInstallRemovalHint,
+        "To remove Omarchy and return its space to macOS, choose Installation → Remove Omarchy… from the menu bar."
+      )
     }
 
     func testASecondCopyFromAReleaseWithSharedIdentitiesIsExplained() {
@@ -179,7 +216,12 @@
       XCTAssertTrue(failure.plainDetail.contains("nothing on the disk changed"))
       XCTAssertEqual(
         PlainLanguage.secondCopyUnsupportedNote,
-        "This release can’t install a second copy yet. A newer Omarchy release will.")
+        "This Omarchy release can’t install a second copy. To add one, download a newer Omarchy installer when it’s released."
+      )
+      XCTAssertEqual(
+        failure.remedy,
+        "Install the second copy with a newer Omarchy release. To use this release instead, first choose Installation → Remove Omarchy… from the menu bar to remove your existing Omarchy."
+      )
       let unreadable = PlainLanguage.failure(
         for: EngineXPCSubmissionError.engineFailed(
           EngineFailureNotice(
@@ -200,6 +242,26 @@
       XCTAssertEqual(
         host.header(chosenOmarchyBytes: 285_000_000_000),
         "Apple M2 Max · 375 GB free · \(PlainLanguage.bytes(285_000_000_000)) for Omarchy")
+    }
+
+    func testHeaderNamesTheSecondCopyItsSizeIsFor() {
+      let existing = [
+        ExistingInstallDisplay(
+          sourceIdentifier: "disk0s5", sizeDescription: "545 GB", name: "Omarchy")
+      ]
+      let reported = HostDisplay(
+        chipAndSpace: "Apple M2 Max · 245 GB free", supported: true,
+        existingInstalls: existing, newInstallName: "Omarchy 3")
+      XCTAssertEqual(
+        reported.header(chosenOmarchyBytes: 137_000_000_000),
+        "Apple M2 Max · 245 GB free · \(PlainLanguage.bytes(137_000_000_000)) for Omarchy 3")
+      // An engine that predates the reported name: the existing fallback.
+      let older = HostDisplay(
+        chipAndSpace: "Apple M2 Max · 245 GB free", supported: true, existingInstalls: existing)
+      XCTAssertEqual(
+        older.header(chosenOmarchyBytes: 137_000_000_000),
+        "Apple M2 Max · 245 GB free · \(PlainLanguage.bytes(137_000_000_000)) for Omarchy 2")
+      XCTAssertEqual(reported.header(chosenOmarchyBytes: nil), "Apple M2 Max · 245 GB free")
     }
 
     func testHeaderWithoutSeparateFreeSpaceStillNamesTheChosenSize() {
