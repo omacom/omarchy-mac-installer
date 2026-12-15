@@ -79,11 +79,15 @@
 
     /// The header line. Before the owner chooses a size it says the most
     /// Omarchy could take; afterwards it names the size they chose, and for
-    /// a second copy the name it takes in Startup Options.
-    public func header(chosenOmarchyBytes: UInt64?) -> String {
+    /// a second copy the name it takes in Startup Options. Once a plan
+    /// exists, `plannedInstallName` is its name: a fresh inventory may have
+    /// chosen another than the one saved at inspection, and the header must
+    /// agree with the disk review and the approval sheet.
+    public func header(chosenOmarchyBytes: UInt64?, plannedInstallName: String? = nil) -> String {
       guard let chosenOmarchyBytes else { return chipAndSpace }
       let name =
-        PlanDisplay.sideBySideName(existing: existingInstalls, engineName: newInstallName)
+        plannedInstallName
+        ?? PlanDisplay.sideBySideName(existing: existingInstalls, engineName: newInstallName)
         ?? OmarchyInstallName.base
       return "\(chipAndFreeSpace) · \(PlainLanguage.bytes(chosenOmarchyBytes)) for \(name)"
     }

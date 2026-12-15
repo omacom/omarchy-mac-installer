@@ -25,6 +25,17 @@
     case awaitingRecovery(HandoffDisplay)
     case done(CompletionDisplay)
     case failed(FailureDisplay)
+
+    /// The name the new install takes, from the plan this phase shows, or
+    /// nil when the phase has no plan.
+    public var plannedInstallName: String? {
+      switch self {
+      case .planPrepared(let plan, _), .planReview(let plan, _), .awaitingInstall(let plan, _, _):
+        return plan.installName
+      default:
+        return nil
+      }
+    }
   }
 
   /// The whole installer flow as one guarded state machine.

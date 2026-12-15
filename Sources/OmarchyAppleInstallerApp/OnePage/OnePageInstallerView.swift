@@ -17,6 +17,9 @@ struct OnePageInstallerView: View {
   /// The size the owner chose for Omarchy, kept through installation so the
   /// header names it instead of the most Omarchy could take.
   @State private var chosenOmarchyBytes: UInt64?
+  /// The reviewed plan's install name once there is a plan; the header
+  /// names it rather than the name saved at inspection.
+  @State private var plannedInstallName: String?
   @State private var relaunchResizeState: ResizeActivityMonitor.WatchedResizeState?
   /// Set while the native Recovery handoff is prepared before shutdown, and
   /// what to tell the owner if that or the shutdown request fails.
@@ -174,7 +177,9 @@ struct OnePageInstallerView: View {
   private var header: some View {
     if let host {
       HStack(spacing: Space.s + Space.xxs) {
-        Text(host.header(chosenOmarchyBytes: chosenOmarchyBytes))
+        Text(
+          host.header(
+            chosenOmarchyBytes: chosenOmarchyBytes, plannedInstallName: plannedInstallName))
           .font(OmarchyTheme.eyebrow)
           .textCase(.uppercase)
           .foregroundStyle(OmarchyTheme.accent)
@@ -815,19 +820,26 @@ struct OnePageInstallerView: View {
   }
 
   private func remember(_ phase: InstallerSessionPhase) {
+    if let name = phase.plannedInstallName {
+      plannedInstallName = name
+    }
     switch phase {
     case .welcome(let seen):
       host = seen
       chosenOmarchyBytes = nil
+      plannedInstallName = nil
     case .existingInstallRefused(let seen):
       host = seen
       chosenOmarchyBytes = nil
+      plannedInstallName = nil
     case .unsupported(let failure):
       host = failure.device
       chosenOmarchyBytes = nil
+      plannedInstallName = nil
     case .inspecting:
       host = nil
       chosenOmarchyBytes = nil
+      plannedInstallName = nil
     case .planReview(let plan, _) where chosenOmarchyBytes != nil:
       // The engine may round a chosen size; name the size it planned.
       chosenOmarchyBytes = plan.omarchyBytes

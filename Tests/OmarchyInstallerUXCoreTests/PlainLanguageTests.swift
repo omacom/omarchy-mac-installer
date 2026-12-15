@@ -264,6 +264,37 @@
       XCTAssertEqual(reported.header(chosenOmarchyBytes: nil), "Apple M2 Max · 245 GB free")
     }
 
+    func testHeaderNamesThePlannedCopyOnceThereIsAPlan() {
+      // Inspection saved "Omarchy 2"; a volume renamed before Continue made
+      // the fresh inventory, and so the reviewed plan, choose "Omarchy 3".
+      let existing = [
+        ExistingInstallDisplay(
+          sourceIdentifier: "disk0s5", sizeDescription: "545 GB", name: "Omarchy")
+      ]
+      let host = HostDisplay(
+        chipAndSpace: "Apple M2 Max · 245 GB free", supported: true,
+        existingInstalls: existing, newInstallName: "Omarchy 2")
+      let plan = PlanDisplay(
+        diskTotalBytes: 994_662_584_320, omarchyBytes: 137_000_000_000,
+        bindingDigest: "side-by-side", fixedMacOSBytes: 204_662_584_320,
+        keptOmarchyBytes: [545_000_000_000], newInstallName: "Omarchy 3")
+      for phase in [
+        InstallerSessionPhase.planReview(plan, acknowledged: false),
+        .awaitingInstall(plan, helper: HelperDisplay(status: .current), sheet: .hidden),
+      ] {
+        XCTAssertEqual(phase.plannedInstallName, "Omarchy 3")
+        XCTAssertEqual(
+          host.header(
+            chosenOmarchyBytes: plan.omarchyBytes,
+            plannedInstallName: phase.plannedInstallName),
+          "Apple M2 Max · 245 GB free · \(PlainLanguage.bytes(137_000_000_000)) for Omarchy 3")
+      }
+      XCTAssertNil(InstallerSessionPhase.welcome(host).plannedInstallName)
+      XCTAssertEqual(
+        host.header(chosenOmarchyBytes: plan.omarchyBytes, plannedInstallName: nil),
+        "Apple M2 Max · 245 GB free · \(PlainLanguage.bytes(137_000_000_000)) for Omarchy 2")
+    }
+
     func testHeaderWithoutSeparateFreeSpaceStillNamesTheChosenSize() {
       let host = HostDisplay(chipAndSpace: "Simulated Mac · 464 GB free", supported: true)
       XCTAssertEqual(
