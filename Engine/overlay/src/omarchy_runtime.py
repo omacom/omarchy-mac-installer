@@ -199,11 +199,13 @@ class EngineRuntime:
         live = omarchy_contract.normalized_inventory(
             collected["system_store_identifier"],
             collected["candidates"],
+            collected.get("new_install_name"),
         )
         if self.journal.inventory_payload is None:
             self.journal.inventory(
                 live["system_store_identifier"],
                 live["candidates"],
+                live.get("new_install_name"),
             )
         elif self.journal.plan_payload is None or self.mode not in (
             "install",
@@ -212,6 +214,7 @@ class EngineRuntime:
             self.journal.inventory(
                 live["system_store_identifier"],
                 live["candidates"],
+                live.get("new_install_name"),
             )
         elif (
             live["system_store_identifier"]

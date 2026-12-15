@@ -74,6 +74,39 @@ class ResumableJournalTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             normalized_inventory("disk0", [dict(self.candidate, install_name="Omarchy")])
 
+    def test_the_new_install_name_is_part_of_the_layout(self):
+        plain = normalized_inventory("disk0", [self.candidate])
+        named = normalized_inventory("disk0", [self.candidate], "Omarchy 3")
+        self.assertNotIn("new_install_name", plain)
+        self.assertEqual(named["new_install_name"], "Omarchy 3")
+        # A plan approved for one name can't create another.
+        self.assertNotEqual(named["layout_digest"], plain["layout_digest"])
+        self.assertNotEqual(
+            named["layout_digest"],
+            normalized_inventory("disk0", [self.candidate], "Omarchy 2")["layout_digest"],
+        )
+        for value in ("", " Omarchy", "Omarchy\n", 2, "x" * 128):
+            with self.subTest(value=value), self.assertRaises(ContractError):
+                normalized_inventory("disk0", [self.candidate], value)
+
+    def test_the_new_install_name_survives_resume(self):
+        journal = Journal(str(self.path))
+        journal.inspection("apple,j314s", "supported")
+        layout = journal.inventory("disk0", [self.candidate], "Omarchy 2")
+        resumed = Journal(str(self.path))
+        self.assertEqual(resumed.inventory_payload["new_install_name"], "Omarchy 2")
+        self.assertEqual(resumed.inventory_payload["layout_digest"], layout)
+        self.assertEqual(resumed.inventory("disk0", [self.candidate], "Omarchy 2"), layout)
+        with self.assertRaises(ContractError):
+            resumed.inventory("disk0", [self.candidate], "Omarchy 3")
+        record = json.loads(self.path.read_text().splitlines()[1])
+        record["payload"]["new_install_name"] = "Omarchy 3"
+        lines = self.path.read_text().splitlines()
+        lines[1] = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        self.path.write_text("\n".join(lines) + "\n")
+        with self.assertRaises(ContractError):
+            Journal(str(self.path))
+
     def test_resume_keeps_recommendations_above_retained_safety_limits(self):
         candidate = dict(
             self.candidate,

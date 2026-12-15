@@ -57,6 +57,34 @@ class ExecutionAdmissionTests(unittest.TestCase):
         with self.assertRaises(AttributeError):
             plan.length_bytes = 1
 
+    def test_the_approved_install_name_is_bound_to_the_plan(self):
+        self.assertIsNone(self._admit().install_name)
+        self._name_inventory("Omarchy 3")
+        self.assertEqual(self._admit().install_name, "Omarchy 3")
+
+    def test_a_changed_install_name_is_a_changed_layout(self):
+        # The plan was approved for "Omarchy 2"; the disk now makes "Omarchy 3".
+        self._name_inventory("Omarchy 2")
+        self.inventory["new_install_name"] = "Omarchy 3"
+        self.inventory["layout_digest"] = self._layout_digest(
+            "disk0", self.inventory["candidates"], "Omarchy 3")
+        self._assert_rejected("disk layout changed")
+        # A name the digest does not cover is a forged inventory.
+        self.inventory["layout_digest"] = self.request["layout_digest"]
+        self._assert_rejected("invalid live layout digest")
+        for value in ("", " Omarchy", 2, None):
+            with self.subTest(value=value):
+                self.inventory["new_install_name"] = value
+                self._assert_rejected("invalid live inventory")
+
+    def _name_inventory(self, name):
+        self.inventory["new_install_name"] = name
+        self.inventory["layout_digest"] = self._layout_digest(
+            "disk0", self.inventory["candidates"], name)
+        self.request = self._request()
+        self.identity = self._identity()
+        self._write_inputs()
+
     def test_valid_resize_candidate_uses_end_aligned_extent(self):
         self.inventory = self._inventory(kind="resize")
         candidate = self.inventory["candidates"][0]
@@ -388,7 +416,7 @@ class ExecutionAdmissionTests(unittest.TestCase):
         fields.append(",".join(request["required_human_steps"]))
         return self._length_prefixed(fields)
 
-    def _layout_digest(self, store, candidates):
+    def _layout_digest(self, store, candidates, new_install_name=None):
         fields = [store]
         for candidate in sorted(
             candidates,
@@ -404,6 +432,8 @@ class ExecutionAdmissionTests(unittest.TestCase):
             )
             if candidate["kind"] == "repair":
                 fields.append(candidate["identity_digest"])
+        if new_install_name is not None:
+            fields.extend(("new_install_name", new_install_name))
         return self._length_prefixed(fields, prefix="sha256:")
 
     def _length_prefixed(self, fields, prefix=""):

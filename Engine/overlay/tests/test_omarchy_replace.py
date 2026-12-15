@@ -331,10 +331,43 @@ class NumberedCopyTests(unittest.TestCase):
                          if candidate["kind"] == "replace"]
                 self.assertEqual(sorted(names), sorted(labels))
                 self.assertEqual(next_install_name(installer.parts, "Omarchy"), expected)
+                self.assertEqual(inventory["new_install_name"], expected)
                 normalized = normalized_inventory(
-                    inventory["system_store_identifier"], inventory["candidates"])
+                    inventory["system_store_identifier"], inventory["candidates"],
+                    inventory["new_install_name"])
                 self.assertEqual(sorted(candidate["install_name"] for candidate in normalized["candidates"]),
                                  sorted(labels))
+                self.assertEqual(normalized["new_install_name"], expected)
+
+    def test_the_inventory_reports_the_new_name_over_every_label(self):
+        # The engine, not the app, names the new copy: a leftover stub or an
+        # unrelated volume holding "Omarchy 2" is no complete install, so the
+        # replace candidates alone would say "Omarchy 2"; the engine makes
+        # "Omarchy 3" and the inventory says so.
+        complete = existing_install_parts(start=500 * GIB)
+        leftover_stub = part(
+            "disk0s7", 700 * GIB, 500 * MIB, type="Apple_APFS",
+            uuid="UUID-LEFTOVER", os=[stub_os(label="Omarchy 2", vgid="VGID-2")],
+            container={"ContainerReference": "disk5"},
+        )
+        unrelated_volume = part(
+            "disk0s7", 700 * GIB, 50 * GIB, type="Apple_APFS",
+            uuid="UUID-DATA", label="Omarchy 2",
+        )
+        for extra in (leftover_stub, unrelated_volume):
+            with self.subTest(extra=extra.uuid):
+                installer = FakeInstaller(complete + [extra])
+                inventory = collect_inventory(installer, [], [], STUB_SIZE, ALIGN)
+                self.assertEqual(
+                    [candidate.get("install_name") for candidate in inventory["candidates"]
+                     if candidate["kind"] == "replace"],
+                    ["Omarchy"],
+                )
+                self.assertEqual(inventory["new_install_name"], "Omarchy 3")
+        self.assertEqual(
+            collect_inventory(FakeInstaller([]), [], [], STUB_SIZE, ALIGN)["new_install_name"],
+            "Omarchy",
+        )
 
     def test_lookalike_labels_are_not_detected(self):
         for label in ("Omarchy 02", "Omarchy 1", "Omarchy Dev", "Omarchy2"):

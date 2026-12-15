@@ -235,10 +235,20 @@ def collect_inventory(
             candidate["kind"],
         )
     )
-    return {
+    inventory = {
         "system_store_identifier": installer.sys_disk,
         "candidates": candidates,
     }
+    base = templates[0].get("default_os_name")
+    if isinstance(base, str) and base:
+        # The Startup Options name a new install in free or resized space
+        # takes, over every partition and OS label. Bound into the layout
+        # digest, so the app shows the name the approved plan creates and
+        # prepare_target refuses to create any other.
+        inventory["new_install_name"] = next_install_name(
+            getattr(installer, "parts", None), base
+        )
+    return inventory
 
 
 def collect_existing_installs(
@@ -361,6 +371,7 @@ def emit_inventory(
     journal.inventory(
         inventory["system_store_identifier"],
         inventory["candidates"],
+        inventory.get("new_install_name"),
     )
     return journal.inventory_payload
 

@@ -866,6 +866,43 @@ class AsahiStage1AdapterTests(unittest.TestCase):
         self.assertEqual(dutil.add_calls[0][2], "Omarchy 2")
         self.assertEqual(adapter.osins.name, "Omarchy 2")
 
+    def test_the_stub_takes_the_approved_name_or_nothing_changes(self):
+        def disk(*labels):
+            parts = [self.free]
+            for index, label in enumerate(labels):
+                existing = FakePart(
+                    f"disk0s{5 + index}",
+                    offset=self.free.offset + self.free.size + index * 2 * GIB,
+                    size=2 * GIB,
+                    free=False,
+                    uuid=f"4444444{index}-4444-4444-8444-444444444444",
+                )
+                existing.label = label
+                existing.os = [SimpleNamespace(stub=True, label=label)]
+                parts.append(existing)
+            return FakeDiskUtil([parts])
+
+        approved = SimpleNamespace(**{**self.plan.__dict__, "install_name": "Omarchy 2"})
+        dutil = disk("Omarchy")
+        adapter = self._adapter(FakeInstaller(dutil))
+        adapter.preflight(approved)
+        adapter.prepare_target(approved)
+        self.assertEqual(dutil.add_calls[0][2], "Omarchy 2")
+
+        # A leftover "Omarchy 2" stub appeared after approval: the engine
+        # would make "Omarchy 3", which the owner was never shown.
+        for stage in ("preflight_stage", "prepare_target"):
+            with self.subTest(stage=stage):
+                dutil = disk("Omarchy", "Omarchy 2")
+                adapter = self._adapter(FakeInstaller(dutil))
+                adapter.preflight(approved)
+                with self.assertRaisesRegex(AsahiAdapterError, "name changed"):
+                    if stage == "preflight_stage":
+                        adapter.preflight_stage("prepare_target", approved)
+                    else:
+                        adapter.prepare_target(approved)
+                self.assertEqual(dutil.add_calls, [])
+
     def test_preflight_stage_runs_validation_once_and_hands_off_to_prepare_target(self):
         source = FakePart(
             "disk0s2",

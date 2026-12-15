@@ -91,6 +91,10 @@ class ExecutionPlan:
     payload_digest: str
     repair_manifest_digest: str | None
     required_human_steps: tuple
+    # The Startup Options name the approved layout gives a new install in
+    # free or resized space; None for replace, repair, or an inventory that
+    # reported none.
+    install_name: str | None = None
 
 
 def admit_execution(
@@ -151,6 +155,11 @@ def admit_execution(
         payload_digest=identity["payload_digest"],
         repair_manifest_digest=identity.get("repair_manifest_digest"),
         required_human_steps=tuple(request["required_human_steps"]),
+        install_name=(
+            inventory.get("new_install_name")
+            if request["candidate_kind"] in ("free", "resize")
+            else None
+        ),
     )
 
 
@@ -266,7 +275,14 @@ def _validate_request_identity_binding(request, identity):
 
 
 def _validate_inventory(inventory):
-    if not isinstance(inventory, dict) or set(inventory) != INVENTORY_KEYS:
+    if not isinstance(inventory, dict) or set(inventory) - {
+        "new_install_name"
+    } != INVENTORY_KEYS:
+        raise ExecutionAdmissionError("invalid live inventory")
+    new_install_name = inventory.get("new_install_name")
+    if "new_install_name" in inventory and not _is_install_name_text(
+        new_install_name
+    ):
         raise ExecutionAdmissionError("invalid live inventory")
     if (
         not STORE_IDENTIFIER.fullmatch(inventory["system_store_identifier"])
@@ -295,14 +311,19 @@ def _validate_inventory(inventory):
         )
         if candidate["kind"] in ("repair", "replace"):
             fields.append(candidate["identity_digest"])
+    if new_install_name is not None:
+        fields.extend(("new_install_name", new_install_name))
     computed = _length_prefixed_digest(fields, prefix="sha256:")
     if inventory["layout_digest"] != computed:
         raise ExecutionAdmissionError("invalid live layout digest")
-    return {
+    validated = {
         "layout_digest": computed,
         "system_store_identifier": inventory["system_store_identifier"],
         "candidates": candidates,
     }
+    if new_install_name is not None:
+        validated["new_install_name"] = new_install_name
+    return validated
 
 
 def _is_install_name_text(value):

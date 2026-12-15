@@ -2208,8 +2208,23 @@ class AsahiStage1Adapter:
             self._verify_live_resize_limits(source, new_size)
         else:
             self._find_free_extent(plan)
+        self._new_install_name(plan)
         snapshot = self._partition_snapshot()
         self._prepared_target_preflight = (plan.plan_digest, snapshot)
+
+    def _new_install_name(self, plan):
+        """The stub's volume name: the first free "Omarchy N" over every
+        partition and OS label, which must be the name the approved layout
+        promised (the app shows it and tells the owner to choose it)."""
+        name = omarchy_planner.next_install_name(
+            self.installer.parts, self.template["default_os_name"]
+        )
+        promised = getattr(plan, "install_name", None)
+        if promised is not None and name != promised:
+            raise AsahiAdapterError(
+                "the new install's name changed since the plan was approved"
+            )
+        return name
 
     def prepare_target(self, plan):
         self._require_preflight()
@@ -2230,6 +2245,8 @@ class AsahiStage1Adapter:
             ):
                 raise _GeometryConflictError("approved disk layout changed before mutation")
             self._verify_apfs_containers_consistent()
+            # Refuse a name other than the approved one before any change.
+            self._new_install_name(plan)
             if plan.candidate_kind == "resize":
                 source = self._find_partition(
                     name=plan.source_identifier,
@@ -2253,9 +2270,7 @@ class AsahiStage1Adapter:
             free = self._find_free_extent(plan)
             # A second copy must not share its name with an existing one:
             # Startup Options and asahi-bless list stubs by volume name.
-            self.osins.name = omarchy_planner.next_install_name(
-                self.installer.parts, self.template["default_os_name"]
-            )
+            self.osins.name = self._new_install_name(plan)
             mutation_attempted = True
             target_part = self.installer.dutil.addPartition(
                 free.name,
