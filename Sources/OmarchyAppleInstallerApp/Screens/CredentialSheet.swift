@@ -15,6 +15,9 @@ struct CredentialSheet: View {
   let context: CredentialSheetContext
   let isSimulation: Bool
   let approvedSize: String?
+  /// The Startup Options name of the install being approved ("Omarchy 2" for
+  /// a second copy).
+  var installName = OmarchyInstallName.base
   let onCancel: () -> Void
   let onSubmit: (MachineOwnerAuthorization) -> Void
   /// Asks whether the helper is switched off, as the sheet appears.
@@ -48,7 +51,7 @@ struct CredentialSheet: View {
         }
 
         HStack {
-          Text(isRetry ? "Approved operation" : "Space for Omarchy")
+          Text(isRetry ? "Approved operation" : PlainLanguage.spaceTitle(installName: installName))
             .foregroundStyle(OmarchyTheme.secondaryText)
           Spacer()
           Text(isRetry ? "Recovery authorization only" : approvedSize ?? "Reviewed size")

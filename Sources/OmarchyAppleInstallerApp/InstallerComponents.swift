@@ -120,6 +120,15 @@ struct DiskBar: View {
   /// flight). Keeping the handle on screen avoids it flashing off and on.
   var isFrozen = false
 
+  // The fills, shared with the titles above the bar so each can show the
+  // colour of its segment.
+  static let macOSFill = OmarchyTheme.track
+  static let keptFill = OmarchyTheme.accent.opacity(0.3)
+  /// Free space is the window colour: an empty well inside the disk outline.
+  static let freeFill = OmarchyTheme.window
+  static let newFill = OmarchyTheme.accent
+  private static let handleWidth: CGFloat = 22
+
   var body: some View {
     GeometryReader { geometry in
       let total = totalBytes
@@ -175,7 +184,7 @@ struct DiskBar: View {
 
   private func barSegments(width: CGFloat, total: Double, omarchyWidth: CGFloat) -> some View {
     let macOSBackground =
-      macOSSpaceCaution == nil ? OmarchyTheme.track : OmarchyTheme.caution.opacity(0.24)
+      macOSSpaceCaution == nil ? Self.macOSFill : OmarchyTheme.caution.opacity(0.24)
     let macOSForeground =
       macOSSpaceCaution == nil ? OmarchyTheme.secondaryText : OmarchyTheme.text
     return HStack(spacing: 0) {
@@ -189,7 +198,7 @@ struct DiskBar: View {
         segment(
           name: "Omarchy (kept)",
           width: width * Double(bytes) / total,
-          background: OmarchyTheme.accent.opacity(0.3),
+          background: Self.keptFill,
           foreground: OmarchyTheme.text
         )
       }
@@ -197,22 +206,30 @@ struct DiskBar: View {
         segment(
           name: "Free",
           width: width * Double(unallocatedBytes) / total,
-          background: OmarchyTheme.track.opacity(0.45),
+          background: Self.freeFill,
           foreground: OmarchyTheme.secondaryText
         )
       }
       segment(
         name: omarchyName,
         width: omarchyWidth,
-        background: OmarchyTheme.accent,
-        foreground: OmarchyTheme.accentText
+        background: Self.newFill,
+        foreground: OmarchyTheme.accentText,
+        // The drag handle sits on this segment's leading edge.
+        leadingInset: onAdjustOmarchyFraction == nil ? 0 : Self.handleWidth / 2
       )
     }
     .clipShape(RoundedRectangle(cornerRadius: OmarchyTheme.controlRadius, style: .continuous))
+    // One outline around every segment, free space included, so the bar
+    // reads as the whole disk.
+    .overlay(
+      RoundedRectangle(cornerRadius: OmarchyTheme.controlRadius, style: .continuous)
+        .strokeBorder(OmarchyTheme.separator, lineWidth: 1)
+    )
   }
 
   private func dragHandle(width: CGFloat, omarchyWidth: CGFloat) -> some View {
-    let handleWidth: CGFloat = 22
+    let handleWidth = Self.handleWidth
     let xOffset = min(
       max(4, width - omarchyWidth - handleWidth / 2),
       max(4, width - handleWidth - 4)
@@ -252,16 +269,21 @@ struct DiskBar: View {
     name: String,
     width: CGFloat,
     background: Color,
-    foreground: Color
+    foreground: Color,
+    leadingInset: CGFloat = 0
   ) -> some View {
     ZStack {
       background
-      if width >= 68 {
+      // The name shows only where the whole of it fits.
+      ViewThatFits(in: .horizontal) {
         Text(name)
           .font(OmarchyTheme.caption.weight(.medium))
           .foregroundStyle(foreground)
           .lineLimit(1)
-          .padding(.horizontal, Space.s)
+          .fixedSize()
+          .padding(.leading, leadingInset > 0 ? leadingInset + Space.xxs : Space.s)
+          .padding(.trailing, leadingInset > 0 ? Space.xs : Space.s)
+        Color.clear.frame(width: 0, height: 0)
       }
     }
     .frame(width: max(0, width))
