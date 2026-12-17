@@ -94,7 +94,6 @@ struct OmarchyAppleInstallerApp: App {
   @State private var trial = TrialSession(environment: LiveTrialEnvironment())
   @State private var installReason: TrialInstallReason?
   @State private var deletionFailure: String?
-  @State private var bridgedNetworkFailure: String?
 
   private var isSimulation: Bool {
     #if DEBUG
@@ -203,8 +202,8 @@ struct OmarchyAppleInstallerApp: App {
       }
       .alert(
         PlainLanguage.trialBridgedNetworkChangeFailed,
-        isPresented: presented($bridgedNetworkFailure),
-        presenting: bridgedNetworkFailure
+        isPresented: presented($trial.bridgedNetworkChangeFailure),
+        presenting: trial.bridgedNetworkChangeFailure
       ) { _ in
         Button("OK", role: .cancel) {}
       } message: { failure in
@@ -381,8 +380,11 @@ struct OmarchyAppleInstallerApp: App {
     guard alert.runModal() == .alertSecondButtonReturn else { return }
     guard removing ? trial.canChangeBridgedNetwork : trial.canRepairBridgedNetwork else { return }
     Task {
-      bridgedNetworkFailure =
-        removing ? await trial.removeBridgedNetwork() : await trial.repairBridgedNetwork()
+      if removing {
+        await trial.removeBridgedNetwork()
+      } else {
+        await trial.repairBridgedNetwork()
+      }
     }
   }
 

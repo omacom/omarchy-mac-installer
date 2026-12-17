@@ -889,6 +889,7 @@
         trial.bridgedNetworkLine,
         "Bridged networking couldn’t be changed: Operation not permitted")
       XCTAssertEqual(trial.bridgedNetwork, .notRegistered)
+      XCTAssertNil(trial.bridgedNetworkChangeFailure, "Setup reports its error inline")
     }
 
     func testRepairAndRemoveShutOmarchyDownFirst() async throws {
@@ -923,6 +924,26 @@
       XCTAssertFalse(trial.canChangeBridgedNetwork)
     }
 
+    func testAFailedRepairFromTheRunningPageShowsAnAlertAfterShutdown() async throws {
+      let environment = FakeTrialEnvironment()
+      environment.network = .enabled
+      environment.registerError = CocoaError(.fileWriteNoPermission)
+      let (trial, send) = try runningWithSharedNetworking(environment)
+      trial.reopenWindow()
+      XCTAssertEqual(trial.bridgedNetworkActionTitle, "Repair")
+      Task {
+        XCTAssertEqual(trial.phase, .stopping)
+        send(.exited(status: 0))
+      }
+      await trial.setUpBridgedNetwork()
+      XCTAssertEqual(environment.networkChanges, ["unregister", "register"])
+      XCTAssertFalse(trial.isActive)
+      XCTAssertTrue(trial.showsWindow)
+      XCTAssertNil(trial.bridgedNetworkLine)
+      XCTAssertEqual(
+        trial.bridgedNetworkChangeFailure, CocoaError(.fileWriteNoPermission).localizedDescription)
+    }
+
     func testAFailedRemoveSaysWhyOnceOmarchyIsDown() async throws {
       let environment = FakeTrialEnvironment()
       environment.network = .enabled
@@ -931,8 +952,9 @@
       let remove = Task { await trial.removeBridgedNetwork() }
       await Task.yield()
       send(.exited(status: 0))
-      let failure = await remove.value
-      XCTAssertEqual(failure, CocoaError(.fileWriteNoPermission).localizedDescription)
+      await remove.value
+      XCTAssertEqual(
+        trial.bridgedNetworkChangeFailure, CocoaError(.fileWriteNoPermission).localizedDescription)
       XCTAssertFalse(trial.isActive)
       XCTAssertNil(trial.bridgedNetworkLine, "The running page's line is gone with Omarchy")
     }

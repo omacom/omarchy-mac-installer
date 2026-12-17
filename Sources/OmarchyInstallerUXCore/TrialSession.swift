@@ -221,8 +221,11 @@
     /// This start asked for bridged networking and got shared networking.
     public private(set) var bridgedNetworkUnavailable = false
     public private(set) var bridgedNetwork: TrialBridgedNetwork = .notRegistered
-    /// Why setting up, repairing or removing bridged networking failed.
-    public private(set) var bridgedNetworkFailure: String?
+    /// Setup failures appear inline while the VM runs.
+    private var bridgedNetworkSetupFailure: String?
+    /// Repair and Remove stop the VM, so the window shows their errors in
+    /// an alert even when the change started on the running page.
+    public var bridgedNetworkChangeFailure: String?
     /// Setting up, repairing or removing bridged networking is under way.
     public private(set) var bridgedNetworkChanging = false
     /// The space the VM takes, for the plan review.
@@ -474,6 +477,7 @@
       lastError = nil
       shutdownRequested = false
       bridgedNetworkUnavailable = false
+      bridgedNetworkSetupFailure = nil
       phase = .starting(TrialProgress(phase: .checking, percent: nil))
       showsWindow = true
       do {
@@ -556,7 +560,7 @@
     public var bridgedNetworkLine: String? {
       guard bridgedNetworkUnavailable, isActive else { return nil }
       if environment.runsFetchedKit { return PlainLanguage.trialBridgedNetworkFetchedKitLine }
-      return bridgedNetworkFailure ?? PlainLanguage.trialBridgedNetworkLine(bridgedNetwork)
+      return bridgedNetworkSetupFailure ?? PlainLanguage.trialBridgedNetworkLine(bridgedNetwork)
     }
 
     /// The line's button. A fetched kit's bridged networking can't be set
@@ -589,14 +593,14 @@
     /// start uses it.
     public func setUpBridgedNetwork() async {
       guard !bridgedNetworkChanging, bridgedNetworkActionTitle != nil else { return }
-      bridgedNetworkFailure = nil
+      bridgedNetworkSetupFailure = nil
       switch environment.bridgedNetwork() {
       case .notRegistered:
         do {
           try environment.registerBridgedNetwork()
         } catch {
           if environment.bridgedNetwork() == .notRegistered {
-            bridgedNetworkFailure = PlainLanguage.trialBridgedNetworkFailed(
+            bridgedNetworkSetupFailure = PlainLanguage.trialBridgedNetworkFailed(
               error.localizedDescription)
           }
         }
@@ -610,42 +614,35 @@
       }
     }
 
-    /// Shuts Omarchy down, then registers the daemon again. Returns why it
-    /// failed: Omarchy is down by then, so the running page can't say it.
-    @discardableResult
-    public func repairBridgedNetwork() async -> String? {
-      guard !(isActive && environment.runsFetchedKit) else { return nil }
-      let failure = await changeBridgedNetwork { environment in
+    /// Shuts Omarchy down, then registers the daemon again.
+    public func repairBridgedNetwork() async {
+      guard !(isActive && environment.runsFetchedKit) else { return }
+      await changeBridgedNetwork { environment in
         try await environment.unregisterBridgedNetwork()
         try environment.registerBridgedNetwork()
       }
       if bridgedNetwork == .needsApproval { environment.openBridgedNetworkApproval() }
-      return failure
     }
 
-    /// Shuts Omarchy down, then unregisters the daemon. Returns why it failed.
-    @discardableResult
-    public func removeBridgedNetwork() async -> String? {
+    /// Shuts Omarchy down, then unregisters the daemon.
+    public func removeBridgedNetwork() async {
       await changeBridgedNetwork { environment in try await environment.unregisterBridgedNetwork() }
     }
 
     private func changeBridgedNetwork(
       _ change: @MainActor (any TrialEnvironment) async throws -> Void
-    ) async -> String? {
-      guard !bridgedNetworkChanging else { return nil }
+    ) async {
+      guard !bridgedNetworkChanging else { return }
       bridgedNetworkChanging = true
       defer { bridgedNetworkChanging = false }
-      bridgedNetworkFailure = nil
+      bridgedNetworkChangeFailure = nil
       await withCheckedContinuation { stopped in shutDown { stopped.resume() } }
-      var reason: String?
       do {
         try await change(environment)
       } catch {
-        reason = error.localizedDescription
-        bridgedNetworkFailure = PlainLanguage.trialBridgedNetworkFailed(error.localizedDescription)
+        bridgedNetworkChangeFailure = error.localizedDescription
       }
       bridgedNetwork = environment.bridgedNetwork()
-      return reason
     }
 
     func receive(_ event: VMRunEvent) {
