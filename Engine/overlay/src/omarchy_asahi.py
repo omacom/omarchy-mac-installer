@@ -658,16 +658,30 @@ def board_stage1(device_class, os_firmware, members=(), *, common_allowed=False)
 # OS firmware a board must not be given asahi's Stage 1 for: nothing has shown
 # that it starts there (asahi's makes iBoot panic on a J613 with 26.6.2). A
 # payload that offers it has to carry Aurora's common Stage 1 and name the
-# board and firmware in its aurora_stage1 contract.
+# board and firmware in its aurora_stage1 contract. An execute-window Mac
+# (confined_stage1) boots aura's Mach-O Stage 1 instead, and on firmware listed
+# here the payload has to name the board and firmware in its aura_macho_stage1
+# contract: the Mach-O's presence qualifies it only for the firmware the board
+# was brought up on.
 AURORA_STAGE1_ONLY = {
     "j516cap": ("27.2",),
+    "j773gap": ("27.2",),
 }
 
 
-def require_aurora_stage1(device_class, os_firmware, board):
-    """Refuse an install that would leave asahi's Stage 1 on OS firmware this
-    board needs an Aurora Stage 1 for. board is board_stage1's choice."""
-    if board is None and os_firmware in AURORA_STAGE1_ONLY.get(device_class, ()):
+def require_aurora_stage1(device_class, os_firmware, board, confined=None, macho_qualified=False):
+    """Refuse an install that would leave asahi's Stage 1, or an unqualified
+    Mach-O Stage 1, on OS firmware this board needs a qualified Aurora Stage 1
+    for. board is board_stage1's choice, confined confined_stage1's and
+    macho_qualified macho_stage1_allowed's."""
+    if os_firmware not in AURORA_STAGE1_ONLY.get(device_class, ()):
+        return
+    if confined is not None:
+        if not macho_qualified:
+            raise AsahiAdapterError(
+                f"this image's {confined.member} is not qualified for this Mac on macOS {os_firmware}")
+        return
+    if board is None:
         raise AsahiAdapterError(
             f"this image has no qualified Aurora Stage 1 for this Mac on macOS {os_firmware}")
 
@@ -735,17 +749,30 @@ def install_macho_stage1(confined, read_member, esp_uuid, boot_object):
         fd.write(filled)
 
 
-def common_stage1_allowed(template, device_class, os_firmware):
-    policy = template.get("aurora_stage1")
+def _stage1_qualified(template, key, kind, what, device_class, os_firmware):
+    policy = template.get(key)
     if policy is None:
         return False
     if (not isinstance(policy, dict) or set(policy) != {"kind", "qualified_machines"}
-            or policy["kind"] != "common-raw-v1" or not isinstance(policy["qualified_machines"], dict)):
-        raise AsahiAdapterError("invalid common Stage 1 qualification contract")
+            or policy["kind"] != kind or not isinstance(policy["qualified_machines"], dict)):
+        raise AsahiAdapterError(f"invalid {what} Stage 1 qualification contract")
     firmware = policy["qualified_machines"].get(device_class, [])
     if not isinstance(firmware, list) or not all(isinstance(value, str) for value in firmware):
         raise AsahiAdapterError("invalid qualified Stage 1 firmware list")
     return os_firmware in firmware
+
+
+def common_stage1_allowed(template, device_class, os_firmware):
+    return _stage1_qualified(template, "aurora_stage1", "common-raw-v1", "common",
+                             device_class, os_firmware)
+
+
+def macho_stage1_allowed(template, device_class, os_firmware):
+    """Whether the payload qualifies its Mach-O Stage 1 for this board on this
+    OS firmware: aura_macho_stage1: {kind: aura-macho-v1, qualified_machines:
+    {board: [firmware, ...]}}. Only firmware in AURORA_STAGE1_ONLY asks."""
+    return _stage1_qualified(template, "aura_macho_stage1", "aura-macho-v1", "Mach-O",
+                             device_class, os_firmware)
 
 
 def read_board_stage1(board, read_member, next_object="m1n1/boot.bin"):
@@ -1567,6 +1594,7 @@ class AsahiStage1Adapter:
         self.osins = None
         self.os_firmware = None
         self.confined = None
+        self.macho_stage1 = False
         self.target_part = None
         self.store_receipt = None
         self.preflight_complete = False
@@ -1662,7 +1690,8 @@ class AsahiStage1Adapter:
             self.template, self.installer.sysinfo.device_class, self.os_firmware)
         board = board_stage1(self.installer.sysinfo.device_class, self.os_firmware, esp_members,
                              common_allowed=self.common_stage1)
-        require_aurora_stage1(self.installer.sysinfo.device_class, self.os_firmware, board)
+        self.macho_stage1 = macho_stage1_allowed(
+            self.template, self.installer.sysinfo.device_class, self.os_firmware)
         if board is not None:
             read_board_stage1(board, self.osins.pkg.read, self.template["next_object"])
         device_class = self.installer.sysinfo.device_class
@@ -1671,6 +1700,7 @@ class AsahiStage1Adapter:
                             "with: it boots, but has not been shown to deep sleep", MACHO_STAGE1, board.macs)
         self.confined = confined_stage1(
             device_class, getattr(self.installer.sysinfo, "chip_id", None), esp_members)
+        require_aurora_stage1(device_class, self.os_firmware, board, self.confined, self.macho_stage1)
         if self.confined is not None:
             if self.common_stage1:
                 raise AsahiAdapterError("an M4, A18 Pro or later Mac never boots the raw common Stage 1")
@@ -2046,6 +2076,8 @@ class AsahiStage1Adapter:
 
         self.osins.install(self.installer.ins)
         if self.confined is not None:
+            require_aurora_stage1(self.installer.sysinfo.device_class, self.os_firmware, None,
+                                  self.confined, self.macho_stage1)
             install_macho_stage1(
                 self.confined,
                 self.osins.pkg.read,

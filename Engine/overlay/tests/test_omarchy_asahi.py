@@ -135,6 +135,8 @@ from omarchy_asahi import (  # noqa: E402
     fill_macho_stage1,
     install_board_stage1,
     install_esp_board_layout,
+    macho_stage1_allowed,
+    require_aurora_stage1,
     stub_installer,
     verify_default_boot,
 )
@@ -1981,6 +1983,99 @@ class AsahiStage1AdapterTests(unittest.TestCase):
                 self.assertFalse(adapter.preflight_complete)
                 self.assertEqual(installer.dutil.add_calls, [])
 
+    # The M4 Mac mini on 27.2 OS firmware: aura's Mach-O Stage 1, held to the
+    # payload's aura_macho_stage1 contract (AURORA_STAGE1_ONLY).
+
+    def _mac_mini_on(self, firmware, contract=None, chip_id=0x8132):
+        self._m4_payload()
+        metadata = self._target_metadata()
+        metadata["recovery_gui"] = "omarchy-native-v1"
+        if contract is not None:
+            metadata["aura_macho_stage1"] = contract
+        self._write_metadata([metadata])
+        installer, adapter = self._on_chip("j773gap", chip_id)
+        installer.ipsw = SimpleNamespace(version=firmware)
+        return installer, adapter
+
+    def test_a_27_2_m4_mac_mini_without_a_qualified_macho_stage1_is_refused_before_disk_changes(self):
+        for name, contract in (
+            ("no contract", None),
+            ("another firmware", {"kind": "aura-macho-v1", "qualified_machines": {"j773gap": ["26.6.2"]}}),
+            ("another board", {"kind": "aura-macho-v1", "qualified_machines": {"j713ap": ["27.2"]}}),
+        ):
+            with self.subTest(name):
+                self.setUp()
+                installer, adapter = self._mac_mini_on("27.2", contract)
+                with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                        self.assertRaisesRegex(AsahiAdapterError,
+                                               "stage1.macho is not qualified for this Mac on macOS 27.2"):
+                    adapter.preflight(self.plan)
+                self.assertFalse(adapter.preflight_complete)
+                self.assertEqual(installer.dutil.add_calls, [])
+
+    def test_the_common_stage1_contract_does_not_qualify_the_m4_mac_mini_s_macho_stage1(self):
+        self._m4_payload()
+        metadata = self._target_metadata()
+        metadata["recovery_gui"] = "omarchy-native-v1"
+        metadata["aurora_stage1"] = {"kind": "common-raw-v1", "qualified_machines": {"j773gap": ["27.2"]}}
+        self._write_metadata([metadata])
+        installer, adapter = self._on_chip("j773gap", 0x8132)
+        installer.ipsw = SimpleNamespace(version="27.2")
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                self.assertRaisesRegex(AsahiAdapterError, "not qualified"):
+            adapter.preflight(self.plan)
+        self.assertEqual(installer.dutil.add_calls, [])
+
+    def test_a_27_2_m4_mac_mini_whose_chip_was_not_read_is_refused(self):
+        # Without an execute-window chip it would keep asahi's Stage 1.
+        installer, adapter = self._mac_mini_on(
+            "27.2", {"kind": "aura-macho-v1", "qualified_machines": {"j773gap": ["27.2"]}}, chip_id=None)
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                self.assertRaisesRegex(AsahiAdapterError, "no qualified Aurora Stage 1"):
+            adapter.preflight(self.plan)
+        self.assertEqual(installer.dutil.add_calls, [])
+
+    def test_an_invalid_macho_stage1_contract_is_refused(self):
+        for contract in ({"kind": "common-raw-v1", "qualified_machines": {"j773gap": ["27.2"]}},
+                         {"kind": "aura-macho-v1", "qualified_machines": ["j773gap"]},
+                         {"kind": "aura-macho-v1", "qualified_machines": {"j773gap": "27.2"}},
+                         {"kind": "aura-macho-v1", "qualified_machines": {}, "extra": True}):
+            with self.subTest(contract=contract):
+                self.setUp()
+                installer, adapter = self._mac_mini_on("26.6.2", contract)
+                with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                        self.assertRaisesRegex(AsahiAdapterError, "invalid"):
+                    adapter.preflight(self.plan)
+                self.assertEqual(installer.dutil.add_calls, [])
+
+    def test_an_m4_mac_mini_on_26_6_2_needs_no_macho_stage1_contract(self):
+        installer, adapter = self._mac_mini_on("26.6.2")
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"):
+            adapter.preflight(self.plan)
+        self.assertTrue(adapter.preflight_complete)
+        self.assertFalse(adapter.macho_stage1)
+
+    def test_a_27_2_m4_mac_mini_enrolls_the_qualified_macho_stage1(self):
+        self._m4_payload()
+        metadata = self._target_metadata()
+        metadata["recovery_gui"] = "omarchy-native-v1"
+        metadata["aura_macho_stage1"] = {"kind": "aura-macho-v1", "qualified_machines": {"j773gap": ["27.2"]}}
+        self._write_metadata([metadata])
+        real_on_chip = self._on_chip
+
+        def on_27_2(device_class, chip_id):
+            installer, adapter = real_on_chip(device_class, chip_id)
+            installer.ipsw = SimpleNamespace(version="27.2")
+            return installer, adapter
+
+        with patch.object(self, "_on_chip", on_27_2):
+            installer, adapter, stage, target, evidence = self._install_m4("j773gap", 0x8132)
+        self.assertTrue(adapter.macho_stage1)
+        self.assertEqual(adapter.os_firmware, "27.2")
+        self.assertEqual(Path(installer.ins.boot_obj_path).read_bytes(), fill_macho_stage1(
+            macho_stage1(j700_stage1()), "180190f8-0000-4000-8000-000000000000", "m1n1/boot-ctxr.bin"))
+        self.assertEqual(stage.call_args.kwargs["boot_mode"], "macho")
+
     def test_a_confined_stage2_larger_than_aura_s_slot_is_refused(self):
         self._m4_payload(shared=b"\0" * (MAX_CONFINED_STAGE2_BYTES + 1))
         self._native_recovery_metadata()
@@ -3154,6 +3249,27 @@ class BoardStage1Tests(unittest.TestCase):
             with self.subTest(board):
                 self.assertTrue(board_stage1(board, "27.2") is not None
                                 or "27.2" in AURORA_STAGE1_ONLY.get(board, ()))
+
+    def test_the_guard_holds_a_27_2_m4_mac_mini_to_a_qualified_macho_stage1(self):
+        confined = ConfinedStage1("esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin")
+        with self.assertRaisesRegex(AsahiAdapterError, "not qualified"):
+            require_aurora_stage1("j773gap", "27.2", None, confined, False)
+        with self.assertRaisesRegex(AsahiAdapterError, "no qualified Aurora Stage 1"):
+            require_aurora_stage1("j773gap", "27.2", None)
+        require_aurora_stage1("j773gap", "27.2", None, confined, True)
+        # Its 26.6.2 firmware and the other M4s are not held to a contract.
+        require_aurora_stage1("j773gap", "26.6.2", None, confined, False)
+        for board in ("j713ap", "j604ap", "j773sap"):
+            with self.subTest(board):
+                require_aurora_stage1(board, "27.2", None, confined, False)
+
+    def test_the_macho_stage1_contract_names_board_and_firmware(self):
+        contract = {"aura_macho_stage1": {"kind": "aura-macho-v1",
+                                          "qualified_machines": {"j773gap": ["27.2"]}}}
+        self.assertTrue(macho_stage1_allowed(contract, "j773gap", "27.2"))
+        self.assertFalse(macho_stage1_allowed(contract, "j773gap", "26.6.2"))
+        self.assertFalse(macho_stage1_allowed(contract, "j713ap", "27.2"))
+        self.assertFalse(macho_stage1_allowed({}, "j773gap", "27.2"))
 
     def test_only_the_m3_max_on_27_2_is_held_to_an_aurora_stage1(self):
         for device_class, firmware in (("j516cap", "14.8.3"), ("j514cap", "27.2"),
