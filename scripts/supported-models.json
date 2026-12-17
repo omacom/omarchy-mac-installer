@@ -168,8 +168,8 @@
       "app_minimum": "2.3.17"
     },
     "apple,j815": {
-      "qualified": "developer",
-      "note": "MacBook Air 15-inch (M5, 2026): developer catalog only, for hardware bring-up through aura's Mach-O Stage 1 on 26.5.1 or 26.6.2 firmware; not qualified; display and Wi-Fi not expected to work. Qualifies for edge, and edge alone, once edge images carry a monitor-free aura.",
+      "qualified": "edge",
+      "note": "MacBook Air 15-inch (M5, 2026): edge only. Installs through aura's Mach-O Stage 1 on macOS 27.2 (26B123) startup firmware; requires macOS 27.2 or later. Expect missing or changing hardware support; keep macOS and a backup.",
       "app_minimum": "2.3.17"
     },
     "apple,j714s": {

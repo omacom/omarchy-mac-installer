@@ -33,23 +33,23 @@ M4_BOARDS = {
 
 
 class TodaysManifestTests(unittest.TestCase):
-    def test_edge_offers_every_m4_and_rc_and_stable_do_not(self) -> None:
+    def test_edge_offers_every_m4_and_m5_air_and_rc_and_stable_do_not(self) -> None:
         sets = {channel: supported_models.boards_for(channel) for channel in ("edge", "rc", "stable")}
         self.assertEqual(len(sets["stable"]), 35)
         self.assertEqual(sets["rc"], sets["stable"])
-        self.assertEqual(set(sets["edge"]) - set(sets["stable"]), M4_BOARDS)
+        self.assertEqual(set(sets["edge"]) - set(sets["stable"]), M4_BOARDS | {"apple,j815"})
         self.assertTrue(set(sets["stable"]) <= set(sets["rc"]) <= set(sets["edge"]))
 
-    def test_every_m4_names_the_app_that_can_enrol_a_macho_stage_1(self) -> None:
+    def test_every_m4_and_m5_names_the_app_that_can_enrol_a_macho_stage_1(self) -> None:
         # Older apps have no AuraStage1 in their native Recovery or Mach-O
         # removal recognition, so a catalog that admits one may not offer
-        # execute-window boards (M4, the A18 Pro MacBook Neo, and M5 Air).
-        # The M5 bring-up boards need the same app for the same reason, and they
-        # are developer boards, which no channel offers.
-        macho_edge = M4_BOARDS | {"apple,j700"}
+        # execute-window boards (M4, the A18 Pro MacBook Neo, and M5).
+        # The M5 Pro bring-up board needs the same app for the same reason, and
+        # stays a developer board, which no channel offers.
+        macho_edge = M4_BOARDS | {"apple,j700", "apple,j815"}
         self.assertEqual(
             supported_models.app_minimums(),
-            dict.fromkeys(macho_edge | {"apple,j815", "apple,j714s"}, "2.3.17"),
+            dict.fromkeys(macho_edge | {"apple,j714s"}, "2.3.17"),
         )
         self.assertEqual(
             supported_models.app_minimum_errors("2.3.16", supported_models.boards_for("edge")),
@@ -68,15 +68,18 @@ class TodaysManifestTests(unittest.TestCase):
         )
 
     def test_the_remaining_bring_up_boards_are_in_no_channel_and_the_refused_stay_out(self) -> None:
-        self.assertEqual(set(supported_models.developer_boards()), {"apple,j815", "apple,j714s"})
+        self.assertEqual(set(supported_models.developer_boards()), {"apple,j714s"})
         for channel in ("edge", "rc", "stable"):
             offered = supported_models.boards_for(channel)
-            for identifier in ("apple,j815", "apple,j714s", "apple,j575d"):
+            for identifier in ("apple,j714s", "apple,j575d"):
                 self.assertNotIn(identifier, offered, f"{identifier} in {channel}")
+        for channel in ("rc", "stable"):
+            self.assertNotIn("apple,j815", supported_models.boards_for(channel), f"apple,j815 in {channel}")
+        self.assertIn("apple,j815", supported_models.boards_for("edge"))
         self.assertEqual(set(supported_models.refused()), {"apple,j575d"})
 
     def test_only_the_edge_boards_carry_a_note(self) -> None:
-        self.assertEqual(set(supported_models.notes()), M4_BOARDS)
+        self.assertEqual(set(supported_models.notes()), M4_BOARDS | {"apple,j815"})
 
     def test_the_manifest_on_disk_loads(self) -> None:
         self.assertEqual(len(supported_models.load(MANIFEST)), 50)

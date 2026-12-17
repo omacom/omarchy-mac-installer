@@ -362,7 +362,10 @@ refused_promotion unnamed stable "$edge_catalog
 del catalog['channel']" "stable does not offer apple,j616s"
 refused_promotion developer edge "
 catalog['installer'] = {'minimumVersion': '2.3.17'}
-models.append(dict(models[0], deviceIdentifier='apple,j815'))" "edge does not offer apple,j815"
+models.append(dict(models[0], deviceIdentifier='apple,j714s'))" "edge does not offer apple,j714s"
+refused_promotion m5air rc "
+catalog['installer'] = {'minimumVersion': '2.3.17'}
+models.append(dict(models[0], deviceIdentifier='apple,j815'))" "rc does not offer apple,j815"
 refused_promotion noted stable "models[0]['previewNote'] = 'careful'" "carries a preview note"
 stage_payload os-v4.0.2-mac.1.20260902-repeated 128
 python3 - "$STREAM_DIR/releases/os-v4.0.2-mac.1.20260902/catalog.signed.json" \
