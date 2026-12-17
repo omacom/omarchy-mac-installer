@@ -174,7 +174,7 @@
     },
     "apple,j714s": {
       "qualified": "developer",
-      "note": "MacBook Pro 14-inch (M5 Pro, 2026): developer catalog admission only until a developer payload and metadata list 27.2 firmware and carry T6050/J714s support (this repository's images do not list 27.2 yet, so preflight refuses without one); for hardware bring-up through aura's Mach-O Stage 1 on 27.2 firmware; not qualified. Qualifies for edge, and edge alone, once edge images carry T6050/J714s support and a monitor-free aura.",
+      "note": "MacBook Pro 14-inch (M5 Pro, 2026): developer catalog admission only until a developer payload qualifies j714sap on 27.2 in its aura_macho_stage1 contract and carries T6050/J714s support (this repository's images do not qualify j714sap in aura_macho_stage1, so preflight refuses without one); for hardware bring-up through aura's Mach-O Stage 1 on 27.2 firmware; not qualified. Qualifies for edge, and edge alone, once edge images carry T6050/J714s support and a monitor-free aura.",
       "app_minimum": "2.3.17"
     },
     "apple,j575d": {

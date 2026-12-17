@@ -96,17 +96,29 @@ def engine_metadata(package: str) -> dict:
     assert len(templates) == 1, "Engine/installer_data.json has exactly one full-OS target"
     # The image adds the MacBook Neo's 26.6.2, which the engine's per-device
     # table gives only to the M3 Airs and the Neo (UnifiedFirmwareTest).
-    templates[0].update(package=package, supported_fw=["13.5", "14.8.3", "26.5.1", "26.6.2"])
+    templates[0].update(package=package, supported_fw=["13.5", "14.8.3", "26.6.2", "27.2"])
     return metadata
 
 
-def written_metadata(package: str, out: Path, recovery_digest: str = "") -> dict:
+def written_metadata(package: str, out: Path, recovery_digest: str = "",
+                     lane: str = "edge", macho_stage1: bool = False) -> dict:
     """The installer_data.json build-mac-image writes for PACKAGE."""
     candidates = out.parent / "metadata-set"
     candidates.mkdir(exist_ok=True)
     (candidates / "import.json").write_text("{}")
-    subprocess.run(["bash", "-c", 'source "$1" && candidates="$4" && field() { printf %s "$recovery_digest"; }; recovery_digest="$5"; write_installer_data "$2" "$3"', "bash",
-                    str(ROOT / "bin/build-mac-image"), package, str(out), str(candidates), recovery_digest], check=True)
+    work = out.parent / "metadata-work"
+    stage1 = work / "final/esp/aurora/stage1.macho"
+    if macho_stage1:
+        stage1.parent.mkdir(parents=True, exist_ok=True)
+        stage1.write_bytes(b"macho")
+    elif stage1.exists():
+        stage1.unlink()
+    subprocess.run(["bash", "-c",
+                    'source "$1" && candidates="$4" && work="$6" && lane="$7" '
+                    '&& field() { printf %s "$recovery_digest"; }; recovery_digest="$5"; '
+                    'write_installer_data "$2" "$3"',
+                    "bash", str(ROOT / "bin/build-mac-image"), package, str(out),
+                    str(candidates), recovery_digest, str(work), lane], check=True)
     return json.loads(out.read_text())
 
 
@@ -159,7 +171,7 @@ class UnifiedFirmwareTest(unittest.TestCase):
         return [ipsw.version for ipsw in avail]
 
     def test_every_mac_takes_its_own_firmware_from_the_one_image(self):
-        self.assertEqual(self.supported_fw, ["13.5", "14.8.3", "26.5.1", "26.6.2"])
+        self.assertEqual(self.supported_fw, ["13.5", "14.8.3", "26.6.2", "27.2"])
         # A default install takes the last available entry, in the table's order.
         for device_class, chip_id, firmware in (("j313ap", 0x8103, "13.5"), ("j413ap", 0x8112, "13.5"),
                                                 ("j433ap", 0x8122, "14.8.3"), ("j514sap", 0x6030, "14.8.3"),
@@ -169,15 +181,27 @@ class UnifiedFirmwareTest(unittest.TestCase):
                 self.assertEqual(self.choose(device_class, chip_id)[-1], firmware)
         self.assertEqual(self.choose("j700ap", 0x8140, expert=True), ["26.6.2"], "the Neo can take nothing else")
 
-    def test_an_m4_takes_26_6_2_and_a_26_5_1_j815_takes_26_5_1_from_the_one_image(self):
-        for device_class, chip_id in (("j713ap", 0x8132), ("j616sap", 0x6040), ("j616cap", 0x6041)):
-            with self.subTest(device_class):
-                self.assertEqual(self.choose(device_class, chip_id), ["26.6.2"])
-        sysinfo = SimpleNamespace(device_class="j815ap", chip_id=0x8142, **self.table.ON_26_5_1)
+    def test_a_j815_on_27_2_takes_27_2_only_and_older_j815_is_refused(self):
+        sysinfo = SimpleNamespace(device_class="j815ap", chip_id=0x8142, **self.table.ON_27_2)
         device = SimpleNamespace(min_ver=self.minimums["j815ap"])
         _, avail = self.table.available_ipsws(self.table.IPSW_VERSIONS, self.chips, sysinfo, device,
                                               self.supported_fw, False, self.table.split_ver)
-        self.assertEqual([ipsw.version for ipsw in avail], ["26.5.1"])
+        self.assertEqual([ipsw.version for ipsw in avail], ["27.2"])
+        for older in (self.table.ON_26_5_1, self.table.ON_26_6_2):
+            sysinfo = SimpleNamespace(device_class="j815ap", chip_id=0x8142, **older)
+            with self.assertRaises(self.table.FirmwareRequirementError) as raised:
+                self.table.require(sysinfo, device, self.supported_fw)
+            self.assertEqual(str(raised.exception), "system firmware is older than macOS 27.2")
+
+    def test_an_m4_including_j773g_keeps_26_6_2_when_27_2_is_in_supported_fw(self):
+        for device_class, chip_id in (("j713ap", 0x8132), ("j773gap", 0x8132),
+                                      ("j616sap", 0x6040), ("j616cap", 0x6041)):
+            with self.subTest(device_class):
+                sysinfo = SimpleNamespace(device_class=device_class, chip_id=chip_id, **self.table.ON_27_2)
+                device = SimpleNamespace(min_ver=self.minimums[device_class])
+                _, avail = self.table.available_ipsws(self.table.IPSW_VERSIONS, self.chips, sysinfo, device,
+                                                      self.supported_fw, False, self.table.split_ver)
+                self.assertEqual([ipsw.version for ipsw in avail], ["26.6.2"])
 
 
 class EngineContractTest(unittest.TestCase):
@@ -209,7 +233,7 @@ class EngineContractTest(unittest.TestCase):
                                        ("j700ap", "26.6.2")):
             with self.subTest(device_class):
                 self.assertEqual(engine_admits(metadata, payload, device_class, firmware),
-                                 [["13.5", "14.8.3", "26.5.1", "26.6.2"]])
+                                 [["13.5", "14.8.3", "26.6.2", "27.2"]])
         # The engine boots a J613 on 26.6.2 through a J613 Stage 1 the image does not carry; the
         # table never makes 26.6.2 its default, and a forced pick is refused before any disk change.
         with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "no esp/aurora/stage1-j613.bin"):
@@ -224,7 +248,7 @@ class EngineContractTest(unittest.TestCase):
         payload = self.out / NAME
         fixtures.write_payload(payload, check.BOOT_UUID, check.ROOT_UUID, recovery_app=recovery)
         check.check_payload("edge", payload, metadata, recovery_digest=digest)
-        self.assertEqual(engine_admits(metadata, payload, "j700ap"), [["13.5", "14.8.3", "26.5.1", "26.6.2"]])
+        self.assertEqual(engine_admits(metadata, payload, "j700ap"), [["13.5", "14.8.3", "26.6.2", "27.2"]])
         executable = recovery / fixtures.recovery_app.APP / "Contents/MacOS/OmarchyRecovery"
         executable.write_bytes(b"changed executable")
         fixtures.write_payload(payload, check.BOOT_UUID, check.ROOT_UUID, recovery_app=recovery)
@@ -236,11 +260,20 @@ class EngineContractTest(unittest.TestCase):
     def test_the_neo_boots_the_builders_macho_payload_as_an_m4_does(self):
         # An image whose Stage 2 is aura carries aura's Mach-O Stage 1 and the confined Stage 2; the
         # engine boots the Neo (A18 Pro) through them like an M4, and never through the raw pair the
-        # image still carries for older engines.
+        # image still carries for older engines. On edge, build-mac-image also emits the
+        # aura_macho_stage1 contract for j815ap on 27.2.
         recovery = self.out / "recovery"
         digest = fixtures.make_recovery_app(recovery)
         metadata = self.out / "installer_data.json"
-        written_metadata(NAME, metadata, digest)
+        written = written_metadata(NAME, metadata, digest, lane="edge", macho_stage1=True)
+        self.assertEqual(written, check.expected_metadata(NAME, native_recovery=True, macho_stage1=True))
+        self.assertEqual(written["os_list"][0]["aura_macho_stage1"],
+                         {"kind": "aura-macho-v1", "qualified_machines": {"j815ap": ["27.2"]}})
+        # rc and stable never emit aura_macho_stage1, even if a Mach-O Stage 1 were present.
+        rc_name = NAME.replace("-edge-", "-rc-")
+        rc_metadata = self.out / "rc-installer_data.json"
+        rc_written = written_metadata(rc_name, rc_metadata, digest, lane="rc", macho_stage1=True)
+        self.assertNotIn("aura_macho_stage1", rc_written["os_list"][0])
         payload = self.out / NAME
         macho = fixtures.load("macho_fixture", "../Engine/overlay/tests/macho_fixture.py")
         fixtures.write_payload(payload, check.BOOT_UUID, check.ROOT_UUID, recovery_app=recovery, extra={
@@ -250,12 +283,30 @@ class EngineContractTest(unittest.TestCase):
         check.check_payload("edge", payload, metadata, recovery_digest=digest)
         with zipfile.ZipFile(payload) as archive:
             members = [name for name in archive.namelist() if name.startswith("esp/")]
-        for device_class, chip_id in (("j700ap", 0x8140), ("j713ap", 0x8132)):
+        for device_class, chip_id, firmware in (("j700ap", 0x8140, "26.6.2"),
+                                                ("j713ap", 0x8132, "26.6.2"),
+                                                ("j773gap", 0x8132, "26.6.2"),
+                                                ("j815ap", 0x8142, "27.2")):
             with self.subTest(device_class):
-                self.assertEqual(engine_admits(metadata, payload, device_class, "26.6.2", chip_id),
-                                 [["13.5", "14.8.3", "26.5.1", "26.6.2"]])
+                self.assertEqual(engine_admits(metadata, payload, device_class, firmware, chip_id),
+                                 [["13.5", "14.8.3", "26.6.2", "27.2"]])
                 self.assertEqual(omarchy_asahi.confined_stage1(device_class, chip_id, members),
                                  ("esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin"))
+        # A J815 whose chip ID was not read is refused rather than falling through to asahi's Stage 1.
+        with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "no qualified Aurora Stage 1"):
+            engine_admits(metadata, payload, "j815ap", "27.2", chip_id=None)
+        # J714s is developer-only and not qualified in the edge builder's aura_macho_stage1 contract,
+        # so preflight still refuses it even though supported_fw now lists 27.2.
+        self.assertNotIn("j714sap", written["os_list"][0]["aura_macho_stage1"]["qualified_machines"])
+        with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "not qualified for this Mac on macOS 27.2"):
+            engine_admits(metadata, payload, "j714sap", "27.2", chip_id=0x6050)
+        with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "no qualified Aurora Stage 1"):
+            engine_admits(metadata, payload, "j714sap", "27.2", chip_id=None)
+        # Without the aura_macho_stage1 contract (e.g., non-edge metadata), J815 on 27.2 is refused.
+        unqualified = self.out / "unqualified-installer_data.json"
+        written_metadata(NAME, unqualified, digest, lane="edge", macho_stage1=False)
+        with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "not qualified for this Mac on macOS 27.2"):
+            engine_admits(unqualified, payload, "j815ap", "27.2", chip_id=0x8142)
         self.assertIsNone(omarchy_asahi.board_stage1("j700ap", "26.6.2", members))
 
     def test_missing_or_empty_j700_boot_payloads_are_rejected(self):

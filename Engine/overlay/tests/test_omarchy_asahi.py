@@ -118,8 +118,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from macho_fixture import macho_stage1  # noqa: E402
 import omarchy_apple_aea  # noqa: E402
 from omarchy_asahi import (  # noqa: E402
+    _collect_centauri,
     _collect_neo_radios,
     _collect_neo_touch_id,
+    AURORA_STAGE1_ONLY,
     STEP2_SCRIPT,
     AsahiAdapterError,
     AsahiInPlaceRepairAdapter,
@@ -134,6 +136,8 @@ from omarchy_asahi import (  # noqa: E402
     fill_macho_stage1,
     install_board_stage1,
     install_esp_board_layout,
+    macho_stage1_allowed,
+    require_aurora_stage1,
     stub_installer,
     verify_default_boot,
 )
@@ -2039,6 +2043,94 @@ class AsahiStage1AdapterTests(unittest.TestCase):
         self.assertEqual(self._esp_files(), ["EFI/BOOT/BOOTAA64.EFI", "aurora/stage1-j700.bin", "m1n1/boot.bin"])
         self.assertEqual((self.installed_esp / "m1n1/boot.bin").read_bytes(), b"m1n1 neo")
 
+    # The 15-inch M5 MacBook Air (J815) on 27.2 OS firmware: aura's Mach-O
+    # Stage 1, held to the payload's aura_macho_stage1 contract
+    # (AURORA_STAGE1_ONLY), so an unread chip ID never falls through to
+    # asahi's Stage 1.
+
+    def _j815_on(self, firmware, contract=None, chip_id=0x8142):
+        self._m4_payload()
+        metadata = self._target_metadata()
+        metadata["recovery_gui"] = "omarchy-native-v1"
+        if contract is not None:
+            metadata["aura_macho_stage1"] = contract
+        self._write_metadata([metadata])
+        installer, adapter = self._on_chip("j815ap", chip_id)
+        installer.ipsw = SimpleNamespace(version=firmware)
+        return installer, adapter
+
+    def test_a_27_2_j815_without_a_qualified_macho_stage1_is_refused_before_disk_changes(self):
+        for name, contract in (
+            ("no contract", None),
+            ("another firmware", {"kind": "aura-macho-v1", "qualified_machines": {"j815ap": ["26.6.2"]}}),
+            ("another board", {"kind": "aura-macho-v1", "qualified_machines": {"j713ap": ["27.2"]}}),
+        ):
+            with self.subTest(name):
+                self.setUp()
+                installer, adapter = self._j815_on("27.2", contract)
+                with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                        self.assertRaisesRegex(AsahiAdapterError,
+                                               "stage1.macho is not qualified for this Mac on macOS 27.2"):
+                    adapter.preflight(self.plan)
+                self.assertFalse(adapter.preflight_complete)
+                self.assertEqual(installer.dutil.add_calls, [])
+
+    def test_the_common_stage1_contract_does_not_qualify_the_j815_s_macho_stage1(self):
+        self._m4_payload()
+        metadata = self._target_metadata()
+        metadata["recovery_gui"] = "omarchy-native-v1"
+        metadata["aurora_stage1"] = {"kind": "common-raw-v1", "qualified_machines": {"j815ap": ["27.2"]}}
+        self._write_metadata([metadata])
+        installer, adapter = self._on_chip("j815ap", 0x8142)
+        installer.ipsw = SimpleNamespace(version="27.2")
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                self.assertRaisesRegex(AsahiAdapterError, "not qualified"):
+            adapter.preflight(self.plan)
+        self.assertEqual(installer.dutil.add_calls, [])
+
+    def test_a_27_2_j815_whose_chip_was_not_read_is_refused(self):
+        # Without an execute-window chip it would fall through to asahi's Stage 1.
+        installer, adapter = self._j815_on(
+            "27.2", {"kind": "aura-macho-v1", "qualified_machines": {"j815ap": ["27.2"]}}, chip_id=None)
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                self.assertRaisesRegex(AsahiAdapterError, "no qualified Aurora Stage 1"):
+            adapter.preflight(self.plan)
+        self.assertEqual(installer.dutil.add_calls, [])
+
+    def test_an_invalid_macho_stage1_contract_is_refused(self):
+        for contract in ({"kind": "common-raw-v1", "qualified_machines": {"j815ap": ["27.2"]}},
+                         {"kind": "aura-macho-v1", "qualified_machines": ["j815ap"]},
+                         {"kind": "aura-macho-v1", "qualified_machines": {"j815ap": "27.2"}},
+                         {"kind": "aura-macho-v1", "qualified_machines": {}, "extra": True}):
+            with self.subTest(contract=contract):
+                self.setUp()
+                installer, adapter = self._j815_on("27.2", contract)
+                with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                        self.assertRaisesRegex(AsahiAdapterError, "invalid"):
+                    adapter.preflight(self.plan)
+                self.assertEqual(installer.dutil.add_calls, [])
+
+    def test_a_27_2_j815_enrolls_the_qualified_macho_stage1(self):
+        self._m4_payload()
+        metadata = self._target_metadata()
+        metadata["recovery_gui"] = "omarchy-native-v1"
+        metadata["aura_macho_stage1"] = {"kind": "aura-macho-v1", "qualified_machines": {"j815ap": ["27.2"]}}
+        self._write_metadata([metadata])
+        real_on_chip = self._on_chip
+
+        def on_27_2(device_class, chip_id):
+            installer, adapter = real_on_chip(device_class, chip_id)
+            installer.ipsw = SimpleNamespace(version="27.2")
+            return installer, adapter
+
+        with patch.object(self, "_on_chip", on_27_2):
+            installer, adapter, stage, target, evidence = self._install_m4("j815ap", 0x8142)
+        self.assertTrue(adapter.macho_stage1)
+        self.assertEqual(adapter.os_firmware, "27.2")
+        self.assertEqual(Path(installer.ins.boot_obj_path).read_bytes(), fill_macho_stage1(
+            macho_stage1(j700_stage1()), "180190f8-0000-4000-8000-000000000000", "m1n1/boot-ctxr.bin"))
+        self.assertEqual(stage.call_args.kwargs["boot_mode"], "macho")
+
 
 class AsahiInPlaceRepairAdapterTests(unittest.TestCase):
     def setUp(self):
@@ -3113,6 +3205,40 @@ class BoardStage1Tests(unittest.TestCase):
                 install_board_stage1("j700ap", "14.8.3", {}.__getitem__, self.UUID, str(target))
             self.assertEqual(target.read_bytes(), b"asahi stage 1")
 
+    def test_the_guard_holds_a_27_2_j815_to_a_qualified_macho_stage1(self):
+        self.assertIn("27.2", AURORA_STAGE1_ONLY.get("j815ap", ()))
+        confined = ConfinedStage1("esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin")
+        with self.assertRaisesRegex(AsahiAdapterError, "not qualified"):
+            require_aurora_stage1("j815ap", "27.2", None, confined, False)
+        with self.assertRaisesRegex(AsahiAdapterError, "no qualified Aurora Stage 1"):
+            require_aurora_stage1("j815ap", "27.2", None)
+        require_aurora_stage1("j815ap", "27.2", None, confined, True)
+        with tempfile.TemporaryDirectory() as root:
+            target = self.write_generic(root)
+            with self.assertRaisesRegex(AsahiAdapterError, "no qualified Aurora Stage 1"):
+                install_board_stage1("j815ap", "27.2", {}.__getitem__, self.UUID, str(target))
+            self.assertEqual(target.read_bytes(), b"asahi stage 1")
+        for board in ("j713ap", "j604ap", "j773gap", "j773sap"):
+            with self.subTest(board):
+                require_aurora_stage1(board, "26.6.2", None, confined, False)
+
+    def test_the_guard_holds_a_27_2_j714s_to_a_qualified_macho_stage1(self):
+        self.assertIn("27.2", AURORA_STAGE1_ONLY.get("j714sap", ()))
+        confined = ConfinedStage1("esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin")
+        with self.assertRaisesRegex(AsahiAdapterError, "not qualified"):
+            require_aurora_stage1("j714sap", "27.2", None, confined, False)
+        with self.assertRaisesRegex(AsahiAdapterError, "no qualified Aurora Stage 1"):
+            require_aurora_stage1("j714sap", "27.2", None)
+        require_aurora_stage1("j714sap", "27.2", None, confined, True)
+
+    def test_the_macho_stage1_contract_names_board_and_firmware(self):
+        contract = {"aura_macho_stage1": {"kind": "aura-macho-v1",
+                                          "qualified_machines": {"j815ap": ["27.2"]}}}
+        self.assertTrue(macho_stage1_allowed(contract, "j815ap", "27.2"))
+        self.assertFalse(macho_stage1_allowed(contract, "j815ap", "26.6.2"))
+        self.assertFalse(macho_stage1_allowed(contract, "j713ap", "27.2"))
+        self.assertFalse(macho_stage1_allowed({}, "j815ap", "27.2"))
+
 
 class MachOStage1Tests(unittest.TestCase):
     UUID = "97c92d03-2cb3-461f-9134-134a58cc9fdc"
@@ -3663,6 +3789,14 @@ class InstalledMacosWiFiTests(unittest.TestCase):
         calls = self.collect("j614sap", SimpleNamespace(wifi="upstream wifi"))
         self.assertEqual(calls, [("collectors", True, "upstream wifi", "j614s"), ("collect", "pkg"), ("require",)])
 
+    def test_the_n1_firmware_is_collected_after_the_radios_are_required(self):
+        calls = []
+        with patch("omarchy_asahi._collect_centauri",
+                   lambda installer, pkg: calls.append(("centauri", pkg))):
+            collected = self.collect("j815ap", SimpleNamespace(wifi="upstream wifi"))
+        self.assertEqual(collected[-2:], [("collect", "pkg"), ("require",)])
+        self.assertEqual(calls, [("centauri", "pkg")])
+
     def test_a_package_without_radios_stops_the_install(self):
         import omarchy_wifi
 
@@ -3686,6 +3820,136 @@ class InstalledMacosWiFiTests(unittest.TestCase):
             calls,
             [("collectors", True, "upstream wifi", "j700", None), ("collect", "pkg"), ("require",)],
         )
+
+
+class CentauriCollectionTest(unittest.TestCase):
+    """The N1 (M5) Wi-Fi/Bluetooth firmware joins the vendor firmware package
+    and the fallback archive; a failure leaves the install without Wi-Fi."""
+
+    IMAGE = bytes(0x20) + b"rkosftab" + bytes(8) + b"synthetic N1 image"
+    TICKET = bytes([0x30, 0x09, 0x16, 0x04]) + b"IM4M" + bytes([0x02, 0x01, 0x00])
+    FTAB = "Firmware/t2026macG1/Release/ftab.bin"
+
+    def run_hook(self, tmp, ticket=True, wireless=True):
+        root = Path(tmp)
+        bundle = root / "preboot" / "Restore"
+        (bundle / self.FTAB).parent.mkdir(parents=True)
+        (bundle / self.FTAB).write_bytes(self.IMAGE)
+        if ticket:
+            (bundle / "centauri").mkdir()
+            (bundle / "centauri/centauri.j815ap.im4m").write_bytes(self.TICKET)
+        archive = root / "all_firmware.tar.gz"
+        import tarfile
+        with tarfile.open(archive, "w:gz") as tar:
+            info = tarfile.TarInfo("firmware/wifi/x.txt")
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+        manifest = {"Wireless1,Firmware": {"Info": {"Path": self.FTAB}}} if wireless else {}
+        installer = SimpleNamespace(
+            identity={"Info": {"DeviceClass": "j815ap"}, "Manifest": manifest},
+            pb_vgid=str(root / "preboot"), bootcaches={"bless2": {"RestoreBundlePath": "./Restore"}})
+        package = SimpleNamespace(added=[])
+        package.add_file = lambda name, data: package.added.append((name, data))
+        firmware = SimpleNamespace(core=SimpleNamespace(FWFile=lambda name, data: (name, data)))
+        with patch("omarchy_asahi.asahi_firmware", firmware):
+            _collect_centauri(installer, package, archive=str(archive))
+        with tarfile.open(archive, "r:gz") as tar:
+            members = sorted(tar.getnames())
+        return package.added, members
+
+    def test_a_j815_gets_its_ftab_in_vendorfw_and_its_inputs_in_the_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            added, members = self.run_hook(tmp)
+        self.assertEqual(len(added), 1)
+        name, (fw_name, data) = added[0]
+        self.assertEqual((name, fw_name), ("apple/centauri/j815-ftab.bin",) * 2)
+        self.assertEqual(data, self.IMAGE[:0x10] + len(self.IMAGE).to_bytes(4, "little")
+                         + len(self.TICKET).to_bytes(4, "little") + self.IMAGE[0x18:] + self.TICKET)
+        self.assertEqual(members, ["centauri/j815/centauri.j815ap.im4m", "centauri/j815/ftab.bin",
+                                   "firmware/wifi/x.txt"])
+
+    def test_a_missing_ticket_installs_without_wifi_and_says_why(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertLogs(level="WARNING") as logs:
+            added, members = self.run_hook(tmp, ticket=False)
+        self.assertEqual((added, members), ([], ["firmware/wifi/x.txt"]))
+        self.assertIn("N1 Wi-Fi/Bluetooth firmware could not be prepared: the startup firmware has no "
+                      "centauri.j815ap.im4m; installing without Wi-Fi and Bluetooth", logs.output[0])
+
+    def test_a_mac_without_an_n1_is_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.run_hook(tmp, wireless=False), ([], ["firmware/wifi/x.txt"]))
+
+    def test_malformed_manifest_and_corrupt_archive_warn_and_continue(self):
+        import tarfile
+        import zlib
+
+        def make_installer(root, identity):
+            bundle = root / "preboot/Restore"
+            (bundle / self.FTAB).parent.mkdir(parents=True, exist_ok=True)
+            (bundle / self.FTAB).write_bytes(self.IMAGE)
+            (bundle / "centauri").mkdir(exist_ok=True)
+            (bundle / "centauri/centauri.j815ap.im4m").write_bytes(self.TICKET)
+            return SimpleNamespace(
+                identity=identity,
+                pb_vgid=str(root / "preboot"),
+                bootcaches={"bless2": {"RestoreBundlePath": "./Restore"}},
+            )
+
+        firmware = SimpleNamespace(core=SimpleNamespace(FWFile=lambda name, data: (name, data)))
+        # Malformed manifests that raise AttributeError in omarchy_centauri.prepare.
+        for name, identity in (
+            ("null info", {"Info": None, "Manifest": {}}),
+            ("null component", {"Info": {"DeviceClass": "j815ap"}, "Manifest": {"Wireless1,Firmware": None}}),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp, self.assertLogs(level="WARNING") as logs:
+                root = Path(tmp)
+                installer = make_installer(root, identity)
+                package = SimpleNamespace(added=[])
+                package.add_file = lambda n, d: package.added.append((n, d))
+                with patch("omarchy_asahi.asahi_firmware", firmware):
+                    _collect_centauri(installer, package, archive=str(root / "all_firmware.tar.gz"))
+                self.assertEqual(package.added, [])
+                self.assertIn("installing without Wi-Fi and Bluetooth", logs.output[0])
+
+        # Truncated or corrupt all_firmware.tar.gz raising EOFError, zlib.error, or tarfile.ReadError.
+        valid_identity = {
+            "Info": {"DeviceClass": "j815ap"},
+            "Manifest": {"Wireless1,Firmware": {"Info": {"Path": self.FTAB}}},
+        }
+        for label, exc in (
+            ("eof", EOFError("Compressed file ended before the end-of-stream marker was reached")),
+            ("zlib", zlib.error("Error -3 while decompressing data: invalid block type")),
+            ("readerror", tarfile.ReadError("truncated header")),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp, self.assertLogs(level="WARNING") as logs:
+                root = Path(tmp)
+                installer = make_installer(root, valid_identity)
+                package = SimpleNamespace(added=[])
+                package.add_file = lambda n, d: package.added.append((n, d))
+                with patch("omarchy_asahi.asahi_firmware", firmware), \
+                        patch("omarchy_asahi.omarchy_centauri.add_to_archive", side_effect=exc):
+                    _collect_centauri(installer, package, archive=str(root / "all_firmware.tar.gz"))
+                self.assertEqual(package.added, [])
+                self.assertIn("installing without Wi-Fi and Bluetooth", logs.output[0])
+
+        # Real truncated gzip tar archive on disk also warns and continues.
+        with tempfile.TemporaryDirectory() as tmp, self.assertLogs(level="WARNING") as logs:
+            root = Path(tmp)
+            installer = make_installer(root, valid_identity)
+            archive = root / "all_firmware.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                info = tarfile.TarInfo("firmware/wifi/x.txt")
+                payload = b"hello world" * 100
+                info.size = len(payload)
+                tar.addfile(info, io.BytesIO(payload))
+            raw = archive.read_bytes()
+            archive.write_bytes(raw[:len(raw) // 2])
+            package = SimpleNamespace(added=[])
+            package.add_file = lambda n, d: package.added.append((n, d))
+            with patch("omarchy_asahi.asahi_firmware", firmware):
+                _collect_centauri(installer, package, archive=str(archive))
+            self.assertEqual(package.added, [])
+            self.assertIn("installing without Wi-Fi and Bluetooth", logs.output[0])
 
 
 class DiskUtilPartitionLookupHardeningTests(unittest.TestCase):
