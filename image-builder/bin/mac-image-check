@@ -153,13 +153,25 @@ def require(condition: bool, message: str) -> None:
 
 
 EDGE_MACHO_STAGE1_QUALIFIED = {"j815ap": ["27.2"]}
+SUPPORTED_FW_BY_LANE = {
+    "edge": ["13.5", "14.8.3", "26.6.2", "27.2"],
+    "rc": ["13.5", "14.8.3", "26.5.1", "26.6.2"],
+    "stable": ["13.5", "14.8.3", "26.5.1", "26.6.2"],
+}
+
+
+def payload_lane(package: str) -> str:
+    match = PAYLOAD_NAME.fullmatch(package)
+    require(match is not None, f"{package} is not a mac image payload name")
+    return match.group(1)
 
 
 def expected_metadata(package: str, native_recovery: bool = False, macho_stage1: bool = False) -> dict:
     """The one Omarchy target every Mac installs: no board restriction (the
-    catalog and the engine refuse the Macs it does not support), and every
-    Mac's OS firmware, of which the engine's per-device table picks each
-    Mac's."""
+    catalog and the engine refuse the Macs it does not support), and the
+    lane's OS firmware list, from which the engine's per-device table picks
+    each Mac's."""
+    lane = payload_lane(package)
     return {
         "os_list": [
             {
@@ -188,7 +200,7 @@ def expected_metadata(package: str, native_recovery: bool = False, macho_stage1:
                     {"image": "boot.img", "name": "Boot", "size": f"{BOOT_SIZE}B", "type": "Linux"},
                     {"expand": True, "image": "root.img", "name": "Root", "size": f"{ROOT_SIZE}B", "type": "Linux"},
                 ],
-                "supported_fw": ["13.5", "14.8.3", "26.6.2", "27.2"],
+                "supported_fw": list(SUPPORTED_FW_BY_LANE[lane]),
             }
         ]
     }

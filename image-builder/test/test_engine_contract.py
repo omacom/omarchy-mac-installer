@@ -25,6 +25,10 @@ ROOT = fixtures.ROOT
 ENGINE = ROOT.parent / "Engine"
 NAME = "omarchy-2026.10.14-aarch64-apple-silicon-mac-edge-os-package.zip"
 LAB_NAME = "omarchy-2026.10.14-aarch64-apple-silicon-mac-edge-lab-os-package.zip"
+RC_NAME = "omarchy-2026.10.14-aarch64-apple-silicon-mac-rc-os-package.zip"
+STABLE_NAME = "omarchy-2026.10.14-aarch64-apple-silicon-mac-stable-os-package.zip"
+EDGE_FW = ["13.5", "14.8.3", "26.6.2", "27.2"]
+RELEASE_FW = ["13.5", "14.8.3", "26.5.1", "26.6.2"]
 
 _loader = importlib.machinery.SourceFileLoader("mac_image_check", str(ROOT / "bin/mac-image-check"))
 check = importlib.util.module_from_spec(importlib.util.spec_from_loader("mac_image_check", _loader))
@@ -94,9 +98,8 @@ def engine_metadata(package: str) -> dict:
     metadata = omarchy_asahi.load_metadata(str(ENGINE / "installer_data.json"))
     templates = [t for t in metadata["os_list"] if t.get("omarchy_target") == omarchy_asahi.TARGET]
     assert len(templates) == 1, "Engine/installer_data.json has exactly one full-OS target"
-    # The image adds the MacBook Neo's 26.6.2, which the engine's per-device
-    # table gives only to the M3 Airs and the Neo (UnifiedFirmwareTest).
-    templates[0].update(package=package, supported_fw=["13.5", "14.8.3", "26.6.2", "27.2"])
+    lane = check.PAYLOAD_NAME.fullmatch(package).group(1)
+    templates[0].update(package=package, supported_fw=list(EDGE_FW if lane == "edge" else RELEASE_FW))
     return metadata
 
 
@@ -160,6 +163,7 @@ class UnifiedFirmwareTest(unittest.TestCase):
     def setUp(self):
         self.table = engine_firmware_table()
         self.supported_fw = check.expected_metadata(NAME)["os_list"][0]["supported_fw"]
+        self.release_fw = check.expected_metadata(RC_NAME)["os_list"][0]["supported_fw"]
         self.chips = {**self.table.CHIP_MIN_VER, 0x6030: "14.8.3"}
         self.minimums = {**self.table.DEVICE_MIN, "j433ap": "14.8.3", "j514sap": "14.8.3"}
 
@@ -171,7 +175,9 @@ class UnifiedFirmwareTest(unittest.TestCase):
         return [ipsw.version for ipsw in avail]
 
     def test_every_mac_takes_its_own_firmware_from_the_one_image(self):
-        self.assertEqual(self.supported_fw, ["13.5", "14.8.3", "26.6.2", "27.2"])
+        self.assertEqual(self.supported_fw, EDGE_FW)
+        self.assertEqual(self.release_fw, RELEASE_FW)
+        self.assertEqual(check.expected_metadata(STABLE_NAME)["os_list"][0]["supported_fw"], RELEASE_FW)
         # A default install takes the last available entry, in the table's order.
         for device_class, chip_id, firmware in (("j313ap", 0x8103, "13.5"), ("j413ap", 0x8112, "13.5"),
                                                 ("j433ap", 0x8122, "14.8.3"), ("j514sap", 0x6030, "14.8.3"),
@@ -180,6 +186,81 @@ class UnifiedFirmwareTest(unittest.TestCase):
             with self.subTest(device_class):
                 self.assertEqual(self.choose(device_class, chip_id)[-1], firmware)
         self.assertEqual(self.choose("j700ap", 0x8140, expert=True), ["26.6.2"], "the Neo can take nothing else")
+
+    def test_every_stable_and_rc_board_keeps_todays_ipsw_pick_across_firmware_generations(self):
+        models = json.loads((ROOT.parent / "scripts/supported-models.json").read_text())["macs"]
+        release_boards = sorted(
+            board for board, info in models.items() if info.get("qualified") in ("stable", "rc")
+        )
+        # Upstream v0.9.2 CHIP_MIN_VER and DEVICES for every stable/rc Mac plus the patched J700.
+        board_specs = {
+            "apple,j274": ("j274ap", 0x8103, "11.0", "11.0", "13.5"),
+            "apple,j293": ("j293ap", 0x8103, "11.0", "11.0", "13.5"),
+            "apple,j313": ("j313ap", 0x8103, "11.0", "11.0", "13.5"),
+            "apple,j456": ("j456ap", 0x8103, "11.0", "11.3", "13.5"),
+            "apple,j457": ("j457ap", 0x8103, "11.0", "11.3", "13.5"),
+            "apple,j314s": ("j314sap", 0x6000, "12.0", "12.0", "13.5"),
+            "apple,j314c": ("j314cap", 0x6001, "12.0", "12.0", "13.5"),
+            "apple,j316s": ("j316sap", 0x6000, "12.0", "12.0", "13.5"),
+            "apple,j316c": ("j316cap", 0x6001, "12.0", "12.0", "13.5"),
+            "apple,j375c": ("j375cap", 0x6001, "12.0", "12.3", "13.5"),
+            "apple,j375d": ("j375dap", 0x6002, "12.3", "12.3", "13.5"),
+            "apple,j413": ("j413ap", 0x8112, "12.4", "12.4", "13.5"),
+            "apple,j415": ("j415ap", 0x8112, "12.4", "13.4", "13.5"),
+            "apple,j473": ("j473ap", 0x8112, "12.4", "13.2", "13.5"),
+            "apple,j493": ("j493ap", 0x8112, "12.4", "12.4", "13.5"),
+            "apple,j414s": ("j414sap", 0x6020, "13.2", "13.2", "13.5"),
+            "apple,j414c": ("j414cap", 0x6021, "13.2", "13.2", "13.5"),
+            "apple,j416s": ("j416sap", 0x6020, "13.2", "13.2", "13.5"),
+            "apple,j416c": ("j416cap", 0x6021, "13.2", "13.2", "13.5"),
+            "apple,j474s": ("j474sap", 0x6020, "13.2", "13.2", "13.5"),
+            "apple,j475c": ("j475cap", 0x6021, "13.2", "13.4", "13.5"),
+            "apple,j475d": ("j475dap", 0x6022, "13.4", "13.4", "13.5"),
+            "apple,j180d": ("j180dap", 0x6022, "13.4", "13.4", "13.5"),
+            "apple,j433": ("j433ap", 0x8122, "14.8.3", "14.8.3", "14.8.3"),
+            "apple,j434": ("j434ap", 0x8122, "14.8.3", "14.8.3", "14.8.3"),
+            "apple,j504": ("j504ap", 0x8122, "14.8.3", "14.8.3", "14.8.3"),
+            "apple,j613": ("j613ap", 0x8122, "14.8.3", "14.8.3", "14.8.3"),
+            "apple,j615": ("j615ap", 0x8122, "14.8.3", "14.8.3", "14.8.3"),
+            "apple,j514s": ("j514sap", 0x6030, "14.8.3", "14.8.3", "14.8.3"),
+            "apple,j514c": ("j514cap", 0x6031, "14.8.3", "14.8.3", "14.8.3"),
+            "apple,j514m": ("j514map", 0x6034, "14.8.3", "14.8.3", "14.8.3"),
+            "apple,j516s": ("j516sap", 0x6030, "14.8.3", "14.8.3", "14.8.3"),
+            "apple,j516c": ("j516cap", 0x6031, "14.8.3", "14.8.3", "14.8.3"),
+            "apple,j516m": ("j516map", 0x6034, "14.8.3", "14.8.3", "14.8.3"),
+            "apple,j700": ("j700ap", 0x8140, "26.6", "26.6", "26.6.2"),
+        }
+        self.assertEqual(set(release_boards), set(board_specs),
+                         "update board_specs when a board enters or leaves stable/rc")
+        # Baseline table on main before this branch (26.5.1 for j815ap, no 27.2 row, RELEASE_FW).
+        ipsw_26_5_1 = self.table.IPSW(
+            "26.5.1", "26.0", "mBoot-18000.120.36", "25.6.80.0.0,0", False, ["j815ap"], "26.5.1")
+        main_ipsws = [ipsw for ipsw in self.table.IPSW_VERSIONS if ipsw.version != "27.2"]
+        main_ipsws.insert(1, ipsw_26_5_1)
+
+        for board in release_boards:
+            device_class, chip_id, chip_min, device_min, expected_current = board_specs[board]
+            chips = {chip_id: chip_min}
+            device = SimpleNamespace(min_ver=device_min)
+            for fw_label, versions in (
+                ("26.5.1", self.table.ON_26_5_1),
+                ("26.6.2", self.table.ON_26_6_2),
+                ("27.2", self.table.ON_27_2),
+            ):
+                sysinfo = SimpleNamespace(device_class=device_class, chip_id=chip_id, **versions)
+                _, baseline_avail = self.table.available_ipsws(
+                    main_ipsws, chips, sysinfo, device, RELEASE_FW, False, self.table.split_ver)
+                baseline_pick = baseline_avail[-1].version if baseline_avail else None
+                if fw_label != "26.5.1" or board != "apple,j700":
+                    self.assertEqual(baseline_pick, expected_current, f"{board} on {fw_label}")
+                else:
+                    self.assertIsNone(baseline_pick, "j700 on 26.5.1 cannot boot 26.6.2")
+                for lane, offered in (("rc", self.release_fw), ("stable", self.release_fw), ("edge", self.supported_fw)):
+                    with self.subTest(board=board, host_fw=fw_label, lane=lane):
+                        _, avail = self.table.available_ipsws(
+                            self.table.IPSW_VERSIONS, chips, sysinfo, device, offered, False, self.table.split_ver)
+                        pick = avail[-1].version if avail else None
+                        self.assertEqual(pick, baseline_pick)
 
     def test_a_j815_on_27_2_takes_27_2_only_and_older_j815_is_refused(self):
         sysinfo = SimpleNamespace(device_class="j815ap", chip_id=0x8142, **self.table.ON_27_2)
@@ -213,12 +294,12 @@ class EngineContractTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_the_builders_metadata_is_the_engines(self):
-        for name in (NAME, LAB_NAME):
-            with self.subTest(name=name):
+        for name, lane in ((NAME, "edge"), (LAB_NAME, "edge"), (RC_NAME, "rc"), (STABLE_NAME, "stable")):
+            with self.subTest(name=name, lane=lane):
                 expected = engine_metadata(name)
                 self.assertEqual(check.expected_metadata(name), expected,
                                  "mac-image-check expects the engine's installer_data.json")
-                self.assertEqual(written_metadata(name, self.out / "installer_data.json"), expected,
+                self.assertEqual(written_metadata(name, self.out / "installer_data.json", lane=lane), expected,
                                  "build-mac-image writes the engine's installer_data.json")
 
     def test_every_mac_passes_engine_preflight_with_the_one_image(self):
