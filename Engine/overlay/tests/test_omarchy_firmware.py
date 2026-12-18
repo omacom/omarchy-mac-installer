@@ -105,6 +105,20 @@ ON_26B8125 = dict(sys_firmware="iBoot-13822.120.5", macos_ver="27.2",
                   sfr_full_ver="26.2.125.8.0,0")
 
 
+URL_26B123 = (
+    "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
+    "UniversalMac_27.2_26B123_Restore.ipsw"
+)
+URL_26B7124 = (
+    "https://updates.cdn-apple.com/2026FallFCS/04f50f4e-1485-4efb-bd81-f3d743fdff4a/"
+    "UniversalMac_27.2_26B7124_Restore.ipsw"
+)
+URL_26B8125 = (
+    "https://updates.cdn-apple.com/2026FallFCS/b83bb963-ebd8-4608-8b5d-fdc70cb24927/"
+    "UniversalMac_27.2_26B8125_Restore.ipsw"
+)
+
+
 def mac(device_class, chip_id, **versions):
     sysinfo = SimpleNamespace(device_class=device_class, chip_id=chip_id,
                               **{**ON_26_6_2, **versions})
@@ -141,9 +155,10 @@ class PatchedFirmwareTableTests(unittest.TestCase):
         self.assertEqual(
             (entries_27_2[0].min_macos, entries_27_2[0].min_iboot,
              entries_27_2[0].min_sfr, entries_27_2[0].url),
-            ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0",
-             "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
-             "UniversalMac_27.2_26B123_Restore.ipsw"))
+            ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0", URL_26B123))
+        self.assertEqual(
+            [entry.url for entry in entries_27_2],
+            [URL_26B123, URL_26B7124, URL_26B8125])
         self.assertIn("j714sap", entries_27_2[0].devices)
         self.assertIn("j815ap", entries_27_2[0].devices)
 
@@ -279,27 +294,22 @@ class M5AndM6FirmwareTableTests(unittest.TestCase):
 
     BOARD_GROUPS = (
         ("26B123", M5_T8142_BOARDS, 0x8142, ON_27_2,
-         ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0"),
-         "UniversalMac_27.2_26B123_Restore.ipsw"),
+         ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0"), URL_26B123),
         ("26B123", M5_T6050_26B123_BOARDS, 0x6050, ON_27_2,
-         ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0"),
-         "UniversalMac_27.2_26B123_Restore.ipsw"),
+         ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0"), URL_26B123),
         ("26B8125", M5_T6050_26B8125_BOARDS, 0x6050, ON_26B8125,
-         ("27.0", "iBoot-13822.120.5", "26.2.125.8.0,0"),
-         "UniversalMac_27.2_26B8125_Restore.ipsw"),
+         ("27.0", "iBoot-13822.120.5", "26.2.125.8.0,0"), URL_26B8125),
         ("26B123", M6_T8152_26B123_BOARDS, 0x8152, ON_27_2,
-         ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0"),
-         "UniversalMac_27.2_26B123_Restore.ipsw"),
+         ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0"), URL_26B123),
         ("26B7124", M6_T8152_26B7124_BOARDS, 0x8152, ON_26B7124,
-         ("27.0", "mBoot-20457.1.29", "26.2.124.7.0,0"),
-         "UniversalMac_27.2_26B7124_Restore.ipsw"),
+         ("27.0", "mBoot-20457.1.29", "26.2.124.7.0,0"), URL_26B7124),
     )
 
     def test_every_m5_and_m6_chip_and_board_has_one_matching_27_2_row(self):
         self.assertEqual(PATCHED_CHIPS.get(0x8142), "26.5.1")
         self.assertEqual(PATCHED_CHIPS.get(0x6050), "27.2")
         self.assertEqual(PATCHED_CHIPS.get(0x8152), "27.0")
-        for build, boards, _, _, minimums, filename in self.BOARD_GROUPS:
+        for build, boards, _, _, minimums, expected_url in self.BOARD_GROUPS:
             for board in boards:
                 with self.subTest(board=board, build=build):
                     self.assertEqual(PATCHED_DEVICES.get(board), "27.2")
@@ -310,7 +320,7 @@ class M5AndM6FirmwareTableTests(unittest.TestCase):
                     self.assertEqual(len(matches), 1)
                     entry = matches[0]
                     self.assertEqual((entry.min_macos, entry.min_iboot, entry.min_sfr), minimums)
-                    self.assertTrue(entry.url.endswith(filename))
+                    self.assertEqual(entry.url, expected_url)
                     for ipsw in IPSW_VERSIONS:
                         if ipsw.version != "27.2" and ipsw.devices is not None:
                             self.assertNotIn(board, ipsw.devices)
@@ -324,7 +334,7 @@ class M5AndM6FirmwareTableTests(unittest.TestCase):
             "26B8125": dict(sys_firmware="iBoot-13822.120.5", macos_ver="27.2",
                             sfr_full_ver="26.2.119.8.0,0"),
         }
-        for build, boards, chip_id, host_fw, _, filename in self.BOARD_GROUPS:
+        for build, boards, chip_id, host_fw, _, expected_url in self.BOARD_GROUPS:
             for board in boards:
                 with self.subTest(board=board, build=build):
                     sysinfo, device = mac(board, chip_id, **host_fw)
@@ -332,7 +342,7 @@ class M5AndM6FirmwareTableTests(unittest.TestCase):
                                             metadata(offered), split_ver)
                     self.assertIsNotNone(selected)
                     self.assertEqual(selected.version, "27.2")
-                    self.assertTrue(selected.url.endswith(filename))
+                    self.assertEqual(selected.url, expected_url)
                     self.assertEqual(choose(sysinfo, device, offered), ("27.2", STUB_SIZE_MACOS26))
                     # Without 27.2 (rc/stable), no firmware fits.
                     self.assertIsNone(choose(sysinfo, device, ["13.5", "14.8.3", "26.5.1", "26.6.2"])[0])
