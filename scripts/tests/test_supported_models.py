@@ -30,6 +30,15 @@ M4_BOARDS = {
     f"apple,{board}"
     for board in ("j604", "j623", "j624", "j713", "j715", "j773g", "j614s", "j616s", "j773s", "j614c", "j616c", "j575c")
 }
+DEVELOPER_M5_M6_BOARDS = {
+    f"apple,{board}"
+    for board in (
+        "j704", "j813",
+        "j714s", "j714c", "j716s", "j716c", "j775c", "j775d", "j873s",
+        "k114c", "k114s", "k116c", "k116s",
+        "j804", "j833ct", "j873g",
+    )
+}
 
 
 class TodaysManifestTests(unittest.TestCase):
@@ -49,7 +58,7 @@ class TodaysManifestTests(unittest.TestCase):
         macho_edge = M4_BOARDS | {"apple,j700", "apple,j815"}
         self.assertEqual(
             supported_models.app_minimums(),
-            dict.fromkeys(macho_edge | {"apple,j714s"}, "2.3.17"),
+            dict.fromkeys(macho_edge | DEVELOPER_M5_M6_BOARDS, "2.3.17"),
         )
         self.assertEqual(
             supported_models.app_minimum_errors("2.3.16", supported_models.boards_for("edge")),
@@ -68,10 +77,10 @@ class TodaysManifestTests(unittest.TestCase):
         )
 
     def test_the_remaining_bring_up_boards_are_in_no_channel_and_the_refused_stay_out(self) -> None:
-        self.assertEqual(set(supported_models.developer_boards()), {"apple,j714s"})
+        self.assertEqual(set(supported_models.developer_boards()), DEVELOPER_M5_M6_BOARDS)
         for channel in ("edge", "rc", "stable"):
             offered = supported_models.boards_for(channel)
-            for identifier in ("apple,j714s", "apple,j575d"):
+            for identifier in sorted(DEVELOPER_M5_M6_BOARDS | {"apple,j575d"}):
                 self.assertNotIn(identifier, offered, f"{identifier} in {channel}")
         for channel in ("rc", "stable"):
             self.assertNotIn("apple,j815", supported_models.boards_for(channel), f"apple,j815 in {channel}")
@@ -82,7 +91,7 @@ class TodaysManifestTests(unittest.TestCase):
         self.assertEqual(set(supported_models.notes()), M4_BOARDS | {"apple,j815"})
 
     def test_the_manifest_on_disk_loads(self) -> None:
-        self.assertEqual(len(supported_models.load(MANIFEST)), 50)
+        self.assertEqual(len(supported_models.load(MANIFEST)), 65)
 
 
 class LadderTests(unittest.TestCase):

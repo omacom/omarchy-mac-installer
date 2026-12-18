@@ -272,7 +272,8 @@ class CatalogGeneratorTests(unittest.TestCase):
     def test_refused_and_unknown_macs_are_rejected_with_a_reason(self) -> None:
         for identifier, fragment in (
             ("apple,j575d", "no j575dap device or T6032 chip"),
-            ("apple,j804", "not in scripts/supported-models.json"),
+            ("apple,j804", "is a developer board"),
+            ("apple,j999", "not in scripts/supported-models.json"),
         ):
             document = json.loads(json.dumps(self.inputs))
             document["device_identifiers"].append(identifier)
@@ -296,14 +297,22 @@ class CatalogGeneratorTests(unittest.TestCase):
         )
         refused = {identifier for identifier, record in macs.items() if "refused" in record}
         self.assertEqual(refused, {"apple,j575d"})
-        # The M5 Pro bring-up board stays on developer catalogs only. The M4
-        # boards and the M5 Air (J815) are on edge.
+        # Untested M5 and M6 bring-up boards stay on developer catalogs only.
+        # The M4 boards and the M5 Air (J815) are on edge.
         developer = {
             identifier
             for identifier, record in macs.items()
             if record.get("qualified") == "developer"
         }
-        self.assertEqual(developer, {"apple,j714s"})
+        self.assertEqual(developer, {
+            f"apple,{board}"
+            for board in (
+                "j704", "j813",
+                "j714s", "j714c", "j716s", "j716c", "j775c", "j775d", "j873s",
+                "k114c", "k114s", "k116c", "k116s",
+                "j804", "j833ct", "j873g",
+            )
+        })
         edge = {identifier for identifier, record in macs.items() if record.get("qualified") == "edge"}
         self.assertEqual(len(edge), 13)
         self.assertIn("apple,j616s", edge)
@@ -380,7 +389,7 @@ class CatalogGeneratorTests(unittest.TestCase):
         for identifier, fragment in (
             ("apple,j293", "lists apple,j293 twice"),
             ("apple,j575d", "not a developer board"),
-            ("apple,j804", "not a developer board"),
+            ("apple,j999", "not a developer board"),
         ):
             document = self.with_neo()
             document["developer_models"][0]["device_identifiers"] = [identifier]

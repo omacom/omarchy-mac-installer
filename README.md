@@ -35,13 +35,12 @@ Edge only: every M4 Mac the engine knows (MacBook Pro 14/16-inch with M4, M4 Pro
 
 The per-model names are in [`MacModelNames.swift`](Sources/OmarchyInstallerUXCore/MacModelNames.swift). A Mac whose identifier is not in the signed catalog gets the "This Mac isn't supported yet" screen and cannot be installed. A Mac can be inspected without changing anything: the app checks before it asks for a password.
 
-Not supported:
+Not supported on public channels:
 
 - The M3 Ultra Mac Studio (`apple,j575d`): the pinned v0.9.2 engine cannot inspect or plan it.
-- The 14-inch MacBook Pro with M5 Pro (`apple,j714s`): developer catalogs only.
-- Every other M5 Mac and every M6 Mac: the pinned engine's device table does not name them yet.
+- Every other M5 Mac (`apple,j704`, `apple,j813`, `apple,j714s`, `apple,j714c`, `apple,j716s`, `apple,j716c`, `apple,j775c`, `apple,j775d`, `apple,j873s`, `apple,k114s`, `apple,k114c`, `apple,k116s`, `apple,k116c`) and every M6 Mac (`apple,j804`, `apple,j833ct`, `apple,j873g`): developer catalogs only until hardware-tested.
 
-The 11 supported M3 boards and the MacBook Neo have been installed and run on real hardware. A board that has not been tested yet is qualified only for `edge` in `supported-models.json`, so rc and stable do not offer it until the testing team qualifies it on edge ([`docs/mac-release-pipeline.md`](docs/mac-release-pipeline.md#qualification-on-edge)). The M4 boards and the M5 MacBook Air (`apple,j815`) are there today. A board qualified only for `developer` reaches no channel at all: `apple,j714s` is the remaining M5 bring-up board.
+The 11 supported M3 boards and the MacBook Neo have been installed and run on real hardware. A board that has not been tested yet is qualified only for `edge` in `supported-models.json`, so rc and stable do not offer it until the testing team qualifies it on edge ([`docs/mac-release-pipeline.md`](docs/mac-release-pipeline.md#qualification-on-edge)). The M4 boards and the M5 MacBook Air (`apple,j815`) are there today. A board qualified only for `developer` reaches no channel at all: the remaining 13 M5 boards and 3 M6 boards stay there until hardware-tested.
 
 Why a catalog check exists: `make-unsigned-catalog.py` refuses inputs that miss, add or refuse a board, and `publish-channels envelope` refuses to wrap a catalog that lists a Mac but leaves any of its channel's out or disabled. Only an empty "No Mac release yet" catalog lists none. `os-promote` and `catalog_release.py publish` check the destination as well: a catalog signed for another channel, a Mac the channel does not offer, a warning off edge or an app floor below what a listed Mac needs is refused. `os-promote` does not ask an older envelope for every Mac the channel offers, so a rollback to an older catalog stays possible.
 

@@ -1746,6 +1746,31 @@
       XCTAssertTrue(environment.calls.isEmpty)
     }
 
+    func testM5AndM6ModelNamesResolve() {
+      let expected: [String: String] = [
+        "apple,j704": "MacBook Pro 14-inch (M5, 2025)",
+        "apple,j813": "MacBook Air 13-inch (M5, 2026)",
+        "apple,j815": "MacBook Air 15-inch (M5, 2026)",
+        "apple,j714s": "MacBook Pro 14-inch (M5 Pro, 2026)",
+        "apple,j714c": "MacBook Pro 14-inch (M5 Max, 2026)",
+        "apple,j716s": "MacBook Pro 16-inch (M5 Pro, 2026)",
+        "apple,j716c": "MacBook Pro 16-inch (M5 Max, 2026)",
+        "apple,j775c": "Mac Studio (M5 Max, 2026)",
+        "apple,j775d": "Mac Studio (M5 Ultra, 2026)",
+        "apple,j873s": "Mac mini (M5 Pro, 2026)",
+        "apple,k114s": "MacBook Pro 14-inch OLED (M5 Pro, 2026)",
+        "apple,k114c": "MacBook Pro 14-inch OLED (M5 Max, 2026)",
+        "apple,k116s": "MacBook Pro 16-inch OLED (M5 Pro, 2026)",
+        "apple,k116c": "MacBook Pro 16-inch OLED (M5 Max, 2026)",
+        "apple,j804": "MacBook Pro (14-inch, M6)",
+        "apple,j833ct": "iMac (24-inch, M6)",
+        "apple,j873g": "Mac mini (M6)",
+      ]
+      for (identifier, name) in expected {
+        XCTAssertEqual(MacModelNames.name(for: identifier), name, identifier)
+      }
+    }
+
     func testShutdownRetainsInstructionsForAcceptedAndFailedRequests() async throws {
       for accepted in [false, true] {
         let environment = MockInstallerEnvironment()
