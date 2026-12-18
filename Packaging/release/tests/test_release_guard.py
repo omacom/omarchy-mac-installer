@@ -66,6 +66,7 @@ class ReleaseGuardTest(unittest.TestCase):
         (contents / "MacOS/OmarchyAppleInstallerApp").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64 + b"app code")
         (contents / f"Library/LaunchServices/{HELPER_ID}").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64)
         (contents / "Helpers/omarchy-restore-image").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64 + b"decoder")
+        (contents / "Helpers/omarchy-macos-vm-restore").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64 + b"restorer")
         self.set_trust_root(trust_root or bytes(range(1, 33)))
         self.write_engine({"installer/main.py": b"print('engine')\n"})
 
@@ -169,8 +170,27 @@ class ReleaseGuardTest(unittest.TestCase):
         self.assertRefused("the restore-image decoder, is missing")
         decoder.unlink()
         decoder.write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64)
+        self.assertEqual(self.findings(), [])
         (self.app / "Contents/Helpers/other-tool").write_bytes(b"\xcf\xfa\xed\xfe")
-        self.assertRefused("Contents/Helpers/other-tool is not the restore-image decoder")
+        self.assertRefused("Contents/Helpers/other-tool is not a recognised helper")
+
+    def test_an_app_without_its_macos_vm_restorer_as_a_mach_o_is_refused(self) -> None:
+        restorer = self.app / "Contents/Helpers/omarchy-macos-vm-restore"
+        self.assertEqual(self.findings(), [])
+        restorer.write_bytes(b"#!/bin/sh\n")
+        self.assertRefused("omarchy-macos-vm-restore is not a Mach-O executable")
+        restorer.unlink()
+        restorer.symlink_to("/usr/bin/true")
+        self.assertRefused("omarchy-macos-vm-restore is not a Mach-O executable")
+        restorer.unlink()
+        restorer.symlink_to(self.app / "Contents/Helpers/omarchy-restore-image")
+        self.assertRefused("omarchy-macos-vm-restore is not a Mach-O executable")
+        restorer.unlink()
+        restorer.mkdir()
+        self.assertRefused("omarchy-macos-vm-restore is not a Mach-O executable")
+        restorer.rmdir()
+        self.assertRefused("the macOS VM restorer, is missing")
+        self.assertNotIn("is not a recognised helper", " ".join(self.findings()))
 
     def test_an_engine_with_its_own_native_tool_is_refused(self) -> None:
         # The 2.3.0 notarization failure: engine .50 carried the ad hoc

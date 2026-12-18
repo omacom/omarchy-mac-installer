@@ -1256,7 +1256,7 @@
     }
   }
 
-  private final class HelperKeepAwakeSpy: InstallerKeepAwakeHolding, @unchecked Sendable {
+  final class HelperKeepAwakeSpy: InstallerKeepAwakeHolding, @unchecked Sendable {
     private let lock = NSLock()
     private var _acquireCount = 0
     private var _releaseCount = 0

@@ -2,6 +2,7 @@
   import Foundation
   import OmarchyAppleInstallerTrustCore
   import RecoveryAccountCore
+  import OmarchyMacOSVM
   import XCTest
 
   @testable import OmarchyInstallerUXCore
@@ -63,6 +64,38 @@
         XCTAssertEqual(environment.requestShutdownCount, 0)
         XCTAssertFalse(session.isBusy)
       }
+    }
+
+    func testVMResumeRequiresCurrentOptInAndRunsOnlyTheVM() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple Silicon", supported: true,
+        existingInstalls: [
+          ExistingInstallDisplay(sourceIdentifier: "disk0s3", sizeDescription: "89 GB")
+        ])
+      let target = try XCTUnwrap(environment.accountReply?.target)
+      let handoff = HandoffDisplay(headline: "Recovery", steps: [])
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      XCTAssertFalse(session.canResumeMacOSVM)
+      environment.accountReply = RecoveryAccountReply(
+        ticket: "pending", target: target, macOSVMStore: "disk0")
+      await session.inspect()
+      XCTAssertTrue(session.canResumeMacOSVM)
+      environment.accountReply = nil
+      await session.resumeMacOSVM(try authorization(), handoff: handoff)
+      XCTAssertTrue(environment.resumeCalls.isEmpty)
+
+      environment.accountReply = RecoveryAccountReply(
+        ticket: "new", target: target, macOSVMStore: "disk0")
+      await session.inspect()
+      await session.resumeMacOSVM(try authorization(), handoff: handoff)
+      await waitUntil { session.macOSVMStep == .finished }
+      XCTAssertEqual(session.phase, .awaitingRecovery(handoff))
+      XCTAssertEqual(environment.resumeCalls, ["disk0", "prepare", "run"])
+      XCTAssertEqual(environment.prepareCount, 0)
+      XCTAssertEqual(environment.executeCount, 0)
+      XCTAssertEqual(environment.prefetchStartCount, 0)
     }
 
     func testCompletedInstallResumesOnlyAccountSetupWithoutExecutingAgain() async throws {
@@ -524,6 +557,9 @@
       session.presentInstallCredentials()
       await session.submit(try authorization())
       XCTAssertEqual(environment.lastEncryptLinuxDisk, false)
+      XCTAssertEqual(environment.setUpMacOSVMHistory, [false])
+      XCTAssertEqual(environment.macOSVMAccountHistory, [nil])
+      XCTAssertFalse(session.macOSVMApproved)
     }
 
     func testMissingLiveInstallationCannotReachShutdownAfterCompletion() async throws {
@@ -2026,6 +2062,8 @@
         await session.submit(try authorization())
         XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)
         XCTAssertEqual(environment.lastEncryptLinuxDisk, allowsEncryption)
+        XCTAssertEqual(environment.setUpMacOSVMHistory, [false, false])
+        XCTAssertEqual(environment.macOSVMAccountHistory, [nil, nil])
       }
     }
   }
@@ -2054,6 +2092,14 @@
         dataUUID: "22222222-2222-4222-8222-222222222222",
         groupUUID: "33333333-3333-4333-8333-333333333333",
         prebootUUID: "44444444-4444-4444-8444-444444444444"))
+    var resumeCalls = [String]()
+    func authorizeMacOSVMResume(store: String, authorization: MachineOwnerAuthorization) throws {
+      resumeCalls.append(store)
+    }
+    func prepareMacOSVMTransfer() async throws { resumeCalls.append("prepare") }
+    func runMacOSVMStep(progress: @escaping @Sendable (MacOSVMProgress) -> Void) async throws {
+      resumeCalls.append("run")
+    }
     var accountCalls = [String]()
     var handoffFails = false
     var handoffOverride: RecoveryAccountReply?
@@ -2105,6 +2151,8 @@
     private(set) var prepareCount = 0
     private(set) var lastOperation: InstallOperationKind?
     private(set) var lastEncryptLinuxDisk: Bool?
+    private(set) var setUpMacOSVMHistory = [Bool]()
+    private(set) var macOSVMAccountHistory = [MacOSVMAccount?]()
     private var approved = false
 
     var hasApprovedPlan: Bool { approved }
@@ -2233,8 +2281,12 @@
       operation: InstallOperationKind,
       authorization: MachineOwnerAuthorization,
       encryptLinuxDisk: Bool,
+      setUpMacOSVM: Bool,
+      macOSVMAccount: MacOSVMAccount?,
       journal: @escaping @Sendable (Data) -> Void
     ) async throws -> CompletionDisplay {
+      setUpMacOSVMHistory.append(setUpMacOSVM)
+      macOSVMAccountHistory.append(macOSVMAccount)
       executeCount += 1
       calls.append("execute")
       lastEncryptLinuxDisk = encryptLinuxDisk

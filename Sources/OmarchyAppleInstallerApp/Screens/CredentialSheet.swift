@@ -17,6 +17,7 @@ struct CredentialSheet: View {
   let approvedSize: String?
   let onCancel: () -> Void
   let onSubmit: (MachineOwnerAuthorization) -> Void
+  var resumesVM = false
   /// Asks whether the helper is switched off, as the sheet appears.
   var onCheckHelper: () async -> Void = {}
 
@@ -34,13 +35,19 @@ struct CredentialSheet: View {
     VStack(alignment: .leading, spacing: Space.l + Space.xs) {
       VStack(alignment: .leading, spacing: Space.l) {
         VStack(alignment: .leading, spacing: Space.xs + Space.xxs) {
-          Text(isRetry ? PlainLanguage.authorizeRetryTitle : PlainLanguage.authorizeTitle)
-            .font(OmarchyTheme.sheetTitle)
-            .foregroundStyle(OmarchyTheme.text)
+          Text(
+            resumesVM
+              ? "Resume macOS VM setup"
+              : isRetry ? PlainLanguage.authorizeRetryTitle : PlainLanguage.authorizeTitle
+          )
+          .font(OmarchyTheme.sheetTitle)
+          .foregroundStyle(OmarchyTheme.text)
           Text(
             isSimulation
               ? "This simulation uses a test account. No real password is needed."
-              : "Use a macOS account that is allowed to install on this Mac. Your password approves the disk changes you reviewed and the final setup."
+              : resumesVM
+                ? "Use a macOS administrator account to create or mount VMXFER and finish the VM transfer."
+                : "Use a macOS account that is allowed to install on this Mac. Your password approves the disk changes you reviewed and the final setup."
           )
           .font(OmarchyTheme.detail)
           .foregroundStyle(OmarchyTheme.secondaryText)
@@ -48,12 +55,16 @@ struct CredentialSheet: View {
         }
 
         HStack {
-          Text(isRetry ? "Approved operation" : "Space for Omarchy")
+          Text(isRetry || resumesVM ? "Approved operation" : "Space for Omarchy")
             .foregroundStyle(OmarchyTheme.secondaryText)
           Spacer()
-          Text(isRetry ? "Recovery authorization only" : approvedSize ?? "Reviewed size")
-            .fontWeight(.semibold)
-            .monospacedDigit()
+          Text(
+            resumesVM
+              ? "VM setup only"
+              : isRetry ? "Recovery authorization only" : approvedSize ?? "Reviewed size"
+          )
+          .fontWeight(.semibold)
+          .monospacedDigit()
         }
         .font(OmarchyTheme.detail)
         .padding(.horizontal, Space.m)
@@ -181,6 +192,7 @@ struct CredentialSheet: View {
   }
 
   private var primaryTitle: String {
+    if resumesVM { return "Resume VM setup" }
     if context.helperSwitchedOff && !isSimulation {
       return isRetry
         ? PlainLanguage.authorizeTurnOnAndRetry : PlainLanguage.authorizeTurnOnAndInstall

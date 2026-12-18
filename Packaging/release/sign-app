@@ -36,17 +36,25 @@ keychain=${3:-}
 (( EUID != 0 )) || fail "never sign as root"
 
 # shellcheck source=../identity.conf
-source "$(cd "$(dirname "$0")/.." && pwd -P)/identity.conf"
+packaging_dir="$(cd "$(dirname "$0")/.." && pwd -P)"
+source "$packaging_dir/identity.conf"
 helper="$app/Contents/Library/LaunchServices/$INSTALLER_HELPER_IDENTIFIER"
 restore_image="$app/Contents/Helpers/omarchy-restore-image"
+macos_vm_restore="$app/Contents/Helpers/omarchy-macos-vm-restore"
+macos_vm_restore_identifier=$INSTALLER_MACOS_VM_RESTORE_IDENTIFIER
 recovery="$app/Contents/Resources/RecoveryTemplate/$INSTALLER_RECOVERY_APP_NAME.app"
 [[ $app == *.app && -d $app && ! -L $app ]] || fail "not an app bundle: $app"
 [[ -f $helper && ! -L $helper ]] || fail "the app carries no helper at ${helper#"$app"/}"
 [[ -f $restore_image && ! -L $restore_image ]] ||
   fail "the app carries no restore-image decoder at ${restore_image#"$app"/}"
-# Contents/Helpers holds the decoder and nothing else this script would not sign.
-helpers=("$app/Contents/Helpers"/*)
-(( ${#helpers[@]} == 1 )) || fail "Contents/Helpers holds more than the restore-image decoder"
+[[ -f $macos_vm_restore && ! -L $macos_vm_restore ]] ||
+  fail "the app carries no macOS VM restorer at ${macos_vm_restore#"$app"/}"
+for entry in "$app/Contents/Helpers"/*; do
+  name="${entry##*/}"
+  if [[ $name != "omarchy-restore-image" && $name != "omarchy-macos-vm-restore" ]]; then
+    fail "Contents/Helpers holds an unexpected helper: $name"
+  fi
+done
 
 team_requirement() {
   printf 'anchor apple generic and identifier "%s" and certificate leaf[subject.OU] = "%s"' "$1" "$INSTALLER_TEAM_ID"
@@ -57,6 +65,7 @@ if [[ $identity == "-" ]]; then
   sign_arguments+=(--timestamp=none)
   helper_requirement="identifier \"$INSTALLER_HELPER_IDENTIFIER\""
   restore_image_requirement="identifier \"$INSTALLER_RESTORE_IMAGE_IDENTIFIER\""
+  macos_vm_restore_requirement="identifier \"$macos_vm_restore_identifier\""
   app_requirement="identifier \"$INSTALLER_APP_IDENTIFIER\""
 else
   sign_arguments+=(--timestamp)
@@ -65,6 +74,7 @@ else
   # Application certificate (TN3127), derived from its client requirement
   # (RestoreImageHelper.swift).
   restore_image_requirement="anchor apple generic and identifier \"$INSTALLER_RESTORE_IMAGE_IDENTIFIER\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"$INSTALLER_TEAM_ID\""
+  macos_vm_restore_requirement=$(team_requirement "$macos_vm_restore_identifier")
   app_requirement=$(team_requirement "$INSTALLER_APP_IDENTIFIER")
 fi
 [[ -z $keychain ]] || sign_arguments+=(--keychain "$keychain")
@@ -79,6 +89,8 @@ if (( ! verify_only )); then
       "$app/Contents/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
   fi
   codesign "${sign_arguments[@]}" --identifier "$INSTALLER_RESTORE_IMAGE_IDENTIFIER" "$restore_image"
+  codesign "${sign_arguments[@]}" --identifier "$macos_vm_restore_identifier" \
+    --entitlements "$packaging_dir/macos-vm-restore.entitlements.plist" "$macos_vm_restore"
   codesign "${sign_arguments[@]}" --identifier "$INSTALLER_HELPER_IDENTIFIER" "$helper"
   codesign "${sign_arguments[@]}" "$app"
 fi
@@ -86,6 +98,7 @@ fi
 codesign --verify --strict --deep --verbose=2 "$app"
 codesign --verify --strict -R="$helper_requirement" "$helper"
 codesign --verify --strict -R="$restore_image_requirement" "$restore_image"
+codesign --verify --strict -R="$macos_vm_restore_requirement" "$macos_vm_restore"
 codesign --verify --strict -R="$app_requirement" "$app"
 if [[ -d $recovery ]]; then
   recovery_requirement=$(plutil -extract EnvironmentVariables.OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT raw -o - \
@@ -96,7 +109,7 @@ fi
 
 # The signature's shape: hardened runtime everywhere; a Developer ID of the
 # configured team with a secure timestamp, or ad hoc for a dry run.
-codes=("$restore_image" "$helper" "$app")
+codes=("$restore_image" "$macos_vm_restore" "$helper" "$app")
 [[ ! -d $recovery ]] || codes+=("$recovery")
 for code in "${codes[@]}"; do
   details=$(codesign --display --verbose=4 "$code" 2>&1) || fail "cannot read the signature of $code"
@@ -110,10 +123,19 @@ for code in "${codes[@]}"; do
     [[ $details == *"Timestamp="* ]] || fail "$code has no secure timestamp"
   fi
 done
-# The decoder reads files and the network; it needs, and gets, no entitlements.
-entitlements=$(codesign --display --entitlements - --xml "$restore_image" 2>/dev/null) ||
-  fail "cannot read the decoder's entitlements"
-[[ -z $entitlements ]] || fail "the restore-image decoder is signed with entitlements"
+entitlements=$(codesign --display --entitlements - --xml "$macos_vm_restore" 2>/dev/null) ||
+  fail "cannot read the macOS VM restorer's entitlements"
+entitlement_keys=$(grep -o '<key>[^<]*</key>' <<<"$entitlements" || true)
+[[ $entitlement_keys == "<key>com.apple.security.virtualization</key>" &&
+  $entitlements == *"<key>com.apple.security.virtualization</key>"*"<true/>"* ]] ||
+  fail "the macOS VM restorer is not signed with exactly the virtualization entitlement"
+unentitled=("$restore_image" "$helper" "$app")
+[[ ! -d $recovery ]] || unentitled+=("$recovery")
+for code in "${unentitled[@]}"; do
+  entitlements=$(codesign --display --entitlements - --xml "$code" 2>/dev/null) ||
+    fail "cannot read the entitlements of $code"
+  [[ -z $entitlements ]] || fail "$code is signed with entitlements; only the macOS VM restorer may be"
+done
 if (( verify_only )); then
   echo "sign-app: ${app##*/} is signed (${identity/#-/ad hoc})"
 else

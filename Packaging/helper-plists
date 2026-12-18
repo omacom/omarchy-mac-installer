@@ -15,13 +15,26 @@ output=${1:-}
 build_number=${2:-}
 marketing_version=${3:-}
 client_requirement=${4:-}
+restore_image_requirement=${5:-}
+recovery_template_requirement=${6:-}
 [[ -d $output && -n $build_number && -n $marketing_version ]] || {
-  echo "usage: helper-plists <output directory> <build number> <marketing version> [client requirement]" >&2
+  echo "usage: helper-plists <output directory> <build number> <marketing version> [client requirement [restore-image requirement recovery template requirement]]" >&2
   exit 64
 }
-
 # shellcheck source=identity.conf
 source "$(cd "$(dirname "$0")" && pwd)/identity.conf"
+hash='[0-9a-f]{40}([0-9a-f]{24})?'
+restore_image_form="^identifier \"[A-Za-z0-9.-]+\" and cdhash H\"$hash\"\$"
+recovery_template_form="^cdhash H\"$hash\"\$"
+if [[ -n $restore_image_requirement || -n $recovery_template_requirement ]]; then
+  [[ -n $client_requirement && $restore_image_requirement =~ $restore_image_form \
+    && $restore_image_requirement == "identifier \"$INSTALLER_RESTORE_IMAGE_IDENTIFIER\" and "* \
+    && $recovery_template_requirement =~ $recovery_template_form ]] || {
+    echo "helper-plists: pinned component requirements must be an exact identifier and cdhash" >&2
+    exit 64
+  }
+fi
+
 helper_identifier="$INSTALLER_HELPER_IDENTIFIER"
 
 info="$output/helper-info.plist"
@@ -48,6 +61,12 @@ if [[ -n $client_requirement ]]; then
     -string "$client_requirement" "$launchd"
   /usr/bin/plutil -insert AssociatedBundleIdentifiers \
     -json "[\"$INSTALLER_APP_IDENTIFIER\"]" "$launchd"
+  if [[ -n $restore_image_requirement ]]; then
+    /usr/bin/plutil -insert EnvironmentVariables.OMARCHY_RESTORE_IMAGE_REQUIREMENT \
+      -string "$restore_image_requirement" "$launchd"
+    /usr/bin/plutil -insert EnvironmentVariables.OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT \
+      -string "$recovery_template_requirement" "$launchd"
+  fi
   /usr/bin/plutil -lint "$launchd" >/dev/null
 fi
 /usr/bin/plutil -lint "$info" >/dev/null

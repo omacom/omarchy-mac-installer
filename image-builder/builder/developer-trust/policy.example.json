@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "kind": "omarchy-developer-trust",
+  "developer_only": true,
+  "label": "omarchy-vm-beta-dev",
+  "primary_fingerprint": "0000000000000000000000000000000000000000",
+  "signing_fingerprint": "0000000000000000000000000000000000000000",
+  "public_key_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "source_repositories": [
+    "example/omarchy-mac"
+  ],
+  "platform_repositories": [
+    "example/omarchy-mac-pkgs",
+    "example/omarchy-mac"
+  ],
+  "macos_vm": {
+    "installed_packages": [
+      "omarchy-macos-vm"
+    ],
+    "staged_packages": [
+      "qemu-vmapple",
+      "mesa-honeykrisp-vmapple",
+      "omvm",
+      "omvm-uid1-provider"
+    ],
+    "source_repositories": [
+      "omacom/omarchy-mac-pkgs",
+      "example/omarchy-mac-pkgs"
+    ],
+    "repository": "omarchy-macos-vm"
+  }
+}

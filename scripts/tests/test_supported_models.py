@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -19,8 +20,11 @@ import supported_models  # noqa: E402
 MANIFEST = Path(__file__).resolve().parents[1] / "supported-models.json"
 
 
+TEMPORARY = tempfile.TemporaryDirectory(prefix="omarchy-floor-")
+
+
 def write(macs: dict, schema: int = supported_models.SCHEMA_VERSION) -> Path:
-    directory = Path(tempfile.mkdtemp(prefix="omarchy-floor-"))
+    directory = Path(tempfile.mkdtemp(dir=TEMPORARY.name))
     path = directory / "supported-models.json"
     path.write_text(json.dumps({"schema_version": schema, "macs": macs}))
     return path
@@ -454,6 +458,186 @@ class ManifestValidationTests(unittest.TestCase):
 
     def test_an_empty_manifest_is_refused(self) -> None:
         self.assertRefused({}, "macs maps each Mac to a record")
+
+
+SWIFT_HARDWARE_TABLE = (
+    Path(__file__).resolve().parents[2]
+    / "Sources" / "OmarchyAppleInstaller" / "MacOSVMHardwareSupport.swift"
+)
+MAC_MODEL_NAMES = Path(__file__).resolve().parents[2] / "Sources" / "OmarchyInstallerUXCore" / "MacModelNames.swift"
+
+
+def write_vm(macs: dict, macos_vm: object) -> Path:
+    path = write(macs)
+    document = json.loads(path.read_text())
+    document["macos_vm"] = macos_vm
+    path.write_text(json.dumps(document))
+    return path
+
+
+class MacOSVMTests(unittest.TestCase):
+    """The per-Mac macOS VM tier a catalog may carry, and nothing above it."""
+
+    MACS = LadderTests.MIXED | {"apple,j413": {"qualified": "stable"}}
+
+    def setUp(self) -> None:
+        self.path = write_vm(self.MACS, {"qualified": ["apple,j274"], "unverified": ["apple,j413"]})
+
+    def assertRefused(self, macos_vm: object, fragment: str) -> None:
+        path = write_vm(self.MACS, macos_vm)
+        with self.assertRaises(SystemExit) as caught:
+            supported_models.macos_vm_support(path)
+        self.assertIn(fragment, str(caught.exception))
+
+    def models(self, channel: str, **tiers: str) -> list[dict]:
+        noted = supported_models.notes(self.path) if channel == "edge" else {}
+        granted = supported_models.macos_vm_support(self.path)
+        return [
+            {"deviceIdentifier": identifier, "status": "enabled",
+             "macOSVMSupport": tiers.get(identifier, granted[identifier])}
+            | ({"previewNote": noted[identifier]} if identifier in noted else {})
+            for identifier in supported_models.boards_for(channel, self.path)
+        ]
+
+    def test_each_supported_mac_gets_a_tier_and_a_missing_section_means_unsupported(self) -> None:
+        self.assertEqual(
+            supported_models.macos_vm_support(self.path),
+            {"apple,j274": "qualified", "apple,j413": "unverified", "apple,j700": "unsupported",
+             "apple,j616s": "unsupported", "apple,j815": "unsupported"},
+        )
+        self.assertEqual(
+            set(supported_models.macos_vm_support(write(self.MACS)).values()), {"unsupported"}
+        )
+
+    def test_a_section_that_is_not_an_object_is_refused(self) -> None:
+        for section in ([], "qualified", 1, None):
+            with self.subTest(section):
+                self.assertRefused(section, "macos_vm must be an object")
+
+    def test_an_unknown_key_is_refused(self) -> None:
+        self.assertRefused({"qualifed": ["apple,j274"]}, "macos_vm carries unknown keys: qualifed")
+
+    def test_a_list_that_is_not_identifiers_is_refused(self) -> None:
+        for entries in ("apple,j274", [1], None):
+            with self.subTest(entries):
+                self.assertRefused({"unverified": entries}, "macos_vm.unverified must be a list")
+
+    def test_a_mac_listed_twice_is_refused(self) -> None:
+        self.assertRefused({"unverified": ["apple,j274", "apple,j274"]}, "macos_vm.unverified lists a Mac twice")
+
+    def test_a_mac_both_qualified_and_unverified_is_refused(self) -> None:
+        self.assertRefused(
+            {"qualified": ["apple,j274"], "unverified": ["apple,j274"]}, "both qualified and unverified"
+        )
+
+    def test_a_refused_or_unknown_mac_is_refused(self) -> None:
+        for identifier in ("apple,j575d", "apple,j999"):
+            with self.subTest(identifier):
+                self.assertRefused({"qualified": [identifier]}, "macos_vm.qualified names unsupported Macs")
+
+    def test_a_mac_past_m2_is_refused(self) -> None:
+        self.assertRefused({"unverified": ["apple,j700"]}, "macos_vm.unverified names non-M1/M2 Macs: apple,j700")
+
+    def test_a_catalog_carrying_the_manifest_tiers_passes(self) -> None:
+        for channel in ("edge", "rc", "stable"):
+            catalog = {"channel": channel, "models": self.models(channel)}
+            self.assertEqual(supported_models.catalog_errors(catalog, path=self.path), [], channel)
+
+    def test_a_catalog_tier_that_differs_from_the_manifest_is_refused(self) -> None:
+        for identifier, tier in (("apple,j413", "qualified"), ("apple,j274", "unverified"),
+                                 ("apple,j274", "unsupported")):
+            with self.subTest(identifier=identifier, tier=tier):
+                catalog = {"channel": "stable", "models": self.models("stable", **{identifier: tier})}
+                self.assertIn(
+                    f"{identifier} carries macOSVMSupport={tier}, but the manifest grants "
+                    f"{supported_models.macos_vm_support(self.path)[identifier]}",
+                    supported_models.catalog_errors(catalog, path=self.path),
+                )
+
+    def test_a_missing_tier_reads_as_unsupported(self) -> None:
+        catalog = {"channel": "stable", "models": self.models("stable")}
+        for model in catalog["models"]:
+            del model["macOSVMSupport"]
+        self.assertEqual(
+            sorted(supported_models.catalog_errors(catalog, path=self.path)),
+            ["apple,j274 carries macOSVMSupport=unsupported, but the manifest grants qualified",
+             "apple,j413 carries macOSVMSupport=unsupported, but the manifest grants unverified"],
+        )
+
+    def test_a_private_catalog_is_held_to_the_manifest_tiers_too(self) -> None:
+        catalog = {"models": self.models("stable", **{"apple,j413": "qualified"})}
+        self.assertIn(
+            "apple,j413 carries macOSVMSupport=qualified, but the manifest grants unverified",
+            supported_models.catalog_errors(catalog, path=self.path),
+        )
+
+    def test_a_malformed_tier_is_an_error_not_a_traceback(self) -> None:
+        for tier in (["qualified"], {"tier": "qualified"}, 1, None, "Qualified"):
+            with self.subTest(tier=tier):
+                catalog = {"channel": "stable", "models": self.models("stable", **{"apple,j274": tier})}
+                self.assertIn(
+                    f"apple,j274 has invalid macOSVMSupport {tier!r}",
+                    supported_models.catalog_errors(catalog, path=self.path),
+                )
+                self.assertIn(
+                    f"apple,j274 has invalid macOSVMSupport {tier!r}",
+                    supported_models.destination_errors(catalog, "stable", self.path),
+                )
+
+    def test_a_destination_refuses_a_tier_above_the_manifest_but_serves_one_below(self) -> None:
+        above = {"channel": "stable", "models": self.models("stable", **{"apple,j413": "qualified"})}
+        self.assertEqual(
+            supported_models.destination_errors(above, "stable", self.path),
+            ["apple,j413 carries macOSVMSupport=qualified, but the manifest grants unverified"],
+        )
+        below = {"channel": "stable", "models": self.models("stable", **{"apple,j274": "unverified"})}
+        for model in below["models"]:
+            if model["deviceIdentifier"] == "apple,j413":
+                del model["macOSVMSupport"]
+        self.assertEqual(supported_models.destination_errors(below, "stable", self.path), [])
+
+    def test_a_non_m1_m2_mac_never_carries_a_vm_tier(self) -> None:
+        catalog = {"channel": "rc", "models": self.models("rc", **{"apple,j700": "unverified"})}
+        errors = supported_models.catalog_errors(catalog, path=self.path)
+        self.assertIn("apple,j700 cannot enable macOSVMSupport=unverified on non-M1/M2 hardware", errors)
+        self.assertIn("apple,j700 carries macOSVMSupport=unverified, but the manifest grants unsupported", errors)
+        errors = supported_models.destination_errors(catalog, "rc", self.path)
+        self.assertIn("apple,j700 cannot enable macOSVMSupport=unverified on non-M1/M2 hardware", errors)
+
+
+class MacOSVMSourceOfTruthTests(unittest.TestCase):
+    """The signed catalog decides macOS VM support, never a board name in the
+    app's code (AGENTS.md): MACOS_VM_ELIGIBLE_BOARDS is the only board list,
+    and the manifest may only grant a tier inside it."""
+
+    def test_the_app_carries_no_board_table_of_its_own(self) -> None:
+        text = SWIFT_HARDWARE_TABLE.read_text()
+        self.assertEqual(re.findall(r'"apple,[0-9a-z]+"', text), [])
+        for source in sorted(SWIFT_HARDWARE_TABLE.parents[1].rglob("*.swift")):
+            text = source.read_text()
+            if "MacOSVM" not in text or "Preview" in source.name or "Simulation" in source.name:
+                continue
+            with self.subTest(source=source.name):
+                self.assertEqual(re.findall(r'"(?:apple,[0-9a-z]+|Mac[0-9]+,[0-9]+|[tT][0-9]{4})"', text), [])
+
+    def test_the_eligible_boards_are_exactly_the_m1_and_m2_macs(self) -> None:
+        text = MAC_MODEL_NAMES.read_text()
+        chips = dict(re.findall(r'"(apple,[0-9a-z]+)": mac\("[^"]*", "[^"]*", "([^"]*)"\)', text))
+        self.assertGreater(len(chips), 40, "MacModelNames.swift no longer reads as expected")
+        self.assertEqual(
+            {identifier for identifier, chip in chips.items() if chip in ("M1", "M2")},
+            set(supported_models.MACOS_VM_ELIGIBLE_BOARDS),
+        )
+
+    def test_the_manifest_grants_a_tier_only_to_eligible_boards(self) -> None:
+        document = json.loads(MANIFEST.read_text())
+        eligible = set(supported_models.MACOS_VM_ELIGIBLE_BOARDS)
+        for key in ("qualified", "unverified"):
+            with self.subTest(key):
+                self.assertLessEqual(set(document["macos_vm"][key]), eligible)
+
+    def test_the_manifest_qualifies_no_mac_for_the_vm_beta(self) -> None:
+        self.assertEqual(json.loads(MANIFEST.read_text())["macos_vm"]["qualified"], [])
 
 
 if __name__ == "__main__":
