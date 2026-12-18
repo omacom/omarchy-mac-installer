@@ -65,7 +65,8 @@ TOOLCHAIN=(pacman arch-install-scripts btrfs-progs e2fsprogs dosfstools libarchi
 
 usage() {
   cat <<'USAGE'
-Usage: bin/build-mac-image --inputs FILE [--candidates DIR] [--cache DIR] [--lab-access DIR] [--recovery-app DIR] [--dry-run] OUT
+Usage: bin/build-mac-image --inputs FILE [--candidates DIR] [--cache DIR] [--lab-access DIR] [--recovery-app DIR]
+                           [--developer-trust DIR [--macos-vm]] [--dry-run] OUT
 
 Builds the Apple Silicon image for the candidate set in DIR from the inputs
 record FILE (bin/mac-image-inputs resolve) into the empty or missing directory
@@ -90,6 +91,31 @@ grants that user key-only SSH, passwordless sudo and polkit
 over SSH after the first boot. IMAGE and PROVENANCE record profile=lab, and the
 inspection holds the image to exactly that overlay; any other image refuses it.
 A lab image is built from a candidate set only, never from a channel record.
+
+--developer-trust DIR (DEVELOPER IMAGES ONLY) builds from a candidate set signed
+by a separate developer key: DIR is the developer trust the inputs record pins
+(policy.json with "developer_only": true, and public.asc), never the production
+candidate-trust/. Only the build keyring trusts that key; no pacman keyring of
+the image ever holds it (a --macos-vm image carries its public key only as the
+first-boot gate's isolated keyring). --macos-vm installs the macOS VM stack's first-boot
+hook (omarchy-macos-vm, with its preset) and stages the rest, with the signed
+repository database, at /var/lib/omarchy/macos-vm/repo for first boot, their
+signatures in /var/lib/omarchy/macos-vm/signatures, and the first-boot gate: the
+developer key (as an isolated keyring), the developer policy and the set's signed
+inventory sealed with builder/developer-trust/verify-macos-vm in
+/usr/lib/omarchy/developer-trust, and a drop-in that makes the hook's setup unit
+run that verifier (ExecStartPre=) before it installs anything. Both flags must
+match the record exactly; a channel record takes neither, and neither combines
+with --lab-access. IMAGE and PROVENANCE record developer_only=true, the trust,
+the stack and the gate, and the release guard refuses the image. A developer
+image holds its whole matched set (runtime, boot and support packages and the
+macOS VM hook; builder/developer_hold.py): /etc/pacman.conf ignores those
+packages and every package that conflicts with, replaces or stands in for one
+(aura on edge), and, since the runtime rewrites that file without them, a pacman
+hook in /usr/share/libalpm/hooks with AbortOnFail refuses any transaction that
+would change one of them, whatever pacman.conf says, in @ and @factory. IMAGE
+and PROVENANCE record the lists, the IgnorePkg block's sha256, the hook's and
+its guard's, and the pinned channel database they were derived from.
 
 Needs docker, curl, gpg, python3, bsdtar and sha256sum on the host. As root or
 with passwordless sudo, it hides its loop devices from desktop automounters
@@ -211,10 +237,11 @@ import_channel_set() {
 
 host_main() {
   local inputs="" candidates="" cache="" lab_access="" recovery_app="" out commit status clean=true started=$SECONDS dry_run=false
-  local cache_mounts=() lab_mounts=() recovery_mounts=() kind recovery_digest
+  local cache_mounts=() lab_mounts=() recovery_mounts=() developer_mounts=() kind recovery_digest
+  local developer_trust="" macos_vm=false developer_policy developer_key macos_vm_db key
   while (($#)); do
     case $1 in
-      --inputs|--candidates|--cache|--lab-access|--recovery-app)
+      --inputs|--candidates|--cache|--lab-access|--recovery-app|--developer-trust)
         (($# > 1)) && [[ -n $2 ]] || usage_error "$1 requires a value"
         case $1 in
           --inputs) inputs=$2 ;;
@@ -222,9 +249,11 @@ host_main() {
           --cache) cache=$2 ;;
           --lab-access) lab_access=$2 ;;
           --recovery-app) recovery_app=$2 ;;
+          --developer-trust) developer_trust=$2 ;;
         esac
         shift 2
         ;;
+      --macos-vm) macos_vm=true; shift ;;
       --dry-run) dry_run=true; shift ;;
       -h|--help) usage; exit 0 ;;
       -*) usage_error "unknown option: $1" ;;
@@ -247,8 +276,31 @@ host_main() {
   if [[ $kind == channel ]]; then
     [[ -z $candidates ]] || usage_error "a channel record takes no --candidates"
     [[ -z $lab_access ]] || fail "a lab image is built from a candidate set only, not from a channel record"
+    [[ -z $developer_trust ]] && ! $macos_vm ||
+      fail "a channel image is a public image: it takes no --developer-trust or --macos-vm"
   else
     [[ -n $candidates && -d $candidates ]] || usage_error "--candidates names no directory"
+  fi
+  developer_policy=$(record_field developer_trust_policy_sha256 "$inputs")
+  developer_key=$(record_field developer_trust_key_sha256 "$inputs")
+  macos_vm_db=$(record_field macos_vm_repository_db_sha256 "$inputs")
+  if [[ -n $developer_policy ]]; then
+    [[ -n $developer_trust ]] || fail "the inputs record pins developer trust: build with --developer-trust DIR"
+    [[ -d $developer_trust && ! -L $developer_trust ]] || fail "--developer-trust names no directory"
+    [[ -z $lab_access ]] || fail "a developer image is never a lab image"
+    for key in policy.json public.asc; do
+      [[ -f $developer_trust/$key && ! -L $developer_trust/$key ]] || fail "the developer trust has no regular $key"
+    done
+    [[ $(sha256_of "$developer_trust/policy.json") == "$developer_policy" &&
+      $(sha256_of "$developer_trust/public.asc") == "$developer_key" ]] ||
+      fail "the developer trust is not the one the inputs record pins"
+  else
+    [[ -z $developer_trust ]] || fail "the inputs record pins no developer trust: build without --developer-trust"
+  fi
+  if [[ -n $macos_vm_db ]]; then
+    $macos_vm || fail "the inputs record pins the macOS VM stack: build with --macos-vm"
+  else
+    ! $macos_vm || fail "the inputs record pins no macOS VM stack: build without --macos-vm"
   fi
   # The installer finishes every public install with the native Recovery app,
   # so a channel image without it would install and then fail its handoff.
@@ -282,20 +334,37 @@ host_main() {
     "$BASH" "$ROOT/bin/mac-image-inputs" dbs "$inputs" "$host_work/dbs" ${cache:+--cache "$cache"}
     import_channel_set "$inputs" ${cache:+--cache "$cache"}
   else
-    # The set is verified and frozen before any network access or container.
+    if [[ -n $developer_policy ]]; then
+      mkdir -m 0755 "$host_work/developer-trust"
+      for key in policy.json public.asc; do
+        install -m 0444 "$developer_trust/$key" "$host_work/developer-trust/$key"
+      done
+      [[ $(sha256_of "$host_work/developer-trust/policy.json") == "$developer_policy" &&
+        $(sha256_of "$host_work/developer-trust/public.asc") == "$developer_key" ]] ||
+        fail "the developer trust changed while it was frozen"
+      chmod 0555 "$host_work/developer-trust"
+      developer_mounts=(-v "$host_work/developer-trust:/developer-trust:ro")
+    fi
     python3 "$ROOT/builder/candidate_set.py" import --input "$candidates" --output "$host_work/candidates" \
       --receipt-sha256 "$(record_field candidate_receipt_sha256 "$inputs")" \
       --manifest-sha256 "$(record_field candidate_manifest_sha256 "$inputs")" \
-      --source-commit "$(record_field candidate_source_commit "$inputs")" >"$host_work/import.txt" ||
+      --source-commit "$(record_field candidate_source_commit "$inputs")" \
+      ${developer_policy:+--developer-trust "$host_work/developer-trust"} ${macos_vm_db:+--macos-vm} \
+      >"$host_work/import.txt" ||
       fail "the candidate set does not verify against the inputs record"
     [[ $(sed -n 's/^signer=//p' "$host_work/import.txt") == "$(record_field candidate_signer "$inputs")" ]] ||
       fail "the candidate set is signed by another key than the inputs record names"
     [[ $(sed -n 's/^set=//p' "$host_work/import.txt") == "$(record_field candidate_set "$inputs")" ]] ||
       fail "the candidate set is not the one the inputs record names"
+    for key in developer_trust_policy_sha256 developer_trust_key_sha256 macos_vm_repository_db_sha256; do
+      [[ $(sed -n "s/^$key=//p" "$host_work/import.txt") == "$(record_field "$key" "$inputs")" ]] ||
+        fail "the candidate set's $key is not the one the inputs record names"
+    done
   fi
   if $dry_run; then
     echo "Would build the Apple Silicon image of $(sed -n 's/^set=//p' "$host_work/import.txt") from $inputs into $out"
     [[ -z $lab_access ]] || { echo "as a lab test image:"; python3 "$ROOT/builder/lab_access.py" validate "$lab_access"; }
+    [[ -z $developer_policy ]] || echo "as a developer image (never public)$([[ -z $macos_vm_db ]] || echo ", with the macOS VM stack"):"
     cat "$host_work/import.txt"
     return 0
   fi
@@ -335,7 +404,7 @@ host_main() {
   # interruption reaches the traps above at once.
   docker run --rm --cidfile "$host_work/cid" --privileged --platform linux/arm64 \
     -v "$ROOT:/src:ro" -v "$inputs:/inputs:ro" -v "$host_work/candidates:/candidates:ro" \
-    -v "$host_work/dbs:/dbs:ro" -v "$out:/out" -v /work "${cache_mounts[@]}" "${lab_mounts[@]}" "${recovery_mounts[@]}" \
+    -v "$host_work/dbs:/dbs:ro" -v "$out:/out" -v /work "${cache_mounts[@]}" "${lab_mounts[@]}" "${recovery_mounts[@]}" "${developer_mounts[@]}" \
     -e MAC_IMAGE_BUILDER_COMMIT="$commit" \
     -e MAC_IMAGE_BUILDER_CLEAN="$clean" \
     -e MAC_IMAGE_BUILDER_IMAGE="$(docker image inspect --format '{{.Id}}' "$host_image")" \
@@ -360,9 +429,11 @@ api_mounts=()
 apple_names=()
 lane=""
 test_image_pin=""
+developer_retention=""
 profile=release
 lab_access_dir=/lab-access
 lab_access_sha256=""
+developer_trust_dir=/developer-trust
 package_set_digest=""
 built=""
 declare -a unavailable=()
@@ -559,12 +630,49 @@ prepare_toolchain() {
   pacman -Su --noconfirm --needed arch-install-scripts btrfs-progs dosfstools e2fsprogs gnupg jq python \
     >>"$logs/toolchain.log" 2>&1 || fail "could not install the build tools (logs/toolchain.log)"
 
+  check_developer_inputs
   # The build keyring alone trusts the candidate test key: pacman checks each
   # candidate archive's signature again as it installs it. The image never
   # carries this key, and a channel build never trusts it.
   trust_key "$ROOT/builder/keys/omarchy-repository.gpg" "$OMARCHY_REPOSITORY_KEY" "the Omarchy repository key"
-  [[ $(set_kind) == channel ]] ||
+  if developer_build; then
+    trust_key "$developer_trust_dir/public.asc" "$(jq -r '.developer_trust.fingerprint' "$candidates/import.json")" \
+      "the developer signing key"
+  elif [[ $(set_kind) != channel ]]; then
     trust_key "$ROOT/builder/candidate-trust/public.asc" "$CANDIDATE_KEY" "the candidate test key"
+  fi
+}
+
+developer_build() {
+  [[ -n $(field developer_trust_policy_sha256) ]]
+}
+
+macos_vm_build() {
+  [[ -n $(field macos_vm_repository_db_sha256) ]]
+}
+
+check_developer_inputs() {
+  local imported
+  imported=$(jq -r '.developer_trust.policy_sha256 // empty' "$candidates/import.json") ||
+    fail "could not read the candidate set's developer trust"
+  if developer_build; then
+    [[ -d $developer_trust_dir && $(set_kind) != channel ]] || fail "the record pins developer trust the build was not given"
+    [[ $(sha256_of "$developer_trust_dir/policy.json") == "$(field developer_trust_policy_sha256)" &&
+      $(sha256_of "$developer_trust_dir/public.asc") == "$(field developer_trust_key_sha256)" &&
+      $imported == "$(field developer_trust_policy_sha256)" &&
+      $(jq -r '.developer_trust.key_sha256' "$candidates/import.json") == "$(field developer_trust_key_sha256)" &&
+      $(jq -r '.developer_trust.fingerprint' "$candidates/import.json") == "$(field candidate_signer)" ]] ||
+      fail "the developer trust is not the one the inputs record pins and the set was imported with"
+  else
+    [[ ! -e $developer_trust_dir && -z $imported ]] || fail "developer trust was given to a build whose record pins none"
+  fi
+  if macos_vm_build; then
+    [[ $(jq -r '.macos_vm.repository_db.sha256 // empty' "$candidates/import.json") == "$(field macos_vm_repository_db_sha256)" ]] ||
+      fail "the candidate set's macOS VM stack is not the one the inputs record pins"
+  else
+    [[ $(jq -r '.macos_vm // empty' "$candidates/import.json") == "" ]] ||
+      fail "the candidate set carries a macOS VM stack the inputs record does not pin"
+  fi
 }
 
 trust_key() {
@@ -808,7 +916,7 @@ candidate_names() {
 # FIELDS (a jq expression) of every set package the image installs: all but a
 # Stage 1 source, which the set carries for its raw Stage 1 alone.
 installed_set() {
-  jq -r ".packages[] | select(.group != \"stage1\") | $1" "$candidates/import.json"
+  jq -r ".packages[] | select(.group != \"stage1\" and .group != \"macos-vm-staged\") | $1" "$candidates/import.json"
 }
 
 # The set's boot loader (channel_set.py records the lane's): the package that
@@ -930,7 +1038,8 @@ precheck_transaction() {
   available_base
   resolved=$(target_pacman -Sp --print-format '%r %n %v' "${BOOTSTRAP[@]}" "${PLATFORM_PACKAGES[@]}" \
     "$(qualified omarchy)" "$(qualified omarchy-settings)" "${base_names[@]}" $(qualified "${APPLE_AUDIO[@]}") \
-    $(qualified "${apple_names[@]}" $(candidate_names boot) $(candidate_names support)) 2>>"$logs/precheck.log") ||
+    $(qualified "${apple_names[@]}" $(candidate_names boot) $(candidate_names support)) \
+    $(qualified $(candidate_names macos-vm)) 2>>"$logs/precheck.log") ||
     fail "the package set does not resolve against the pinned databases (logs/precheck.log)"
   printf '%s\n' "$resolved" >"$logs/precheck.log"
   while read -r name; do
@@ -1071,7 +1180,8 @@ install_apple_set() {
   local installed name version
   mount_api
   target_pacman -S $(qualified "${apple_names[@]}" $(candidate_names boot) $(candidate_names support)) "${PLATFORM_PACKAGES[@]}" \
-    $(qualified "${APPLE_AUDIO[@]}") >>"$logs/install.log" 2>&1 || fail "could not install the Apple set (logs/install.log)"
+    $(qualified "${APPLE_AUDIO[@]}") $(qualified $(candidate_names macos-vm)) >>"$logs/install.log" 2>&1 ||
+    fail "could not install the Apple set (logs/install.log)"
   unmount_api
   installed=$(pacman --dbpath "$target/var/lib/pacman" -Q)
   while read -r name version; do
@@ -1080,6 +1190,9 @@ install_apple_set() {
   while read -r name; do
     ! grep -Eq "^$name " <<<"$installed" || fail "$name is installed, but the set carries it only for its raw Stage 1"
   done < <(candidate_names stage1)
+  while read -r name; do
+    ! grep -Eq "^$name " <<<"$installed" || fail "$name is installed, but the set stages it for first boot only"
+  done < <(candidate_names macos-vm-staged)
   ! grep -Eq '^linux-asahi ' <<<"$installed" || fail "linux-asahi is installed beside $KERNEL"
 }
 
@@ -1137,13 +1250,32 @@ write_installed_config() {
     [[ -f $target/usr/bin/omarchy-mac-drop-asahi-alarm && -x $target/usr/bin/omarchy-mac-drop-asahi-alarm && ! -L $target/usr/bin/omarchy-mac-drop-asahi-alarm ]]; then
     drop_args=(--drop-repository asahi-alarm)
   fi
-  python3 "$ROOT/builder/test_image_pin.py" render ${drop_args[@]+"${drop_args[@]}"} \
-    "$repositories/pacman-$channel.conf" "$candidates/import.json" \
-    >"$work/pacman.conf" || fail "could not write the test image's pacman configuration"
+  developer_retention=$(python3 "$ROOT/builder/developer_hold.py" records "$candidates/import.json" "$target") ||
+    fail "could not read the developer image's hold of its matched set"
+  if developer_build; then
+    [[ $developer_retention == developer_retained=?*$'\n'developer_guarded=*$'\n'developer_retention_sha256=*$'\n'developer_hold_hook=*$'\n'developer_hold_guard=*$'\n'developer_hold_channel_database_sha256=* ]] ||
+      fail "the developer image keeps no matched set through pacman -Syu"
+    python3 "$ROOT/builder/developer_hold.py" config ${drop_args[@]+"${drop_args[@]}"} \
+      "$repositories/pacman-$channel.conf" "$candidates/import.json" \
+      "$target" >"$work/pacman.conf" || fail "could not write the developer image's pacman configuration"
+  else
+    [[ -z $developer_retention ]] || fail "only a developer image keeps its matched set through pacman -Syu"
+    python3 "$ROOT/builder/test_image_pin.py" render ${drop_args[@]+"${drop_args[@]}"} \
+      "$repositories/pacman-$channel.conf" "$candidates/import.json" \
+      >"$work/pacman.conf" || fail "could not write the test image's pacman configuration"
+  fi
   install -m 0644 "$work/pacman.conf" "$target/etc/pacman.conf"
   mkdir -p "$target/etc/pacman.d"
   install -m 0644 "$mirrorlist" "$target/etc/pacman.d/mirrorlist"
   test_image_pin=$(python3 "$ROOT/builder/test_image_pin.py" names "$candidates/import.json")
+}
+
+install_developer_hold() {
+  developer_build || return 0
+  local records
+  records=$(python3 "$ROOT/builder/developer_hold.py" install "$candidates/import.json" "$target") ||
+    fail "could not seal the developer image's hold of its matched set"
+  [[ $records == "$developer_retention" ]] || fail "the developer hold is not the one the image's pacman.conf keeps"
 }
 
 # The image keyring for the runtime's own transactions during setup; removed
@@ -1311,6 +1443,19 @@ arm_first_boot() {
   fi
 }
 
+stage_macos_vm() {
+  macos_vm_build || return 0
+  local unit preset=$target/usr/lib/systemd/system-preset/80-omarchy-macos-vm.preset
+  [[ -f $preset && ! -L $preset ]] || fail "the macOS VM hook installed no 80-omarchy-macos-vm.preset"
+  for unit in $(awk '$1 == "enable" { print $2 }' "$preset"); do
+    [[ -L $target/etc/systemd/system/multi-user.target.wants/$unit ]] ||
+      fail "the macOS VM preset did not enable $unit (logs/presets.log)"
+  done
+  python3 "$ROOT/builder/candidate_set.py" stage-macos-vm --candidates "$candidates" \
+    --developer-trust "$developer_trust_dir" --root "$target" \
+    >>"$logs/macos-vm.log" 2>&1 || fail "could not stage the macOS VM stack (logs/macos-vm.log)"
+}
+
 # A lab test image only (--lab-access): public keys, sudo and polkit for the lab
 # user, sshd and the lab access unit (builder/lab_access.py). Written into @
 # before @factory is sealed from it, so a factory reset keeps lab access.
@@ -1384,6 +1529,7 @@ configure_image() {
   apply_presets
   write_installed_config
   stage_owner_provisioning
+  stage_macos_vm
   forget_private_pacman
   apply_lab_access
 
@@ -1403,6 +1549,7 @@ configure_image() {
   record_packages
   write_build_identity
   write_install_receipt
+  install_developer_hold
   [[ -s $target/boot/efi/m1n1/boot.bin && -s $target/boot/efi/EFI/BOOT/BOOTAA64.EFI ]] ||
     fail "the boot chain is incomplete"
   [[ -d $target/boot/efi/omarchy && -z $(ls -A "$target/boot/efi/omarchy") ]] ||
@@ -1841,6 +1988,8 @@ write_provenance() {
       "$candidates/import.json"
     jq -r '.packages[] | select(.group == "runtime" and .source_commit != null) | "candidate_source=\(.name)|\(.source_commit)"' \
       "$candidates/import.json"
+    developer_provenance
+    [[ -z $developer_retention ]] || printf '%s\n' "$developer_retention"
     printf 'hardware_setup=%s\n' "$hardware_setup"
     printf 'test_image_pin=%s\n' "$test_image_pin"
     [[ $profile == release ]] || printf 'profile=%s\nlab_access_sha256=%s\n' "$profile" "$lab_access_sha256"
@@ -1864,6 +2013,20 @@ write_provenance() {
   }
 }
 
+developer_provenance() {
+  developer_build || return 0
+  printf 'developer_only=true\n'
+  jq -r '.developer_trust | "developer_trust_label=\(.label)\ndeveloper_signer=\(.fingerprint)"' "$candidates/import.json"
+  macos_vm_build || return 0
+  jq -r '.packages[] | select(.group == "macos-vm" or .group == "macos-vm-staged")
+    | "\(if .group == "macos-vm" then "macos_vm_installed" else "macos_vm_staged" end)=\(.name)|\(.version)|\(.filename)|\(.sha256)|\(.signature_sha256)|\(.source_repository)|\(.source_commit)"' \
+    "$candidates/import.json"
+  jq -r '.macos_vm | "macos_vm_repository_db=\(.repository_db.filename)|\(.repository_db.sha256)|\(.repository_db.signature_sha256)\nmacos_vm_staging_directory=\(.staging_directory)"' \
+    "$candidates/import.json"
+  python3 "$ROOT/builder/candidate_set.py" first-boot-contract --candidates "$candidates" | sed 's/^/macos_vm_first_boot_/' ||
+    fail "could not read the first-boot gate of the macOS VM stack"
+}
+
 # The inputs IMAGE names (mac-image-check IMAGE_INPUTS): a channel image names
 # its set and the channel database's sha256 in place of the candidate set's.
 image_inputs() {
@@ -1872,6 +2035,12 @@ image_inputs() {
   else
     echo candidate_set candidate_source_commit candidate_signer candidate_receipt_sha256 \
       candidate_manifest_sha256 omarchy_channel
+  fi
+  if developer_build; then
+    echo developer_trust_policy_sha256 developer_trust_key_sha256
+  fi
+  if macos_vm_build; then
+    echo macos_vm_repository_db_sha256
   fi
   if [[ -n $(field release_tag) ]]; then
     echo release_tag mac_revision
@@ -1894,6 +2063,8 @@ write_image() {
     printf 'hardware_setup=%s\n' "$hardware_setup"
     printf 'test_image_pin=%s\n' "$test_image_pin"
     [[ $profile == release ]] || printf 'profile=%s\nlab_access_sha256=%s\n' "$profile" "$lab_access_sha256"
+    ! developer_build || printf 'developer_only=true\n'
+    [[ -z $developer_retention ]] || printf '%s\n' "$developer_retention"
     printf 'package_set_sha256=%s\n' "$package_set_digest"
     printf 'built=%s\n' "$built"
     (cd "$work/final" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) | while read -r path; do
@@ -1941,6 +2112,9 @@ container_main() {
   [[ -d /out && -z $(ls -A /out) ]] || fail "/out is not an empty directory"
   [[ $(sha256_of "$ROOT/builder/omarchy-volume.icns") == "$ICON_SHA256" ]] || fail "the volume icon changed"
   [[ -f "$candidates/import.json" ]] || fail "the candidate set was not imported"
+  if developer_build; then
+    [[ ! -d $lab_access_dir ]] || fail "a developer image is never a lab image"
+  fi
   mkdir -p "$logs"
   trap 'cleanup; cp -r "$logs" /out/' EXIT
   make_loop_nodes
