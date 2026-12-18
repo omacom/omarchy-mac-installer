@@ -152,7 +152,7 @@ def require(condition: bool, message: str) -> None:
         raise CheckError(message)
 
 
-EDGE_MACHO_STAGE1_QUALIFIED = {"j815ap": ["27.2"]}
+EDGE_MACHO_STAGE1_QUALIFIED = {"j773gap": ["27.2"], "j815ap": ["27.2"]}
 SUPPORTED_FW_BY_LANE = {
     "edge": ["13.5", "14.8.3", "26.6.2", "27.2"],
     "rc": ["13.5", "14.8.3", "26.5.1", "26.6.2"],

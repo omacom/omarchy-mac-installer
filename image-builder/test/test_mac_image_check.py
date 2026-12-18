@@ -354,8 +354,13 @@ class ChannelBuildDirectoryTest(unittest.TestCase):
 
     def test_the_edge_macho_stage1_contract_must_match_the_payload_and_lane(self):
         self.build()
-        # Edge payload with stage1.macho but missing aura_macho_stage1 is refused.
+        # Edge payload with stage1.macho declares both j773gap and j815ap on 27.2.
         self.confined_payload()
+        edge_meta = json.loads((self.out / "installer_data.json").read_text())
+        self.assertEqual(edge_meta["os_list"][0]["aura_macho_stage1"],
+                         {"kind": "aura-macho-v1",
+                          "qualified_machines": {"j773gap": ["27.2"], "j815ap": ["27.2"]}})
+        # Edge payload with stage1.macho but missing aura_macho_stage1 is refused.
         (self.out / "installer_data.json").write_text(
             json.dumps(check.expected_metadata(NAME, True, macho_stage1=False)))
         with self.assertRaisesRegex(check.CheckError, "Mach-O Stage 1 metadata does not match"):
@@ -366,12 +371,15 @@ class ChannelBuildDirectoryTest(unittest.TestCase):
             json.dumps(check.expected_metadata(NAME, True, macho_stage1=True)))
         with self.assertRaisesRegex(check.CheckError, "Mach-O Stage 1 metadata does not match"):
             check.check_payload("edge", self.out / NAME, self.out / "installer_data.json")
-        # rc never declares aura_macho_stage1.
-        self.build(inputs=RC_INPUTS, lane="rc")
-        (self.out / "installer_data.json").write_text(
-            json.dumps(check.expected_metadata(RC_NAME, True, macho_stage1=True)))
-        with self.assertRaisesRegex(check.CheckError, "rc payload must not declare aura_macho_stage1"):
-            check.check_payload("rc", self.out / RC_NAME, self.out / "installer_data.json")
+        # rc and stable never declare aura_macho_stage1.
+        for lane, name in (("rc", RC_NAME), ("stable", RC_NAME.replace("-rc-", "-stable-"))):
+            inputs = dict(RC_INPUTS, omarchy_channel=lane,
+                          channel_set=f"omarchy-{lane}-{CHANNEL_DB[:12]}")
+            self.build(inputs=inputs, lane=lane, name=name)
+            (self.out / "installer_data.json").write_text(
+                json.dumps(check.expected_metadata(name, True, macho_stage1=True)))
+            with self.assertRaisesRegex(check.CheckError, f"{lane} payload must not declare aura_macho_stage1"):
+                check.check_payload(lane, self.out / name, self.out / "installer_data.json")
 
     def test_the_builders_macho_check_is_the_engines(self):
         # The build container mounts only image-builder/, so the check carries a copy.

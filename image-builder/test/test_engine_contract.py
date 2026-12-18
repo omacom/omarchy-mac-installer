@@ -349,12 +349,14 @@ class EngineContractTest(unittest.TestCase):
         written = written_metadata(NAME, metadata, digest, lane="edge", macho_stage1=True)
         self.assertEqual(written, check.expected_metadata(NAME, native_recovery=True, macho_stage1=True))
         self.assertEqual(written["os_list"][0]["aura_macho_stage1"],
-                         {"kind": "aura-macho-v1", "qualified_machines": {"j815ap": ["27.2"]}})
+                         {"kind": "aura-macho-v1",
+                          "qualified_machines": {"j773gap": ["27.2"], "j815ap": ["27.2"]}})
         # rc and stable never emit aura_macho_stage1, even if a Mach-O Stage 1 were present.
-        rc_name = NAME.replace("-edge-", "-rc-")
-        rc_metadata = self.out / "rc-installer_data.json"
-        rc_written = written_metadata(rc_name, rc_metadata, digest, lane="rc", macho_stage1=True)
-        self.assertNotIn("aura_macho_stage1", rc_written["os_list"][0])
+        for lane, name in (("rc", RC_NAME), ("stable", STABLE_NAME)):
+            lane_meta = self.out / f"{lane}-installer_data.json"
+            lane_written = written_metadata(name, lane_meta, digest, lane=lane, macho_stage1=True)
+            self.assertNotIn("aura_macho_stage1", lane_written["os_list"][0])
+            self.assertEqual(lane_written["os_list"][0]["supported_fw"], RELEASE_FW)
         payload = self.out / NAME
         macho = fixtures.load("macho_fixture", "../Engine/overlay/tests/macho_fixture.py")
         fixtures.write_payload(payload, check.BOOT_UUID, check.ROOT_UUID, recovery_app=recovery, extra={
@@ -376,13 +378,17 @@ class EngineContractTest(unittest.TestCase):
         # A J815 whose chip ID was not read is refused rather than falling through to asahi's Stage 1.
         with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "no qualified Aurora Stage 1"):
             engine_admits(metadata, payload, "j815ap", "27.2", chip_id=None)
-        # J714s is developer-only and not qualified in the edge builder's aura_macho_stage1 contract,
-        # so preflight still refuses it even though supported_fw now lists 27.2.
-        self.assertNotIn("j714sap", written["os_list"][0]["aura_macho_stage1"]["qualified_machines"])
-        with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "not qualified for this Mac on macOS 27.2"):
-            engine_admits(metadata, payload, "j714sap", "27.2", chip_id=0x6050)
-        with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "no qualified Aurora Stage 1"):
-            engine_admits(metadata, payload, "j714sap", "27.2", chip_id=None)
+        # Unqualified M5/M6 developer boards are never in aura_macho_stage1, so preflight
+        # refuses them even though edge supported_fw lists 27.2.
+        for dev_board, dev_chip in (("j704ap", 0x8142), ("j813ap", 0x8142),
+                                    ("j714sap", 0x6050), ("j714cap", 0x6050), ("j716cap", 0x6050),
+                                    ("k114sap", 0x6050), ("j804ap", 0x8152), ("j873gap", 0x8152)):
+            with self.subTest(dev_board=dev_board):
+                self.assertNotIn(dev_board, written["os_list"][0]["aura_macho_stage1"]["qualified_machines"])
+                with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "not qualified for this Mac on macOS 27.2"):
+                    engine_admits(metadata, payload, dev_board, "27.2", chip_id=dev_chip)
+                with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "no qualified Aurora Stage 1"):
+                    engine_admits(metadata, payload, dev_board, "27.2", chip_id=None)
         # Without the aura_macho_stage1 contract (e.g., non-edge metadata), J815 on 27.2 is refused.
         unqualified = self.out / "unqualified-installer_data.json"
         written_metadata(NAME, unqualified, digest, lane="edge", macho_stage1=False)
