@@ -114,6 +114,13 @@ class PayloadValidationTests(unittest.TestCase):
         self.assertEqual((stable["channel"], stable["release_tag"], stable["final_tag_on_rc"],
                           stable["database_sha256"]), ("stable", "v4.6.0", False, "c" * 64))
 
+        pkgrel_split = dispatch.validate_payload(payload(
+            channel="stable", release_tag="v4.6.1", final_tag_on_rc=False,
+            omarchy_version="4.6.1-1", settings_version="4.6.1-3", database_sha256="d" * 64,
+        ))
+        self.assertEqual((pkgrel_split["omarchy_version"], pkgrel_split["omarchy_settings_version"],
+                          pkgrel_split["expected_pkgver"]), ("4.6.1-1", "4.6.1-3", "4.6.1"))
+
     def test_malformed_or_inconsistent_payloads_are_refused(self) -> None:
         cases = [
             ("not a dict", []),
@@ -135,6 +142,7 @@ class PayloadValidationTests(unittest.TestCase):
             ("missing omarchy_version", payload(omarchy_version=None)),
             ("missing settings_version", payload(settings_version=None)),
             ("mismatched versions", payload(omarchy_version="4.6.0rc2-1", settings_version="4.6.0rc1-1")),
+            ("mismatched epoch", payload(omarchy_version="1:4.6.0rc2-1", settings_version="4.6.0rc2-1")),
             ("version does not match tag", payload(release_tag="v4.6.0-rc2", omarchy_version="4.6.0rc1-1",
                                                    settings_version="4.6.0rc1-1")),
             ("bad version syntax", payload(omarchy_version="4.6.0rc2;id", settings_version="4.6.0rc2;id")),
@@ -193,6 +201,24 @@ class DecideTests(unittest.TestCase):
         )
         self.assertTrue(stable_decision["dispatch"], stable_decision)
 
+        pkgrel_split_db, pkgrel_split_sha = make_channel_db(self.tmp, "stable", {
+            "omarchy": "4.6.1-1", "omarchy-settings": "4.6.1-3",
+        })
+        split_decision = dispatch.decide(
+            payload(channel="stable", release_tag="v4.6.1", final_tag_on_rc=False,
+                    omarchy_version="4.6.1-1", settings_version="4.6.1-3", database_sha256=pkgrel_split_sha),
+            pkgrel_split_db,
+        )
+        self.assertTrue(split_decision["dispatch"], split_decision)
+
+        stale_settings = dispatch.decide(
+            payload(channel="stable", release_tag="v4.6.1", final_tag_on_rc=False,
+                    omarchy_version="4.6.1-1", settings_version="4.6.1-2", database_sha256=pkgrel_split_sha),
+            pkgrel_split_db,
+        )
+        self.assertFalse(stale_settings["dispatch"])
+        self.assertIn("payload named 4.6.1-2", str(stale_settings["reason"]))
+
     def test_moved_db_still_dispatches_when_release_pair_matches(self) -> None:
         rc_db, _ = make_channel_db(self.tmp, "rc", {
             "omarchy": "4.6.0rc2-1", "omarchy-settings": "4.6.0rc2-1",
@@ -216,6 +242,13 @@ class DecideTests(unittest.TestCase):
         mixed = dispatch.decide(payload(), mixed_db)
         self.assertFalse(mixed["dispatch"])
         self.assertIn("mixed runtime versions", str(mixed["reason"]))
+
+        epoch_db, _ = make_channel_db(self.tmp, "rc", {
+            "omarchy": "1:4.6.0rc2-1", "omarchy-settings": "4.6.0rc2-1",
+        })
+        mixed_epoch = dispatch.decide(payload(), epoch_db)
+        self.assertFalse(mixed_epoch["dispatch"])
+        self.assertIn("mixed runtime versions", str(mixed_epoch["reason"]))
 
         pkgrel_db, _ = make_channel_db(self.tmp, "rc", {
             "omarchy": "4.6.0rc2-2", "omarchy-settings": "4.6.0rc2-2",

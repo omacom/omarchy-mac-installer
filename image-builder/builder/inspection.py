@@ -219,10 +219,19 @@ def check_channel_runtime_sources(root: Path, candidates: Candidates, report: di
                 f"/{relative} does not name {commit}")
         sources[name] = commit
     desktop = candidates.packages[candidates.roles["omarchy"]], candidates.packages[candidates.roles["omarchy-settings"]]
-    require(desktop[0]["version"] == desktop[1]["version"], "the runtime and its settings are not one version")
+    for package in desktop:
+        require(isinstance(package.get("version"), str)
+                and candidate_set.VERSION.fullmatch(package["version"]) is not None,
+                f"invalid package version: {package.get('version')}")
+    require(candidate_set.package_version(desktop[0]["version"])
+            == candidate_set.package_version(desktop[1]["version"]),
+            "the runtime and its settings are not one version")
     require(sources, "the channel set records no runtime source commit")
     report["runtime_sources"] = sources
-    return (f"runtime {desktop[0]['name']} {desktop[0]['version']} from the channel database "
+    desktop_detail = (f"{desktop[0]['name']} {desktop[0]['version']}"
+                      if desktop[0]["version"] == desktop[1]["version"]
+                      else f"{desktop[0]['name']} {desktop[0]['version']} / {desktop[1]['name']} {desktop[1]['version']}")
+    return (f"runtime {desktop_detail} from the channel database "
             f"{candidates.summary['database_sha256'][:12]}; " + ", ".join(f"{n} {c[:12]}" for n, c in sources.items()))
 
 

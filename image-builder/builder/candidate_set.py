@@ -47,6 +47,7 @@ import tempfile
 TRUST = Path(__file__).resolve().parent / 'candidate-trust'
 HEX40 = re.compile(r'[0-9a-f]{40}')
 HEX64 = re.compile(r'[0-9a-f]{64}')
+VERSION = re.compile(r'([0-9]+:)?[A-Za-z0-9._+]+-[0-9]+(\.[0-9]+)?')
 ARCHIVE = re.compile(r'[A-Za-z0-9@._+:-]+\.pkg\.tar\.(xz|zst)')
 # The runtime's Apple package list: omarchy-aarch64-apple.packages, named for
 # the platform (omacom/omarchy e1b0e5e9b), else an older runtime's
@@ -195,6 +196,13 @@ def vercmp(a, b):
     if result == 0 and release_a is not None and release_b is not None:
         result = rpmvercmp(release_a, release_b)
     return result
+
+
+def package_version(version):
+    """VERSION without its -pkgrel, preserving any epoch (1:4.6.1-3 -> 1:4.6.1)."""
+    require(isinstance(version, str) and VERSION.fullmatch(version) is not None,
+            f'invalid package version: {version}')
+    return version.rsplit('-', 1)[0]
 
 
 def load_policy(trust=TRUST):
@@ -419,12 +427,17 @@ def snapshot(root, destination, receipt_sha256, source_commit, manifest_sha256=N
             payloads[name] = payload_paths(path)
             fields_of[name] = fields
         verify_payloads(payloads, policy)
-        require(versions['omarchy'] == versions['omarchy-settings'], 'mixed desktop versions')
-        settings_pin = 'omarchy-settings=' + versions['omarchy-settings'].rsplit('-', 1)[0]
-        require(settings_pin in fields_of['omarchy'].get('depend', []), 'missing settings version pin')
+        require(package_version(versions['omarchy']) == package_version(versions['omarchy-settings']),
+                'mixed desktop versions')
+        settings_pin = 'omarchy-settings=' + package_version(versions['omarchy-settings'])
+        settings_deps = [d for d in fields_of['omarchy'].get('depend', [])
+                         if re.split(r'[<>=]', d, maxsplit=1)[0] == 'omarchy-settings']
+        require(settings_pin in settings_deps
+                and all(d in ('omarchy-settings', settings_pin, 'omarchy-settings=' + versions['omarchy-settings'])
+                        for d in settings_deps), 'missing settings version pin')
         for name in ('omarchy-mac', 'omarchy-mac-boot'):
             pins = [d for d in fields_of[name].get('depend', []) if d.startswith('omarchy=')]
-            require(all(pin[len('omarchy='):] in (versions['omarchy'], versions['omarchy'].rsplit('-', 1)[0])
+            require(all(pin[len('omarchy='):] in (versions['omarchy'], package_version(versions['omarchy']))
                         for pin in pins), f'{name} pins another omarchy')
         _, apple = apple_list(destination / next(p['filename'] for p in packages if p['name'] == 'omarchy'))
         require({'omarchy-mac', 'omarchy-mac-boot'} <= {line.strip() for line in apple.splitlines()},

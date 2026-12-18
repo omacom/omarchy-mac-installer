@@ -130,7 +130,8 @@ def validate_payload(document: object) -> dict[str, object]:
         if not isinstance(value, str) or not channel_set.VERSION.fullmatch(value):
             raise Refusal(f"{key} must be a valid package version")
         versions[key] = value
-    if versions["omarchy_version"] != versions["omarchy_settings_version"]:
+    if (channel_set.candidate_set.package_version(versions["omarchy_version"])
+            != channel_set.candidate_set.package_version(versions["omarchy_settings_version"])):
         raise Refusal("payload omarchy_version and omarchy_settings_version differ")
     if pkgver_of(versions["omarchy_version"]) != expected_pkgver:
         raise Refusal("payload package version does not match release_tag")
@@ -333,7 +334,8 @@ def decide(payload_document: object, db_path: Path, trust: Path | None = None) -
 
     if not live_omarchy or not live_settings:
         return {**base_result, "dispatch": False, "reason": "live database is missing omarchy or omarchy-settings"}
-    if live_omarchy != live_settings:
+    if (channel_set.candidate_set.package_version(live_omarchy)
+            != channel_set.candidate_set.package_version(live_settings)):
         return {**base_result, "dispatch": False,
                 "reason": f"live database has mixed runtime versions ({live_omarchy} vs {live_settings})"}
     if pkgver_of(live_omarchy) != expected_pkgver:

@@ -312,6 +312,66 @@ class ChannelSetTest(unittest.TestCase):
             channel_set.snapshot(database, sha256, "stable", self.work / "stable/packages", self.work / "set",
                                  self.trust, release_tag=fixtures.STABLE_RELEASE)
 
+    def test_desktop_pkgrel_bumps_with_matching_pkgver_are_accepted(self):
+        cases = (
+            ("edge", None, "4.6.0.r9507.g2346d40-2", "4.6.0.r9507.g2346d40-1"),
+            ("edge-epoch", None, "1:4.6.0.r9507.g2346d40-2", "1:4.6.0.r9507.g2346d40-1"),
+            ("rc", fixtures.RC_RELEASE, "4.5.0rc2-1", "4.5.0rc2-3"),
+            ("stable", fixtures.STABLE_RELEASE, "4.5.0-1", "4.5.0-3"),
+        )
+        for label, tag, runtime_ver, settings_ver in cases:
+            lane = "edge" if label.startswith("edge") else label
+            with self.subTest(label=label):
+                self.work = Path(tempfile.mkdtemp(dir=self.base))
+                database, sha256 = fixtures.make_channel(
+                    self.work / lane, self.channel, lane=lane,
+                    versions={"omarchy": runtime_ver, "omarchy-settings": settings_ver},
+                )
+                summary = channel_set.snapshot(database, sha256, lane, self.work / lane / "packages",
+                                               self.work / "set", self.trust, release_tag=tag)
+                runtime = {p["role"]: p["version"] for p in summary["packages"] if p["group"] == "runtime"}
+                self.assertEqual(runtime["omarchy"], runtime_ver)
+                self.assertEqual(runtime["omarchy-settings"], settings_ver)
+
+    def test_mismatched_desktop_pkgver_or_epoch_is_refused(self):
+        cases = (
+            ("different pkgver", "4.6.0.r9508.g0000000-1", "4.6.0.r9507.g2346d40-1"),
+            ("different epoch", "1:4.6.0.r9507.g2346d40-1", "4.6.0.r9507.g2346d40-1"),
+        )
+        for label, runtime_ver, settings_ver in cases:
+            with self.subTest(label=label):
+                self.work = Path(tempfile.mkdtemp(dir=self.base))
+                database, sha256 = self.snapshot(versions={"omarchy": runtime_ver, "omarchy-settings": settings_ver})
+                self.refused("mixed desktop versions", database, sha256)
+
+    def test_exact_and_contradictory_settings_pins_under_split_pkgrel(self):
+        for label, deps, should_pass in (
+            ("exact matching pin", ["omarchy-settings=4.5.0-3"], True),
+            ("stale exact pin", ["omarchy-settings=4.5.0-1"], False),
+            ("contradictory dual pin", ["omarchy-settings", "omarchy-settings=4.5.0-1"], False),
+        ):
+            with self.subTest(label=label):
+                self.work = Path(tempfile.mkdtemp(dir=self.base))
+                original = fixtures.write_archive
+                fixtures.write_archive = (
+                    lambda path, name, version, files, d, arch="aarch64":
+                    original(path, name, version, files, deps if name == "omarchy" else d, arch)
+                )
+                try:
+                    database, sha256 = fixtures.make_channel(
+                        self.work / "stable", self.channel, lane="stable",
+                        versions={"omarchy": "4.5.0-1", "omarchy-settings": "4.5.0-3"},
+                    )
+                finally:
+                    fixtures.write_archive = original
+                if should_pass:
+                    channel_set.snapshot(database, sha256, "stable", self.work / "stable/packages",
+                                         self.work / "set", self.trust, release_tag=fixtures.STABLE_RELEASE)
+                else:
+                    with self.assertRaisesRegex(ValueError, "the runtime does not depend on its settings package"):
+                        channel_set.snapshot(database, sha256, "stable", self.work / "stable/packages",
+                                             self.work / "set", self.trust, release_tag=fixtures.STABLE_RELEASE)
+
     def rc_snapshot(self, **options) -> tuple[Path, str]:
         return fixtures.make_channel(self.work / "rc", self.channel, lane="rc", **options)
 

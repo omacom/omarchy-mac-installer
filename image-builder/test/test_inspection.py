@@ -1211,6 +1211,36 @@ class ChannelImageInspectionTest(unittest.TestCase):
         fixtures.write(self.factory, "var/lib/omarchy/factory-sealed", "format=2\ncandidate_set=x\ncandidate_source_commit=y\n")
         self.assertFails("factory", "records another channel set")
 
+    def test_desktop_pkgrel_difference_passes_and_records_both_versions(self):
+        work = Path(tempfile.mkdtemp(dir=self.base))
+        versions = {"omarchy": "4.6.0.r9507.g2346d40-2", "omarchy-settings": "4.6.0.r9507.g2346d40-1"}
+        database, sha256 = fixtures.make_channel(work / "edge", self.channel, lane="edge", versions=versions)
+        channel_set = fixtures.load("channel_set", "builder/channel_set.py")
+        pkgrel_set = work / "set"
+        summary = channel_set.snapshot(database, sha256, "edge", work / "edge/packages", pkgrel_set, self.trust)
+        root = work / "root"
+        fixtures.make_root(root, pkgrel_set, "e1b0e5e9b", lane="edge")
+        factory = work / "factory"
+        fixtures.make_factory(factory, root, summary)
+        SUBVOLUMES.add(root / ".snapshots")
+        report = inspection.inspect(root, pkgrel_set, "edge", factory, trust=self.trust)
+        failed = {name: check for name, check in report["checks"].items() if check["result"] != "passed"}
+        self.assertEqual(report["result"], "passed", failed)
+        self.assertIn("omarchy-dev 4.6.0.r9507.g2346d40-2 / omarchy-settings-dev 4.6.0.r9507.g2346d40-1",
+                      report["checks"]["runtime-sources"]["detail"])
+
+        candidates = inspection.Candidates(pkgrel_set)
+        for bad_version, pattern in (
+            ("4.6.0.r9508.g0000000-1", "not one version"),
+            ("1:4.6.0.r9507.g2346d40-1", "not one version"),
+            ("4.6.0.r9507.g2346d40", "invalid package version"),
+            ("4.6.0.r9507.g2346d40-bogus", "invalid package version"),
+        ):
+            with self.subTest(bad_version=bad_version):
+                candidates.packages["omarchy-settings-dev"]["version"] = bad_version
+                with self.assertRaisesRegex(inspection.InspectionError, pattern):
+                    inspection.check_channel_runtime_sources(root, candidates, {})
+
     def test_an_edge_image_boots_aura_behind_m1n1_auroras_neo_stage1(self):
         report = self.inspect()
         self.assertEqual(report["installed_versions"]["aura"], fixtures.AURA_VERSION)

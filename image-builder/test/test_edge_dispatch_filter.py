@@ -82,10 +82,11 @@ def make_edge(directory: Path, order=EDGE_ORDER, template_text=None) -> tuple[Pa
         desc.write_text(desc.read_text() + addition + "\n")
     subprocess.run(["bsdtar", "-czf", str(database), "-C", str(entries), *sorted(e.name for e in entries.iterdir())],
                    check=True)
-    version = fixtures.CHANNEL_VERSIONS["omarchy"]
+    runtime_version = fixtures.CHANNEL_VERSIONS["omarchy"]
+    settings_version = fixtures.CHANNEL_VERSIONS["omarchy-settings"]
     packages = directory / "packages"
-    return (database, packages / f"omarchy-dev-{version}-aarch64.pkg.tar.xz",
-            packages / f"omarchy-settings-dev-{version}-aarch64.pkg.tar.xz")
+    return (database, packages / f"omarchy-dev-{runtime_version}-aarch64.pkg.tar.xz",
+            packages / f"omarchy-settings-dev-{settings_version}-aarch64.pkg.tar.xz")
 
 
 class EdgeDispatchFilterTest(unittest.TestCase):

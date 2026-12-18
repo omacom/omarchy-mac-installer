@@ -64,9 +64,8 @@ RELEASE_TAGS = {
     'rc': re.compile(rf'v{NUMBER}\.{NUMBER}\.{NUMBER}(?:-rc([1-9][0-9]{{0,3}}))?'),
     'stable': re.compile(rf'v{NUMBER}\.{NUMBER}\.{NUMBER}'),
 }
-# What a pacman version and name look like in a repository database.
+# What a pacman name looks like in a repository database (VERSION comes from candidate_set).
 NAME = re.compile(r'[A-Za-z0-9@._+-]+')
-VERSION = re.compile(r'([0-9]+:)?[A-Za-z0-9._+]+-[0-9]+(\.[0-9]+)?')
 
 
 def _load(name):
@@ -77,6 +76,7 @@ def _load(name):
 
 
 candidate_set = _load('candidate_set')
+VERSION = candidate_set.VERSION
 require = candidate_set.require
 digest = candidate_set.digest
 
@@ -342,12 +342,15 @@ def snapshot(database, database_sha256, lane, packages, destination, trust=TRUST
     candidate_set.verify_payloads(payloads, policy, channel['boot_loader'], channel['lane'])
     names = {role: entry['NAME'][0] for role, _, entry in chosen}
     versions = {role: entry['VERSION'][0] for role, _, entry in chosen}
-    require(versions['omarchy'] == versions['omarchy-settings'], 'mixed desktop versions')
+    require(candidate_set.package_version(versions['omarchy'])
+            == candidate_set.package_version(versions['omarchy-settings']), 'mixed desktop versions')
     settings = names['omarchy-settings']
-    require(any(re.split(r'[<>=]', d, maxsplit=1)[0] == settings
-                and d in (settings, f"{settings}={versions['omarchy-settings']}",
-                          f"{settings}={versions['omarchy-settings'].rsplit('-', 1)[0]}")
-                for d in fields_of['omarchy'].get('depend', [])), 'the runtime does not depend on its settings package')
+    settings_deps = [d for d in fields_of['omarchy'].get('depend', [])
+                     if re.split(r'[<>=]', d, maxsplit=1)[0] == settings]
+    require(bool(settings_deps)
+            and all(d in (settings, f"{settings}={versions['omarchy-settings']}",
+                          f"{settings}={candidate_set.package_version(versions['omarchy-settings'])}")
+                    for d in settings_deps), 'the runtime does not depend on its settings package')
     _, apple = candidate_set.apple_list(destination / next(e['FILENAME'][0] for r, _, e in chosen if r == 'omarchy'))
     require({'omarchy-mac', 'omarchy-mac-boot'} <= {line.strip() for line in apple.splitlines()},
             'the Apple package list lacks the add-on or boot package')

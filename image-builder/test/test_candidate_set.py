@@ -359,6 +359,52 @@ class CandidateSetTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pins another omarchy"):
             self.verify(directory, receipt)
 
+    def test_desktop_pkgrel_differences_preserve_pkgver_and_epoch_guard(self):
+        def clear_output():
+            output = self.work / "output"
+            if output.exists():
+                output.chmod(0o700)
+                shutil.rmtree(output)
+
+        base = fixtures.VERSIONS["omarchy"].rsplit("-", 1)[0]
+        for label, pair in (("pkgrel-ok", {"omarchy": f"{base}-1", "omarchy-settings": f"{base}-3"}),
+                            ("nonzero-epoch-ok", {"omarchy": f"1:{base}-1", "omarchy-settings": f"1:{base}-3"})):
+            with self.subTest(label=label):
+                clear_output()
+                directory = self.work / label
+                receipt = fixtures.make_set(directory, self.signer, versions=pair)
+                summary = self.verify(directory, receipt)
+                by_name = {p["name"]: p["version"] for p in summary["packages"]}
+                self.assertEqual((by_name["omarchy"], by_name["omarchy-settings"]),
+                                 (pair["omarchy"], pair["omarchy-settings"]))
+
+        for label, pair, pattern in (
+            ("different-pkgver", {"omarchy": f"{base}-1", "omarchy-settings": "4.9.9-1"}, "mixed desktop versions"),
+            ("different-epoch", {"omarchy": f"1:{base}-1", "omarchy-settings": f"{base}-1"}, "mixed desktop versions"),
+            ("missing-pkgrel", {"omarchy": base, "omarchy-settings": f"{base}-1"}, "invalid package version"),
+            ("bogus-pkgrel", {"omarchy": f"{base}-bogus", "omarchy-settings": f"{base}-1"}, "invalid package version"),
+        ):
+            with self.subTest(label=label):
+                clear_output()
+                bad_dir = self.work / label
+                bad_receipt = fixtures.make_set(bad_dir, self.signer, versions=pair)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    self.verify(bad_dir, bad_receipt)
+
+        # Contradictory stale exact settings pin alongside a valid pkgver pin must still be refused.
+        clear_output()
+        bad_pin_dir = self.work / "contradictory-settings-pin"
+        original = fixtures.depends
+        fixtures.depends = (lambda name, v: [f"omarchy-settings={base}", f"omarchy-settings={base}-1"]
+                            if name == "omarchy" else original(name, v))
+        try:
+            bad_pin_receipt = fixtures.make_set(bad_pin_dir, self.signer,
+                                                versions={"omarchy": f"{base}-1", "omarchy-settings": f"{base}-3"})
+        finally:
+            fixtures.depends = original
+        with self.assertRaisesRegex(ValueError, "missing settings version pin"):
+            self.verify(bad_pin_dir, bad_pin_receipt)
+
     def apple_layout(self, directory, lists):
         contents = fixtures.default_contents()
         install = "usr/share/omarchy/install/"
