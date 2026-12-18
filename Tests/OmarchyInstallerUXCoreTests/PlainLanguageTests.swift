@@ -59,6 +59,25 @@
       XCTAssertTrue(try XCTUnwrap(changed.remedy).hasPrefix("Save the error details"))
     }
 
+    func testASecondCopyRefusedForSharedIdentitiesSaysHowToGoOn() throws {
+      let notice = EngineFailureNotice(
+        reason: EngineFailureReason(rawValue: 8) ?? .unclassified,
+        exitStatus: 1, diskUnchanged: true,
+        summary:
+          "omarchy_asahi.AsahiAdapterError: disk0s6 holds another Omarchy install's file systems")
+      let failure = PlainLanguage.failure(for: EngineXPCSubmissionError.engineFailed(notice))
+      XCTAssertEqual(failure.headline, "This Omarchy release can’t install a second copy")
+      XCTAssertTrue(failure.plainDetail.contains("No disk changes were made."))
+      XCTAssertTrue(try XCTUnwrap(failure.remedy).contains("newer Omarchy release"))
+      XCTAssertTrue(try XCTUnwrap(failure.remedy).contains("Remove Omarchy"))
+      XCTAssertFalse(failure.replanAvailable)
+      let changed = PlainLanguage.failure(
+        for: EngineXPCSubmissionError.engineFailed(
+          EngineFailureNotice(
+            reason: notice.reason, exitStatus: 1, diskUnchanged: false, summary: notice.summary)))
+      XCTAssertTrue(try XCTUnwrap(changed.remedy).hasPrefix("Save the error details"))
+    }
+
     func testSpaceCautionsFollowAllocationAndReserveBoundary() {
       let plan = PlanDisplay(
         diskTotalBytes: 245_000_000_000, omarchyBytes: 40_000_000_000,
@@ -93,6 +112,125 @@
       XCTAssertTrue(free.spaceCautions(for: 77_000_000_000).isEmpty)
     }
 
+    func testSideBySidePlanKeepsTheExistingInstallInTheDiskTotal() {
+      // The reviewer's 1 TB Mac: macOS, a 545 GB Omarchy, 245 GB free.
+      let plan = PlanDisplay(
+        diskTotalBytes: 994_662_584_320, omarchyBytes: 137_000_000_000,
+        bindingDigest: "side-by-side", fixedMacOSBytes: 204_662_584_320,
+        keptOmarchyBytes: [545_000_000_000], newInstallName: "Omarchy 2")
+      XCTAssertEqual(plan.keptBytes, 545_000_000_000)
+      XCTAssertEqual(plan.macOSBytes(for: 137_000_000_000), 204_662_584_320)
+      XCTAssertEqual(plan.unallocatedBytes(for: 137_000_000_000), 108_000_000_000)
+      XCTAssertEqual(
+        plan.macOSBytes(for: 137_000_000_000) + plan.keptBytes
+          + plan.unallocatedBytes(for: 137_000_000_000) + 137_000_000_000,
+        plan.diskTotalBytes)
+      XCTAssertEqual(plan.installName, "Omarchy 2")
+
+      let resize = PlanDisplay(
+        diskTotalBytes: 994_662_584_320, omarchyBytes: 137_000_000_000, bindingDigest: "resize")
+      XCTAssertEqual(resize.keptBytes, 0)
+      XCTAssertEqual(resize.unallocatedBytes(for: 137_000_000_000), 0)
+      XCTAssertEqual(resize.installName, "Omarchy")
+    }
+
+    func testSideBySideNameFollowsTheEnginesRuleOverTheReportedNames() {
+      func installs(_ names: [String?]) -> [ExistingInstallDisplay] {
+        names.enumerated().map {
+          ExistingInstallDisplay(
+            sourceIdentifier: "disk0s\($0.offset + 3)", sizeDescription: "1 GB", name: $0.element)
+        }
+      }
+      XCTAssertNil(PlanDisplay.sideBySideName(existing: []))
+      // The cases omarchy_planner.next_install_name is tested with
+      // (test_the_inventory_names_each_install_so_the_app_can_name_the_next).
+      XCTAssertEqual(PlanDisplay.sideBySideName(existing: installs(["Omarchy"])), "Omarchy 2")
+      XCTAssertEqual(
+        PlanDisplay.sideBySideName(existing: installs(["Omarchy", "Omarchy"])), "Omarchy 2")
+      XCTAssertEqual(PlanDisplay.sideBySideName(existing: installs(["Omarchy 2"])), "Omarchy")
+      XCTAssertEqual(
+        PlanDisplay.sideBySideName(existing: installs(["Omarchy", "Omarchy 3"])), "Omarchy 2")
+      XCTAssertEqual(
+        PlanDisplay.sideBySideName(existing: installs(["Omarchy", "Omarchy 2"])), "Omarchy 3")
+      // An engine that reported no name: counted as the first copy.
+      XCTAssertEqual(PlanDisplay.sideBySideName(existing: installs([nil])), "Omarchy 2")
+      // The engine's own name wins: a leftover "Omarchy 2" stub or an
+      // unrelated "Omarchy 2" volume is no install, yet the engine skips it.
+      XCTAssertEqual(
+        PlanDisplay.sideBySideName(existing: installs(["Omarchy"]), engineName: "Omarchy 3"),
+        "Omarchy 3")
+      XCTAssertNil(PlanDisplay.sideBySideName(existing: [], engineName: "Omarchy 3"))
+    }
+
+    func testFinishSetupNamesTheInstallToChoose() {
+      let steps = PlainLanguage.recoverySteps(
+        for: ["enterOneTrueRecovery", "authenticateMachineOwner"], installName: "Omarchy 2")
+      XCTAssertEqual(
+        steps.last?.detail,
+        "Choose Omarchy 2, the second copy you just installed. Click Continue, then sign in with your macOS account."
+      )
+      XCTAssertEqual(
+        PlainLanguage.recoverySteps(for: ["authenticateMachineOwner"]).last?.detail,
+        "Choose Omarchy, click Continue, then sign in with your macOS account.")
+    }
+
+    /// One story from the checkbox to Plan Review: "second copy" for what is
+    /// installed, its engine-reported name, "free space" for where it goes
+    /// and "your existing Omarchy" for what stays.
+    func testTheSecondCopyIsDescribedTheSameWayOnEveryScreen() {
+      XCTAssertEqual(PlainLanguage.secondCopyToggle, "Install a second copy of Omarchy")
+      XCTAssertEqual(
+        PlainLanguage.secondCopyDetail(name: "Omarchy 2"),
+        "It goes in this Mac’s free space and appears as “Omarchy 2” in Startup Options. macOS and your existing Omarchy stay as they are."
+      )
+      XCTAssertEqual(
+        PlainLanguage.secondCopyDetail(name: nil),
+        "It goes in this Mac’s free space. macOS and your existing Omarchy stay as they are.")
+      XCTAssertEqual(
+        PlainLanguage.secondCopyPlanNote(name: "Omarchy 3"),
+        "The second copy, “Omarchy 3”, goes in the free space. macOS and your existing Omarchy keep their size."
+      )
+      XCTAssertEqual(PlainLanguage.spaceTitle(), "Space for Omarchy")
+      XCTAssertEqual(PlainLanguage.spaceTitle(installName: "Omarchy 2"), "Space for Omarchy 2")
+      let wording = [
+        PlainLanguage.secondCopyDetail(name: "Omarchy 2"),
+        PlainLanguage.secondCopyPlanNote(name: "Omarchy 2"),
+        PlainLanguage.secondCopyUnsupportedNote,
+        PlainLanguage.existingInstallRemovalHint,
+        PlainLanguage.recoverySteps(for: [], installName: "Omarchy 2").last?.detail ?? "",
+      ]
+      for text in wording {
+        XCTAssertFalse(text.contains("new copy"), text)
+        XCTAssertFalse(text.contains("unallocated"), text)
+        XCTAssertFalse(text.contains("existing installation"), text)
+      }
+      XCTAssertEqual(
+        PlainLanguage.existingInstallRemovalHint,
+        "To remove Omarchy and return its space to macOS, choose Installation → Remove Omarchy… from the menu bar."
+      )
+    }
+
+    func testASecondCopyFromAReleaseWithSharedIdentitiesIsExplained() {
+      let failure = PlainLanguage.failure(for: InstallerPlanPreparationError.secondCopyUnsupported)
+      XCTAssertEqual(failure.headline, "This Omarchy release can’t install a second copy")
+      XCTAssertTrue(failure.plainDetail.contains("nothing on the disk changed"))
+      XCTAssertEqual(
+        PlainLanguage.secondCopyUnsupportedNote,
+        "This Omarchy release can’t install a second copy. To add one, download a newer Omarchy installer when it’s released."
+      )
+      XCTAssertEqual(
+        failure.remedy,
+        "Install the second copy with a newer Omarchy release. To use this release instead, first choose Installation → Remove Omarchy… from the menu bar to remove your existing Omarchy."
+      )
+      let unreadable = PlainLanguage.failure(
+        for: EngineXPCSubmissionError.engineFailed(
+          EngineFailureNotice(
+            reason: .unreadablePartitionBlocksSharedImage, exitStatus: 1, diskUnchanged: true,
+            summary: "omarchy_asahi.AsahiAdapterError: disk0s4 can't be read")))
+      XCTAssertEqual(unreadable.headline, "The installer couldn’t read a partition on this disk")
+      XCTAssertFalse(unreadable.headline.contains("second copy"))
+    }
+
     func testHeaderNamesTheChosenSizeOnceThereIsOne() {
       let host = HostDisplay(
         chipAndSpace: "Apple M2 Max · 375 GB free · up to 314 GB for Omarchy",
@@ -104,6 +242,57 @@
       XCTAssertEqual(
         host.header(chosenOmarchyBytes: 285_000_000_000),
         "Apple M2 Max · 375 GB free · \(PlainLanguage.bytes(285_000_000_000)) for Omarchy")
+    }
+
+    func testHeaderNamesTheSecondCopyItsSizeIsFor() {
+      let existing = [
+        ExistingInstallDisplay(
+          sourceIdentifier: "disk0s5", sizeDescription: "545 GB", name: "Omarchy")
+      ]
+      let reported = HostDisplay(
+        chipAndSpace: "Apple M2 Max · 245 GB free", supported: true,
+        existingInstalls: existing, newInstallName: "Omarchy 3")
+      XCTAssertEqual(
+        reported.header(chosenOmarchyBytes: 137_000_000_000),
+        "Apple M2 Max · 245 GB free · \(PlainLanguage.bytes(137_000_000_000)) for Omarchy 3")
+      // An engine that predates the reported name: the existing fallback.
+      let older = HostDisplay(
+        chipAndSpace: "Apple M2 Max · 245 GB free", supported: true, existingInstalls: existing)
+      XCTAssertEqual(
+        older.header(chosenOmarchyBytes: 137_000_000_000),
+        "Apple M2 Max · 245 GB free · \(PlainLanguage.bytes(137_000_000_000)) for Omarchy 2")
+      XCTAssertEqual(reported.header(chosenOmarchyBytes: nil), "Apple M2 Max · 245 GB free")
+    }
+
+    func testHeaderNamesThePlannedCopyOnceThereIsAPlan() {
+      // Inspection saved "Omarchy 2"; a volume renamed before Continue made
+      // the fresh inventory, and so the reviewed plan, choose "Omarchy 3".
+      let existing = [
+        ExistingInstallDisplay(
+          sourceIdentifier: "disk0s5", sizeDescription: "545 GB", name: "Omarchy")
+      ]
+      let host = HostDisplay(
+        chipAndSpace: "Apple M2 Max · 245 GB free", supported: true,
+        existingInstalls: existing, newInstallName: "Omarchy 2")
+      let plan = PlanDisplay(
+        diskTotalBytes: 994_662_584_320, omarchyBytes: 137_000_000_000,
+        bindingDigest: "side-by-side", fixedMacOSBytes: 204_662_584_320,
+        keptOmarchyBytes: [545_000_000_000], newInstallName: "Omarchy 3")
+      for phase in [
+        InstallerSessionPhase.planReview(plan, acknowledged: false),
+        .awaitingInstall(plan, helper: HelperDisplay(status: .current), sheet: .hidden),
+      ] {
+        XCTAssertEqual(phase.plannedInstallName, "Omarchy 3")
+        XCTAssertEqual(
+          host.header(
+            chosenOmarchyBytes: plan.omarchyBytes,
+            plannedInstallName: phase.plannedInstallName),
+          "Apple M2 Max · 245 GB free · \(PlainLanguage.bytes(137_000_000_000)) for Omarchy 3")
+      }
+      XCTAssertNil(InstallerSessionPhase.welcome(host).plannedInstallName)
+      XCTAssertEqual(
+        host.header(chosenOmarchyBytes: plan.omarchyBytes, plannedInstallName: nil),
+        "Apple M2 Max · 245 GB free · \(PlainLanguage.bytes(137_000_000_000)) for Omarchy 2")
     }
 
     func testHeaderWithoutSeparateFreeSpaceStillNamesTheChosenSize() {

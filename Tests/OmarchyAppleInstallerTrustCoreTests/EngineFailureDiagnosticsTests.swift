@@ -186,6 +186,44 @@
           message: "prepared resume target does not match checkpoint"), .unclassified)
     }
 
+    func testAnUnreadablePartitionBesideASharedImageIsNotCalledAnotherOmarchy() throws {
+      let message =
+        "disk0s4 can't be read, so the installer can't rule out another Omarchy install there, and this image gives every install the same file system UUIDs; install an image with per-install identities"
+      XCTAssertEqual(
+        EngineFailureReason.classify(exception: "AsahiAdapterError", message: message),
+        .unreadablePartitionBlocksSharedImage)
+      XCTAssertEqual(EngineFailureReason.unreadablePartitionBlocksSharedImage.rawValue, 9)
+      XCTAssertEqual(
+        EngineFailureReason.classify(exception: "AsahiAdapterError", message: message + "."),
+        .unclassified)
+    }
+
+    func testASecondCopyRefusedForSharedIdentitiesHasItsOwnReason() throws {
+      let text = """
+        Traceback (most recent call last):
+          File "omarchy_asahi.py", line 1705, in _prepare_identity
+        omarchy_asahi.AsahiAdapterError: disk0s6 holds another Omarchy install's file systems, and this image gives every install the same file system UUIDs, so each would boot the other's partitions; install an image with per-install identities, or replace that install
+
+        """
+      let final = try XCTUnwrap(EngineStandardErrorRedactor.finalException(in: text))
+      XCTAssertEqual(
+        EngineFailureReason.classify(exception: final.exception, message: final.message),
+        .secondCopyNeedsNewerImage)
+      XCTAssertEqual(EngineFailureReason.secondCopyNeedsNewerImage.rawValue, 8)
+      let tail = String(final.message.dropFirst("disk0s6".count))
+      XCTAssertEqual(
+        EngineFailureReason.classify(exception: "AsahiAdapterError", message: "a partition" + tail),
+        .secondCopyNeedsNewerImage)
+      for message in [String(tail.dropFirst()), "disk0s6;x" + tail, final.message + "!"] {
+        XCTAssertEqual(
+          EngineFailureReason.classify(exception: "AsahiAdapterError", message: message),
+          .unclassified, message)
+      }
+      XCTAssertEqual(
+        EngineFailureReason.classify(exception: "ContractError", message: final.message),
+        .unclassified)
+    }
+
     func testFirmwareTooOldNamesTheMacOSToUpdateTo() throws {
       // The end of the engine's stderr on a MacBook Neo running macOS 26.6.
       let text = """

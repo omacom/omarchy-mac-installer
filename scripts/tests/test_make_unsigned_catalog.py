@@ -37,12 +37,16 @@ class CatalogGeneratorTests(unittest.TestCase):
         engine = b"engine_name" * 64
         (self.assets / self.engine_name).write_bytes(engine)
         # The generator checks the engine against the lock beside it, so it
-        # runs from a copy whose lock pins this stand-in engine.
-        self.script = self.pinned_generator(len(engine), hashlib.sha256(engine).hexdigest())
+        # runs from a copy whose lock pins this stand-in engine. Its app floor
+        # is 2.3.0, below every board's, so these tests reach the generator's
+        # other checks whatever the pinned engine's own floor is;
+        # test_the_locks_app_floor_is_enforced checks that one.
+        self.engine_bytes = engine
+        self.script = self.pinned_generator(len(engine), hashlib.sha256(engine).hexdigest(), app_floor="2.3.0")
         for key in ("metadata_name", "payload_name"):
             (self.assets / self.inputs[key]).write_bytes(key.encode() * 64)
 
-    def pinned_generator(self, size: int, sha256: str) -> Path:
+    def pinned_generator(self, size: int, sha256: str, app_floor: str | None = None) -> Path:
         root = self.directory / "repository"
         (root / "scripts").mkdir(parents=True, exist_ok=True)
         (root / "Engine").mkdir(exist_ok=True)
@@ -50,6 +54,8 @@ class CatalogGeneratorTests(unittest.TestCase):
             shutil.copy2(SCRIPT.with_name(name), root / "scripts" / name)
         lock = json.loads(LOCK.read_text())
         lock["validation_artifact"].update(size_bytes=size, sha256=sha256)
+        if app_floor is not None:
+            lock["downstream_overlay"]["minimum_app_version"] = app_floor
         (root / "Engine" / "source-lock.json").write_text(json.dumps(lock, indent=2))
         return root / "scripts" / SCRIPT.name
 
@@ -127,6 +133,21 @@ class CatalogGeneratorTests(unittest.TestCase):
         self.assertRejected(self.inputs, "apple,j700 needs app 2.3.17 or newer, but the catalog admits 2.3.0")
         self.inputs["installer"]["minimum_version"] = "2.3.17"
         self.assertEqual(self.generate(self.inputs).returncode, 0)
+
+    def test_the_locks_app_floor_is_enforced(self) -> None:
+        # The pinned engine's minimum_app_version, unchanged: a catalog may
+        # not admit an app that would reject the engine's output.
+        floor = self.lock["downstream_overlay"].get("minimum_app_version", "2.1.0")
+        self.script = self.pinned_generator(
+            len(self.engine_bytes), hashlib.sha256(self.engine_bytes).hexdigest())
+        version = lambda value: tuple(int(part) for part in value.split("."))
+        app = max("2.3.17", floor, key=version)
+        self.inputs["installer"].update(minimum_version="2.3.17", latest_version=app)
+        if version(floor) > version("2.3.17"):
+            self.assertRejected(self.inputs, f"requires installer.minimum_version >= {floor}")
+        self.inputs["installer"]["minimum_version"] = app
+        result = self.generate(self.inputs)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_an_m4_mac_rejects_apps_before_its_own_floor(self) -> None:
         self.inputs["device_identifiers"].append("apple,j614s")

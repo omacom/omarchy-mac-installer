@@ -88,8 +88,10 @@ class Journal:
         self._append("inspection", payload)
         self.inspection_payload = payload
 
-    def inventory(self, system_store_identifier, candidates):
-        payload = _inventory_payload(system_store_identifier, candidates)
+    def inventory(self, system_store_identifier, candidates, new_install_name=None):
+        payload = _inventory_payload(
+            system_store_identifier, candidates, new_install_name
+        )
         if self.inventory_payload is not None:
             if self.inventory_payload == payload:
                 return payload["layout_digest"]
@@ -135,6 +137,7 @@ class Journal:
             self.inventory_payload = _inventory_payload(
                 system_store_identifier,
                 merged,
+                new_install_name,
             )
             return self.inventory_payload["layout_digest"]
         if self.sequence != 1 or self.inspection_payload is None:
@@ -417,6 +420,7 @@ class Journal:
             validated = _inventory_payload(
                 payload.get("system_store_identifier"),
                 payload.get("candidates"),
+                payload.get("new_install_name"),
             )
             if payload != validated:
                 raise ContractError("invalid inventory")
@@ -560,16 +564,35 @@ def _validate_inspection(payload):
         raise ContractError("invalid inspection")
 
 
-def normalized_inventory(system_store_identifier, candidates):
-    return _inventory_payload(system_store_identifier, candidates)
+def is_install_name_text(value):
+    """A volume name an existing install's stub carries ("Omarchy 2")."""
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 127
+        and value == value.strip()
+        and all(character.isprintable() for character in value)
+    )
 
 
-def _inventory_payload(system_store_identifier, candidates):
+def normalized_inventory(system_store_identifier, candidates, new_install_name=None):
+    return _inventory_payload(
+        system_store_identifier, candidates, new_install_name
+    )
+
+
+def _inventory_payload(system_store_identifier, candidates, new_install_name=None):
+    """The inventory record. `new_install_name` is the name a new install in
+    free or resized space takes; when present it is part of the layout
+    digest, so a plan is approved for that name and no other."""
     if (
         not STORE_IDENTIFIER.fullmatch(system_store_identifier or "")
         or not isinstance(candidates, list)
     ):
         raise ContractError("invalid inventory")
+    if new_install_name is not None and not is_install_name_text(
+        new_install_name
+    ):
+        raise ContractError("invalid new install name")
     identities = set()
     normalized = []
     for candidate in candidates:
@@ -592,7 +615,10 @@ def _inventory_payload(system_store_identifier, candidates):
         )
         if candidate["kind"] in ("repair", "replace"):
             fields.append(candidate["identity_digest"])
-    return {
+    if new_install_name is not None:
+        # No candidate kind is "new_install_name", so the fields stay unambiguous.
+        fields.extend(("new_install_name", new_install_name))
+    payload = {
         "layout_digest": _length_prefixed_digest(
             fields,
             prefix="sha256:",
@@ -600,6 +626,9 @@ def _inventory_payload(system_store_identifier, candidates):
         "system_store_identifier": system_store_identifier,
         "candidates": normalized,
     }
+    if new_install_name is not None:
+        payload["new_install_name"] = new_install_name
+    return payload
 
 
 def _validate_candidate(candidate):
@@ -626,7 +655,17 @@ def _validate_candidate(candidate):
         "replace",
     ):
         keys.add("identity_digest")
+    if (
+        isinstance(candidate, dict)
+        and candidate.get("kind") == "replace"
+        and "install_name" in candidate
+    ):
+        keys.add("install_name")
     _require_exact_keys(candidate, keys)
+    if "install_name" in keys and not is_install_name_text(
+        candidate["install_name"]
+    ):
+        raise ContractError("invalid candidate install name")
     if (
         candidate["kind"] not in ("free", "resize", "repair", "replace")
         or not PARTITION_IDENTIFIER.fullmatch(

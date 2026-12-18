@@ -18,8 +18,8 @@ fail() { echo "FAIL $1" >&2; failures=$((failures + 1)); }
 
 # run NAME BYTES: run the generator with BYTES as the device-tree property
 # (no property when BYTES is "-"); its early directory is $work/NAME/early.
-# It reads $work/NAME/sys/block as /sys/class/block and $work/NAME/dev as /dev,
-# empty unless `disk` built them first.
+# It reads $work/NAME/sys/block as /sys/class/block, $work/NAME/dev as /dev and
+# $work/NAME/fstab as /etc/fstab, empty unless `disk` built them first.
 run() {
   local name=$1 bytes=$2 dir=$work/$1 node
   mkdir -p "$dir/normal" "$dir/early" "$dir/late"
@@ -30,7 +30,21 @@ run() {
     printf '%b' "$bytes" >"$node"
   fi
   # A normal user can't write /dev/kmsg, so the log lines land in stderr.
-  OMARCHY_ESP_PARTUUID_FILE=$node OMARCHY_SYSFS_BLOCK=$dir/sys/block OMARCHY_DEV_DIR=$dir/dev \
+  OMARCHY_ESP_PARTUUID_FILE=$node OMARCHY_SYSFS_BLOCK=$dir/sys/block OMARCHY_DEV_DIR=$dir/dev OMARCHY_FSTAB=$dir/fstab \
+    sh "$generator" "$dir/normal" "$dir/early" "$dir/late" 2>"$dir/log" ||
+    { rc=$?; fail "$name: generator exited $rc"; cat "$dir/log" >&2; }
+}
+
+# run_chosen NAME AURORA ASAHI: run the generator against a device tree's
+# chosen node (OMARCHY_DEVICE_TREE_CHOSEN) holding aurora,efi-system-partition
+# and asahi,efi-system-partition with those bytes, either left out when "-".
+run_chosen() {
+  local name=$1 dir=$work/$1
+  mkdir -p "$dir/normal" "$dir/early" "$dir/late" "$dir/chosen"
+  [[ $2 == - ]] || printf '%b' "$2" >"$dir/chosen/aurora,efi-system-partition"
+  [[ $3 == - ]] || printf '%b' "$3" >"$dir/chosen/asahi,efi-system-partition"
+  env -u OMARCHY_ESP_PARTUUID_FILE OMARCHY_DEVICE_TREE_CHOSEN=$dir/chosen OMARCHY_SYSFS_BLOCK=$dir/sys/block \
+    OMARCHY_DEV_DIR=$dir/dev OMARCHY_FSTAB=$dir/fstab \
     sh "$generator" "$dir/normal" "$dir/early" "$dir/late" 2>"$dir/log" ||
     { rc=$?; fail "$name: generator exited $rc"; cat "$dir/log" >&2; }
 }
@@ -204,6 +218,19 @@ else
   cat "$work/boot/log" >&2
 fi
 
+# An install with its own identities: the Boot UUID is the one fstab names
+# (written by the initramfs from the ESP's identity.conf), never the shared one.
+disk own-identity other-fs
+printf 'UUID=01234567-89ab-cdef-0123-456789abcdef  /boot  ext4  defaults,noatime  0 2\n' >"$work/own-identity/fstab"
+run own-identity "$ESP\0"
+grep -qx "What=/dev/disk/by-partuuid/$BOOT" "$work/own-identity/early/boot.mount" 2>/dev/null ||
+  fail "own-identity: didn't mount the Boot partition fstab names"
+disk shared-after-own boot
+printf '# comment /boot\nUUID=01234567-89AB-CDEF-0123-456789ABCDEF  /boot  ext4  defaults 0 2\n' >"$work/shared-after-own/fstab"
+run shared-after-own "$ESP\0"
+[[ ! -e $work/shared-after-own/early/boot.mount ]] ||
+  fail "shared-after-own: mounted a partition with the shared Boot UUID for an install that has its own"
+
 # Slot numbers needn't follow position: the partition that starts next wins.
 disk reused-slot reused-slot
 run reused-slot "$ESP\0"
@@ -257,6 +284,32 @@ for bad in 'not-a-uuid\0' '272043e7-ec24-4890-93d6\0' '272043e7-ec24-4890-93d6-5
   [[ -z $(ls -A "$work/$name/early") ]] || fail "$name: accepted ${bad}"
   grep -q 'is not one PARTUUID' "$work/$name/log" || fail "$name: didn't log the refusal"
 done
+
+# aura names the ESP aurora,efi-system-partition and keeps asahi, as an alias
+# until 2027-02-28; older loaders write only asahi. aurora wins when both are there.
+STALE=00000000-0000-4000-8000-000000000000
+for chosen in aurora-only:"$ESP\0":- asahi-only:-:"$ESP\0" both:"$ESP\0":"$STALE\0"; do
+  IFS=: read -r name aurora asahi <<<"$chosen"
+  disk "$name" boot
+  run_chosen "$name" "$aurora" "$asahi"
+  property=aurora
+  [[ $name == asahi-only ]] && property=asahi
+  unit=$work/$name/early/boot-efi.mount
+  grep -qx "What=/dev/disk/by-partuuid/$ESP" "$unit" 2>/dev/null || fail "$name: /boot/efi isn't the ESP the device tree names"
+  grep -qxF "SourcePath=$work/$name/chosen/$property,efi-system-partition" "$unit" 2>/dev/null ||
+    fail "$name: didn't read $property,efi-system-partition"
+  grep -qx "What=/dev/disk/by-partuuid/$BOOT" "$work/$name/early/boot.mount" 2>/dev/null ||
+    fail "$name: /boot isn't the partition after the ESP"
+done
+# aurora is taken as it is: a bad aurora property never falls back to asahi.
+disk bad-aurora boot
+run_chosen bad-aurora 'not-a-uuid\0' "$ESP\0"
+[[ -z $(ls -A "$work/bad-aurora/early") ]] || fail "bad-aurora: fell back to asahi,efi-system-partition"
+grep -q 'is not one PARTUUID' "$work/bad-aurora/log" || fail "bad-aurora: didn't log the refusal"
+disk neither boot
+run_chosen neither - -
+[[ -z $(ls -A "$work/neither/early") ]] || fail "neither: wrote a unit without either property"
+grep -q 'no ESP named in the device tree' "$work/neither/log" || fail "neither: didn't log why fstab applies"
 
 if ((failures)); then
   echo "$failures failure(s)" >&2

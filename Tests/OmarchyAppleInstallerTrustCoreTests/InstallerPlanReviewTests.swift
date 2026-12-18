@@ -95,6 +95,23 @@
         progress.requiredHumanSteps,
         ["enterOneTrueRecovery", "authenticateMachineOwner"]
       )
+      // An engine that predates the name leaves it to the app.
+      XCTAssertNil(progress.installName)
+    }
+
+    /// The run's own journal names the install it created. A Recovery retry
+    /// resumes that journal, so it reports the same name after a relaunch.
+    func testTheRunsJournalNamesTheInstallItCreated() throws {
+      let fixture = try makeFixture(newInstallName: "Omarchy 3")
+      let review = try InstallerPlanReviewCoordinator().prepare(fixture.request)
+      for _ in 0..<2 {
+        let progress = try InstallerExecutionProgress(
+          review: review,
+          transcript: try AppleInstallerTrustCore().validateEngineTranscript(fixture.transcript)
+        )
+        XCTAssertEqual(progress.installName, "Omarchy 3")
+        XCTAssertEqual(progress.nextAction, .enterRecovery)
+      }
     }
 
     func testPreparationUsesExactInventoryCandidateAndPinnedIdentity()
@@ -138,6 +155,9 @@
         capturedIdentity?.engineVersion,
         "v0.9.0-omarchy.2"
       )
+      // Planning reads the release's metadata, as the install will.
+      let capturedMetadataURL = await planner.capturedMetadataURL()
+      XCTAssertEqual(capturedMetadataURL, base.release.assets.metadata.fileURL)
       XCTAssertEqual(review.plan.lengthBytes, candidate.lengthBytes)
       XCTAssertEqual(
         prepared.candidateRequest.planningTranscript,
@@ -202,7 +222,8 @@
 
     private func makeFixture(
       hostDeviceIdentifier: String = "apple,j314s",
-      alterEngineArtifact: Bool = false
+      alterEngineArtifact: Bool = false,
+      newInstallName: String? = nil
     ) throws -> PlanReviewFixture {
       let privateKey = Curve25519.Signing.PrivateKey()
       let publicKey = privateKey.publicKey.rawRepresentation
@@ -283,7 +304,7 @@
         helperCodeSigningRequirement:
           #"identifier "com.omarchy.apple-installer.helper""#
       )
-      let transcript = planningTranscript()
+      let transcript = planningTranscript(newInstallName: newInstallName)
       let host = AppleSiliconHostInspection(
         identity: AppleMacIdentity(
           model: "MacBookPro18,3",
@@ -334,15 +355,16 @@
       )
     }
 
-    private func planningTranscript() -> Data {
+    private func planningTranscript(newInstallName: String? = nil) -> Data {
       let lengthBytes: UInt64 = 107_374_182_400
       let layoutDigest = lengthPrefixedDigest(
         [
           "disk0", "free", "disk0s3", "447750000000",
           String(lengthBytes),
-        ],
+        ] + (newInstallName.map { ["new_install_name", $0] } ?? []),
         prefix: "sha256:"
       )
+      let nameField = newInstallName.map { #","new_install_name":"\#($0)""# } ?? ""
       let humanSteps = [
         "enterOneTrueRecovery",
         "authenticateMachineOwner",
@@ -361,7 +383,7 @@
       let evidence = "sha256:" + String(repeating: "b", count: 64)
       let records = [
         #"{"schema_version":1,"sequence":1,"type":"inspection","payload":{"device_identifier":"apple,j314s","support":"supported"}}"#,
-        #"{"schema_version":1,"sequence":2,"type":"inventory","payload":{"layout_digest":"\#(layoutDigest)","system_store_identifier":"disk0","candidates":[{"kind":"free","source_identifier":"disk0s3","offset_bytes":447750000000,"length_bytes":\#(lengthBytes),"minimum_install_bytes":67501226240,"minimum_container_bytes":0}]}}"#,
+        #"{"schema_version":1,"sequence":2,"type":"inventory","payload":{"layout_digest":"\#(layoutDigest)","system_store_identifier":"disk0","candidates":[{"kind":"free","source_identifier":"disk0s3","offset_bytes":447750000000,"length_bytes":\#(lengthBytes),"minimum_install_bytes":67501226240,"minimum_container_bytes":0}]\#(nameField)}}"#,
         #"{"schema_version":1,"sequence":3,"type":"plan","payload":{"plan_digest":"\#(planDigest)","device_identifier":"apple,j314s","store_identifier":"disk0","layout_digest":"\#(layoutDigest)","candidate_kind":"free","source_identifier":"disk0s3","offset_bytes":447750000000,"length_bytes":\#(lengthBytes),"engine_version":"v0.9.0-omarchy.2","engine_digest":"sha256:\#(String(repeating: "d", count: 64))","metadata_digest":"sha256:\#(String(repeating: "e", count: 64))","payload_digest":"sha256:\#(String(repeating: "f", count: 64))","required_human_steps":["enterOneTrueRecovery","authenticateMachineOwner"]}}"#,
         #"{"schema_version":1,"sequence":4,"type":"checkpoint","payload":{"plan_digest":"\#(planDigest)","identifier":"cp-1","phase":"apfs_preparation","evidence_digest":"\#(evidence)"}}"#,
         #"{"schema_version":1,"sequence":5,"type":"completion","payload":{"plan_digest":"\#(planDigest)","outcome":"awaiting_recovery"}}"#,
@@ -400,6 +422,7 @@
     private let transcript: Data
     private var request: PinnedAsahiPlanRequest?
     private var identity: PinnedAsahiPlanIdentity?
+    private var metadataURL: URL?
 
     init(transcript: Data) {
       self.transcript = transcript
@@ -410,10 +433,12 @@
       request: PinnedAsahiPlanRequest,
       identity: PinnedAsahiPlanIdentity,
       repairManifestURL: URL?,
+      metadataURL: URL?,
       in scratchDirectory: URL
     ) async throws -> Data {
       self.request = request
       self.identity = identity
+      self.metadataURL = metadataURL
       return transcript
     }
 
@@ -423,6 +448,10 @@
 
     func capturedIdentity() -> PinnedAsahiPlanIdentity? {
       identity
+    }
+
+    func capturedMetadataURL() -> URL? {
+      metadataURL
     }
   }
 

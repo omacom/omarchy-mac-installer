@@ -60,7 +60,10 @@ def open_target(name):
     return os.fdopen(fd, "r+b", buffering=0)
 
 
-def write_image(package, image, info, *, opener=open_target, flush=flush_device):
+def write_image(package, image, info, *, opener=open_target, flush=flush_device,
+                transform=None):
+    """Write IMAGE to INFO's raw partition; TRANSFORM(offset, chunk) may
+    restamp chunks on the way, and the receipt hashes the bytes written."""
     member = package.getinfo(image)
     size = member.file_size
     if (not PARTITION.fullmatch(info.name) or size <= 0 or size % 4096
@@ -74,6 +77,11 @@ def write_image(package, image, info, *, opener=open_target, flush=flush_device)
                 chunk = source.read(min(CHUNK_BYTES, size - copied))
                 if not chunk or len(chunk) > size - copied:
                     raise ValueError("image stream length changed")
+                if transform is not None:
+                    restamped = transform(copied, chunk)
+                    if len(restamped) != len(chunk):
+                        raise ValueError("image transform changed the length")
+                    chunk = restamped
                 digest.update(chunk)
                 remaining = memoryview(chunk)
                 while remaining:
@@ -86,6 +94,8 @@ def write_image(package, image, info, *, opener=open_target, flush=flush_device)
             # Reach EOF so the archive reader finishes its CRC validation.
             if source.read(1):
                 raise ValueError("image stream exceeds declared length")
+            if transform is not None and hasattr(transform, "finish"):
+                transform.finish()
             with timing("image_flush", image=image, bytes=size):
                 flush(target)
     return {

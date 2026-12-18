@@ -32,6 +32,29 @@ public struct InstallerAllocationRecommendation:
   public let maximumBytes: UInt64
   public let requestedLengthBytes: UInt64
 
+  public static func canInstallAlongside(inventory: ValidatedEngineInventory) -> Bool {
+    let recommendation = try? Self(inventory: inventory)
+    return recommendation?.candidate.kind == "free"
+  }
+
+  /// The bytes each existing Omarchy install keeps beside a side-by-side
+  /// copy, for the plan's disk bar. A replace extent absorbs the free rows
+  /// next to it; those bytes are the free space the new copy uses, so they
+  /// are not counted as kept.
+  public static func keptInstallBytes(inventory: ValidatedEngineInventory) -> [UInt64] {
+    let free = inventory.candidates.filter { $0.kind == "free" }
+    return inventory.candidates.filter { $0.kind == "replace" }.map { existing in
+      let start = existing.offsetBytes
+      let end = start + existing.lengthBytes
+      let overlap = free.reduce(UInt64(0)) { total, extent in
+        let lower = max(start, extent.offsetBytes)
+        let upper = min(end, extent.offsetBytes + extent.lengthBytes)
+        return total + (upper > lower ? upper - lower : 0)
+      }
+      return existing.lengthBytes - min(existing.lengthBytes, overlap)
+    }
+  }
+
   public init(
     inventory: ValidatedEngineInventory,
     targetBytes: UInt64 = Self.balancedTargetBytes,

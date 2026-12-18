@@ -17,6 +17,9 @@ struct OnePageInstallerView: View {
   /// The size the owner chose for Omarchy, kept through installation so the
   /// header names it instead of the most Omarchy could take.
   @State private var chosenOmarchyBytes: UInt64?
+  /// The reviewed plan's install name once there is a plan; the header
+  /// names it rather than the name saved at inspection.
+  @State private var plannedInstallName: String?
   @State private var relaunchResizeState: ResizeActivityMonitor.WatchedResizeState?
   /// Set while the native Recovery handoff is prepared before shutdown, and
   /// what to tell the owner if that or the shutdown request fails.
@@ -90,6 +93,7 @@ struct OnePageInstallerView: View {
           context: context,
           isSimulation: session.isSimulation,
           approvedSize: approvedSize,
+          installName: approvedInstallName,
           onCancel: { session.dismissCredentials() },
           onSubmit: { authorization in
             Task { await session.submit(authorization) }
@@ -173,7 +177,9 @@ struct OnePageInstallerView: View {
   private var header: some View {
     if let host {
       HStack(spacing: Space.s + Space.xxs) {
-        Text(host.header(chosenOmarchyBytes: chosenOmarchyBytes))
+        Text(
+          host.header(
+            chosenOmarchyBytes: chosenOmarchyBytes, plannedInstallName: plannedInstallName))
           .font(OmarchyTheme.eyebrow)
           .textCase(.uppercase)
           .foregroundStyle(OmarchyTheme.accent)
@@ -376,6 +382,14 @@ struct OnePageInstallerView: View {
           .keyboardShortcut(.cancelAction)
         }
         shutDownButton
+      } else if session.canInstallAlongside && session.sideBySide {
+        Button {
+          Task { await session.continueToPlan() }
+        } label: {
+          footerLabel(PlainLanguage.checkContinue)
+        }
+        .omarchyPrimaryButton()
+        .keyboardShortcut(.defaultAction)
       } else {
         Button {
           NSApplication.shared.terminate(nil)
@@ -575,12 +589,42 @@ struct OnePageInstallerView: View {
       Text(PlainLanguage.existingInstallHeadline)
         .font(OmarchyTheme.heading)
         .fixedSize(horizontal: false, vertical: true)
-      Text(
-        "If you’d like to remove Omarchy and return its space to macOS, select Installation → Remove Omarchy from the menu bar."
-      )
-      .font(OmarchyTheme.body)
-      .foregroundStyle(OmarchyTheme.secondaryText)
-      .fixedSize(horizontal: false, vertical: true)
+      if session.offersSecondCopy {
+        // The choice comes first; removing Omarchy is the aside below it.
+        Toggle(isOn: Binding(get: { session.sideBySide }, set: { session.setSideBySide($0) })) {
+          VStack(alignment: .leading, spacing: Space.xs) {
+            Text(PlainLanguage.secondCopyToggle)
+              .font(OmarchyTheme.label)
+              // The dark theme barely dims a disabled checkbox's label.
+              .opacity(session.canInstallAlongside ? 1 : 0.5)
+            if session.canInstallAlongside {
+              Text(PlainLanguage.secondCopyDetail(name: session.sideBySideName))
+                .font(OmarchyTheme.detail)
+                .foregroundStyle(OmarchyTheme.secondaryText)
+                .lineSpacing(OmarchyTheme.helpLineSpacing)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+          .padding(.leading, Space.xs)
+        }
+        .toggleStyle(.checkbox)
+        .disabled(!session.canInstallAlongside)
+        .padding(.top, Space.xs)
+        if let note = session.secondCopyUnavailableNote {
+          Label(note, systemImage: "info.circle")
+            .omarchyHelpText()
+        }
+        Divider()
+          .overlay(OmarchyTheme.separator)
+          .padding(.vertical, Space.xs)
+        Text(PlainLanguage.existingInstallRemovalHint)
+          .omarchyHelpText()
+      } else {
+        Text(PlainLanguage.existingInstallRemovalHint)
+          .font(OmarchyTheme.body)
+          .foregroundStyle(OmarchyTheme.secondaryText)
+          .fixedSize(horizontal: false, vertical: true)
+      }
       if let note = Self.existingInstallRecoveryNote(for: session) {
         Label(note, systemImage: "info.circle")
           .omarchyHelpText()
@@ -757,6 +801,13 @@ struct OnePageInstallerView: View {
     return PlainLanguage.bytes(plan.omarchyBytes)
   }
 
+  private var approvedInstallName: String {
+    guard case .awaitingInstall(let plan, _, _) = session.phase else {
+      return OmarchyInstallName.base
+    }
+    return plan.installName
+  }
+
   private var credentialSheetBinding: Binding<Bool> {
     Binding(
       get: { session.credentialSheet.context != nil },
@@ -769,19 +820,26 @@ struct OnePageInstallerView: View {
   }
 
   private func remember(_ phase: InstallerSessionPhase) {
+    if let name = phase.plannedInstallName {
+      plannedInstallName = name
+    }
     switch phase {
     case .welcome(let seen):
       host = seen
       chosenOmarchyBytes = nil
+      plannedInstallName = nil
     case .existingInstallRefused(let seen):
       host = seen
       chosenOmarchyBytes = nil
+      plannedInstallName = nil
     case .unsupported(let failure):
       host = failure.device
       chosenOmarchyBytes = nil
+      plannedInstallName = nil
     case .inspecting:
       host = nil
       chosenOmarchyBytes = nil
+      plannedInstallName = nil
     case .planReview(let plan, _) where chosenOmarchyBytes != nil:
       // The engine may round a chosen size; name the size it planned.
       chosenOmarchyBytes = plan.omarchyBytes
@@ -963,14 +1021,30 @@ private struct DiskSplitPanel: View {
     VStack(alignment: .leading, spacing: Space.s) {
       Panel {
         VStack(alignment: .leading, spacing: Space.s + Space.xxs) {
+          // The titles follow the bar left to right. A second copy has four
+          // segments, so each title carries its segment's colour.
           HStack(alignment: .bottom, spacing: Space.s) {
             capacity(
               plan.fixedMacOSBytes == nil ? "macOS" : "macOS (kept)",
               bytes: plan.macOSBytes(for: displayedOmarchyBytes),
-              highlighted: false
+              highlighted: false,
+              swatch: isSecondCopy ? DiskBar.macOSFill : nil
             )
+            if isSecondCopy {
+              Spacer(minLength: Space.s)
+              capacity(
+                "Omarchy (kept)", bytes: plan.keptBytes, highlighted: false,
+                swatch: DiskBar.keptFill)
+              Spacer(minLength: Space.s)
+              capacity(
+                "Free space", bytes: plan.unallocatedBytes(for: displayedOmarchyBytes),
+                highlighted: false, swatch: DiskBar.freeFill)
+            }
             Spacer(minLength: Space.s)
-            capacity("Omarchy", bytes: displayedOmarchyBytes, highlighted: true)
+            capacity(
+              isSecondCopy ? "\(plan.installName) (new)" : plan.installName,
+              bytes: displayedOmarchyBytes, highlighted: true,
+              swatch: isSecondCopy ? DiskBar.newFill : nil)
           }
           .overlay(alignment: .center) {
             HStack(spacing: Space.xs) {
@@ -986,6 +1060,8 @@ private struct DiskSplitPanel: View {
             macOSBytes: plan.macOSBytes(for: displayedOmarchyBytes),
             omarchyBytes: displayedOmarchyBytes,
             unallocatedBytes: plan.unallocatedBytes(for: displayedOmarchyBytes),
+            keptOmarchyBytes: plan.keptOmarchyBytes,
+            omarchyName: plan.installName,
             macOSSpaceCaution: plan.macOSSpaceCaution(for: displayedOmarchyBytes),
             onAdjustOmarchyFraction: editable ? { adjust($0) } : nil,
             onCommitOmarchyFraction: editable ? { commit($0) } : nil,
@@ -994,7 +1070,9 @@ private struct DiskSplitPanel: View {
           .transaction { $0.animation = nil }
           if plan.fixedMacOSBytes != nil {
             Text(
-              "\(PlainLanguage.bytes(plan.unallocatedBytes(for: displayedOmarchyBytes))) remains unallocated. macOS keeps its current size."
+              isSecondCopy
+                ? PlainLanguage.secondCopyPlanNote(name: plan.installName)
+                : "\(PlainLanguage.bytes(plan.unallocatedBytes(for: displayedOmarchyBytes))) remains unallocated. macOS keeps its current size."
             )
             .font(OmarchyTheme.caption)
             .foregroundStyle(OmarchyTheme.secondaryText)
@@ -1014,6 +1092,7 @@ private struct DiskSplitPanel: View {
       }
     ) {
       DiskSizePrompt(
+        installName: plan.installName,
         input: $sizeInput,
         minimumBytes: plan.minimumBytes,
         maximumBytes: plan.maximumBytes,
@@ -1026,11 +1105,27 @@ private struct DiskSplitPanel: View {
     }
   }
 
-  private func capacity(_ title: String, bytes: UInt64, highlighted: Bool) -> some View {
+  /// A second copy keeps an existing Omarchy next to the new one.
+  private var isSecondCopy: Bool { plan.keptBytes > 0 }
+
+  private func capacity(
+    _ title: String, bytes: UInt64, highlighted: Bool, swatch: Color? = nil
+  ) -> some View {
     VStack(alignment: highlighted ? .trailing : .leading, spacing: Space.xxs) {
-      Text(title)
-        .font(OmarchyTheme.caption)
-        .foregroundStyle(OmarchyTheme.secondaryText)
+      HStack(spacing: Space.xs + Space.xxs) {
+        if let swatch {
+          // A dot, so it can't be taken for a checkbox.
+          Circle()
+            .fill(swatch)
+            .overlay(Circle().strokeBorder(OmarchyTheme.separator, lineWidth: 1))
+            .frame(width: 9, height: 9)
+            .accessibilityHidden(true)
+        }
+        Text(title)
+          .font(OmarchyTheme.caption)
+          .foregroundStyle(OmarchyTheme.secondaryText)
+          .lineLimit(1)
+      }
       HStack(alignment: .center, spacing: Space.s) {
         if highlighted && editable {
           Button(action: beginSizeEdit) {
@@ -1039,8 +1134,8 @@ private struct DiskSplitPanel: View {
           }
           .omarchySecondaryButton(size: .small)
           .disabled(isBusy)
-          .accessibilityLabel("Change Omarchy size")
-          .help("Change Omarchy size")
+          .accessibilityLabel("Change \(plan.installName) size")
+          .help("Change \(plan.installName) size")
         }
         Text(PlainLanguage.bytes(bytes))
           .font(OmarchyTheme.display)
@@ -1099,6 +1194,7 @@ private struct DiskSplitPanel: View {
 }
 
 struct DiskSizePrompt: View {
+  var installName = OmarchyInstallName.base
   @Binding var input: DiskSizeInput
   let minimumBytes: UInt64
   let maximumBytes: UInt64
@@ -1108,7 +1204,7 @@ struct DiskSizePrompt: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.m) {
-      Text("Space for Omarchy")
+      Text(PlainLanguage.spaceTitle(installName: installName))
         .font(OmarchyTheme.sheetTitle)
       HStack(spacing: Space.s) {
         TextField("Size", text: $input.text)
@@ -1118,7 +1214,7 @@ struct DiskSizePrompt: View {
           .frame(width: 110)
           .focused($focused)
           .autocorrectionDisabled()
-          .accessibilityLabel("Omarchy size in gigabytes")
+          .accessibilityLabel("\(installName) size in gigabytes")
           .onSubmit { if input.requestedBytes != nil { onApply() } }
         Text("GB")
           .font(OmarchyTheme.detail)

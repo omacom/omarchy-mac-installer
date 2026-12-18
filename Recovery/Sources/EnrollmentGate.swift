@@ -24,23 +24,26 @@ enum EnrollmentGateIssue: String, Error, Identifiable, LocalizedError {
       hasSetupLauncher: false)
   }
 
+  /// `volumeName` is the install's Startup Options name ("Omarchy 2" for a
+  /// second copy), so the owner never picks another install.
   func message(
     volumePath: String, volumeName: String = "", systemUUID: String = "",
     hasSetupLauncher: Bool = false
   ) -> String {
+    let name = volumeName.isEmpty ? "Omarchy" : volumeName
     switch self {
     case .notRecovery:
       return
-        "Shut down, wait about 20 seconds until your Mac is completely off, then hold the power button until Startup Options appears. Select Omarchy to finish setup."
+        "Shut down, wait about 20 seconds until your Mac is completely off, then hold the power button until Startup Options appears. Select \(name) to finish setup."
     case .rootRequired:
       return
         "Launch Aurora Installer from Recovery’s Utilities menu or Terminal. No installation changes have been made."
     case .wrongPair:
       return
-        "This Recovery belongs to a different installation. Aurora will select Omarchy as the startup disk and shut down. Wait about 20 seconds until your Mac is completely off, hold the power button continuously until Startup Options appears, then select Omarchy."
+        "This Recovery belongs to a different installation. Aurora will select \(name) as the startup disk and shut down. Wait about 20 seconds until your Mac is completely off, hold the power button continuously until Startup Options appears, then select \(name)."
     case .powerButtonRequired:
       return
-        "This is ordinary Recovery. Aurora will select Omarchy as the startup disk and shut down. Wait about 20 seconds until your Mac is completely off, hold the power button continuously until Startup Options appears, then select Omarchy. Do not press and release it first."
+        "This is ordinary Recovery. Aurora will select \(name) as the startup disk and shut down. Wait about 20 seconds until your Mac is completely off, hold the power button continuously until Startup Options appears, then select \(name). Do not press and release it first."
     case .optionsRecoveryRequired:
       let primaryCommand = EnrollmentGate.manualSetupCommand(
         volumePath: volumePath, hasSetupLauncher: hasSetupLauncher)
@@ -51,11 +54,11 @@ enum EnrollmentGateIssue: String, Error, Identifiable, LocalizedError {
           ? "If another drive or volume is also named \(volumeName), disconnect it first."
           : "If another drive or volume is also named \(volumeName), disconnect it first or open Utilities → Show Details for this volume’s UUID mount commands."
         return
-          "Omarchy is already set as the startup disk, but this Recovery is not Omarchy’s paired power-button Recovery (1TR). Shut down, wait about 20 seconds until your Mac is completely off, then hold the power button continuously until Startup Options appears. Choose Options (not Omarchy), click Continue, open Utilities → Terminal, and run:\n\n\(primaryCommand)\n\nIf it isn’t mounted yet, mount it first and run that command again:\ndiskutil mount \(mountTarget)\n\n\(duplicateGuidance)"
+          "\(name) is already set as the startup disk, but this Recovery is not \(name)’s paired power-button Recovery (1TR). Shut down, wait about 20 seconds until your Mac is completely off, then hold the power button continuously until Startup Options appears. Choose Options (not \(name)), click Continue, open Utilities → Terminal, and run:\n\n\(primaryCommand)\n\nIf it isn’t mounted yet, mount it first and run that command again:\ndiskutil mount \(mountTarget)\n\n\(duplicateGuidance)"
       }
       guard !systemUUID.isEmpty else {
         return
-          "Omarchy is already set as the startup disk, but this Recovery is not Omarchy’s paired power-button Recovery (1TR). Shut down, wait about 20 seconds until your Mac is completely off, then hold the power button continuously until Startup Options appears. Choose Options (not Omarchy), click Continue, open Utilities → Terminal, and run:\n\n\(primaryCommand)"
+          "\(name) is already set as the startup disk, but this Recovery is not \(name)’s paired power-button Recovery (1TR). Shut down, wait about 20 seconds until your Mac is completely off, then hold the power button continuously until Startup Options appears. Choose Options (not \(name)), click Continue, open Utilities → Terminal, and run:\n\n\(primaryCommand)"
       }
       let uuidArg = EnrollmentGate.shellQuote(systemUUID)
       let relativeCommand =
@@ -63,10 +66,10 @@ enum EnrollmentGateIssue: String, Error, Identifiable, LocalizedError {
         ? "./setup"
         : "'./Omarchy Installer.app/Contents/MacOS/OmarchyRecovery'"
       return
-        "Omarchy is already set as the startup disk, but this Recovery is not Omarchy’s paired power-button Recovery (1TR). Shut down, wait about 20 seconds until your Mac is completely off, then hold the power button continuously until Startup Options appears. Choose Options (not Omarchy), click Continue, open Utilities → Terminal, and first verify Omarchy’s mount point:\n\ndiskutil mount \(uuidArg)\ndiskutil info \(uuidArg) | grep \"Mount Point\"\n\nIf Mount Point is \(volumePath), run:\n\(primaryCommand)\n\nIf Mount Point is different, cd into that Mount Point and run:\n\(relativeCommand)"
+        "\(name) is already set as the startup disk, but this Recovery is not \(name)’s paired power-button Recovery (1TR). Shut down, wait about 20 seconds until your Mac is completely off, then hold the power button continuously until Startup Options appears. Choose Options (not \(name)), click Continue, open Utilities → Terminal, and first verify \(name)’s mount point:\n\ndiskutil mount \(uuidArg)\ndiskutil info \(uuidArg) | grep \"Mount Point\"\n\nIf Mount Point is \(volumePath), run:\n\(primaryCommand)\n\nIf Mount Point is different, cd into that Mount Point and run:\n\(relativeCommand)"
     case .cannotVerify:
       return
-        "Aurora could not confirm that this is Omarchy’s paired power-button Recovery. No installation changes have been made. Restart into that Recovery and try again."
+        "Aurora could not confirm that this is \(name)’s paired power-button Recovery. No installation changes have been made. Restart into that Recovery and try again."
     }
   }
   var canRepairStartupSelection: Bool {

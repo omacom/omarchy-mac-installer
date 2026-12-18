@@ -734,5 +734,82 @@ class EngineRuntimeTests(unittest.TestCase):
         return journal
 
 
+class BundledExistingInstallLabelTests(EngineRuntimeTests):
+    def test_install_inventories_existing_installs_by_the_bundled_name(self):
+        runtime = EngineRuntime.from_environment(self._install_environment())
+        bundled = {"os_list": [{"omarchy_target": "apple-silicon-full-os",
+                                "default_os_name": "Omarchy"}]}
+        payload = {"os_list": [{"omarchy_target": "apple-silicon-full-os",
+                                "default_os_name": "Omarchy Dev"}]}
+        with patch("omarchy_runtime.omarchy_asahi.load_metadata",
+                   return_value=payload):
+            self.assertEqual(runtime.metadata(bundled), payload)
+        runtime.inspect("j314sap", True)
+        with patch(
+            "omarchy_runtime.omarchy_planner.collect_inventory",
+            return_value=self.inventory,
+        ) as collect, patch(
+            "omarchy_runtime.omarchy_execution.admit_execution",
+            return_value=self.plan,
+        ), patch(
+            "omarchy_runtime.omarchy_asahi.AsahiStage1Adapter",
+        ), patch(
+            "omarchy_runtime.omarchy_stage1.run_stage1",
+            return_value="awaiting_recovery",
+        ):
+            self._run_layout(runtime)
+        self.assertEqual(
+            collect.call_args.kwargs["existing_install_label"], "Omarchy"
+        )
+
+    def test_inspect_uses_the_bundled_name_too(self):
+        runtime = EngineRuntime.from_environment({
+            "OMARCHY_ENGINE_MODE": "inspect",
+            "OMARCHY_ENGINE_JOURNAL": str(self.journal_path),
+        })
+        bundled = {"os_list": [{"omarchy_target": "apple-silicon-full-os",
+                                "default_os_name": "Omarchy"}]}
+        self.assertIs(runtime.metadata(bundled), bundled)
+        runtime.journal.inspection("apple,j314s", "supported")
+        with patch(
+            "omarchy_runtime.omarchy_planner.collect_inventory",
+            return_value=self.inventory,
+        ) as collect:
+            self._run_layout(runtime)
+        self.assertEqual(
+            collect.call_args.kwargs["existing_install_label"], "Omarchy"
+        )
+
+    def test_inspect_and_plan_read_the_supplied_payload_metadata(self):
+        # The new install's name is bound into the layout digest, so the
+        # phases that approve it read the metadata the install will.
+        bundled = {"os_list": [{"omarchy_target": "apple-silicon-full-os",
+                                "default_os_name": "Omarchy"}]}
+        payload = {"os_list": [{"omarchy_target": "apple-silicon-full-os",
+                                "default_os_name": "Omarchy Dev"}]}
+        metadata_path = str(self.root / "metadata.json")
+        for mode, extra in (
+            ("inspect", {}),
+            ("plan", {
+                "OMARCHY_ENGINE_REQUEST": str(self.root / "request.json"),
+                "OMARCHY_ENGINE_IDENTITY": str(self.root / "identity.json"),
+            }),
+        ):
+            with self.subTest(mode=mode):
+                runtime = EngineRuntime.from_environment({
+                    "OMARCHY_ENGINE_MODE": mode,
+                    "OMARCHY_ENGINE_JOURNAL": str(self.journal_path),
+                    "OMARCHY_ENGINE_METADATA": metadata_path,
+                    **extra,
+                })
+                with patch(
+                    "omarchy_runtime.omarchy_asahi.load_metadata",
+                    return_value=payload,
+                ) as load:
+                    self.assertEqual(runtime.metadata(bundled), payload)
+                load.assert_called_once_with(metadata_path)
+                self.assertEqual(runtime.existing_install_label, "Omarchy")
+
+
 if __name__ == "__main__":
     unittest.main()

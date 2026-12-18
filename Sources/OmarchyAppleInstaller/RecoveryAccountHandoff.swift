@@ -87,7 +87,7 @@
     {
       guard (info["APFSVolumeGroupID"] as? String)?.uppercased() == target.groupUUID else {
         throw AccountSetupFailure(
-          "Omarchy is not the selected startup disk. Select Omarchy in Startup Disk, then try Shut Down again."
+          "\(target.volumeName) is not the selected startup disk. Select \(target.volumeName) in Startup Disk, then try Shut Down again."
         )
       }
     }

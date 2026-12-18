@@ -322,7 +322,7 @@
     let espUUID: String
 
     func matches(_ installation: RemovalInstallation) -> Bool {
-      guard volumeName == "Omarchy", installation.name == "Omarchy",
+      guard OmarchyInstallName.isInstallName(volumeName), volumeName == installation.name,
         let configSystem = UUID(uuidString: systemUUID)?.uuidString,
         let installSystem = UUID(uuidString: installation.system.uuid)?.uuidString,
         let configGroup = UUID(uuidString: groupUUID)?.uuidString,
@@ -794,9 +794,11 @@
     }
 
     /// True only when validated, target-bound Omarchy provenance was found on
-    /// this installation rather than just a volume named "Omarchy".
+    /// this installation rather than just a volume named "Omarchy" (or a
+    /// numbered side-by-side copy such as "Omarchy 2").
     func provesOmarchy(for installation: RemovalInstallation) -> Bool {
-      guard installation.name == "Omarchy", problem(for: installation) == nil else {
+      guard OmarchyInstallName.isInstallName(installation.name), problem(for: installation) == nil
+      else {
         return false
       }
       if !provenByStoppedInstall(installation), espInstallConfDigest != nil {
@@ -829,7 +831,8 @@
         let exactSchema = Int64(exactly: schema.doubleValue),
         exactSchema == 2,
         schema.int64Value == 2,
-        let volumeName = object["volumeName"] as? String, volumeName == "Omarchy",
+        let volumeName = object["volumeName"] as? String,
+        OmarchyInstallName.isInstallName(volumeName),
         let systemUUID = canonicalUUID(object["systemUUID"]),
         let groupUUID = canonicalUUID(object["groupUUID"]),
         canonicalUUID(object["prebootUUID"]) != nil,

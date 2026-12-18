@@ -101,12 +101,68 @@ def _resize_offer(installer, part, bounds, floor, part_align):
     return floor, minimum, minimum
 
 
+def existing_install_label(data):
+    os_list = data.get("os_list") if isinstance(data, dict) else None
+    templates = [
+        template
+        for template in (os_list if isinstance(os_list, list) else [])
+        if isinstance(template, dict)
+        and template.get("omarchy_target") == TARGET
+    ]
+    if len(templates) != 1:
+        return None
+    label = templates[0].get("default_os_name")
+    return label if isinstance(label, str) and label else None
+
+
+def is_install_label(label, base):
+    """True for the base OS name or a numbered copy of it ("Omarchy 2").
+
+    Side-by-side copies get the next free numbered name so Startup Options
+    and asahi-bless can tell them apart. Detection and removal must still
+    recognize every copy, and nothing else: no leading zeros, no copy 1.
+    """
+    if not isinstance(label, str) or not isinstance(base, str) or not base:
+        return False
+    if label == base:
+        return True
+    prefix = base + " "
+    if not label.startswith(prefix):
+        return False
+    number = label[len(prefix):]
+    return (
+        number.isascii()
+        and number.isdigit()
+        and not number.startswith("0")
+        and int(number) >= 2
+    )
+
+
+def next_install_name(parts, base):
+    """The base OS name, or the first "base N" (N >= 2) no volume uses yet."""
+    taken = set()
+    for part in parts or []:
+        if getattr(part, "label", None):
+            taken.add(part.label)
+        for os_info in getattr(part, "os", None) or []:
+            label = getattr(os_info, "label", None)
+            if label:
+                taken.add(label)
+    if base not in taken:
+        return base
+    number = 2
+    while f"{base} {number}" in taken:
+        number += 1
+    return f"{base} {number}"
+
+
 def collect_inventory(
     installer,
     free_parts,
     resizable_parts,
     stub_size,
     part_align,
+    existing_install_label=None,
 ):
     templates = [
         template
@@ -117,6 +173,8 @@ def collect_inventory(
         raise PlanningError(
             "metadata must contain exactly one Omarchy Apple full-OS target"
         )
+    if existing_install_label is None:
+        existing_install_label = templates[0].get("default_os_name")
 
     os_installer = osinstall.OSInstaller(
         installer.dutil,
@@ -165,7 +223,7 @@ def collect_inventory(
     candidates.extend(
         collect_existing_installs(
             installer,
-            templates[0].get("default_os_name"),
+            existing_install_label,
             floor,
             part_align,
             recommended,
@@ -177,10 +235,20 @@ def collect_inventory(
             candidate["kind"],
         )
     )
-    return {
+    inventory = {
         "system_store_identifier": installer.sys_disk,
         "candidates": candidates,
     }
+    base = templates[0].get("default_os_name")
+    if isinstance(base, str) and base:
+        # The Startup Options name a new install in free or resized space
+        # takes, over every partition and OS label. Bound into the layout
+        # digest, so the app shows the name the approved plan creates and
+        # prepare_target refuses to create any other.
+        inventory["new_install_name"] = next_install_name(
+            getattr(installer, "parts", None), base
+        )
+    return inventory
 
 
 def collect_existing_installs(
@@ -190,7 +258,7 @@ def collect_existing_installs(
 
     A complete install is exactly four consecutive partitions: the Omarchy
     APFS stub (holding a stub macOS whose volume label is the Omarchy OS
-    name), the Omarchy ESP, and the boot and root Linux partitions. Free
+    name or a numbered side-by-side copy of it, see is_install_label), the Omarchy ESP, and the boot and root Linux partitions. Free
     rows immediately before the stub or after the root are absorbed into
     the candidate extent so that removal leaves one free extent starting at
     the approved offset. Anything partial, reordered, or ambiguous is not
@@ -211,10 +279,11 @@ def collect_existing_installs(
             os_info
             for os_info in (part.os or [])
             if getattr(os_info, "stub", False)
-            and getattr(os_info, "label", None) == os_label
+            and is_install_label(getattr(os_info, "label", None), os_label)
         ]
         if len(stubs) != 1:
             continue
+        stub_label = stubs[0].label
         members = parts[index : index + 4]
         if len(members) != 4 or any(member.free for member in members):
             continue
@@ -254,9 +323,12 @@ def collect_existing_installs(
                 "recommended_container_bytes": 0,
                 "identity_digest": replace_identity_digest(
                     members,
-                    os_label,
+                    stub_label,
                     getattr(stubs[0], "vgid", None),
                 ),
+                # The app names a side-by-side copy by next_install_name's
+                # rule over these, so it says what the engine will make.
+                "install_name": stub_label,
             }
         )
     return candidates
@@ -299,6 +371,7 @@ def emit_inventory(
     journal.inventory(
         inventory["system_store_identifier"],
         inventory["candidates"],
+        inventory.get("new_install_name"),
     )
     return journal.inventory_payload
 

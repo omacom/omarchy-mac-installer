@@ -172,6 +172,11 @@
     public let completion: EngineCompletionOutcome?
     public let nextAction: InstallerNextAction
     public let requiredHumanSteps: [String]
+    /// The Startup Options name of the install this run created, from the
+    /// run's own journal: the engine binds it into the approved layout and
+    /// refuses to create any other. The journal outlives the app, so a
+    /// Recovery retry reports it too. Nil for a replace or an older engine.
+    public let installName: String?
 
     public init(
       review: InstallerPlanReview,
@@ -187,6 +192,10 @@
       checkpoints = transcript.checkpoints
       completion = transcript.completion
       requiredHumanSteps = review.plan.requiredHumanSteps
+      installName =
+        ["free", "resize"].contains(review.plan.candidateKind)
+          && transcript.inventory?.layoutDigest == review.plan.layoutDigest
+        ? transcript.inventory?.newInstallName : nil
       switch transcript.completion {
       case .awaitingRecovery:
         nextAction = .enterRecovery

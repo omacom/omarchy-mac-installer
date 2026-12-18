@@ -11,7 +11,10 @@
 # install (omacom/omarchy-mac-installer#219).
 #
 # The Stage 2 the Mac booted (m1n1, or aura) names the ESP it booted from in
-# the device tree, as omarchy-mac-esp reads it. This writes boot-efi.mount for
+# the device tree, as omarchy-mac-esp reads it: aura as
+# chosen/aurora,efi-system-partition, older loaders, and aura's alias until
+# 2027-02-28, as chosen/asahi,efi-system-partition. The aurora property wins
+# when both are there, as in omarchy-mac-device-tree-esp. This writes boot-efi.mount for
 # that partition into the early generator directory, which takes precedence
 # over the unit systemd-fstab-generator makes from fstab. The installer always
 # puts the Boot partition right after the ESP (stub, ESP, Boot, Root), so it
@@ -26,23 +29,46 @@
 #
 #   omarchy-esp-generator NORMAL_DIR EARLY_DIR LATE_DIR
 #
-# Tests run it as a normal user, with OMARCHY_ESP_PARTUUID_FILE naming the
-# device-tree property, OMARCHY_SYSFS_BLOCK standing in for /sys/class/block
-# and OMARCHY_DEV_DIR for /dev; root always reads the live ones.
+# Tests run it as a normal user, with OMARCHY_DEVICE_TREE_CHOSEN standing in
+# for /proc/device-tree/chosen (or OMARCHY_ESP_PARTUUID_FILE naming the
+# device-tree property itself), OMARCHY_SYSFS_BLOCK standing in for /sys/class/block,
+# OMARCHY_DEV_DIR for /dev and OMARCHY_FSTAB for /etc/fstab; root always
+# reads the live ones.
 set -eu
 
 early=${2:?usage: omarchy-esp-generator NORMAL_DIR EARLY_DIR LATE_DIR}
-node=/proc/device-tree/chosen/asahi,efi-system-partition
+chosen=/proc/device-tree/chosen
 sys=/sys/class/block
 dev=/dev
+fstab=/etc/fstab
+user=
 if [ "$(id -u)" -ne 0 ]; then
+  user=1
+  chosen=${OMARCHY_DEVICE_TREE_CHOSEN:-$chosen}
+fi
+node=$chosen/asahi,efi-system-partition
+for name in aurora asahi; do
+  if [ -e "$chosen/$name,efi-system-partition" ]; then
+    node=$chosen/$name,efi-system-partition
+    break
+  fi
+done
+if [ -n "$user" ]; then
   node=${OMARCHY_ESP_PARTUUID_FILE:-$node}
   sys=${OMARCHY_SYSFS_BLOCK:-$sys}
   dev=${OMARCHY_DEV_DIR:-$dev}
+  fstab=${OMARCHY_FSTAB:-$fstab}
 fi
-# The ext4 UUID every Omarchy image gives its Boot partition (BOOT_UUID in
-# bin/build-mac-image), as the 16 bytes of the superblock's s_uuid.
-boot_uuid=4f4d5801424f4f548000000000000001
+# The Boot partition's ext4 UUID, as the 16 bytes of the superblock's s_uuid:
+# the one fstab names for /boot (an install with its own identities has it
+# rewritten by the initramfs from the ESP's omarchy/identity.conf), else the
+# one every older image shares (BOOT_UUID in bin/build-mac-image).
+boot_uuid=$(awk '$1 !~ /^#/ && $2 == "/boot" && $1 ~ /^UUID=/ { sub(/^UUID=/, "", $1); print tolower($1); exit }' \
+  "$fstab" 2>/dev/null | tr -d '-')
+case $boot_uuid in
+  [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+  *) boot_uuid=4f4d5801424f4f548000000000000001 ;;
+esac
 
 log() {
   if [ -w /dev/kmsg ] && { echo "<5>omarchy-esp-generator: $*" >/dev/kmsg; } 2>/dev/null; then

@@ -19,7 +19,11 @@
     /// Omarchy installs the inspection found on the disk. Known before any
     /// download, from the bundled validation engine's inventory; the session
     /// refuses to go further when this is not empty.
+    public let canInstallAlongside: Bool
     public let existingInstalls: [ExistingInstallDisplay]
+    /// The Startup Options name the engine's inventory says a new install
+    /// takes ("Omarchy 3"); nil from an engine that doesn't report it.
+    public let newInstallName: String?
     /// Why the bundled engine's inventory cannot hold Omarchy. Known before
     /// any download; the session stops here instead of fetching a release
     /// that could not be installed.
@@ -46,6 +50,8 @@
       supported: Bool,
       blockingReason: String? = nil,
       existingInstalls: [ExistingInstallDisplay] = [],
+      newInstallName: String? = nil,
+      canInstallAlongside: Bool = false,
       spaceShortfall: InstallerAllocationRecommendationError? = nil,
       unsupportedModel: UnsupportedModelDisplay? = nil,
       activeWork: ActiveWorkDisplay? = nil,
@@ -60,6 +66,8 @@
       self.powerButtonGuide = powerButtonGuide
       self.blockingReason = blockingReason
       self.existingInstalls = existingInstalls
+      self.newInstallName = newInstallName
+      self.canInstallAlongside = canInstallAlongside
       self.spaceShortfall = spaceShortfall
       self.unsupportedModel = unsupportedModel
       self.activeWork = activeWork
@@ -70,10 +78,18 @@
     }
 
     /// The header line. Before the owner chooses a size it says the most
-    /// Omarchy could take; afterwards it names the size they chose.
-    public func header(chosenOmarchyBytes: UInt64?) -> String {
+    /// Omarchy could take; afterwards it names the size they chose, and for
+    /// a second copy the name it takes in Startup Options. Once a plan
+    /// exists, `plannedInstallName` is its name: a fresh inventory may have
+    /// chosen another than the one saved at inspection, and the header must
+    /// agree with the disk review and the approval sheet.
+    public func header(chosenOmarchyBytes: UInt64?, plannedInstallName: String? = nil) -> String {
       guard let chosenOmarchyBytes else { return chipAndSpace }
-      return "\(chipAndFreeSpace) · \(PlainLanguage.bytes(chosenOmarchyBytes)) for Omarchy"
+      let name =
+        plannedInstallName
+        ?? PlanDisplay.sideBySideName(existing: existingInstalls, engineName: newInstallName)
+        ?? OmarchyInstallName.base
+      return "\(chipAndFreeSpace) · \(PlainLanguage.bytes(chosenOmarchyBytes)) for \(name)"
     }
   }
 
@@ -217,12 +233,16 @@
   public struct ExistingInstallDisplay: Equatable, Sendable, Identifiable {
     public let sourceIdentifier: String
     public let sizeDescription: String
+    /// The install's startup volume name ("Omarchy", "Omarchy 2") as the
+    /// engine's inventory reports it; nil when it reported none.
+    public let name: String?
 
     public var id: String { sourceIdentifier }
 
-    public init(sourceIdentifier: String, sizeDescription: String) {
+    public init(sourceIdentifier: String, sizeDescription: String, name: String? = nil) {
       self.sourceIdentifier = sourceIdentifier
       self.sizeDescription = sizeDescription
+      self.name = name
     }
   }
 
@@ -249,6 +269,11 @@
     /// existing install and reuses its exact extent, so there is nothing to
     /// drag; showing a divider there invites a re-plan the engine refuses.
     public let isResizable: Bool
+    /// Existing Omarchy installs a side-by-side plan leaves in place. Part of
+    /// `diskTotalBytes`, so the bar's segments add up to the real disk.
+    public let keptOmarchyBytes: [UInt64]
+    /// The Startup Options name of a side-by-side copy, such as "Omarchy 2".
+    public let newInstallName: String?
 
     public init(
       diskTotalBytes: UInt64,
@@ -259,8 +284,12 @@
       maximumBytes: UInt64? = nil,
       fixedMacOSBytes: UInt64? = nil,
       macOSFreeBeforeAllocationBytes: UInt64? = nil,
-      recommendedOmarchyBytes: UInt64? = nil
+      recommendedOmarchyBytes: UInt64? = nil,
+      keptOmarchyBytes: [UInt64] = [],
+      newInstallName: String? = nil
     ) {
+      self.keptOmarchyBytes = keptOmarchyBytes
+      self.newInstallName = newInstallName
       self.diskTotalBytes = diskTotalBytes
       self.omarchyBytes = omarchyBytes
       self.bindingDigest = bindingDigest
@@ -299,12 +328,29 @@
       return cautions
     }
 
+    public var keptBytes: UInt64 { keptOmarchyBytes.reduce(0, +) }
+
+    /// The name the new install shows in Startup Options.
+    public var installName: String { newInstallName ?? OmarchyInstallName.base }
+
     public func macOSBytes(for allocation: UInt64) -> UInt64 {
-      fixedMacOSBytes ?? (diskTotalBytes - min(diskTotalBytes, allocation))
+      fixedMacOSBytes ?? (diskTotalBytes - min(diskTotalBytes, allocation + keptBytes))
     }
     public func unallocatedBytes(for allocation: UInt64) -> UInt64 {
-      let remaining = diskTotalBytes - min(diskTotalBytes, macOSBytes(for: allocation))
+      let used = macOSBytes(for: allocation) + keptBytes
+      let remaining = diskTotalBytes - min(diskTotalBytes, used)
       return remaining - min(remaining, allocation)
+    }
+
+    /// The name a side-by-side copy takes next to `existing`. The engine
+    /// decides it over every partition and OS label and reports it as
+    /// `engineName`, which wins. Only an engine that predates that field
+    /// leaves the app to approximate it from the complete installs alone.
+    public static func sideBySideName(
+      existing: [ExistingInstallDisplay], engineName: String? = nil
+    ) -> String? {
+      guard !existing.isEmpty else { return nil }
+      return engineName ?? OmarchyInstallName.next(existing: existing.map(\.name))
     }
   }
 
@@ -701,7 +747,7 @@
     /// keeps the balanced default. The engine still clamps the request to the
     /// candidate's real minimum and maximum.
     func preparePlan(
-      omarchyBytes: UInt64?,
+      sideBySide: Bool, omarchyBytes: UInt64?,
       progress: @escaping @Sendable (AssetProgressUpdate) -> Void
     ) async throws -> PlanPreparationDisplay
     func approve() throws
@@ -751,9 +797,27 @@
     /// What each release channel's verified catalog offers this Mac. Read
     /// only: it never records a catalog or starts a download.
     func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability]
+    /// Whether the release this Mac would install can go beside an existing
+    /// Omarchy install: its image must give each install its own file system
+    /// identities. Fetches the signed catalog and the image's small metadata,
+    /// never the payload, and records nothing.
+    func secondCopyAvailability() async -> SecondCopyAvailability
+  }
+
+  /// What the pinned image says about installing a second copy.
+  public enum SecondCopyAvailability: Equatable, Sendable {
+    /// The image declares per-install file system identities.
+    case available
+    /// The image gives every install the same identities; the engine would
+    /// refuse a second copy, so the app doesn't offer one.
+    case releaseUnsupported
+    /// Not known (offline, catalog unreadable). The checkbox stays offered and
+    /// plan preparation checks the image again before any download.
+    case unknown
   }
 
   extension InstallerEnvironment {
+    public func secondCopyAvailability() async -> SecondCopyAvailability { .unknown }
     public func inspectRecoveryAccount() async throws -> RecoveryAccountReply? { nil }
     public func prepareRecoveryHandoff(ticket: String) async throws -> RecoveryAccountReply {
       throw AccountSetupFailure("Recovery handoff is unavailable in this environment.")

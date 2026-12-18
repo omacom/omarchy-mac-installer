@@ -32,9 +32,11 @@ public struct AppleInstallerTrustCore: Sendable {
               minimumContainerBytes: $0.minimumContainerBytes,
               identityDigest: $0.identityDigest,
               recommendedInstallBytes: $0.recommendedInstallBytes,
-              recommendedContainerBytes: $0.recommendedContainerBytes
+              recommendedContainerBytes: $0.recommendedContainerBytes,
+              installName: $0.installName
             )
-          }
+          },
+          newInstallName: message.newInstallName
         )
       case .plan(let message):
         plan = ValidatedEnginePlan(
@@ -157,6 +159,21 @@ public struct ValidatedEngineInventory: Equatable, Sendable {
   public let layoutDigest: String
   public let systemStoreIdentifier: String
   public let candidates: [ValidatedEngineCandidate]
+  /// The Startup Options name the engine gives a new install in free or
+  /// resized space, bound into `layoutDigest`; nil from an older engine.
+  public let newInstallName: String?
+
+  init(
+    layoutDigest: String,
+    systemStoreIdentifier: String,
+    candidates: [ValidatedEngineCandidate],
+    newInstallName: String? = nil
+  ) {
+    self.layoutDigest = layoutDigest
+    self.systemStoreIdentifier = systemStoreIdentifier
+    self.candidates = candidates
+    self.newInstallName = newInstallName
+  }
 }
 
 public struct ValidatedEngineCandidate: Equatable, Sendable {
@@ -169,6 +186,9 @@ public struct ValidatedEngineCandidate: Equatable, Sendable {
   public let identityDigest: String?
   public let recommendedInstallBytes: UInt64?
   public let recommendedContainerBytes: UInt64?
+  /// A replace candidate's startup volume name, such as "Omarchy 2"; nil
+  /// from an engine that predates the field.
+  public let installName: String?
 
   public init(
     kind: String,
@@ -179,8 +199,10 @@ public struct ValidatedEngineCandidate: Equatable, Sendable {
     minimumContainerBytes: UInt64,
     identityDigest: String? = nil,
     recommendedInstallBytes: UInt64? = nil,
-    recommendedContainerBytes: UInt64? = nil
+    recommendedContainerBytes: UInt64? = nil,
+    installName: String? = nil
   ) {
+    self.installName = installName
     self.kind = kind
     self.sourceIdentifier = sourceIdentifier
     self.offsetBytes = offsetBytes

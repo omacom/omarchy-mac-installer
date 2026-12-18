@@ -31,6 +31,7 @@ import omarchy_mt7932
 import omarchy_mt7932_policy
 import omarchy_als
 import omarchy_chip
+import omarchy_identity
 import omarchy_isp
 import omarchy_macho
 import omarchy_recovery
@@ -1279,6 +1280,17 @@ class AsahiInPlaceRepairAdapter:
         )
 
     def rewrite_existing_content(self, plan):
+        # The repair payload carries the image's shared identities; written
+        # over an install with its own, it would collide with other installs
+        # and leave that install's fstab and boot files naming nothing.
+        for item in self.manifest["partitions"]:
+            filesystem = item.get("filesystem") or {}
+            if (filesystem.get("type") in ("fat32", "ext4", "btrfs")
+                    and not omarchy_identity.is_legacy(filesystem.get("uuid"))):
+                raise AsahiAdapterError(
+                    "in-place repair can't rewrite an install with its own file system "
+                    "identities (a second copy, or one installed from a per-install image): "
+                    "the repair image would give it the shared ones; reinstall it instead")
         rewritten = []
         try:
             payload = zipfile.ZipFile(self.payload_path)
@@ -1487,6 +1499,110 @@ class AsahiInPlaceRepairAdapter:
 
 
 class OmarchyOSInstaller(osinstall.OSInstaller):
+    # Set by the adapter for a payload under the per-install identity
+    # contract (omarchy_identity): the image's own identities and the ones
+    # already on the disk. identity is derived once the partitions exist.
+    identity_plan = None
+    identity = None
+
+    def partition_disk(self, prev, total_size=None):
+        plan = self.identity_plan
+        if plan is None:
+            return super().partition_disk(prev, total_size)
+        # newfs_msdos takes the ESP's serial from the template as soon as
+        # diskutil has made the partition, so it is chosen right then, from
+        # that partition's PARTUUID, on a copy of the template.
+        original_template = self.template
+        template = json.loads(json.dumps(original_template))
+        efi = [part for part in template["partitions"] if part.get("type") == "EFI"]
+        if len(efi) != 1:
+            raise AsahiAdapterError("the payload has no single ESP")
+        chosen = {}
+        dutil = getattr(self, "dutil", None)
+        add_partition = getattr(dutil, "addPartition", None)
+        own_attribute = "addPartition" in getattr(dutil, "__dict__", {})
+
+        def add(previous, part_type, label, size, *args, **kwargs):
+            info = add_partition(previous, part_type, label, size, *args, **kwargs)
+            if part_type == "%EFI%":
+                chosen["volume_id"] = omarchy_identity.derive_esp_volume_id(
+                    info.uuid, plan.existing_serials)
+                efi[0]["volume_id"] = "0x%08x" % chosen["volume_id"]
+            return info
+
+        self.template = template
+        if add_partition is not None:
+            dutil.addPartition = add
+        try:
+            result = super().partition_disk(prev, total_size)
+        finally:
+            self.template = original_template
+            if add_partition is not None:
+                if own_attribute:
+                    dutil.addPartition = add_partition
+                else:
+                    del dutil.addPartition
+        self.identity = self.derive_identity(chosen.get("volume_id"))
+        return result
+
+    def derive_identity(self, esp_volume_id=None):
+        """The identity of the install on part_info, from its PARTUUIDs."""
+        plan = self.identity_plan
+        parts = list(getattr(self, "part_info", None) or [])
+        if plan is None or len(parts) != 3:
+            raise AsahiAdapterError("the install's partitions are not EFI, Boot and Root")
+        try:
+            return omarchy_identity.derive_identity(
+                parts[0].uuid, parts[1].uuid, parts[2].uuid,
+                esp_volume_id=esp_volume_id, existing=plan.existing)
+        except omarchy_identity.IdentityError as error:
+            raise AsahiAdapterError(str(error)) from error
+
+    def esp_rewriter(self, identity=None, prefix=ESP_SOURCE + "/"):
+        """The rewriter for the payload's ESP boot files under IDENTITY
+        (this install's by default), every kernel image already rewritten
+        once so limine.conf's hash pins can name the written bytes; the
+        menu is rewritten too, so any refusal happens here."""
+        identity = self.identity if identity is None else identity
+        cached = getattr(self, "_esp_rewriter_cache", None)
+        if cached is not None and cached[0] == identity and cached[1] == prefix:
+            return cached[2]
+        plan = self.identity_plan
+        try:
+            rewriter = omarchy_identity.EspRewriter(
+                identity,
+                original_root=plan.root_uuid,
+                original_boot=plan.boot_uuid,
+                original_esp_volume_id=plan.esp_volume_id,
+            )
+            members = [
+                member for member in self.pkg.infolist()
+                if not member.is_dir() and member.filename.startswith(prefix)
+                and omarchy_identity.is_rewritten_esp_file(member.filename[len(prefix):])
+            ]
+            kernels = 0
+            for member in members:
+                relative = member.filename[len(prefix):]
+                if relative != "limine.conf":
+                    rewriter.add_kernel_image(relative, self.pkg.read(member))
+                    kernels += 1
+            if kernels == 0:
+                raise AsahiAdapterError("the payload's ESP has no kernel image to bind to this install")
+            for member in members:
+                if member.filename[len(prefix):] == "limine.conf":
+                    rewriter.rewrite("limine.conf", self.pkg.read(member))
+        except omarchy_identity.IdentityError as error:
+            raise AsahiAdapterError(str(error)) from error
+        self._esp_rewriter_cache = (identity, prefix, rewriter)
+        return rewriter
+
+    def image_restamper(self, image, size):
+        kind = omarchy_identity.image_kind(image)
+        new = {"ext4": self.identity.boot_uuid, "btrfs": self.identity.root_uuid}.get(kind)
+        if new is None:
+            raise AsahiAdapterError(f"no file system identity for {image}")
+        return omarchy_identity.ImageRestamper(kind, new, size)
+
     def extract_tree(self, source, destination):
         # ZIPs need not contain directory entries, and any entries they do
         # contain can follow the files. Asahi's extractor only creates the
@@ -1498,13 +1614,80 @@ class OmarchyOSInstaller(osinstall.OSInstaller):
                 relative = member.filename[len(prefix):]
                 parent = os.path.dirname(os.path.join(destination, relative))
                 os.makedirs(parent, exist_ok=True)
-        return super().extract_tree(source, destination)
+        result = super().extract_tree(source, destination)
+        if self.identity_plan is not None and source == ESP_SOURCE:
+            self._bind_esp_to_identity(prefix, destination)
+        return result
+
+    def _bind_esp_to_identity(self, prefix, destination):
+        """Point the copied boot files at this install's identities and
+        record them on the ESP, before anything can boot from it."""
+        if self.identity is None:
+            raise AsahiAdapterError("the install's identity is not derived")
+        rewriter = self.esp_rewriter(prefix=prefix)
+        for member in self.pkg.infolist():
+            if member.is_dir() or not member.filename.startswith(prefix):
+                continue
+            relative = member.filename[len(prefix):]
+            if not omarchy_identity.is_rewritten_esp_file(relative):
+                continue
+            path = os.path.join(destination, *PurePosixPath(relative).parts)
+            try:
+                data = rewriter.rewrite(relative, self.pkg.read(member))
+            except omarchy_identity.IdentityError as error:
+                raise AsahiAdapterError(str(error)) from error
+            _write_file_durably(path, data)
+        record = os.path.join(destination, *omarchy_identity.RECORD_PATH)
+        os.makedirs(os.path.dirname(record), exist_ok=True)
+        _write_file_durably(record, self.identity.record())
 
     def install_raw_image(self, image, info):
-        self.image_receipts[image] = write_image(
-            self.pkg, image, info,
-            opener=self.image_opener, flush=self.image_flush,
-        )
+        transform = None
+        if self.identity_plan is not None:
+            if self.identity is None:
+                raise AsahiAdapterError("the install's identity is not derived")
+            transform = self.image_restamper(image, self.pkg.getinfo(image).file_size)
+        try:
+            self.image_receipts[image] = write_image(
+                self.pkg, image, info,
+                opener=self.image_opener, flush=self.image_flush,
+                transform=transform,
+            )
+        except omarchy_identity.IdentityError as error:
+            raise AsahiAdapterError(str(error)) from error
+
+
+def _write_file_durably(path, data):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(path, flags, 0o644)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+_UNREADABLE = object()
+
+# Stand-in GPT PARTUUIDs preflight rehearses the identity rewrite with.
+PREFLIGHT_PARTUUIDS = (
+    "00000000-0000-4000-8000-0000000000e5",
+    "00000000-0000-4000-8000-0000000000b0",
+    "00000000-0000-4000-8000-0000000000f5",
+)
+
+
+class IdentityPlan:
+    """What a per-install identity is derived against (OmarchyOSInstaller)."""
+
+    def __init__(self, *, root_uuid, boot_uuid, esp_volume_id, existing):
+        self.root_uuid = root_uuid
+        self.boot_uuid = boot_uuid
+        self.esp_volume_id = esp_volume_id
+        self.existing = frozenset(existing)
+        self.existing_serials = frozenset(
+            value for value in existing if isinstance(value, int))
 
 
 class AsahiStage1Adapter:
@@ -1668,8 +1851,99 @@ class AsahiStage1Adapter:
         stage2 = ESP_STAGE2 if self.common_stage1 else board_stage2(device_class, esp_members)
         if stage2 is not None and self.osins.pkg.getinfo(stage2).file_size <= 0:
             raise AsahiAdapterError(f"this image has an empty {stage2}")
+        self._prepare_identity(plan)
         self.installer.osins = self.osins
         self.preflight_complete = True
+
+    def _prepare_identity(self, plan):
+        """Fail closed unless this install's file systems can't be confused
+        with another install's: an image under the per-install identity
+        contract gets its own; an older image only where no other install on
+        the disk carries the identities every such image shares."""
+        existing = self._disk_identities(plan)
+        contract = self.template.get(omarchy_identity.TEMPLATE_KEY)
+        if contract is None:
+            for name, value in existing:
+                if value is not _UNREADABLE and omarchy_identity.is_legacy(value):
+                    raise AsahiAdapterError(
+                        f"{name} holds another Omarchy install's file systems, "
+                        "and this image gives every install the same file system UUIDs, so each "
+                        "would boot the other's partitions; install an image with per-install "
+                        "identities, or replace that install"
+                    )
+            for name, value in existing:
+                if value is _UNREADABLE:
+                    raise AsahiAdapterError(
+                        f"{name} can't be read, so the installer can't rule out another Omarchy "
+                        "install there, and this image gives every install the same file system "
+                        "UUIDs; install an image with per-install identities"
+                    )
+            self.osins.identity_plan = None
+            return
+        try:
+            originals = {}
+            for image, prefix in (("boot.img", 2048), ("root.img", 0x11000)):
+                with self.osins.pkg.open(image) as stream:
+                    originals[image] = omarchy_identity.read_image_uuid(
+                        omarchy_identity.image_kind(image), stream.read(prefix))
+            esp_volume_id = int(self.template["partitions"][0]["volume_id"], 16)
+        except (omarchy_identity.IdentityError, KeyError, TypeError, ValueError,
+                OSError, zipfile.BadZipFile) as error:
+            raise AsahiAdapterError(
+                "the payload's file system identities can't be read") from error
+        self.osins.identity_plan = IdentityPlan(
+            root_uuid=originals["root.img"],
+            boot_uuid=originals["boot.img"],
+            esp_volume_id=esp_volume_id,
+            existing=[value for _, value in existing if value is not _UNREADABLE],
+        )
+        self._rehearse_identity()
+
+    def _rehearse_identity(self):
+        """Restamp the payload's images and rewrite its ESP boot files under a
+        stand-in identity, writing nothing, so a layout or kernel image the
+        install could not bind is refused before any disk changes."""
+        plan = self.osins.identity_plan
+        try:
+            stand_in = omarchy_identity.derive_identity(
+                *PREFLIGHT_PARTUUIDS, existing=plan.existing)
+            for image, new_uuid in (("boot.img", stand_in.boot_uuid),
+                                    ("root.img", stand_in.root_uuid)):
+                with self.osins.pkg.open(image) as stream:
+                    omarchy_identity.dry_run_restamp(
+                        omarchy_identity.image_kind(image), stream,
+                        self.osins.pkg.getinfo(image).file_size, new_uuid)
+        except omarchy_identity.IdentityError as error:
+            raise AsahiAdapterError(
+                f"this image's file systems can't be given their own identities: {error}") from error
+        except (OSError, zipfile.BadZipFile) as error:
+            raise AsahiAdapterError("the payload's file system images can't be read") from error
+        self.osins.esp_rewriter(stand_in)
+
+    def _disk_identities(self, plan):
+        """(name, identity) of every non-Apple partition outside the extent
+        this install takes; an extent being replaced is going away."""
+        start = getattr(plan, "offset_bytes", None)
+        end = None if start is None else start + plan.length_bytes
+        found = []
+        for part in list(getattr(self.installer, "parts", None) or []):
+            part_type = getattr(part, "type", None) or ""
+            if getattr(part, "free", False) or part_type.startswith("Apple_"):
+                continue
+            offset, size = getattr(part, "offset", None), getattr(part, "size", None)
+            if (start is not None and isinstance(offset, int) and isinstance(size, int)
+                    and start <= offset and offset + size <= end):
+                continue
+            name = getattr(part, "name", "")
+            if PARTITION_PATTERN.fullmatch(name or "") is None:
+                found.append((name or "a partition", _UNREADABLE))
+                continue
+            try:
+                with self.raw_partition_opener(name) as stream:
+                    found.append((name, omarchy_identity.read_partition_identity(stream)))
+            except (OSError, omarchy_identity.IdentityError, struct.error):
+                found.append((name, _UNREADABLE))
+        return found
 
     def remove_existing_install(self, plan):
         """Free the exact partitions of the approved existing install.
@@ -1712,15 +1986,20 @@ class AsahiStage1Adapter:
             if not part.free and part.name == plan.source_identifier
         )
         members = self.installer.parts[stub_index : stub_index + 4]
+        # A side-by-side copy carries a numbered label ("Omarchy 2"); bind the
+        # digest to the stub's own label, exactly as detection did.
+        stub_os = next(
+            os_info
+            for os_info in members[0].os
+            if getattr(os_info, "stub", False)
+            and omarchy_planner.is_install_label(
+                getattr(os_info, "label", None), os_label
+            )
+        )
         observed = omarchy_planner.replace_identity_digest(
             members,
-            os_label,
-            next(
-                getattr(os_info, "vgid", None)
-                for os_info in members[0].os
-                if getattr(os_info, "stub", False)
-                and getattr(os_info, "label", None) == os_label
-            ),
+            stub_os.label,
+            getattr(stub_os, "vgid", None),
         )
         if observed != plan.candidate_identity_digest:
             raise AsahiAdapterError("approved existing install changed")
@@ -1929,8 +2208,23 @@ class AsahiStage1Adapter:
             self._verify_live_resize_limits(source, new_size)
         else:
             self._find_free_extent(plan)
+        self._new_install_name(plan)
         snapshot = self._partition_snapshot()
         self._prepared_target_preflight = (plan.plan_digest, snapshot)
+
+    def _new_install_name(self, plan):
+        """The stub's volume name: the first free "Omarchy N" over every
+        partition and OS label, which must be the name the approved layout
+        promised (the app shows it and tells the owner to choose it)."""
+        name = omarchy_planner.next_install_name(
+            self.installer.parts, self.template["default_os_name"]
+        )
+        promised = getattr(plan, "install_name", None)
+        if promised is not None and name != promised:
+            raise AsahiAdapterError(
+                "the new install's name changed since the plan was approved"
+            )
+        return name
 
     def prepare_target(self, plan):
         self._require_preflight()
@@ -1951,6 +2245,8 @@ class AsahiStage1Adapter:
             ):
                 raise _GeometryConflictError("approved disk layout changed before mutation")
             self._verify_apfs_containers_consistent()
+            # Refuse a name other than the approved one before any change.
+            self._new_install_name(plan)
             if plan.candidate_kind == "resize":
                 source = self._find_partition(
                     name=plan.source_identifier,
@@ -1972,6 +2268,9 @@ class AsahiStage1Adapter:
                 self.installer.dutil.resizeContainer(source.name, new_size)
                 self._refresh_parts()
             free = self._find_free_extent(plan)
+            # A second copy must not share its name with an existing one:
+            # Startup Options and asahi-bless list stubs by volume name.
+            self.osins.name = self._new_install_name(plan)
             mutation_attempted = True
             target_part = self.installer.dutil.addPartition(
                 free.name,
@@ -2007,6 +2306,9 @@ class AsahiStage1Adapter:
             self._refresh_parts()
             self.target_part = self._find_prepared_target(plan)
             self.installer.part = self.target_part
+            # A resumed process must reuse the name prepare_target gave the stub.
+            if getattr(self.target_part, "label", None):
+                self.osins.name = self.target_part.label
 
         self.installer.ins.prepare_volume(self.target_part)
         self.installer.ins.check_volume()
@@ -2234,6 +2536,9 @@ class AsahiStage1Adapter:
             ),
             None,
         )
+        if self.osins.identity_plan is not None:
+            self.osins.identity = self.osins.derive_identity(
+                self._esp_volume_id(self.osins.efi_part))
         self.installer.ins.check_volume(self.target_part)
         if self._installed_evidence(plan, recorded=recorded) != installed_evidence:
             raise AsahiAdapterError("installed content checkpoint changed")
@@ -2493,6 +2798,19 @@ class AsahiStage1Adapter:
             separators=(",", ":"),
         ).encode("utf-8")
 
+    def _esp_volume_id(self, part):
+        """The FAT serial the ESP was formatted with, read back."""
+        if part is None or PARTITION_PATTERN.fullmatch(getattr(part, "name", "") or "") is None:
+            raise AsahiAdapterError("installed ESP identity changed")
+        try:
+            with self.raw_partition_opener(part.name) as stream:
+                value = omarchy_identity.read_partition_identity(stream)
+        except (OSError, omarchy_identity.IdentityError, struct.error) as error:
+            raise AsahiAdapterError("installed ESP identity can't be read") from error
+        if not isinstance(value, int):
+            raise AsahiAdapterError("installed ESP is not FAT32")
+        return value
+
     def _verify_raw_image(self, image, info):
         if (
             PARTITION_PATTERN.fullmatch(info.name) is None
@@ -2620,8 +2938,8 @@ class AsahiStage1Adapter:
                 if hasattr(os, "O_NOFOLLOW"):
                     flags |= os.O_NOFOLLOW
                 descriptor = os.open(target_path, flags)
-                with os.fdopen(descriptor, "rb") as observed, self.osins.pkg.open(
-                    member
+                with os.fdopen(descriptor, "rb") as observed, self._expected_member(
+                    member, source, relative
                 ) as expected:
                     member_digest = self._matching_stream_digest(
                         expected,
@@ -2637,7 +2955,61 @@ class AsahiStage1Adapter:
             tree_digest.update(encoded_name)
             tree_digest.update(bytes.fromhex(member_digest))
             installed_bytes += member.file_size
+        if source == ESP_SOURCE and self.osins.identity_plan is not None:
+            self._verify_kernel_pins(prefix)
+            record = self._verify_identity_record(mountpoint)
+            name = "/".join(omarchy_identity.RECORD_PATH).encode("utf-8")
+            tree_digest.update(len(name).to_bytes(8, "big"))
+            tree_digest.update(name)
+            tree_digest.update(hashlib.sha256(record).digest())
         return installed_bytes, tree_digest.hexdigest()
+
+    def _expected_member(self, member, source, relative):
+        """A payload member as the install wrote it: the ESP's boot files
+        name this install's identities when it has its own."""
+        if (source != ESP_SOURCE or self.osins.identity_plan is None
+                or not omarchy_identity.is_rewritten_esp_file(relative)):
+            return self.osins.pkg.open(member)
+        if self.osins.identity is None:
+            raise AsahiAdapterError("the install's identity is not derived")
+        try:
+            data = self.osins.esp_rewriter().rewrite(relative, self.osins.pkg.read(member))
+        except omarchy_identity.IdentityError as error:
+            raise AsahiAdapterError(str(error)) from error
+        return io.BytesIO(data)
+
+    def _verify_kernel_pins(self, prefix):
+        """Every hash limine.conf pins names the kernel image as written
+        (the copied tree matched those bytes above)."""
+        rewriter = self.osins.esp_rewriter(prefix=prefix)
+        try:
+            menu = self.osins.pkg.read(prefix + "limine.conf")
+        except KeyError:
+            return
+        try:
+            rewriter.verify_menu(rewriter.rewrite("limine.conf", menu))
+        except omarchy_identity.IdentityError as error:
+            raise AsahiAdapterError(str(error)) from error
+
+    def _verify_identity_record(self, mountpoint):
+        if self.osins.identity is None:
+            raise AsahiAdapterError("the install's identity is not derived")
+        expected = self.osins.identity.record()
+        path = os.path.join(mountpoint, *omarchy_identity.RECORD_PATH)
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            descriptor = os.open(path, flags)
+            with os.fdopen(descriptor, "rb") as stream:
+                observed = stream.read(len(expected) + 1)
+        except OSError as error:
+            raise AsahiAdapterError("the ESP's identity record can't be read") from error
+        if observed != expected:
+            raise AsahiAdapterError("the ESP's identity record changed")
+        if self._esp_volume_id(self.osins.efi_part) != self.osins.identity.esp_volume_id:
+            raise AsahiAdapterError("the ESP was not formatted with this install's serial")
+        return observed
 
     def _matching_stream_digest(self, expected, observed, expected_bytes):
         digest = hashlib.sha256()
@@ -2704,6 +3076,8 @@ class AsahiStage1Adapter:
             or efi.get("copy_installer_data") is not True
         ):
             raise AsahiAdapterError("invalid Omarchy ESP metadata")
+        if self.template.get(omarchy_identity.TEMPLATE_KEY) not in (None, omarchy_identity.CONTRACT):
+            raise AsahiAdapterError("unknown file system identity contract")
 
         required = {
             "boot.img",

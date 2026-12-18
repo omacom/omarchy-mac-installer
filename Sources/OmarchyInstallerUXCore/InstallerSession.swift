@@ -25,6 +25,17 @@
     case awaitingRecovery(HandoffDisplay)
     case done(CompletionDisplay)
     case failed(FailureDisplay)
+
+    /// The name the new install takes, from the plan this phase shows, or
+    /// nil when the phase has no plan.
+    public var plannedInstallName: String? {
+      switch self {
+      case .planPrepared(let plan, _), .planReview(let plan, _), .awaitingInstall(let plan, _, _):
+        return plan.installName
+      default:
+        return nil
+      }
+    }
   }
 
   /// The whole installer flow as one guarded state machine.
@@ -280,6 +291,11 @@
             } catch {
               recoveryAccount = nil
             }
+            if host.canInstallAlongside {
+              // Only the catalog and the image's metadata: the checkbox is
+              // offered only for an image the engine would install beside.
+              secondCopyAvailability = await environment.secondCopyAvailability()
+            }
           }
         } else if host.supported, !environment.installationBlocked,
           let shortfall = host.spaceShortfall
@@ -316,11 +332,50 @@
 
     // MARK: Plan preparation
 
+    public private(set) var sideBySide = false
+
+    /// What the pinned image allows; read once the existing install is found.
+    public private(set) var secondCopyAvailability: SecondCopyAvailability = .unknown
+
+    public var canInstallAlongside: Bool {
+      offersSecondCopy && secondCopyAvailability != .releaseUnsupported
+    }
+
+    /// The checkbox is shown (enabled or not): the Mac and its free space
+    /// could take a second copy.
+    public var offersSecondCopy: Bool {
+      guard case .existingInstallRefused(let host) = phase else { return false }
+      return host.supported && host.canInstallAlongside && !environment.installationBlocked
+        && !showsRecoveryAccountSetup && !isBusy
+    }
+
+    /// Why the shown checkbox is disabled, when the release is what refuses.
+    public var secondCopyUnavailableNote: String? {
+      offersSecondCopy && secondCopyAvailability == .releaseUnsupported
+        ? PlainLanguage.secondCopyUnsupportedNote : nil
+    }
+
+    /// The Startup Options name the second copy is expected to take.
+    public var sideBySideName: String? {
+      guard case .existingInstallRefused(let host) = phase else { return nil }
+      return PlanDisplay.sideBySideName(
+        existing: host.existingInstalls, engineName: host.newInstallName)
+    }
+
+    public func setSideBySide(_ selected: Bool) {
+      guard canInstallAlongside else { return }
+      sideBySide = selected
+    }
+
     public func continueToPlan() async {
-      guard case .welcome(let host) = phase else {
+      switch phase {
+      case .welcome(let host):
+        await preparePlan(host: host)
+      case .existingInstallRefused(let host) where canInstallAlongside && sideBySide:
+        await preparePlan(host: host)
+      default:
         return
       }
-      await preparePlan(host: host)
     }
 
     /// Every returned plan is reviewed anew, even when the engine clamps to
@@ -363,7 +418,9 @@
       defer { isBusy = false }
 
       do {
-        let outcome = try await environment.preparePlan(omarchyBytes: omarchyBytes) {
+        let outcome = try await environment.preparePlan(
+          sideBySide: sideBySide, omarchyBytes: omarchyBytes
+        ) {
           [weak self] update in
           Task { @MainActor in
             guard let self, self.operationID == currentOperation else { return }
@@ -395,8 +452,7 @@
           }
           startPrefetchIfNeeded()
         case .existingInstallChoice(let options):
-          // Never replace, never install alongside: say what was found and
-          // stop. The only way forward is to remove the existing copy first.
+          sideBySide = false
           stopPrefetch()
           guard let host, !options.isEmpty else {
             // A choice without the host context (or without options) has no
@@ -1029,6 +1085,8 @@
       recoveryRetryAvailable = false
       isExecuting = false
       lastHost = nil
+      sideBySide = false
+      secondCopyAvailability = .unknown
       refusedPlan = nil
       stopPrefetch()
     }

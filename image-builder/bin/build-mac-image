@@ -28,6 +28,9 @@ ROOT_UUID=4f4d5801-524f-4f54-8000-000000000001
 BOOT_UUID=4f4d5801-424f-4f54-8000-000000000001
 ESP_VOLUME_ID=0x4f4d5801
 ESP_UUID=4F4D-5801
+# The installer_data contract under which the engine replaces those four per
+# install (detect_filesystem_identity).
+FILESYSTEM_IDENTITY=omarchy-per-install-v1
 ESP_SIZE=524288000
 BOOT_SIZE=2147483648
 ROOT_SIZE=34359738368
@@ -1395,6 +1398,7 @@ configure_image() {
   isolated_chroot "$target" env LC_ALL=C update-m1n1 >"$logs/update-m1n1.log" 2>&1 ||
     fail "update-m1n1 failed (logs/update-m1n1.log)"
   activate_limine
+  detect_filesystem_identity
   stage_board_boot_payloads
   stage_confined_boot_payloads
   stage_recovery_app
@@ -1414,6 +1418,24 @@ configure_image() {
   keep_installed_databases
   find "$target/var/cache/pacman/pkg" -mindepth 1 -delete
   probe_first_boot
+}
+
+# The engine gives each install its own ESP serial and Boot and Root UUIDs
+# (FILESYSTEM_IDENTITY) only when the image's system binds to whatever the
+# ESP's omarchy/identity.conf names: omarchy-mac-boot's initramfs unit, which
+# rewrites fstab before the root is used, and its encrypt hook. An older set
+# keeps the shared UUIDs, and the engine then refuses to install beside
+# another Omarchy.
+detect_filesystem_identity() {
+  filesystem_identity=""
+  # omarchy-mac-boot binds an install to its record: the command, its
+  # initramfs unit, and the encrypt hook that puts both in the initramfs.
+  if [[ -x $target/usr/bin/omarchy-mac-identity &&
+    -f $target/usr/lib/omarchy/initcpio/omarchy-mac-identity.service ]] &&
+    grep -q 'omarchy-mac-identity' "$target/usr/lib/initcpio/install/omarchy-mac-encrypt" 2>/dev/null; then
+    filesystem_identity=$FILESYSTEM_IDENTITY
+  fi
+  echo "file system identity: ${filesystem_identity:-shared}" >>"$logs/limine-boot.log"
 }
 
 # Copy the frozen, signed template byte-for-byte. Installation-specific data is
@@ -1801,7 +1823,7 @@ payload_name() {
 
 write_installer_data() {
   jq -S -n --arg package "$1" --argjson esp "$ESP_SIZE" --argjson boot "$BOOT_SIZE" --argjson root "$ROOT_SIZE" \
-    --arg volume_id "$ESP_VOLUME_ID" \
+    --arg volume_id "$ESP_VOLUME_ID" --arg filesystem_identity "${filesystem_identity:-}" \
     --arg recovery_app_manifest "$(field recovery_app_manifest_sha256)" \
     --args '{os_list: [{
       name: "Omarchy", default_os_name: "Omarchy", omarchy_target: "apple-silicon-full-os",
@@ -1812,7 +1834,8 @@ write_installer_data() {
           copy_firmware: true, copy_installer_data: true, source: "esp"},
         {name: "Boot", type: "Linux", size: "\($boot)B", image: "boot.img"},
         {name: "Root", type: "Linux", size: "\($root)B", expand: true, image: "root.img"}]}
-      + (if $recovery_app_manifest != "" then {recovery_gui: "omarchy-native-v1"} else {} end)]}' \
+      + (if $recovery_app_manifest != "" then {recovery_gui: "omarchy-native-v1"} else {} end)
+      + (if $filesystem_identity != "" then {filesystem_identity: $filesystem_identity} else {} end)]}' \
     "${SUPPORTED_FW[@]}" >"$2"
 }
 

@@ -107,6 +107,9 @@ struct DiskBar: View {
   let macOSBytes: UInt64
   let omarchyBytes: UInt64
   var unallocatedBytes: UInt64 = 0
+  /// Existing Omarchy installs a side-by-side plan keeps, drawn after macOS.
+  var keptOmarchyBytes: [UInt64] = []
+  var omarchyName = "Omarchy"
   var macOSSpaceCaution: String?
   /// When set, the divider between the segments is draggable and reports the
   /// Omarchy share of the disk (0...1) as it moves.
@@ -117,9 +120,18 @@ struct DiskBar: View {
   /// flight). Keeping the handle on screen avoids it flashing off and on.
   var isFrozen = false
 
+  // The fills, shared with the titles above the bar so each can show the
+  // colour of its segment.
+  static let macOSFill = OmarchyTheme.track
+  static let keptFill = OmarchyTheme.accent.opacity(0.3)
+  /// Free space is the window colour: an empty well inside the disk outline.
+  static let freeFill = OmarchyTheme.window
+  static let newFill = OmarchyTheme.accent
+  private static let handleWidth: CGFloat = 22
+
   var body: some View {
     GeometryReader { geometry in
-      let total = max(1, Double(macOSBytes) + Double(omarchyBytes) + Double(unallocatedBytes))
+      let total = totalBytes
       let width = geometry.size.width
       let omarchyWidth = width * Double(omarchyBytes) / total
       ZStack(alignment: .leading) {
@@ -137,13 +149,10 @@ struct DiskBar: View {
     .frame(height: 38)
     .accessibilityElement(children: .combine)
     .accessibilityLabel("Disk space")
-    .accessibilityValue(
-      "macOS \(PlainLanguage.bytes(macOSBytes)), Omarchy \(PlainLanguage.bytes(omarchyBytes)), free \(PlainLanguage.bytes(unallocatedBytes))"
-        + (macOSSpaceCaution.map { ". " + $0 } ?? "")
-    )
+    .accessibilityValue(accessibilityDescription)
     .accessibilityAdjustableAction { direction in
       guard !isFrozen else { return }
-      let total = max(1, Double(macOSBytes) + Double(omarchyBytes) + Double(unallocatedBytes))
+      let total = totalBytes
       let change: Double
       switch direction {
       case .increment: change = 1_000_000_000
@@ -154,9 +163,28 @@ struct DiskBar: View {
     }
   }
 
+  private var accessibilityDescription: String {
+    var parts = ["macOS \(PlainLanguage.bytes(macOSBytes))"]
+    for bytes in keptOmarchyBytes {
+      parts.append("Omarchy kept \(PlainLanguage.bytes(bytes))")
+    }
+    parts.append("\(omarchyName) \(PlainLanguage.bytes(omarchyBytes))")
+    parts.append("free \(PlainLanguage.bytes(unallocatedBytes))")
+    let description = parts.joined(separator: ", ")
+    guard let macOSSpaceCaution else { return description }
+    return description + ". " + macOSSpaceCaution
+  }
+
+  private var totalBytes: Double {
+    max(
+      1,
+      Double(macOSBytes) + Double(omarchyBytes) + Double(unallocatedBytes)
+        + keptOmarchyBytes.reduce(0) { $0 + Double($1) })
+  }
+
   private func barSegments(width: CGFloat, total: Double, omarchyWidth: CGFloat) -> some View {
     let macOSBackground =
-      macOSSpaceCaution == nil ? OmarchyTheme.track : OmarchyTheme.caution.opacity(0.24)
+      macOSSpaceCaution == nil ? Self.macOSFill : OmarchyTheme.caution.opacity(0.24)
     let macOSForeground =
       macOSSpaceCaution == nil ? OmarchyTheme.secondaryText : OmarchyTheme.text
     return HStack(spacing: 0) {
@@ -166,26 +194,42 @@ struct DiskBar: View {
         background: macOSBackground,
         foreground: macOSForeground
       )
+      ForEach(Array(keptOmarchyBytes.enumerated()), id: \.offset) { _, bytes in
+        segment(
+          name: "Omarchy (kept)",
+          width: width * Double(bytes) / total,
+          background: Self.keptFill,
+          foreground: OmarchyTheme.text
+        )
+      }
       if unallocatedBytes > 0 {
         segment(
           name: "Free",
           width: width * Double(unallocatedBytes) / total,
-          background: OmarchyTheme.track.opacity(0.45),
+          background: Self.freeFill,
           foreground: OmarchyTheme.secondaryText
         )
       }
       segment(
-        name: "Omarchy",
+        name: omarchyName,
         width: omarchyWidth,
-        background: OmarchyTheme.accent,
-        foreground: OmarchyTheme.accentText
+        background: Self.newFill,
+        foreground: OmarchyTheme.accentText,
+        // The drag handle sits on this segment's leading edge.
+        leadingInset: onAdjustOmarchyFraction == nil ? 0 : Self.handleWidth / 2
       )
     }
     .clipShape(RoundedRectangle(cornerRadius: OmarchyTheme.controlRadius, style: .continuous))
+    // One outline around every segment, free space included, so the bar
+    // reads as the whole disk.
+    .overlay(
+      RoundedRectangle(cornerRadius: OmarchyTheme.controlRadius, style: .continuous)
+        .strokeBorder(OmarchyTheme.separator, lineWidth: 1)
+    )
   }
 
   private func dragHandle(width: CGFloat, omarchyWidth: CGFloat) -> some View {
-    let handleWidth: CGFloat = 22
+    let handleWidth = Self.handleWidth
     let xOffset = min(
       max(4, width - omarchyWidth - handleWidth / 2),
       max(4, width - handleWidth - 4)
@@ -225,16 +269,21 @@ struct DiskBar: View {
     name: String,
     width: CGFloat,
     background: Color,
-    foreground: Color
+    foreground: Color,
+    leadingInset: CGFloat = 0
   ) -> some View {
     ZStack {
       background
-      if width >= 68 {
+      // The name shows only where the whole of it fits.
+      ViewThatFits(in: .horizontal) {
         Text(name)
           .font(OmarchyTheme.caption.weight(.medium))
           .foregroundStyle(foreground)
           .lineLimit(1)
-          .padding(.horizontal, Space.s)
+          .fixedSize()
+          .padding(.leading, leadingInset > 0 ? leadingInset + Space.xxs : Space.s)
+          .padding(.trailing, leadingInset > 0 ? Space.xs : Space.s)
+        Color.clear.frame(width: 0, height: 0)
       }
     }
     .frame(width: max(0, width))

@@ -8,6 +8,9 @@
     case inventoryUnavailable
     case engineVersionUnavailable
     case trappedMacOSContainer(partitionSizeBytes: UInt64, containerCeilingBytes: UInt64)
+    /// A second copy was asked for, but the pinned image gives every install
+    /// the same file system identities (no `omarchy-per-install-v1`).
+    case secondCopyUnsupported
   }
 
   public protocol InstallerPlanExecuting: Sendable {
@@ -16,6 +19,7 @@
       request: PinnedAsahiPlanRequest,
       identity: PinnedAsahiPlanIdentity,
       repairManifestURL: URL?,
+      metadataURL: URL?,
       in scratchDirectory: URL
     ) async throws -> Data
   }
@@ -134,6 +138,9 @@
         request: planRequest,
         identity: planIdentity,
         repairManifestURL: request.release.assets.repairManifest?.fileURL,
+        // The install reads this release's metadata; planning must too, or
+        // the new install's name in the layout digest differs between them.
+        metadataURL: request.release.assets.metadata.fileURL,
         in: request.scratchDirectory
       )
       let review = try reviewCoordinator.prepare(

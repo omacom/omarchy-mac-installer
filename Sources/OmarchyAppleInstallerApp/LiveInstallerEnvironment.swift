@@ -21,6 +21,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var planApproval: CandidateBoundPlanApproval?
   private var reusableAssets: PreparedInstallerAssets?
   private var releaseConfiguration: InstallerReleaseConfiguration?
+  /// The Startup Options name the approved plan's install takes, for the
+  /// finish-setup steps ("Choose Omarchy 2").
+  private var plannedInstallName = OmarchyInstallName.base
   private let buildProfile = InstallerBuildProfile.current
   private var selectedLane = ReleaseChannel.stable.rawValue
   private let prefetch = PayloadPrefetchOrchestrator()
@@ -239,6 +242,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       engineInspectionTranscript = transcript
       engineInspectionFailure = engineFailure
       planReview = nil
+      plannedInstallName = OmarchyInstallName.base
       preparedPlan = nil
       planApproval = nil
       reusableAssets = nil
@@ -339,12 +343,13 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   // MARK: Plan preparation
 
   func preparePlan(
-    omarchyBytes: UInt64?,
+    sideBySide: Bool, omarchyBytes: UInt64?,
     progress: @escaping @Sendable (AssetProgressUpdate) -> Void
   ) async throws -> PlanPreparationDisplay {
     let (host, hasTranscript) = lock.withLock {
       let retained = (hostInspection, engineInspectionTranscript != nil)
       planReview = nil
+      plannedInstallName = OmarchyInstallName.base
       preparedPlan = nil
       planApproval = nil
       releaseConfiguration = nil
@@ -391,6 +396,14 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       reusableAssets = release.assets
       selectedLane = channel.rawValue
     }
+    // The engine refuses a second copy from an image without per-install file
+    // system identities; say so before the payload downloads.
+    if sideBySide,
+      (try? ImageFilesystemIdentity.supportsSecondCopy(
+        metadataURL: release.assets.metadata.fileURL)) != true
+    {
+      throw InstallerPlanPreparationError.secondCopyUnsupported
+    }
     // The payload is pinned by the verified catalog and does not depend on the
     // plan, so it downloads while the engine checks the Mac and the owner picks
     // a size. The session cancels it if this preparation fails.
@@ -421,7 +434,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       expectedDigest: stagedEngine.artifact.expectedDigest,
       expectedSizeBytes: stagedEngine.artifact.expectedSizeBytes
     )
-    let signedInspection = try await EngineInspectionRunner().inspect(archive)
+    // The inventory's layout digest binds the new install's name, which the
+    // engine takes from this release's metadata in every phase.
+    let signedInspection = try await EngineInspectionRunner().inspect(
+      archive, metadataURL: release.assets.metadata.fileURL)
     guard
       signedInspection.validated.deviceIdentifier
         == host.identity.deviceIdentifier,
@@ -435,10 +451,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
     progress(AssetProgressUpdate(stage: .planning, rows: collector.rows()))
 
-    // Existing installs are never replaced or joined: report them and let
-    // the session refuse.
     let existing = Self.existingInstalls(in: signedInspection.validated)
-    if !existing.isEmpty {
+    if !existing.isEmpty && !sideBySide {
       return .existingInstallChoice(existing)
     }
     let recommendation = try InstallerAllocationRecommendation(
@@ -450,6 +464,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       }
     )
     let candidate = recommendation.candidate
+    guard !sideBySide || (!existing.isEmpty && candidate.kind == "free") else {
+      throw InstallerAllocationRecommendationError.noEligibleCandidate
+    }
     let requestedLengthBytes = recommendation.requestedLengthBytes
 
     let prepared = try await InstallerPlanPreparationCoordinator()
@@ -473,11 +490,50 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       releaseConfiguration = configuration
     }
 
-    return .plan(
-      Self.planDisplay(
-        review: prepared.review, host: freshHost, recommendation: recommendation,
-        reservedBytes: planningReserve
-      ))
+    let display = Self.planDisplay(
+      review: prepared.review, host: freshHost, recommendation: recommendation,
+      reservedBytes: planningReserve,
+      keptOmarchyBytes: sideBySide
+        ? InstallerAllocationRecommendation.keptInstallBytes(inventory: inventory) : [],
+      existingInstalls: sideBySide ? existing : [],
+      engineInstallName: inventory.newInstallName
+    )
+    lock.withLock { plannedInstallName = display.installName }
+    return .plan(display)
+  }
+
+  func secondCopyAvailability() async -> SecondCopyAvailability {
+    guard let host = lock.withLock({ hostInspection }) else { return .unknown }
+    do {
+      let configuration = try InstallerReleaseConfigurationLocator().loadFromMainBundle()
+      let workspace = try installerWorkspace()
+      let channel = ReleaseChannelPreference().resolve(configuration: configuration)
+      let previouslyAccepted = try AcceptedCatalogIdentityStore(
+        directory: workspace.state,
+        channel: channel
+      ).load()
+      // Engine and metadata only; plan preparation reuses them. Nothing is
+      // recorded: the catalog is accepted when a plan is prepared.
+      let release = try await InstallerReleaseAssetCoordinator().prepareRelease(
+        InstallerReleasePreparationRequest(
+          host: host,
+          configuration: configuration,
+          channel: channel,
+          validationTime: Date(),
+          previouslyAcceptedCatalog: previouslyAccepted,
+          installerVersion: InstallerVersion.current(),
+          stagingDirectory: workspace.staging
+        ),
+        previouslyPrepared: lock.withLock { reusableAssets },
+        includePayload: false
+      )
+      lock.withLock { reusableAssets = release.assets }
+      return try ImageFilesystemIdentity.supportsSecondCopy(
+        metadataURL: release.assets.metadata.fileURL)
+        ? .available : .releaseUnsupported
+    } catch {
+      return .unknown
+    }
   }
 
   // MARK: Approval
@@ -710,7 +766,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         InstallationTimingHistory.recordCompleted(seconds: nonShrinkSeconds)
       }
     }
-    return Self.completionDisplay(progress, installConf: installConf)
+    // The engine's journal names what this run created; the plan's name
+    // only stands in for an engine that doesn't report one.
+    return Self.completionDisplay(
+      progress, installConf: installConf,
+      installName: progress.installName ?? lock.withLock { plannedInstallName })
   }
 
   // MARK: Display mapping
@@ -743,6 +803,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       supported: !blocked && engine?.support == .supported,
       blockingReason: blockingReason(host: host, engineFailure: engineFailure),
       existingInstalls: existing,
+      newInstallName: engine?.inventory?.newInstallName,
+      canInstallAlongside: !existing.isEmpty
+        && engine?.inventory.map {
+          InstallerAllocationRecommendation.canInstallAlongside(inventory: $0)
+        } == true,
       spaceShortfall: space?.shortfall,
       unsupportedModel: unsupportedModel,
       powerButtonGuide: MacPowerButtonGuide(
@@ -797,7 +862,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       .map { existing in
         ExistingInstallDisplay(
           sourceIdentifier: existing.sourceIdentifier,
-          sizeDescription: PlainLanguage.bytes(existing.lengthBytes)
+          sizeDescription: PlainLanguage.bytes(existing.lengthBytes),
+          name: existing.installName
         )
       }
   }
@@ -816,12 +882,19 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     review: InstallerPlanReview,
     host: AppleSiliconHostInspection,
     recommendation: InstallerAllocationRecommendation,
-    reservedBytes: UInt64 = 0
+    reservedBytes: UInt64 = 0,
+    keptOmarchyBytes: [UInt64] = [],
+    existingInstalls: [ExistingInstallDisplay] = [],
+    engineInstallName: String? = nil
   ) -> PlanDisplay {
     let length = review.plan.lengthBytes
+    // A side-by-side copy only uses free space, so the existing installs it
+    // keeps are drawn beside it and counted in the disk's total.
+    let kept = review.plan.candidateKind == "free" ? keptOmarchyBytes : []
     let total =
       review.plan.candidateKind == "free"
       ? host.storage.containerSizeBytes + recommendation.candidate.lengthBytes
+        + kept.reduce(0, +)
       : max(host.storage.containerSizeBytes, length)
 
     return PlanDisplay(
@@ -837,13 +910,21 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         && recommendation.candidate.sourceIdentifier == host.storage.physicalStoreIdentifier
         ? host.storage.containerFreeBytes - min(host.storage.containerFreeBytes, reservedBytes)
         : nil,
-      recommendedOmarchyBytes: recommendation.candidate.recommendedInstallBytes
+      recommendedOmarchyBytes: recommendation.candidate.recommendedInstallBytes,
+      keptOmarchyBytes: kept,
+      // The engine names a new install in free or resized space; the app's
+      // approximation stands in only for an engine that doesn't.
+      newInstallName: review.plan.candidateKind == "replace"
+        ? nil
+        : engineInstallName
+          ?? (kept.isEmpty ? nil : PlanDisplay.sideBySideName(existing: existingInstalls))
     )
   }
 
   static func completionDisplay(
     _ progress: InstallerExecutionProgress,
-    installConf: InstallConfHandoff = .recorded
+    installConf: InstallConfHandoff = .recorded,
+    installName: String = OmarchyInstallName.base
   ) -> CompletionDisplay {
     let handoff: HandoffDisplay?
     let warning = PlainLanguage.installConfWarning(installConf)
@@ -851,13 +932,15 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     case .enterRecovery:
       handoff = HandoffDisplay(
         headline: PlainLanguage.recoveryHeadline,
-        steps: PlainLanguage.recoverySteps(for: progress.requiredHumanSteps),
+        steps: PlainLanguage.recoverySteps(
+          for: progress.requiredHumanSteps, installName: installName),
         warning: warning
       )
     case .attachInstallationMedia:
       handoff = HandoffDisplay(
         headline: PlainLanguage.mediaHeadline,
-        steps: PlainLanguage.recoverySteps(for: progress.requiredHumanSteps),
+        steps: PlainLanguage.recoverySteps(
+          for: progress.requiredHumanSteps, installName: installName),
         warning: warning
       )
     default:

@@ -4,6 +4,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 import sys
 import tempfile
 import unittest
@@ -36,7 +37,7 @@ sys.path.insert(
 import omarchy_asahi  # noqa: E402
 import omarchy_execution  # noqa: E402
 import omarchy_stage1  # noqa: E402
-from omarchy_contract import ContractError, Journal  # noqa: E402
+from omarchy_contract import ContractError, Journal, normalized_inventory  # noqa: E402
 from omarchy_planner import (  # noqa: E402
     PlanningError,
     collect_existing_installs,
@@ -226,6 +227,160 @@ class DetectionTests(unittest.TestCase):
             candidates[0]["identity_digest"],
             candidates[1]["identity_digest"],
         )
+
+
+class NumberedCopyTests(unittest.TestCase):
+    def test_install_labels_are_the_base_name_or_a_numbered_copy(self):
+        from omarchy_planner import is_install_label
+
+        for label in ("Omarchy", "Omarchy 2", "Omarchy 3", "Omarchy 10"):
+            self.assertTrue(is_install_label(label, "Omarchy"), label)
+        for label in (
+            "Omarchy 1", "Omarchy 0", "Omarchy 02", "Omarchy  2",
+            "Omarchy2", "Omarchy Dev", "Omarchy 2 - Data", "omarchy",
+            "Omarchy \u0662", "Asahi Linux", "", None,
+        ):
+            self.assertFalse(is_install_label(label, "Omarchy"), label)
+        self.assertFalse(is_install_label("Omarchy", None))
+
+    def test_next_install_name_skips_every_name_in_use(self):
+        from omarchy_planner import next_install_name
+
+        def with_labels(*labels):
+            return [part(f"disk0s{index}", 0, 1, os=[stub_os(label)])
+                    for index, label in enumerate(labels)]
+
+        self.assertEqual(next_install_name([], "Omarchy"), "Omarchy")
+        self.assertEqual(
+            next_install_name(with_labels("Macintosh HD"), "Omarchy"),
+            "Omarchy",
+        )
+        self.assertEqual(
+            next_install_name(with_labels("Omarchy"), "Omarchy"), "Omarchy 2"
+        )
+        self.assertEqual(
+            next_install_name(with_labels("Omarchy", "Omarchy 2"), "Omarchy"),
+            "Omarchy 3",
+        )
+        self.assertEqual(
+            next_install_name(with_labels("Omarchy 2"), "Omarchy"), "Omarchy"
+        )
+        self.assertEqual(
+            next_install_name(with_labels("Omarchy", "Omarchy 3"), "Omarchy"),
+            "Omarchy 2",
+        )
+        # A partition label alone (no stub OS record yet) still counts.
+        self.assertEqual(
+            next_install_name([part("disk0s3", 0, 1, label="Omarchy")],
+                              "Omarchy"),
+            "Omarchy 2",
+        )
+
+    def test_a_numbered_copy_is_detected_next_to_the_first(self):
+        first = existing_install_parts(start=500 * GIB)
+        second = existing_install_parts(start=700 * GIB)
+        for index, item in enumerate(second):
+            item.name = f"disk0s{7 + index}"
+            item.uuid += "-B"
+        second[0].os = [stub_os(label="Omarchy 2", vgid="VGID-2")]
+        installer = FakeInstaller(first + second)
+        candidates = collect_existing_installs(
+            installer, "Omarchy", STUB_SIZE, ALIGN
+        )
+        self.assertEqual(
+            [candidate["source_identifier"] for candidate in candidates],
+            ["disk0s3", "disk0s7"],
+        )
+        self.assertEqual(
+            candidates[0]["identity_digest"],
+            replace_identity_digest(first, "Omarchy", "VGID-1"),
+        )
+        self.assertEqual(
+            candidates[1]["identity_digest"],
+            replace_identity_digest(second, "Omarchy 2", "VGID-2"),
+        )
+        self.assertEqual(
+            [candidate["install_name"] for candidate in candidates],
+            ["Omarchy", "Omarchy 2"],
+        )
+
+    def test_the_inventory_names_each_install_so_the_app_can_name_the_next(self):
+        # The app's OmarchyInstallName.next (Swift) must agree with
+        # next_install_name over the names the inventory reports, including
+        # two installs that share a name.
+        from omarchy_planner import next_install_name
+
+        cases = {
+            ("Omarchy",): "Omarchy 2",
+            ("Omarchy", "Omarchy"): "Omarchy 2",
+            ("Omarchy 2",): "Omarchy",
+            ("Omarchy", "Omarchy 3"): "Omarchy 2",
+        }
+        for labels, expected in cases.items():
+            with self.subTest(labels=labels):
+                parts = []
+                for index, label in enumerate(labels):
+                    members = existing_install_parts(start=(500 + 200 * index) * GIB)
+                    for offset, item in enumerate(members):
+                        item.name = f"disk0s{3 + 4 * index + offset}"
+                        item.uuid += f"-{index}"
+                    members[0].os = [stub_os(label=label, vgid=f"VGID-{index}")]
+                    parts.extend(members)
+                installer = FakeInstaller(parts)
+                inventory = collect_inventory(installer, [], [], STUB_SIZE, ALIGN)
+                names = [candidate["install_name"] for candidate in inventory["candidates"]
+                         if candidate["kind"] == "replace"]
+                self.assertEqual(sorted(names), sorted(labels))
+                self.assertEqual(next_install_name(installer.parts, "Omarchy"), expected)
+                self.assertEqual(inventory["new_install_name"], expected)
+                normalized = normalized_inventory(
+                    inventory["system_store_identifier"], inventory["candidates"],
+                    inventory["new_install_name"])
+                self.assertEqual(sorted(candidate["install_name"] for candidate in normalized["candidates"]),
+                                 sorted(labels))
+                self.assertEqual(normalized["new_install_name"], expected)
+
+    def test_the_inventory_reports_the_new_name_over_every_label(self):
+        # The engine, not the app, names the new copy: a leftover stub or an
+        # unrelated volume holding "Omarchy 2" is no complete install, so the
+        # replace candidates alone would say "Omarchy 2"; the engine makes
+        # "Omarchy 3" and the inventory says so.
+        complete = existing_install_parts(start=500 * GIB)
+        leftover_stub = part(
+            "disk0s7", 700 * GIB, 500 * MIB, type="Apple_APFS",
+            uuid="UUID-LEFTOVER", os=[stub_os(label="Omarchy 2", vgid="VGID-2")],
+            container={"ContainerReference": "disk5"},
+        )
+        unrelated_volume = part(
+            "disk0s7", 700 * GIB, 50 * GIB, type="Apple_APFS",
+            uuid="UUID-DATA", label="Omarchy 2",
+        )
+        for extra in (leftover_stub, unrelated_volume):
+            with self.subTest(extra=extra.uuid):
+                installer = FakeInstaller(complete + [extra])
+                inventory = collect_inventory(installer, [], [], STUB_SIZE, ALIGN)
+                self.assertEqual(
+                    [candidate.get("install_name") for candidate in inventory["candidates"]
+                     if candidate["kind"] == "replace"],
+                    ["Omarchy"],
+                )
+                self.assertEqual(inventory["new_install_name"], "Omarchy 3")
+        self.assertEqual(
+            collect_inventory(FakeInstaller([]), [], [], STUB_SIZE, ALIGN)["new_install_name"],
+            "Omarchy",
+        )
+
+    def test_lookalike_labels_are_not_detected(self):
+        for label in ("Omarchy 02", "Omarchy 1", "Omarchy Dev", "Omarchy2"):
+            members = existing_install_parts()
+            members[0].os = [stub_os(label=label)]
+            self.assertEqual(
+                collect_existing_installs(
+                    FakeInstaller(members), "Omarchy", STUB_SIZE, ALIGN
+                ),
+                [],
+                label,
+            )
 
 
 class ReplacePlanTests(unittest.TestCase):
@@ -516,8 +671,9 @@ class ReplaceStageSequenceTests(unittest.TestCase):
 
 
 class RemoveExistingInstallTests(unittest.TestCase):
-    def _adapter_and_plan(self):
+    def _adapter_and_plan(self, label="Omarchy"):
         members = existing_install_parts()
+        members[0].os = [stub_os(label=label)]
         installer = FakeInstaller(members)
         actions = []
 
@@ -558,11 +714,27 @@ class RemoveExistingInstallTests(unittest.TestCase):
             length_bytes=span // ALIGN * ALIGN,
             minimum_install_bytes=STUB_SIZE + 64 * GIB,
             candidate_identity_digest=replace_identity_digest(
-                members, "Omarchy", "VGID-1"
+                members, label, "VGID-1"
             ),
             plan_digest="d" * 64,
         )
         return adapter, plan, actions, members
+
+    def test_removal_recognizes_a_numbered_side_by_side_copy(self):
+        adapter, plan, actions, _ = self._adapter_and_plan(label="Omarchy 2")
+        adapter.remove_existing_install(plan)
+        self.assertEqual(actions[0], ("apfs", "deleteContainer", "disk4"))
+
+    def test_removal_binds_the_numbered_label_into_the_identity(self):
+        adapter, plan, actions, members = self._adapter_and_plan(
+            label="Omarchy 2"
+        )
+        plan.candidate_identity_digest = replace_identity_digest(
+            members, "Omarchy", "VGID-1"
+        )
+        with self.assertRaises(omarchy_asahi.AsahiAdapterError):
+            adapter.remove_existing_install(plan)
+        self.assertEqual(actions, [])
 
     def test_removal_erases_by_uuid_and_verifies_the_freed_extent(self):
         adapter, plan, actions, members = self._adapter_and_plan()
@@ -636,6 +808,107 @@ class RemoveExistingInstallTests(unittest.TestCase):
         ):
             adapter.remove_existing_install(plan)
         self.assertEqual(actions, [])
+
+
+class DifferentlyNamedPayloadTests(unittest.TestCase):
+    """A payload whose default_os_name differs from the engine bundle's
+    ("Omarchy Dev"): existing installs are still found by the bundled name,
+    and the new install's name, which the layout digest binds, comes from
+    the payload's metadata in every phase."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def _metadata(self, name):
+        data = FakeInstaller([]).data
+        data["os_list"][0]["default_os_name"] = name
+        return data
+
+    def _installer(self, members, data):
+        installer = FakeInstaller(members)
+        installer.data = data
+        return installer
+
+    def _digest(self, installer, label):
+        inventory = collect_inventory(
+            installer, [], [], STUB_SIZE, ALIGN, existing_install_label=label
+        )
+        # The whole record the runtime journals, new_install_name included:
+        # it is part of the layout digest both phases must agree on.
+        return normalized_inventory(
+            inventory["system_store_identifier"],
+            inventory["candidates"],
+            inventory.get("new_install_name"),
+        )
+
+    def _phase(self, mode, members, *, payload_metadata=True):
+        from omarchy_runtime import EngineRuntime
+
+        values = {"OMARCHY_ENGINE_JOURNAL": str(self.root / f"{mode}.jsonl")}
+        if payload_metadata:
+            values["OMARCHY_ENGINE_METADATA"] = str(self.root / "metadata.json")
+        runtime = EngineRuntime(mode=mode, values=values)
+        with patch(
+            "omarchy_runtime.omarchy_asahi.load_metadata",
+            return_value=self._metadata("Omarchy Dev"),
+        ):
+            data = runtime.metadata(self._metadata("Omarchy"))
+        return self._digest(
+            self._installer(members, data), runtime.existing_install_label
+        )
+
+    def test_plan_and_install_approve_the_same_name_for_a_renamed_payload(self):
+        members = existing_install_parts()
+        inspected = self._phase("inspect", members)
+        planned = self._phase("plan", members)
+        installing = self._phase("install", members)
+        self.assertIn("replace", [c["kind"] for c in installing["candidates"]])
+        self.assertEqual(installing["new_install_name"], "Omarchy Dev")
+        self.assertEqual(planned["new_install_name"], "Omarchy Dev")
+        self.assertEqual(planned["layout_digest"], inspected["layout_digest"])
+        self.assertEqual(installing["layout_digest"], planned["layout_digest"])
+
+    def test_planning_from_the_bundled_metadata_binds_another_name(self):
+        # An app that supplies no metadata to planning: the bundled name is
+        # planned and the install computes the payload's, so the unchanged
+        # disk would be refused as changed. Apps that predate the field are
+        # turned away by the engine's minimum_app_version.
+        members = existing_install_parts()
+        planned = self._phase("plan", members, payload_metadata=False)
+        installing = self._phase("install", members)
+        self.assertEqual(planned["new_install_name"], "Omarchy 2")
+        self.assertNotEqual(installing["layout_digest"], planned["layout_digest"])
+
+    def test_the_payload_name_alone_used_to_drop_the_existing_install(self):
+        members = existing_install_parts()
+        planned = self._digest(
+            self._installer(members, self._metadata("Omarchy")), None
+        )
+        renamed = self._digest(
+            self._installer(members, self._metadata("Omarchy Dev")), None
+        )
+        self.assertNotIn("replace", [c["kind"] for c in renamed["candidates"]])
+        self.assertNotEqual(renamed["layout_digest"], planned["layout_digest"])
+
+    def test_a_real_layout_change_still_changes_the_digest(self):
+        planned = self._phase("plan", existing_install_parts())
+        changed = existing_install_parts()
+        changed[-1].size -= 16 * MIB
+        installing = self._phase("install", changed)
+        self.assertNotEqual(installing["layout_digest"], planned["layout_digest"])
+
+    def test_bundled_label_comes_from_the_single_omarchy_target(self):
+        from omarchy_planner import existing_install_label
+
+        data = {"os_list": [{"omarchy_target": "apple-silicon-full-os",
+                             "default_os_name": "Omarchy"}]}
+        self.assertEqual(existing_install_label(data), "Omarchy")
+        self.assertIsNone(existing_install_label({"os_list": []}))
+        self.assertIsNone(existing_install_label(None))
+        twice = {"os_list": data["os_list"] * 2}
+        self.assertIsNone(existing_install_label(twice))
 
 
 if __name__ == "__main__":

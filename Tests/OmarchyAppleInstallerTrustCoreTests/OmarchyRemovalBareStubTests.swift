@@ -1306,7 +1306,8 @@
         minimumContainerBytes: minContainer,
         identityDigest: candidateIdentityDigest,
         recommendedInstallBytes: nil,
-        recommendedContainerBytes: nil
+        recommendedContainerBytes: nil,
+        installName: nil
       )
       let rawInventory = EngineInventoryMessage(
         layoutDigest: "",

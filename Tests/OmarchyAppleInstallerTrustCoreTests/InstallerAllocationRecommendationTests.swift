@@ -669,6 +669,63 @@ final class InstallerAllocationRecommendationTests: XCTestCase {
     }
   }
 
+  func testSideBySideRequiresUsableFreeSpaceEvenWhenResizeIsAvailable() {
+    let existing = candidate(
+      kind: "replace", source: "disk0s4", length: 200 * gib, minimumInstall: 64 * gib,
+      identityDigest: "sha256:" + String(repeating: "9", count: 64))
+    let resize = candidate(
+      kind: "resize", source: "disk0s2", length: 400 * gib,
+      minimumInstall: 64 * gib, minimumContainer: 100 * gib)
+    let small = candidate(
+      kind: "free", source: "disk0s5", length: 32 * gib, minimumInstall: 64 * gib)
+    let free = candidate(
+      kind: "free", source: "disk0s5", length: 128 * gib, minimumInstall: 64 * gib)
+    for candidates in [[existing], [existing, resize], [existing, resize, small]] {
+      XCTAssertFalse(
+        InstallerAllocationRecommendation.canInstallAlongside(inventory: inventory(candidates)))
+    }
+    XCTAssertTrue(
+      InstallerAllocationRecommendation.canInstallAlongside(
+        inventory: inventory([existing, resize, free])))
+  }
+
+  func testKeptInstallBytesLeaveOutTheFreeSpaceAReplaceExtentAbsorbs() {
+    func at(_ offset: UInt64, _ candidate: ValidatedEngineCandidate) -> ValidatedEngineCandidate {
+      ValidatedEngineCandidate(
+        kind: candidate.kind, sourceIdentifier: candidate.sourceIdentifier, offsetBytes: offset,
+        lengthBytes: candidate.lengthBytes, minimumInstallBytes: candidate.minimumInstallBytes,
+        minimumContainerBytes: candidate.minimumContainerBytes,
+        identityDigest: candidate.identityDigest)
+    }
+    let digest = "sha256:" + String(repeating: "9", count: 64)
+    // The engine folds the free rows after an install's root into its
+    // replace extent: 545 GB installed plus the 245 GB free after it.
+    let existing = at(
+      200 * gib,
+      candidate(
+        kind: "replace", source: "disk0s4", length: 790 * gib, minimumInstall: 64 * gib,
+        identityDigest: digest))
+    let free = at(
+      745 * gib,
+      candidate(kind: "free", source: "disk0s8", length: 245 * gib, minimumInstall: 64 * gib))
+    XCTAssertEqual(
+      InstallerAllocationRecommendation.keptInstallBytes(inventory: inventory([existing, free])),
+      [545 * gib])
+    let alone = at(
+      200 * gib,
+      candidate(
+        kind: "replace", source: "disk0s4", length: 545 * gib, minimumInstall: 64 * gib,
+        identityDigest: digest))
+    let elsewhere = at(
+      900 * gib,
+      candidate(kind: "free", source: "disk0s9", length: 64 * gib, minimumInstall: 64 * gib))
+    XCTAssertEqual(
+      InstallerAllocationRecommendation.keptInstallBytes(inventory: inventory([alone, elsewhere])),
+      [545 * gib])
+    XCTAssertEqual(
+      InstallerAllocationRecommendation.keptInstallBytes(inventory: inventory([free])), [])
+  }
+
   func testReplaceCandidateIsNeverAutoSelected() throws {
     let replace = candidate(
       kind: "replace",

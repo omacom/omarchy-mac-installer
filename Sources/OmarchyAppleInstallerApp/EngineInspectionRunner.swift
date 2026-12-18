@@ -8,18 +8,23 @@ struct EngineInspectionRunner: Sendable {
     return try await inspect(archive, in: scratch)
   }
 
+  /// `metadataURL` is the selected release's verified metadata: the
+  /// inventory names the new install from it, as planning and the install do.
   func inspect(
-    _ archive: PinnedAsahiEngineArchive
+    _ archive: PinnedAsahiEngineArchive,
+    metadataURL: URL? = nil
   ) async throws -> EngineInspectionResult {
-    try await inspect(archive, in: scratchDirectory())
+    try await inspect(archive, metadataURL: metadataURL, in: scratchDirectory())
   }
 
   private func inspect(
     _ archive: PinnedAsahiEngineArchive,
+    metadataURL: URL? = nil,
     in scratch: URL
   ) async throws -> EngineInspectionResult {
     let transcript = try await PinnedAsahiEngineExecutor().inspect(
       archive,
+      metadataURL: metadataURL,
       in: scratch
     )
     return EngineInspectionResult(

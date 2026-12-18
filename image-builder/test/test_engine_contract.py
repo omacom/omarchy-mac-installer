@@ -87,6 +87,7 @@ sys.modules["stub"] = SimpleNamespace(StubInstaller=StubInstaller)
 sys.modules["util"] = SimpleNamespace(align_down=lambda value, align=16384: value & ~(align - 1))
 sys.path.insert(0, str(ENGINE / "overlay/src"))
 import omarchy_asahi  # noqa: E402
+import omarchy_identity  # noqa: E402
 
 
 def engine_metadata(package: str) -> dict:
@@ -100,13 +101,14 @@ def engine_metadata(package: str) -> dict:
     return metadata
 
 
-def written_metadata(package: str, out: Path, recovery_digest: str = "") -> dict:
+def written_metadata(package: str, out: Path, recovery_digest: str = "", filesystem_identity: str = "") -> dict:
     """The installer_data.json build-mac-image writes for PACKAGE."""
     candidates = out.parent / "metadata-set"
     candidates.mkdir(exist_ok=True)
     (candidates / "import.json").write_text("{}")
-    subprocess.run(["bash", "-c", 'source "$1" && candidates="$4" && field() { printf %s "$recovery_digest"; }; recovery_digest="$5"; write_installer_data "$2" "$3"', "bash",
-                    str(ROOT / "bin/build-mac-image"), package, str(out), str(candidates), recovery_digest], check=True)
+    subprocess.run(["bash", "-c", 'source "$1" && candidates="$4" && field() { printf %s "$recovery_digest"; }; recovery_digest="$5"; filesystem_identity="$6"; write_installer_data "$2" "$3"', "bash",
+                    str(ROOT / "bin/build-mac-image"), package, str(out), str(candidates), recovery_digest,
+                    filesystem_identity], check=True)
     return json.loads(out.read_text())
 
 
@@ -129,6 +131,22 @@ def engine_admits(metadata: Path, payload: Path, device_class: str = "j314sap", 
         if adapter.osins is not None and getattr(adapter.osins, "pkg", None) is not None:
             adapter.osins.pkg.close()
     return chosen
+
+
+def restampable_images() -> dict[str, bytes]:
+    """Boot and Root images whose superblocks the engine can restamp: the
+    engine's own synthetic ext4 (metadata_csum, sparse_super backups) and
+    btrfs superblocks, with the image's fixed UUIDs and labels."""
+    sys.path.insert(0, str(ENGINE / "overlay/tests"))
+    try:
+        from test_omarchy_identity import btrfs_superblock, ext4_image
+    finally:
+        sys.path.remove(str(ENGINE / "overlay/tests"))
+    assert check.BOOT_UUID == omarchy_identity.LEGACY_BOOT_UUID
+    assert check.ROOT_UUID == omarchy_identity.LEGACY_ROOT_UUID
+    root = bytearray(0x20000)
+    root[0x10000:0x11000] = btrfs_superblock(0x10000)
+    return {"boot.img": bytes(ext4_image()), "root.img": bytes(root)}
 
 
 def engine_firmware_table():
@@ -214,6 +232,37 @@ class EngineContractTest(unittest.TestCase):
         # table never makes 26.6.2 its default, and a forced pick is refused before any disk change.
         with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "no esp/aurora/stage1-j613.bin"):
             engine_admits(metadata, payload, "j613ap", "26.6.2")
+
+    def test_per_install_identities_pass_builder_check_and_engine_admission(self):
+        metadata = self.out / "installer_data.json"
+        written = written_metadata(NAME, metadata, filesystem_identity=check.FILESYSTEM_IDENTITY)
+        self.assertEqual(written, check.expected_metadata(NAME, filesystem_identity=True))
+        self.assertEqual(written["os_list"][0]["filesystem_identity"], "omarchy-per-install-v1")
+        build = (ROOT / "bin/build-mac-image").read_text()
+        self.assertIn(f"FILESYSTEM_IDENTITY={check.FILESYSTEM_IDENTITY}\n", build)
+        payload = self.out / NAME
+        # Preflight rehearses the restamp and the ESP rewrite, so the stand-in
+        # images (no ext4 geometry) and a kernel image that doesn't boot root
+        # by UUID are refused before any disk change.
+        fixtures.write_payload(payload, check.BOOT_UUID, check.ROOT_UUID)
+        check.check_payload("edge", payload, metadata)
+        with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "can't be given their own identities"):
+            engine_admits(metadata, payload, "j314sap")
+        fixtures.write_payload(payload, check.BOOT_UUID, check.ROOT_UUID, extra=restampable_images())
+        with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "does not boot the image's root"):
+            engine_admits(metadata, payload, "j314sap")
+        uki = fixtures.payload_pe(f".linux\0.cmdline\0root=UUID={check.ROOT_UUID} rw\0.initrd\0".encode())
+        fixtures.write_payload(payload, check.BOOT_UUID, check.ROOT_UUID, extra={
+            **restampable_images(), "esp/EFI/Linux/omarchy_linux-aurora.efi": uki})
+        check.check_payload("edge", payload, metadata)
+        self.assertEqual(engine_admits(metadata, payload, "j314sap"), [["13.5", "14.8.3", "26.5.1", "26.6.2"]])
+        template = json.loads(metadata.read_text())["os_list"][0]
+        template["filesystem_identity"] = "omarchy-per-install-v9"
+        metadata.write_text(json.dumps({"os_list": [template]}))
+        with self.assertRaisesRegex(check.CheckError, "is not the installer_data"):
+            check.check_payload("edge", payload, metadata)
+        with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "identity contract"):
+            engine_admits(metadata, payload, "j314sap")
 
     def test_native_recovery_input_passes_builder_and_engine_admission(self):
         recovery = self.out / "recovery"
