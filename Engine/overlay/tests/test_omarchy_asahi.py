@@ -3231,6 +3231,32 @@ class BoardStage1Tests(unittest.TestCase):
             require_aurora_stage1("j714sap", "27.2", None)
         require_aurora_stage1("j714sap", "27.2", None, confined, True)
 
+    def test_every_board_in_every_27_2_row_is_held_to_an_aurora_stage1(self):
+        # Every M5 and M6 board across all 27.2 restore rows (26B123, 26B7124,
+        # 26B8125) must be in AURORA_STAGE1_ONLY so an unread chip ID never
+        # falls through to asahi's Stage 1 and unqualified payloads refuse.
+        patch_text = (Path(__file__).resolve().parents[2]
+                      / "patches/0001-omarchy-engine-runtime.patch").read_text()
+        rows = list(re.finditer(r'^\+    IPSW\("27\.2",.*?\[([^\]]*)\]', patch_text, re.M | re.S))
+        self.assertEqual(len(rows), 3)
+        boards = [board for row in rows for board in re.findall(r'"([jk][0-9]+[a-z]*ap)"', row[1])]
+        expected = {
+            "j704ap", "j813ap", "j815ap",
+            "j714sap", "j714cap", "j716sap", "j716cap", "j775cap", "j775dap", "j873sap",
+            "k114cap", "k114sap", "k116cap", "k116sap",
+            "j804ap", "j833ctap", "j873gap",
+        }
+        self.assertEqual(set(boards), expected)
+        confined = ConfinedStage1("esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin")
+        for board in sorted(expected):
+            with self.subTest(board):
+                self.assertIn("27.2", AURORA_STAGE1_ONLY.get(board, ()))
+                with self.assertRaisesRegex(AsahiAdapterError, "not qualified"):
+                    require_aurora_stage1(board, "27.2", None, confined, False)
+                with self.assertRaisesRegex(AsahiAdapterError, "no qualified Aurora Stage 1"):
+                    require_aurora_stage1(board, "27.2", None)
+                require_aurora_stage1(board, "27.2", None, confined, True)
+
     def test_the_macho_stage1_contract_names_board_and_firmware(self):
         contract = {"aura_macho_stage1": {"kind": "aura-macho-v1",
                                           "qualified_machines": {"j815ap": ["27.2"]}}}

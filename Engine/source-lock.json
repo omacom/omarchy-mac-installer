@@ -141,7 +141,7 @@
     }
   },
   "downstream_overlay": {
-    "version": "v0.9.2-omarchy.20261217.dd6c8c4a0e4a",
+    "version": "v0.9.2-omarchy.20261218.d81d5988c407",
     "capability": "candidate_bound_full_os_stage_one_authenticated_recovery",
     "minimum_app_version": "2.3.0",
     "engine_modes": [
@@ -151,7 +151,7 @@
     ],
     "patch": {
       "path": "patches/0001-omarchy-engine-runtime.patch",
-      "sha256": "70250044fc303278785ab9d621169f5bb9094d6674a21816050b5a83d9e66811"
+      "sha256": "22b5fb4fa7985508a520057eedb4a8e10fbd222048b1b6988c5edbd1325e8d84"
     },
     "files": [
       {
@@ -175,8 +175,8 @@
       {
         "path": "overlay/src/omarchy_asahi.py",
         "destination": "src/omarchy_asahi.py",
-        "sha256": "74a05bd51e1698055f16294b9dd9346699f76e698f27f04f5ed0b16e91d20d64",
-        "size_bytes": 122246
+        "sha256": "b6744c04390aae042793143a02c58adf0bdef3b28a039a85df06b43f31a89252",
+        "size_bytes": 122634
       },
       {
         "path": "overlay/src/omarchy_contract.py",
@@ -217,8 +217,8 @@
       {
         "path": "overlay/tests/test_omarchy_asahi.py",
         "destination": "tests/test_omarchy_asahi.py",
-        "sha256": "43b4b8a9e6379fc2db407aaa8051205d8d2161f4a9219f33d788290e59518b12",
-        "size_bytes": 196651
+        "sha256": "49226ea1b0b8855bdbad6493fefa5d63801324ca9e261bc91ded1d61d4bb3966",
+        "size_bytes": 198280
       },
       {
         "path": "overlay/tests/test_omarchy_contract.py",
@@ -319,8 +319,8 @@
       {
         "path": "overlay/tests/test_omarchy_firmware.py",
         "destination": "tests/test_omarchy_firmware.py",
-        "sha256": "ee9d626031e19d09c03d643161ac7d6b6264de624e8eb14b444adcd9dca3859d",
-        "size_bytes": 19387
+        "sha256": "9a2bba23e7381baf3075ff773cee9f5dc936bd56a48363ab6021a888b59ca9ab",
+        "size_bytes": 24126
       },
       {
         "path": "overlay/src/omarchy_als.py",
@@ -557,9 +557,9 @@
     }
   ],
   "validation_artifact": {
-    "filename": "installer-v0.9.2-omarchy.20261217.dd6c8c4a0e4a.tar.gz",
-    "size_bytes": 17926563,
-    "sha256": "63f57af0042cba25b107b4675adf62a5176be46a24bde877d5747674dde596b3",
+    "filename": "installer-v0.9.2-omarchy.20261218.d81d5988c407.tar.gz",
+    "size_bytes": 17927116,
+    "sha256": "519a12645d15d608009bc3bf6dba305a8fbca064427ffc2d7a8c0eb284ee7076",
     "reproducibility_scope": "two-identical-python-overlay-repacks-authenticated-base",
     "signature": "absent",
     "metadata_sha256": "2e6181ce6b6e17c11039e04bfadade8d10ae0e11889885ad8c9960b68f179a5d"
@@ -586,7 +586,7 @@
           "upstream_base_sha256": "c8d4d2a80f3a88a9ba4d6d4024c0001062e35d15d72ae530681a0612e6525984",
           "upstream_sha256": "894fb8cd2ffc672bb96a14969ee9de2879d250c8c5990fee122ccf66d9b50024",
           "base_sha256": "95760ed02d44b5457acb81559a4e2d892ffbb7f0f2b7417c0b2eb02937945ae7",
-          "sha256": "843a37b9b47c1103a53bf948e7cf4cec7ee397efe6b8c4ea28715b21195bc768"
+          "sha256": "5a50025281b61d0a83abc99ebdd2d5c58d61e910177d8a22da414fa3dd7868cd"
         }
       ]
     },

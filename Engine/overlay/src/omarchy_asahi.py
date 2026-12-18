@@ -667,8 +667,23 @@ def board_stage1(device_class, os_firmware, members=(), *, common_allowed=False)
 # was brought up on, and an unread chip ID must refuse rather than fall through
 # to asahi's Stage 1.
 AURORA_STAGE1_ONLY = {
+    "j704ap": ("27.2",),
+    "j714cap": ("27.2",),
     "j714sap": ("27.2",),
+    "j716cap": ("27.2",),
+    "j716sap": ("27.2",),
+    "j775cap": ("27.2",),
+    "j775dap": ("27.2",),
+    "j804ap": ("27.2",),
+    "j813ap": ("27.2",),
     "j815ap": ("27.2",),
+    "j833ctap": ("27.2",),
+    "j873gap": ("27.2",),
+    "j873sap": ("27.2",),
+    "k114cap": ("27.2",),
+    "k114sap": ("27.2",),
+    "k116cap": ("27.2",),
+    "k116sap": ("27.2",),
 }
 
 

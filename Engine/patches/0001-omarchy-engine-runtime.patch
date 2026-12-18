@@ -35,7 +35,7 @@ index 21031fd..76c0935 100755
  
  echo "Packaging installer..."
 diff --git a/src/main.py b/src/main.py
-index 88dd2ab..47aad7c 100644
+index 88dd2ab..8b0753f 100644
 --- a/src/main.py
 +++ b/src/main.py
 @@ -4,11 +4,16 @@ import os, os.path, shlex, subprocess, sys, time, termios, json, getpass, report
@@ -55,7 +55,7 @@ index 88dd2ab..47aad7c 100644
  
  # Minimum free space to leave when resizing, to allow for OS upgrades
  MIN_FREE_OS = psize("38GB")
-@@ -49,9 +54,30 @@ CHIP_MIN_VER = {
+@@ -49,9 +54,46 @@ CHIP_MIN_VER = {
      0x6030: "14.8.3",   # T6030, M3 Pro
      0x6031: "14.8.3",   # T6031, M3 Max (16-core)
      0x6034: "14.8.3",   # T6034, M3 Max (14-core)
@@ -65,6 +65,7 @@ index 88dd2ab..47aad7c 100644
 +    0x8132: "26.6",     # T8132, M4
 +    0x8142: "26.5.1",   # T8142, M5
 +    0x8140: "26.6",     # T8140, A18 Pro
++    0x8152: "27.0",     # T8152, M6
  }
  
  DEVICES = {
@@ -81,12 +82,27 @@ index 88dd2ab..47aad7c 100644
 +    "j616cap":  Device("26.6.2", False),  # MacBook Pro (16-inch, M4 Max, 2024)
 +    "j773sap":  Device("26.6.2", False),  # Mac mini (M4 Pro, 2024)
 +    "j575cap":  Device("26.6.2", False),  # Mac Studio (M4 Max, 2025)
-+    "j714sap":  Device("27.2", False),  # MacBook Pro (14-inch, M5 Pro, 2026)
++    "j704ap":   Device("27.2", False),  # MacBook Pro (14-inch, M5, 2025)
++    "j813ap":   Device("27.2", False),  # MacBook Air (13-inch, M5, 2026)
 +    "j815ap":   Device("27.2", False),  # MacBook Air (15-inch, M5, 2026)
++    "j714sap":  Device("27.2", False),  # MacBook Pro (14-inch, M5 Pro, 2026)
++    "j714cap":  Device("27.2", False),  # MacBook Pro (14-inch, M5 Max, 2026)
++    "j716sap":  Device("27.2", False),  # MacBook Pro (16-inch, M5 Pro, 2026)
++    "j716cap":  Device("27.2", False),  # MacBook Pro (16-inch, M5 Max, 2026)
++    "j775cap":  Device("27.2", False),  # Mac Studio (M5 Max, 2026)
++    "j775dap":  Device("27.2", False),  # Mac Studio (M5 Ultra, 2026)
++    "j873sap":  Device("27.2", False),  # Mac mini (M5 Pro, 2026)
++    "k114cap":  Device("27.2", False),  # MacBook Pro (14-inch OLED, M5 Max, 2026)
++    "k114sap":  Device("27.2", False),  # MacBook Pro (14-inch OLED, M5 Pro, 2026)
++    "k116cap":  Device("27.2", False),  # MacBook Pro (16-inch OLED, M5 Max, 2026)
++    "k116sap":  Device("27.2", False),  # MacBook Pro (16-inch OLED, M5 Pro, 2026)
++    "j804ap":   Device("27.2", False),  # MacBook Pro (14-inch, M6)
++    "j833ctap": Device("27.2", False),  # iMac (24-inch, M6)
++    "j873gap":  Device("27.2", False),  # Mac mini (M6)
      "j274ap":   Device("11.0", False),  # Mac mini (M1, 2020)
      "j293ap":   Device("11.0", False),  # MacBook Pro (13-inch, M1, 2020)
      "j313ap":   Device("11.0", False),  # MacBook Air (M1, 2020)
-@@ -95,6 +121,36 @@ if os.environ.get("ALLOW_VM", None):
+@@ -95,6 +137,58 @@ if os.environ.get("ALLOW_VM", None):
      DEVICES["vma2macosap"] = Device("12.0", False)
  
  IPSW_VERSIONS = [
@@ -109,21 +125,43 @@ index 88dd2ab..47aad7c 100644
 +          "j604ap", "j623ap", "j624ap", "j713ap", "j715ap", "j773gap",
 +          "j614sap", "j614cap", "j616sap", "j616cap", "j773sap", "j575cap"],
 +         "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"),
-+    # M5 Macs (J714s on T6050, J815 on T8142) install on macOS 27.2 (26B123) only.
-+    # Source: aurora-silicon/aurora-installer asahi_firmware/restore-images.json (03d8c976be17)
-+    # and macOS/scripts/restore-image-firmware.json (12fa96a48b21): build 26B123, 25,595,669,503
-+    # bytes, BuildManifest.plist sha256 0fbfae04175cde81ef36d273aa280d39ffe5a54eacba8494b45a59daca462510.
++    # M5 and M6 Macs install on their pinned macOS 27.2 restore images only.
++    # Source: aurora-silicon/aurora-installer (75eeb669, MIT):
++    # macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift,
++    # asahi_firmware/restore-images.json, macOS/scripts/restore-image-firmware.json.
++    # 26B123: 25,595,669,503 bytes, BuildManifest.plist sha256
++    # 0fbfae04175cde81ef36d273aa280d39ffe5a54eacba8494b45a59daca462510.
 +    IPSW("27.2",
 +         "27.2",
 +         "mBoot-20457.41.3",
 +         "26.2.123.0.0,0",
 +         False,
-+         ["j714sap", "j815ap"],
++         ["j704ap", "j813ap", "j815ap",
++          "j714sap", "j714cap", "j716sap", "j716cap",
++          "j775cap", "j775dap", "j873sap", "j873gap"],
 +         "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw"),
++    # 26B7124 (M6 MacBook Pro 14-inch J804, M6 iMac 24-inch J833ct): 20,867,518,362 bytes,
++    # BuildManifest.plist sha256 dae2da742c988127b02cd5273c0ac070d89779bb738fb7331dfef5a9874fc6e3.
++    IPSW("27.2",
++         "27.0",
++         "mBoot-20457.1.29",
++         "26.2.124.7.0,0",
++         False,
++         ["j804ap", "j833ctap"],
++         "https://updates.cdn-apple.com/2026FallFCS/04f50f4e-1485-4efb-bd81-f3d743fdff4a/UniversalMac_27.2_26B7124_Restore.ipsw"),
++    # 26B8125 (M5 Pro/Max OLED K114/K116): 20,928,022,286 bytes,
++    # BuildManifest.plist sha256 9316576826c0fc69beb12b45fffa5657f003b63b4a9d44248634fc042cecd5a2.
++    IPSW("27.2",
++         "27.0",
++         "iBoot-13822.120.5",
++         "26.2.125.8.0,0",
++         False,
++         ["k114cap", "k114sap", "k116cap", "k116sap"],
++         "https://updates.cdn-apple.com/2026FallFCS/b83bb963-ebd8-4608-8b5d-fdc70cb24927/UniversalMac_27.2_26B8125_Restore.ipsw"),
      IPSW("12.3.1",
           "12.1",
           "iBoot-7459.101.3",
-@@ -128,7 +184,10 @@ IPSW_VERSIONS = [
+@@ -128,7 +222,10 @@ IPSW_VERSIONS = [
  class InstallerMain:
      def __init__(self, version):
          self.version = version
@@ -134,7 +172,7 @@ index 88dd2ab..47aad7c 100644
          self.credentials_validated = False
          self.expert = False
          self.ipsw = None
-@@ -585,20 +644,11 @@ class InstallerMain:
+@@ -585,20 +682,11 @@ class InstallerMain:
          self.step2(report=True)
  
      def choose_ipsw(self, supported_fw=None):
@@ -160,7 +198,7 @@ index 88dd2ab..47aad7c 100644
  
          minver.sort(key=lambda ipsw: split_ver(ipsw.version))
  
-@@ -812,18 +862,15 @@ class InstallerMain:
+@@ -812,18 +900,15 @@ class InstallerMain:
          else:
              target = resizable[0]
  
@@ -188,7 +226,7 @@ index 88dd2ab..47aad7c 100644
  
          min_perc = 100 * min_size / total
  
-@@ -922,6 +969,25 @@ class InstallerMain:
+@@ -922,6 +1007,25 @@ class InstallerMain:
  
          return True
  
@@ -214,7 +252,7 @@ index 88dd2ab..47aad7c 100644
      def action_select_disk(self):
          choices = {"1": "Internal storage"}
  
-@@ -939,21 +1005,22 @@ class InstallerMain:
+@@ -939,21 +1043,22 @@ class InstallerMain:
          return True
  
      def main(self):
@@ -250,7 +288,7 @@ index 88dd2ab..47aad7c 100644
              p_message("By default, this installer will hide certain advanced options that")
              p_message("are only useful for Asahi Linux developers. You can enable expert mode")
              p_message("to show them. Do not enable this unless you know what you are doing.")
-@@ -970,7 +1037,19 @@ class InstallerMain:
+@@ -970,7 +1075,19 @@ class InstallerMain:
  
          self.chip_min_ver = CHIP_MIN_VER.get(self.sysinfo.chip_id, None)
          self.device = DEVICES.get(self.sysinfo.device_class, None)
@@ -271,7 +309,7 @@ index 88dd2ab..47aad7c 100644
              p_error("This device is not supported yet!")
              p_error("Please check out the Asahi Linux Blog for updates on device support:")
              print()
-@@ -1126,6 +1205,19 @@ class InstallerMain:
+@@ -1126,6 +1243,19 @@ class InstallerMain:
  
          if self.cur_os is None and self.sysinfo.boot_mode != "macOS":
              self.cur_os = default_os
@@ -291,7 +329,7 @@ index 88dd2ab..47aad7c 100644
          self.check_cur_os()
  
          actions = {}
-@@ -1226,7 +1318,11 @@ if __name__ == "__main__":
+@@ -1226,7 +1356,11 @@ if __name__ == "__main__":
          logging.exception("Process execution failed")
          p_warning("If you need to file a bug report, please attach the log file:")
          p_warning(f"  {os.getcwd()}/installer.log")
@@ -320,9 +358,10 @@ index d99a1e1..76f9a94 100644
              osi.sys_vol_bootable = fsctl_is_bootable(mounts["System"])
          except Exception as e:
 diff --git a/src/osinstall.py b/src/osinstall.py
+index c721fcb..c6eb9a7 100644
 --- a/src/osinstall.py
 +++ b/src/osinstall.py
-@@ -127,6 +127,13 @@
+@@ -127,6 +127,13 @@ class OSInstaller(PackageInstaller):
                  fd.write(data)
              ucache.flush_progress()
  
@@ -336,7 +375,7 @@ diff --git a/src/osinstall.py b/src/osinstall.py
      def install(self, stub_ins):
          p_progress("Installing OS...")
          logging.info("OSInstaller.install()")
-@@ -146,12 +153,7 @@
+@@ -146,12 +153,7 @@ class OSInstaller(PackageInstaller):
              if image:
                  p_plain(f"  Extracting {image} into {info.name} partition...")
                  logging.info(f"Extract: {image}")
