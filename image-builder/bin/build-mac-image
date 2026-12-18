@@ -41,8 +41,8 @@ SUPPORTED_FW_RELEASE=(13.5 14.8.3 26.5.1 26.6.2)
 # Boards whose OS firmware is held to a qualified Mach-O Stage 1
 # (AURORA_STAGE1_ONLY in Engine/overlay/src/omarchy_asahi.py): an edge image
 # that carries esp/aurora/stage1.macho declares them in aura_macho_stage1.
-# j773gap is listed here so edge M4 Mac minis on macOS 27.2+ install cleanly
-# once #312 adds j773gap to the 27.2 firmware row.
+# j773gap is listed here for the exact "27.2" stub so an edge M4 Mac mini
+# taking the 27.2 firmware row installs cleanly once #312 adds it.
 EDGE_MACHO_STAGE1_QUALIFIED='{"j773gap": ["27.2"], "j815ap": ["27.2"]}'
 ICON_SHA256=cf26ed5d2831db99c00d62ca046040e01a18e08e63363d629340d04ac6ec8c23
 KERNEL=linux-aurora

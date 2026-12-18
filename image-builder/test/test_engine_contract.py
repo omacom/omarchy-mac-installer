@@ -378,11 +378,26 @@ class EngineContractTest(unittest.TestCase):
         # A J815 whose chip ID was not read is refused rather than falling through to asahi's Stage 1.
         with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "no qualified Aurora Stage 1"):
             engine_admits(metadata, payload, "j815ap", "27.2", chip_id=None)
-        # Unqualified M5/M6 developer boards are never in aura_macho_stage1, so preflight
-        # refuses them even though edge supported_fw lists 27.2.
-        for dev_board, dev_chip in (("j704ap", 0x8142), ("j813ap", 0x8142),
-                                    ("j714sap", 0x6050), ("j714cap", 0x6050), ("j716cap", 0x6050),
-                                    ("k114sap", 0x6050), ("j804ap", 0x8152), ("j873gap", 0x8152)):
+        # Every developer M5/M6 board is excluded from aura_macho_stage1, so preflight
+        # refuses it even though edge supported_fw lists 27.2.
+        developer_boards = (
+            ("j704ap", 0x8142), ("j813ap", 0x8142),
+            ("j714sap", 0x6050), ("j714cap", 0x6050),
+            ("j716sap", 0x6050), ("j716cap", 0x6050),
+            ("j775cap", 0x6050), ("j775dap", 0x6050), ("j873sap", 0x6050),
+            ("k114cap", 0x6050), ("k114sap", 0x6050),
+            ("k116cap", 0x6050), ("k116sap", 0x6050),
+            ("j804ap", 0x8152), ("j833ctap", 0x8152), ("j873gap", 0x8152),
+        )
+        models = json.loads((ROOT.parent / "scripts/supported-models.json").read_text())["macs"]
+        expected_dev_boards = {
+            f"{identifier.removeprefix('apple,')}ap"
+            for identifier, info in models.items()
+            if info.get("qualified") == "developer"
+        }
+        self.assertEqual({board for board, _ in developer_boards}, expected_dev_boards,
+                         "every developer board in supported-models.json must be tested here")
+        for dev_board, dev_chip in developer_boards:
             with self.subTest(dev_board=dev_board):
                 self.assertNotIn(dev_board, written["os_list"][0]["aura_macho_stage1"]["qualified_machines"])
                 with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "not qualified for this Mac on macOS 27.2"):
@@ -395,6 +410,30 @@ class EngineContractTest(unittest.TestCase):
         with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "not qualified for this Mac on macOS 27.2"):
             engine_admits(unqualified, payload, "j815ap", "27.2", chip_id=0x8142)
         self.assertIsNone(omarchy_asahi.board_stage1("j700ap", "26.6.2", members))
+
+    def test_edge_macho_stage1_contract_keys_match_edge_boards(self):
+        # Every board qualified in the edge aura_macho_stage1 contract must be an edge board
+        # in scripts/supported-models.json (never developer, rc, stable, or unknown), and
+        # every edge board gated by AURORA_STAGE1_ONLY must appear in the contract (plus
+        # apple,j773g, pre-registered here for #312's 27.2 row).
+        models = json.loads((ROOT.parent / "scripts/supported-models.json").read_text())["macs"]
+        edge_boards = {
+            identifier for identifier, info in models.items() if info.get("qualified") == "edge"
+        }
+        stage1_only_boards = {
+            f"apple,{device_class.removesuffix('ap')}"
+            for device_class in omarchy_asahi.AURORA_STAGE1_ONLY
+        }
+        metadata = self.out / "installer_data.json"
+        written = written_metadata(NAME, metadata, lane="edge", macho_stage1=True)
+        written_qualified = written["os_list"][0]["aura_macho_stage1"]["qualified_machines"]
+        self.assertEqual(written_qualified, check.EDGE_MACHO_STAGE1_QUALIFIED)
+        for device_class in written_qualified:
+            self.assertTrue(device_class.endswith("ap"), device_class)
+        contract_boards = {f"apple,{dc.removesuffix('ap')}" for dc in written_qualified}
+        self.assertTrue(contract_boards <= edge_boards,
+                        f"non-edge boards in aura_macho_stage1: {sorted(contract_boards - edge_boards)}")
+        self.assertEqual(contract_boards, (edge_boards & stage1_only_boards) | {"apple,j773g"})
 
     def test_missing_or_empty_j700_boot_payloads_are_rejected(self):
         metadata = self.out / "installer_data.json"
