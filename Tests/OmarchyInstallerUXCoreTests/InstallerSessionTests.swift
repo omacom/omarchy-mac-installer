@@ -1762,8 +1762,8 @@
         "apple,k114c": "MacBook Pro 14-inch OLED (M5 Max, 2026)",
         "apple,k116s": "MacBook Pro 16-inch OLED (M5 Pro, 2026)",
         "apple,k116c": "MacBook Pro 16-inch OLED (M5 Max, 2026)",
-        "apple,j804": "MacBook Pro (14-inch, M6)",
-        "apple,j833ct": "iMac (24-inch, M6)",
+        "apple,j804": "MacBook Pro 14-inch (M6)",
+        "apple,j833ct": "iMac 24-inch (M6)",
         "apple,j873g": "Mac mini (M6)",
       ]
       for (identifier, name) in expected {

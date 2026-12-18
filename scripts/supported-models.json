@@ -239,12 +239,12 @@
     },
     "apple,j804": {
       "qualified": "developer",
-      "note": "MacBook Pro (14-inch, M6): developer catalog admission only until a developer payload qualifies j804ap on 27.2 (26B7124) in its aura_macho_stage1 contract; not hardware qualified. Stays developer until tested on hardware.",
+      "note": "MacBook Pro 14-inch (M6): developer catalog admission only until a developer payload qualifies j804ap on 27.2 (26B7124) in its aura_macho_stage1 contract; not hardware qualified. Stays developer until tested on hardware.",
       "app_minimum": "2.3.17"
     },
     "apple,j833ct": {
       "qualified": "developer",
-      "note": "iMac (24-inch, M6): developer catalog admission only until a developer payload qualifies j833ctap on 27.2 (26B7124) in its aura_macho_stage1 contract; not hardware qualified. Stays developer until tested on hardware.",
+      "note": "iMac 24-inch (M6): developer catalog admission only until a developer payload qualifies j833ctap on 27.2 (26B7124) in its aura_macho_stage1 contract; not hardware qualified. Stays developer until tested on hardware.",
       "app_minimum": "2.3.17"
     },
     "apple,j873g": {
