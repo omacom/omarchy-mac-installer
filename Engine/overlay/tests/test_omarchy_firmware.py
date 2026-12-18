@@ -81,12 +81,20 @@ CHIP_MIN_VER = {0x8103: "11.0", 0x8112: "12.4", 0x8122: "14.8.3", 0x8140: "26.6"
 DEVICE_MIN = {"j313ap": "11.0", "j413ap": "12.4", "j613ap": "14.8.3",
               "j615ap": "14.8.3", "j700ap": "26.6", **{board: PATCHED_DEVICES.get(board) for board in M4_BOARDS}}
 DEVICE_MIN["j815ap"] = PATCHED_DEVICES.get("j815ap")
+# The M3 Pro and M3 Max MacBook Pros, as upstream has them at the locked commit
+# (asahi-installer dffbb38e, src/main.py: CHIP_MIN_VER 0x6030, 0x6031 and
+# 0x6034, and the DEVICES rows j514sap to j516map, all "14.8.3").
+CHIP_MIN_VER.update({0x6030: "14.8.3", 0x6031: "14.8.3", 0x6034: "14.8.3"})
+DEVICE_MIN.update({board: "14.8.3" for board in (
+    "j514sap", "j514cap", "j514map", "j516sap", "j516cap", "j516map")})
 CHIP_MIN_VER.update({chip: PATCHED_CHIPS.get(chip) for chip in M4_CHIPS | {0x8142}})
 ON_26_5_1 = dict(sys_firmware="mBoot-18000.120.36", macos_ver="26.5.1",
                  sfr_full_ver="25.6.80.0.0,0")
 TODAY = ["13.5", "14.8.3", "26.6"]
 ON_26_6_2 = dict(sys_firmware="mBoot-18000.161.10", macos_ver="26.6.2",
                  sfr_full_ver="25.7.83.0.0,0")
+ON_27_2 = dict(sys_firmware="mBoot-20457.41.3", macos_ver="27.2",
+               sfr_full_ver="26.2.123.0.0,0")
 
 
 def mac(device_class, chip_id, **versions):
@@ -119,6 +127,18 @@ class PatchedFirmwareTableTests(unittest.TestCase):
             ["j613ap", "j615ap", "j700ap"] + M4_BOARDS + ["j815ap"],
             "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/"
             "A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"))
+
+    def test_the_m3_max_27_2_entry_is_the_last_patched_one_and_only_for_the_j516c(self):
+        patched = patched_ipsws()
+        self.assertEqual([ipsw.version for ipsw in patched], ["26.6", "26.5.1", "26.6.2", "27.2"])
+        self.assertEqual(IPSW_VERSIONS[3], IPSW(
+            "27.2", "27.2", "mBoot-20457.41.3", "26.2.123.0.0,0", False,
+            ["j516cap"],
+            "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
+            "UniversalMac_27.2_26B123_Restore.ipsw"))
+        # Upstream's entries, 14.8.3 last, follow it: that order keeps 14.8.3 the default.
+        self.assertEqual([ipsw.version for ipsw in IPSW_VERSIONS[4:]],
+                         ["12.3.1", "12.3", "13.5", "14.8.3"])
 
     def test_the_patch_sizes_the_stub_and_chooses_firmware_here(self):
         main = PATCH.read_text().split("diff --git a/src/main.py")[1]
@@ -207,6 +227,49 @@ class DefaultFirmwareTests(unittest.TestCase):
         sysinfo, device = mac("j613ap", 0x8122, sys_firmware="iBoot-11881.140.96",
                               macos_ver="15.6", sfr_full_ver="24.6.69.0.0,0")
         self.assertEqual(choose(sysinfo, device, ["26.6.2"]), (None, STUB_SIZE))
+
+    def test_the_16_inch_m3_max_takes_27_2_only_when_the_payload_names_it_alone(self):
+        sysinfo, device = mac("j516cap", 0x6031, **ON_27_2)
+        self.assertEqual(choose(sysinfo, device, ["27.2"]),
+                         ("27.2", STUB_SIZE_MACOS26))
+        # Today's payloads don't name it, and 14.8.3 beside it stays the default.
+        self.assertEqual(choose(sysinfo, device, TODAY), ("14.8.3", STUB_SIZE))
+        self.assertEqual(choose(sysinfo, device, ["14.8.3", "27.2"]),
+                         ("14.8.3", STUB_SIZE))
+
+    def test_an_m3_max_whose_firmware_predates_27_2_cannot_take_it(self):
+        for versions in (
+            ON_26_6_2,
+            dict(sys_firmware="mBoot-20457.1.29", macos_ver="27.0",
+                 sfr_full_ver="26.1.428.0.0,0"),
+            # 27.1 on 27.2-level system firmware and Recovery: the macOS floor holds.
+            dict(sys_firmware="mBoot-20457.41.3", macos_ver="27.1",
+                 sfr_full_ver="26.2.123.0.0,0"),
+        ):
+            with self.subTest(macos=versions["macos_ver"]):
+                sysinfo, device = mac("j516cap", 0x6031, **versions)
+                self.assertEqual(choose(sysinfo, device, ["27.2"]), (None, STUB_SIZE))
+                # The released firmware is still there for it.
+                self.assertEqual(choose(sysinfo, device, TODAY), ("14.8.3", STUB_SIZE))
+
+    def test_no_other_mac_is_offered_the_27_2_stub(self):
+        for device_class, chip_id in (("j514cap", 0x6031), ("j516sap", 0x6030),
+                                      ("j516map", 0x6034), ("j514sap", 0x6030),
+                                      ("j514map", 0x6034), ("j613ap", 0x8122),
+                                      ("j313ap", 0x8103), ("j413ap", 0x8112)):
+            with self.subTest(device_class=device_class):
+                sysinfo, device = mac(device_class, chip_id, **ON_27_2)
+                self.assertEqual(choose(sysinfo, device, ["27.2"])[0], None)
+                # The M3 MacBook Pros beside it keep the firmware they share with it.
+                if chip_id in (0x6030, 0x6031, 0x6034):
+                    self.assertEqual(choose(sysinfo, device, TODAY), ("14.8.3", STUB_SIZE))
+
+    def test_an_m3_max_offered_only_27_2_on_older_firmware_must_update(self):
+        sysinfo, device = mac("j516cap", 0x6031)
+        minver, avail = available_ipsws(IPSW_VERSIONS, CHIP_MIN_VER, sysinfo, device,
+                                        ["27.2"], False, split_ver)
+        with self.assertRaisesRegex(FirmwareRequirementError, "older than macOS 27.2"):
+            require_available(minver, avail, split_ver)
 
     def test_m1_and_m2_are_unchanged(self):
         for device_class, chip_id in (("j313ap", 0x8103), ("j413ap", 0x8112)):
