@@ -1272,6 +1272,9 @@ pass "a set without a boot loader record (candidate sets) keeps m1n1-aurora and 
   stage_confined_boot_payloads
   cmp "$target/usr/share/aura/stage1/aura-boot.macho" "$target/boot/efi/aurora/stage1.macho" || exit 1
   cmp "$target/boot/efi/m1n1/boot.bin" "$target/boot/efi/m1n1/boot-ctxr.bin" || exit 1
+  truncate -s $(( 15 << 20 )) "$target/boot/efi/m1n1/boot.bin"
+  warn_out=$(stage_confined_boot_payloads 2>&1) || exit 1
+  [[ $warn_out == *"15 MiB warning threshold"* ]] || exit 1
   truncate -s $(( (16 << 20) + 1 )) "$target/boot/efi/m1n1/boot.bin"
   if (fail() { builder_fail "$@"; }; stage_confined_boot_payloads) >/dev/null 2>&1; then
     exit 1

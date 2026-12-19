@@ -230,6 +230,42 @@ class InspectionTest(unittest.TestCase):
                 with self.assertRaisesRegex(inspection.InspectionError, message):
                     inspection.check_ctxr_uboot(self.root, candidates)
 
+    def test_confined_stage2_size_warning_and_16_mib_limit(self):
+        import contextlib
+        import io
+        candidates = self.confined_candidates(b"u-boot " + inspection.CTXR_WINDOW_PROPERTY)
+        # Normal size (< 15 MiB): no warning, headroom reported.
+        report: dict = {}
+        stderr = io.StringIO()
+        self.stage_confined()
+        with contextlib.redirect_stderr(stderr):
+            detail = inspection.check_ctxr_uboot(self.root, candidates, report)
+        self.assertIn("u-boot#32", detail)
+        self.assertNotIn("WARNING", detail)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertFalse(report["confined_stage2"]["warning"])
+        self.assertEqual(report["confined_stage2"]["max_bytes"], inspection.CONFINED_STAGE2_MAX_BYTES)
+        self.assertEqual(report["confined_stage2"]["headroom_bytes"],
+                         inspection.CONFINED_STAGE2_MAX_BYTES - report["confined_stage2"]["bytes"])
+        # At >= 15 MiB and <= 16 MiB: passes with stderr and report warning.
+        at_warn = b"\x00" * inspection.CONFINED_STAGE2_WARN_BYTES
+        (self.root / "boot/efi/m1n1/boot.bin").write_bytes(at_warn)
+        self.stage_confined(at_warn)
+        report = {}
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            detail = inspection.check_ctxr_uboot(self.root, candidates, report)
+        self.assertIn("WARNING", detail)
+        self.assertIn("15 MiB warning threshold", stderr.getvalue())
+        self.assertTrue(report["confined_stage2"]["warning"])
+        self.assertEqual(report["confined_stage2"]["headroom_bytes"], 1 << 20)
+        # Over 16 MiB: fails inspection.
+        over_max = b"\x00" * (inspection.CONFINED_STAGE2_MAX_BYTES + 1)
+        (self.root / "boot/efi/m1n1/boot.bin").write_bytes(over_max)
+        self.stage_confined(over_max)
+        with self.assertRaisesRegex(inspection.InspectionError, "over the 16 MiB slot"):
+            inspection.check_ctxr_uboot(self.root, candidates, {})
+
     def test_the_j700_boot_payloads_must_be_the_sets(self):
         for rel, data in (("boot/efi/aurora/stage1-j700.bin", b"another stage 1"),
                           ("boot/efi/m1n1/boot-j700.bin", b"another stage 2")):
