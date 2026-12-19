@@ -314,7 +314,11 @@ class ChannelBuildDirectoryTest(unittest.TestCase):
         target = metadata["os_list"][0]
         self.assertNotIn("allowed_device_classes", target)
         self.assertNotIn("excluded_device_classes", target)
-        self.assertEqual(target["supported_fw"], ["13.5", "14.8.3", "26.5.1", "26.6.2"])
+        self.assertEqual(target["supported_fw"], ["13.5", "14.8.3", "26.6.2", "27.2"])
+        self.assertEqual(check.expected_metadata(RC_NAME)["os_list"][0]["supported_fw"],
+                         ["13.5", "14.8.3", "26.5.1", "26.6.2"])
+        self.assertEqual(check.expected_metadata(RC_NAME.replace("-rc-", "-stable-"))["os_list"][0]["supported_fw"],
+                         ["13.5", "14.8.3", "26.5.1", "26.6.2"])
         for member in ("esp/aurora/stage1-j700.bin", "esp/m1n1/boot-j700.bin"):
             with self.subTest(member):
                 fixtures.write_payload(self.out / NAME, check.BOOT_UUID, check.ROOT_UUID, omit=(member,),
@@ -344,6 +348,38 @@ class ChannelBuildDirectoryTest(unittest.TestCase):
         extra.update(changes)
         fixtures.write_payload(self.out / NAME, check.BOOT_UUID, check.ROOT_UUID, recovery_app=self.recovery,
                                extra={name: data for name, data in extra.items() if data is not None})
+        has_macho = extra.get("esp/aurora/stage1.macho") is not None
+        (self.out / "installer_data.json").write_text(
+            json.dumps(check.expected_metadata(NAME, True, macho_stage1=has_macho)))
+
+    def test_the_edge_macho_stage1_contract_must_match_the_payload_and_lane(self):
+        self.build()
+        # Edge payload with stage1.macho declares both j773gap and j815ap on 27.2.
+        self.confined_payload()
+        edge_meta = json.loads((self.out / "installer_data.json").read_text())
+        self.assertEqual(edge_meta["os_list"][0]["aura_macho_stage1"],
+                         {"kind": "aura-macho-v1",
+                          "qualified_machines": {"j773gap": ["27.2"], "j815ap": ["27.2"]}})
+        # Edge payload with stage1.macho but missing aura_macho_stage1 is refused.
+        (self.out / "installer_data.json").write_text(
+            json.dumps(check.expected_metadata(NAME, True, macho_stage1=False)))
+        with self.assertRaisesRegex(check.CheckError, "Mach-O Stage 1 metadata does not match"):
+            check.check_payload("edge", self.out / NAME, self.out / "installer_data.json")
+        # Edge payload without stage1.macho but declaring aura_macho_stage1 is refused.
+        self.build()
+        (self.out / "installer_data.json").write_text(
+            json.dumps(check.expected_metadata(NAME, True, macho_stage1=True)))
+        with self.assertRaisesRegex(check.CheckError, "Mach-O Stage 1 metadata does not match"):
+            check.check_payload("edge", self.out / NAME, self.out / "installer_data.json")
+        # rc and stable never declare aura_macho_stage1.
+        for lane, name in (("rc", RC_NAME), ("stable", RC_NAME.replace("-rc-", "-stable-"))):
+            inputs = dict(RC_INPUTS, omarchy_channel=lane,
+                          channel_set=f"omarchy-{lane}-{CHANNEL_DB[:12]}")
+            self.build(inputs=inputs, lane=lane, name=name)
+            (self.out / "installer_data.json").write_text(
+                json.dumps(check.expected_metadata(name, True, macho_stage1=True)))
+            with self.assertRaisesRegex(check.CheckError, f"{lane} payload must not declare aura_macho_stage1"):
+                check.check_payload(lane, self.out / name, self.out / "installer_data.json")
 
     def test_the_builders_macho_check_is_the_engines(self):
         # The build container mounts only image-builder/, so the check carries a copy.
@@ -397,10 +433,17 @@ class ChannelBuildDirectoryTest(unittest.TestCase):
         self.build()
         metadata = json.loads((self.out / "installer_data.json").read_text())
         engine = json.loads((ROOT.parent / "Engine/installer_data.json").read_text())
-        # A public image adds only the native Recovery declaration to the engine's template.
-        engine["os_list"][0].update(package=NAME, supported_fw=["13.5", "14.8.3", "26.5.1", "26.6.2"],
+        # A public edge image adds the lane's supported_fw and native Recovery declaration.
+        engine["os_list"][0].update(package=NAME, supported_fw=["13.5", "14.8.3", "26.6.2", "27.2"],
                                     recovery_gui="omarchy-native-v1")
         self.assertEqual(metadata, engine)
+        # rc and stable keep main's supported_fw byte-identically (no 27.2).
+        self.build(inputs=RC_INPUTS, lane="rc")
+        rc_metadata = json.loads((self.out / "installer_data.json").read_text())
+        rc_engine = json.loads((ROOT.parent / "Engine/installer_data.json").read_text())
+        rc_engine["os_list"][0].update(package=RC_NAME, supported_fw=["13.5", "14.8.3", "26.5.1", "26.6.2"],
+                                       recovery_gui="omarchy-native-v1")
+        self.assertEqual(rc_metadata, rc_engine)
 
     def test_a_public_image_is_named_for_its_lane_date_package_set_and_bytes(self):
         self.build()

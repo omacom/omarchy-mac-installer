@@ -152,14 +152,32 @@ def require(condition: bool, message: str) -> None:
         raise CheckError(message)
 
 
-def expected_metadata(package: str, native_recovery: bool = False) -> dict:
+EDGE_MACHO_STAGE1_QUALIFIED = {"j773gap": ["27.2"], "j815ap": ["27.2"]}
+SUPPORTED_FW_BY_LANE = {
+    "edge": ["13.5", "14.8.3", "26.6.2", "27.2"],
+    "rc": ["13.5", "14.8.3", "26.5.1", "26.6.2"],
+    "stable": ["13.5", "14.8.3", "26.5.1", "26.6.2"],
+}
+
+
+def payload_lane(package: str) -> str:
+    match = PAYLOAD_NAME.fullmatch(package)
+    require(match is not None, f"{package} is not a mac image payload name")
+    return match.group(1)
+
+
+def expected_metadata(package: str, native_recovery: bool = False, macho_stage1: bool = False) -> dict:
     """The one Omarchy target every Mac installs: no board restriction (the
-    catalog and the engine refuse the Macs it does not support), and every
-    Mac's OS firmware, of which the engine's per-device table picks each
-    Mac's."""
+    catalog and the engine refuse the Macs it does not support), and the
+    lane's OS firmware list, from which the engine's per-device table picks
+    each Mac's."""
+    lane = payload_lane(package)
     return {
         "os_list": [
             {
+                **({"aura_macho_stage1": {"kind": "aura-macho-v1",
+                                          "qualified_machines": EDGE_MACHO_STAGE1_QUALIFIED}}
+                   if macho_stage1 else {}),
                 **({"recovery_gui": "omarchy-native-v1"} if native_recovery else {}),
                 "boot_object": "m1n1.bin",
                 "default_os_name": "Omarchy",
@@ -182,7 +200,7 @@ def expected_metadata(package: str, native_recovery: bool = False) -> dict:
                     {"image": "boot.img", "name": "Boot", "size": f"{BOOT_SIZE}B", "type": "Linux"},
                     {"expand": True, "image": "root.img", "name": "Root", "size": f"{ROOT_SIZE}B", "type": "Linux"},
                 ],
-                "supported_fw": ["13.5", "14.8.3", "26.5.1", "26.6.2"],
+                "supported_fw": list(SUPPORTED_FW_BY_LANE[lane]),
             }
         ]
     }
@@ -294,7 +312,10 @@ def check_payload(lane: str, package: Path, installer_data: Path, profile: str =
     native_recovery = metadata.get("os_list", [{}])[0].get("recovery_gui") == "omarchy-native-v1"
     require(recovery_digest is None or native_recovery == bool(recovery_digest),
             "Recovery metadata does not match the pinned inputs")
-    require(metadata == expected_metadata(name, native_recovery), f"{installer_data} is not the installer_data for {name}")
+    macho_contract = "aura_macho_stage1" in metadata["os_list"][0]
+    require(not (macho_contract and lane != "edge"), f"{lane} payload must not declare aura_macho_stage1")
+    require(metadata == expected_metadata(name, native_recovery, macho_stage1=macho_contract),
+            f"{installer_data} is not the installer_data for {name}")
 
     try:
         archive = zipfile.ZipFile(package)
@@ -357,6 +378,8 @@ def check_payload(lane: str, package: Path, installer_data: Path, profile: str =
         require(archive.read("esp/m1n1/boot-j700.bin") == archive.read("esp/m1n1/boot.bin"),
                 "the J700 Stage 2 differs from the common bundle")
         check_confined_boot_payloads(archive, members)
+        require(macho_contract == (lane == "edge" and MACHO_STAGE1 in members),
+                "Mach-O Stage 1 metadata does not match the payload")
 
         keep = {
             "boot.img": 0x488,

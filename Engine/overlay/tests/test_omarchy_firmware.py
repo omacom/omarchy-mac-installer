@@ -77,12 +77,21 @@ PATCHED_DEVICES = patched_rows(r'^\+    "([jk][0-9]+[a-z]*ap)": +Device\("([0-9.
 M4_CHIPS = {0x8132, 0x6040, 0x6041}
 M4_BOARDS = ["j604ap", "j623ap", "j624ap", "j713ap", "j715ap", "j773gap",
              "j614sap", "j614cap", "j616sap", "j616cap", "j773sap", "j575cap"]
+M5_T8142_BOARDS = ["j704ap", "j813ap", "j815ap"]
+M5_T6050_26B123_BOARDS = ["j714sap", "j714cap", "j716sap", "j716cap",
+                          "j775cap", "j775dap", "j873sap"]
+M5_T6050_26B8125_BOARDS = ["k114cap", "k114sap", "k116cap", "k116sap"]
+M6_T8152_26B123_BOARDS = ["j873gap"]
+M6_T8152_26B7124_BOARDS = ["j804ap", "j833ctap"]
+ALL_M5_M6_BOARDS = (
+    M5_T8142_BOARDS + M5_T6050_26B123_BOARDS + M5_T6050_26B8125_BOARDS
+    + M6_T8152_26B123_BOARDS + M6_T8152_26B7124_BOARDS
+)
 CHIP_MIN_VER = {0x8103: "11.0", 0x8112: "12.4", 0x8122: "14.8.3", 0x8140: "26.6"}
 DEVICE_MIN = {"j313ap": "11.0", "j413ap": "12.4", "j613ap": "14.8.3",
-              "j615ap": "14.8.3", "j700ap": "26.6", **{board: PATCHED_DEVICES.get(board) for board in M4_BOARDS}}
-DEVICE_MIN["j815ap"] = PATCHED_DEVICES.get("j815ap")
-DEVICE_MIN["j714sap"] = PATCHED_DEVICES.get("j714sap")
-CHIP_MIN_VER.update({chip: PATCHED_CHIPS.get(chip) for chip in M4_CHIPS | {0x8142, 0x6050}})
+              "j615ap": "14.8.3", "j700ap": "26.6",
+              **{board: PATCHED_DEVICES.get(board) for board in M4_BOARDS + ALL_M5_M6_BOARDS}}
+CHIP_MIN_VER.update({chip: PATCHED_CHIPS.get(chip) for chip in M4_CHIPS | {0x8142, 0x6050, 0x8152}})
 ON_26_5_1 = dict(sys_firmware="mBoot-18000.120.36", macos_ver="26.5.1",
                  sfr_full_ver="25.6.80.0.0,0")
 TODAY = ["13.5", "14.8.3", "26.6"]
@@ -90,6 +99,24 @@ ON_26_6_2 = dict(sys_firmware="mBoot-18000.161.10", macos_ver="26.6.2",
                  sfr_full_ver="25.7.83.0.0,0")
 ON_27_2 = dict(sys_firmware="mBoot-20457.41.3", macos_ver="27.2",
                sfr_full_ver="26.2.123.0.0,0")
+ON_26B7124 = dict(sys_firmware="mBoot-20457.1.29", macos_ver="27.2",
+                  sfr_full_ver="26.2.124.7.0,0")
+ON_26B8125 = dict(sys_firmware="iBoot-13822.120.5", macos_ver="27.2",
+                  sfr_full_ver="26.2.125.8.0,0")
+
+
+URL_26B123 = (
+    "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
+    "UniversalMac_27.2_26B123_Restore.ipsw"
+)
+URL_26B7124 = (
+    "https://updates.cdn-apple.com/2026FallFCS/04f50f4e-1485-4efb-bd81-f3d743fdff4a/"
+    "UniversalMac_27.2_26B7124_Restore.ipsw"
+)
+URL_26B8125 = (
+    "https://updates.cdn-apple.com/2026FallFCS/b83bb963-ebd8-4608-8b5d-fdc70cb24927/"
+    "UniversalMac_27.2_26B8125_Restore.ipsw"
+)
 
 
 def mac(device_class, chip_id, **versions):
@@ -114,14 +141,26 @@ def choose(sysinfo, device, supported_fw):
 
 class PatchedFirmwareTableTests(unittest.TestCase):
     def test_the_airs_26_6_2_entry_follows_the_neos_26_6_entry(self):
-        neo, j815, air = IPSW_VERSIONS[:3]
-        self.assertEqual((j815.version, j815.devices), ("26.5.1", ["j815ap"]))
+        neo, air = IPSW_VERSIONS[:2]
         self.assertEqual((neo.version, neo.devices), ("26.6", ["j700ap"]))
         self.assertEqual(air, IPSW(
             "26.6.2", "26.0", "mBoot-18000.161.10", "25.7.83.0.0,0", False,
-            ["j613ap", "j615ap", "j700ap"] + M4_BOARDS + ["j815ap"],
+            ["j613ap", "j615ap", "j700ap"] + M4_BOARDS,
             "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/"
             "A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"))
+        self.assertEqual([ipsw for ipsw in IPSW_VERSIONS if ipsw.version == "26.5.1"], [])
+        entries_27_2 = [ipsw for ipsw in IPSW_VERSIONS if ipsw.version == "27.2"]
+        self.assertEqual(len(entries_27_2), 3)
+        # 26B123 comes first so any first-27.2-row check sees the shared 26B123 row.
+        self.assertEqual(
+            (entries_27_2[0].min_macos, entries_27_2[0].min_iboot,
+             entries_27_2[0].min_sfr, entries_27_2[0].url),
+            ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0", URL_26B123))
+        self.assertEqual(
+            [entry.url for entry in entries_27_2],
+            [URL_26B123, URL_26B7124, URL_26B8125])
+        self.assertIn("j714sap", entries_27_2[0].devices)
+        self.assertIn("j815ap", entries_27_2[0].devices)
 
     def test_the_patch_sizes_the_stub_and_chooses_firmware_here(self):
         main = PATCH.read_text().split("diff --git a/src/main.py")[1]
@@ -159,34 +198,59 @@ class M4FirmwareTableTests(unittest.TestCase):
 
 
 class M5AirFirmwareTableTests(unittest.TestCase):
-    """The J815 (M5 MacBook Air 15-inch, T8142): its own 26.5.1 entry for a Mac kept
-    on 26.5.1 system firmware, and the 26.6.2 entry once its firmware allows it."""
+    """The J815 (M5 MacBook Air 15-inch, T8142) installs on macOS 27.2 (26B123) only:
+    26.6.2 hung at the boot logo and the edge T8142 GPU driver admits only 27.0/27.2."""
 
-    def test_the_patch_admits_t8142_and_the_j815_on_26_5_1(self):
+    def test_the_patch_admits_t8142_and_the_j815_on_27_2_only(self):
         self.assertEqual(PATCHED_CHIPS.get(0x8142), "26.5.1")
-        self.assertEqual(PATCHED_DEVICES.get("j815ap"), "26.5.1")
-        entry = next(ipsw for ipsw in IPSW_VERSIONS if ipsw.version == "26.5.1")
-        self.assertEqual((entry.min_iboot, entry.min_sfr, entry.devices),
-                         ("mBoot-18000.120.36", "25.6.80.0.0,0", ["j815ap"]))
+        self.assertEqual(PATCHED_DEVICES.get("j815ap"), "27.2")
+        entries = [
+            ipsw for ipsw in IPSW_VERSIONS
+            if ipsw.version == "27.2" and "j815ap" in (ipsw.devices or ())
+        ]
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual((entry.min_macos, entry.min_iboot, entry.min_sfr),
+                         ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0"))
+        self.assertIn("j815ap", entry.devices)
+        self.assertIn("j714sap", entry.devices)
+        for ipsw in IPSW_VERSIONS:
+            if ipsw.version != "27.2" and ipsw.devices is not None:
+                self.assertNotIn("j815ap", ipsw.devices)
 
-    def test_a_j815_on_26_5_1_takes_the_26_5_1_stub(self):
-        sysinfo, device = mac("j815ap", 0x8142, **ON_26_5_1)
-        self.assertEqual(choose(sysinfo, device, TODAY + ["26.5.1", "26.6.2"]),
-                         ("26.5.1", STUB_SIZE_MACOS26))
+    def test_a_j815_on_27_2_takes_the_27_2_stub_and_larger_size(self):
+        sysinfo, device = mac("j815ap", 0x8142, **ON_27_2)
+        self.assertEqual(choose(sysinfo, device, TODAY + ["26.6.2", "27.2"]),
+                         ("27.2", STUB_SIZE_MACOS26))
 
-    def test_a_j815_on_26_6_2_takes_the_26_6_2_stub(self):
-        sysinfo, device = mac("j815ap", 0x8142)
-        self.assertEqual(choose(sysinfo, device, TODAY + ["26.5.1", "26.6.2"])[0], "26.6.2")
+    def test_a_j815_on_older_macos_is_refused_in_preflight_asking_to_update(self):
+        on_27_1 = dict(sys_firmware="mBoot-20457.1.29", macos_ver="27.1",
+                       sfr_full_ver="26.1.100.0.0,0")
+        for label, versions in (("26.5.1", ON_26_5_1), ("26.6.2", ON_26_6_2), ("27.1", on_27_1)):
+            with self.subTest(label):
+                sysinfo, device = mac("j815ap", 0x8142, **versions)
+                self.assertEqual(choose(sysinfo, device, TODAY + ["26.6.2", "27.2"]),
+                                 (None, STUB_SIZE_MACOS26))
+                with self.assertRaises(FirmwareRequirementError) as raised:
+                    require(sysinfo, device, TODAY + ["26.6.2", "27.2"])
+                self.assertEqual(str(raised.exception), "system firmware is older than macOS 27.2")
 
-    def test_a_payload_without_26_5_1_offers_a_26_5_1_j815_nothing(self):
-        sysinfo, device = mac("j815ap", 0x8142, **ON_26_5_1)
+    def test_a_payload_without_27_2_offers_a_j815_nothing(self):
+        sysinfo, device = mac("j815ap", 0x8142, **ON_27_2)
         self.assertIsNone(choose(sysinfo, device, TODAY + ["26.6.2"])[0])
+        with self.assertRaises(FirmwareRequirementError) as raised:
+            require(sysinfo, device, TODAY + ["26.6.2"])
+        self.assertEqual(str(raised.exception), "no installation firmware fits this Mac")
 
-    def test_no_other_mac_takes_the_26_5_1_stub(self):
-        for board, chip in (("j713ap", 0x8132), ("j616sap", 0x6040), ("j613ap", 0x8122)):
-            with self.subTest(board):
-                sysinfo, device = mac(board, chip, **ON_26_5_1)
-                self.assertIsNone(choose(sysinfo, device, ["26.5.1"])[0])
+    def test_j773gap_keeps_26_6_2_when_27_2_is_in_supported_fw(self):
+        # Pin the M4 Mac mini's firmware selection while 27.2 is in SUPPORTED_FW:
+        # j773gap is not in the 27.2 row here, so macOS 27.2+ still picks 26.6.2.
+        sysinfo, device = mac("j773gap", 0x8132, **ON_27_2)
+        self.assertEqual(choose(sysinfo, device, ["13.5", "14.8.3", "26.6.2", "27.2"]),
+                         ("26.6.2", STUB_SIZE_MACOS26))
+        _, avail = available_ipsws(IPSW_VERSIONS, CHIP_MIN_VER, sysinfo, device,
+                                   ["13.5", "14.8.3", "26.6.2", "27.2"], False, split_ver)
+        self.assertEqual([ipsw.version for ipsw in avail], ["26.6.2"])
 
 
 class M5ProFirmwareTableTests(unittest.TestCase):
@@ -217,10 +281,76 @@ class M5ProFirmwareTableTests(unittest.TestCase):
         self.assertIsNone(choose(sysinfo, device, TODAY + ["26.6.2"])[0])
 
     def test_no_other_mac_takes_the_27_2_stub(self):
-        for board, chip in (("j713ap", 0x8132), ("j616cap", 0x6041), ("j815ap", 0x8142)):
+        for board, chip in (("j713ap", 0x8132), ("j773gap", 0x8132), ("j616cap", 0x6041),
+                            ("j700ap", 0x8140), ("j613ap", 0x8122), ("j313ap", 0x8103)):
             with self.subTest(board):
                 sysinfo, device = mac(board, chip, **ON_27_2)
                 self.assertIsNone(choose(sysinfo, device, ["27.2"])[0])
+
+
+class M5AndM6FirmwareTableTests(unittest.TestCase):
+    """Every M5 (T8142, T6050) and M6 (T8152) board installs on its pinned
+    macOS 27.2 build (26B123, 26B7124, or 26B8125) and refuses older macOS."""
+
+    BOARD_GROUPS = (
+        ("26B123", M5_T8142_BOARDS, 0x8142, ON_27_2,
+         ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0"), URL_26B123),
+        ("26B123", M5_T6050_26B123_BOARDS, 0x6050, ON_27_2,
+         ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0"), URL_26B123),
+        ("26B8125", M5_T6050_26B8125_BOARDS, 0x6050, ON_26B8125,
+         ("27.0", "iBoot-13822.120.5", "26.2.125.8.0,0"), URL_26B8125),
+        ("26B123", M6_T8152_26B123_BOARDS, 0x8152, ON_27_2,
+         ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0"), URL_26B123),
+        ("26B7124", M6_T8152_26B7124_BOARDS, 0x8152, ON_26B7124,
+         ("27.0", "mBoot-20457.1.29", "26.2.124.7.0,0"), URL_26B7124),
+    )
+
+    def test_every_m5_and_m6_chip_and_board_has_one_matching_27_2_row(self):
+        self.assertEqual(PATCHED_CHIPS.get(0x8142), "26.5.1")
+        self.assertEqual(PATCHED_CHIPS.get(0x6050), "27.2")
+        self.assertEqual(PATCHED_CHIPS.get(0x8152), "27.0")
+        for build, boards, _, _, minimums, expected_url in self.BOARD_GROUPS:
+            for board in boards:
+                with self.subTest(board=board, build=build):
+                    self.assertEqual(PATCHED_DEVICES.get(board), "27.2")
+                    matches = [
+                        ipsw for ipsw in IPSW_VERSIONS
+                        if ipsw.version == "27.2" and board in (ipsw.devices or ())
+                    ]
+                    self.assertEqual(len(matches), 1)
+                    entry = matches[0]
+                    self.assertEqual((entry.min_macos, entry.min_iboot, entry.min_sfr), minimums)
+                    self.assertEqual(entry.url, expected_url)
+                    for ipsw in IPSW_VERSIONS:
+                        if ipsw.version != "27.2" and ipsw.devices is not None:
+                            self.assertNotIn(board, ipsw.devices)
+
+    def test_every_m5_and_m6_board_selects_its_27_2_build_and_refuses_older_macos(self):
+        offered = ["13.5", "14.8.3", "26.6.2", "27.2"]
+        older_by_build = {
+            "26B123": ON_26_6_2,
+            "26B7124": dict(sys_firmware="mBoot-20457.1.29", macos_ver="27.2",
+                            sfr_full_ver="26.2.123.0.0,0"),
+            "26B8125": dict(sys_firmware="iBoot-13822.120.5", macos_ver="27.2",
+                            sfr_full_ver="26.2.119.8.0,0"),
+        }
+        for build, boards, chip_id, host_fw, _, expected_url in self.BOARD_GROUPS:
+            for board in boards:
+                with self.subTest(board=board, build=build):
+                    sysinfo, device = mac(board, chip_id, **host_fw)
+                    selected = default_ipsw(IPSW_VERSIONS, CHIP_MIN_VER, sysinfo, device,
+                                            metadata(offered), split_ver)
+                    self.assertIsNotNone(selected)
+                    self.assertEqual(selected.version, "27.2")
+                    self.assertEqual(selected.url, expected_url)
+                    self.assertEqual(choose(sysinfo, device, offered), ("27.2", STUB_SIZE_MACOS26))
+                    # Without 27.2 (rc/stable), no firmware fits.
+                    self.assertIsNone(choose(sysinfo, device, ["13.5", "14.8.3", "26.5.1", "26.6.2"])[0])
+                    # Older macOS/SFR fails cleanly in preflight asking to update to 27.2.
+                    old_sysinfo, _ = mac(board, chip_id, **older_by_build[build])
+                    with self.assertRaises(FirmwareRequirementError) as raised:
+                        require(old_sysinfo, device, offered)
+                    self.assertEqual(str(raised.exception), "system firmware is older than macOS 27.2")
 
 
 class DefaultFirmwareTests(unittest.TestCase):

@@ -1339,7 +1339,7 @@ class WithdrawalTests(unittest.TestCase):
 
     def test_a_promotion_cannot_add_a_mac_the_source_lacks(self) -> None:
         promoted = self.promote()
-        extra = dict(promoted["models"][0], deviceIdentifier="apple,j815")
+        extra = dict(promoted["models"][0], deviceIdentifier="apple,j714s")
         promoted["models"] = promoted["models"] + [extra]
         with self.assertRaisesRegex(release.Refusal, "cannot add a Mac the source does not carry"):
             release.check_same_pins(self.source, promoted, "rc")

@@ -167,14 +167,89 @@
       "note": "Mac Studio (M4 Max, 2025): untested. Edge only: installs through aura's Mach-O Stage 1 on 26.6.2 firmware, and no install has been qualified on this model. Expect missing hardware support; keep macOS and a backup.",
       "app_minimum": "2.3.17"
     },
-    "apple,j815": {
+    "apple,j704": {
       "qualified": "developer",
-      "note": "MacBook Air 15-inch (M5, 2026): developer catalog only, for hardware bring-up through aura's Mach-O Stage 1 on 26.5.1 or 26.6.2 firmware; not qualified; display and Wi-Fi not expected to work. Qualifies for edge, and edge alone, once edge images carry a monitor-free aura.",
+      "note": "MacBook Pro 14-inch (M5, 2025): developer catalog admission only until a developer payload qualifies j704ap on 27.2 (26B123) in its aura_macho_stage1 contract; not hardware qualified. Qualifies for edge, and edge alone, once hardware-tested.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,j813": {
+      "qualified": "developer",
+      "note": "MacBook Air 13-inch (M5, 2026): developer catalog admission only until a developer payload qualifies j813ap on 27.2 (26B123) in its aura_macho_stage1 contract; not hardware qualified. Qualifies for edge, and edge alone, once hardware-tested.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,j815": {
+      "qualified": "edge",
+      "note": "MacBook Air 15-inch (M5, 2026): edge only. Installs through aura's Mach-O Stage 1 on macOS 27.2 (26B123) startup firmware; requires macOS 27.2 or later. Expect missing or changing hardware support; keep macOS and a backup.",
       "app_minimum": "2.3.17"
     },
     "apple,j714s": {
       "qualified": "developer",
-      "note": "MacBook Pro 14-inch (M5 Pro, 2026): developer catalog admission only until a developer payload and metadata list 27.2 firmware and carry T6050/J714s support (this repository's images do not list 27.2 yet, so preflight refuses without one); for hardware bring-up through aura's Mach-O Stage 1 on 27.2 firmware; not qualified. Qualifies for edge, and edge alone, once edge images carry T6050/J714s support and a monitor-free aura.",
+      "note": "MacBook Pro 14-inch (M5 Pro, 2026): developer catalog admission only until a developer payload qualifies j714sap on 27.2 in its aura_macho_stage1 contract and carries T6050/J714s support (this repository's images do not qualify j714sap in aura_macho_stage1, so preflight refuses without one); for hardware bring-up through aura's Mach-O Stage 1 on 27.2 firmware; not qualified. Qualifies for edge, and edge alone, once edge images carry T6050/J714s support and a monitor-free aura.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,j714c": {
+      "qualified": "developer",
+      "note": "MacBook Pro 14-inch (M5 Max, 2026): developer catalog admission only until a developer payload qualifies j714cap on 27.2 (26B123) in its aura_macho_stage1 contract; not hardware qualified. Qualifies for edge, and edge alone, once hardware-tested.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,j716s": {
+      "qualified": "developer",
+      "note": "MacBook Pro 16-inch (M5 Pro, 2026): developer catalog admission only until a developer payload qualifies j716sap on 27.2 (26B123) in its aura_macho_stage1 contract; not hardware qualified. Qualifies for edge, and edge alone, once hardware-tested.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,j716c": {
+      "qualified": "developer",
+      "note": "MacBook Pro 16-inch (M5 Max, 2026): developer catalog admission only until a developer payload qualifies j716cap on 27.2 (26B123) in its aura_macho_stage1 contract; not hardware qualified. Qualifies for edge, and edge alone, once hardware-tested.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,j775c": {
+      "qualified": "developer",
+      "note": "Mac Studio (M5 Max, 2026): developer catalog admission only until a developer payload qualifies j775cap on 27.2 (26B123) in its aura_macho_stage1 contract; not hardware qualified. Qualifies for edge, and edge alone, once hardware-tested.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,j775d": {
+      "qualified": "developer",
+      "note": "Mac Studio (M5 Ultra, 2026): developer catalog admission only until a developer payload qualifies j775dap on 27.2 (26B123) in its aura_macho_stage1 contract; not hardware qualified. Qualifies for edge, and edge alone, once hardware-tested.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,j873s": {
+      "qualified": "developer",
+      "note": "Mac mini (M5 Pro, 2026): developer catalog admission only until a developer payload qualifies j873sap on 27.2 (26B123) in its aura_macho_stage1 contract; not hardware qualified. Qualifies for edge, and edge alone, once hardware-tested.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,k114c": {
+      "qualified": "developer",
+      "note": "MacBook Pro 14-inch OLED (M5 Max, 2026): developer catalog admission only until a developer payload qualifies k114cap on 27.2 (26B8125) in its aura_macho_stage1 contract; not hardware qualified. Qualifies for edge, and edge alone, once hardware-tested.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,k114s": {
+      "qualified": "developer",
+      "note": "MacBook Pro 14-inch OLED (M5 Pro, 2026): developer catalog admission only until a developer payload qualifies k114sap on 27.2 (26B8125) in its aura_macho_stage1 contract; not hardware qualified. Qualifies for edge, and edge alone, once hardware-tested.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,k116c": {
+      "qualified": "developer",
+      "note": "MacBook Pro 16-inch OLED (M5 Max, 2026): developer catalog admission only until a developer payload qualifies k116cap on 27.2 (26B8125) in its aura_macho_stage1 contract; not hardware qualified. Qualifies for edge, and edge alone, once hardware-tested.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,k116s": {
+      "qualified": "developer",
+      "note": "MacBook Pro 16-inch OLED (M5 Pro, 2026): developer catalog admission only until a developer payload qualifies k116sap on 27.2 (26B8125) in its aura_macho_stage1 contract; not hardware qualified. Qualifies for edge, and edge alone, once hardware-tested.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,j804": {
+      "qualified": "developer",
+      "note": "MacBook Pro 14-inch (M6): developer catalog admission only until a developer payload qualifies j804ap on 27.2 (26B7124) in its aura_macho_stage1 contract; not hardware qualified. Stays developer until tested on hardware.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,j833ct": {
+      "qualified": "developer",
+      "note": "iMac 24-inch (M6): developer catalog admission only until a developer payload qualifies j833ctap on 27.2 (26B7124) in its aura_macho_stage1 contract; not hardware qualified. Stays developer until tested on hardware.",
+      "app_minimum": "2.3.17"
+    },
+    "apple,j873g": {
+      "qualified": "developer",
+      "note": "Mac mini (M6): developer catalog admission only until a developer payload qualifies j873gap on 27.2 (26B123) in its aura_macho_stage1 contract; not hardware qualified. Stays developer until tested on hardware.",
       "app_minimum": "2.3.17"
     },
     "apple,j575d": {

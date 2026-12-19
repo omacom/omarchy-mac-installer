@@ -314,7 +314,8 @@ refused_envelope "a-disabled-m3-mac" "models[-2]['status'] = 'disabled'" "apple,
 refused_envelope "a-missing-neo" "catalog['models'] = [m for m in models if m['deviceIdentifier'] != 'apple,j700']" "missing apple,j700"
 refused_envelope "only-m1-and-m2" "catalog['models'] = models[:23]" "missing apple,j433"
 refused_envelope "an-m3-ultra" "models.append(dict(models[0], deviceIdentifier='apple,j575d'))" "apple,j575d is refused"
-refused_envelope "an-m6-mac" "models.append(dict(models[0], deviceIdentifier='apple,j804'))" "apple,j804 is not in scripts/supported-models.json"
+refused_envelope "an-m6-mac" "models.append(dict(models[0], deviceIdentifier='apple,j804'))" "apple,j804 is a developer board"
+refused_envelope "an-unknown-mac" "models.append(dict(models[0], deviceIdentifier='apple,j999'))" "apple,j999 is not in scripts/supported-models.json"
 pass "envelope refuses a catalog missing, disabling or overreaching any supported Mac"
 
 # --- a catalog is refused a channel it was not made for ----------------------
@@ -362,7 +363,10 @@ refused_promotion unnamed stable "$edge_catalog
 del catalog['channel']" "stable does not offer apple,j616s"
 refused_promotion developer edge "
 catalog['installer'] = {'minimumVersion': '2.3.17'}
-models.append(dict(models[0], deviceIdentifier='apple,j815'))" "edge does not offer apple,j815"
+models.append(dict(models[0], deviceIdentifier='apple,j714s'))" "edge does not offer apple,j714s"
+refused_promotion m5air rc "
+catalog['installer'] = {'minimumVersion': '2.3.17'}
+models.append(dict(models[0], deviceIdentifier='apple,j815'))" "rc does not offer apple,j815"
 refused_promotion noted stable "models[0]['previewNote'] = 'careful'" "carries a preview note"
 stage_payload os-v4.0.2-mac.1.20260902-repeated 128
 python3 - "$STREAM_DIR/releases/os-v4.0.2-mac.1.20260902/catalog.signed.json" \
