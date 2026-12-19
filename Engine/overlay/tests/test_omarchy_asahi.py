@@ -3937,11 +3937,16 @@ class CentauriCollectionTest(unittest.TestCase):
                 self.assertEqual(package.added, [])
                 self.assertIn("installing without Wi-Fi and Bluetooth", logs.output[0])
 
-        # Truncated or corrupt all_firmware.tar.gz raising EOFError, zlib.error, or tarfile.ReadError.
+        # Truncated or corrupt all_firmware.tar.gz raising EOFError, zlib.error, or tarfile.ReadError
+        # still keeps the already-personalized FTAB in vendorfw and logs a warning.
         valid_identity = {
             "Info": {"DeviceClass": "j815ap"},
             "Manifest": {"Wireless1,Firmware": {"Info": {"Path": self.FTAB}}},
         }
+        expected_ftab = (
+            self.IMAGE[:0x10] + len(self.IMAGE).to_bytes(4, "little")
+            + len(self.TICKET).to_bytes(4, "little") + self.IMAGE[0x18:] + self.TICKET
+        )
         for label, exc in (
             ("eof", EOFError("Compressed file ended before the end-of-stream marker was reached")),
             ("zlib", zlib.error("Error -3 while decompressing data: invalid block type")),
@@ -3955,10 +3960,11 @@ class CentauriCollectionTest(unittest.TestCase):
                 with patch("omarchy_asahi.asahi_firmware", firmware), \
                         patch("omarchy_asahi.omarchy_centauri.add_to_archive", side_effect=exc):
                     _collect_centauri(installer, package, archive=str(root / "all_firmware.tar.gz"))
-                self.assertEqual(package.added, [])
-                self.assertIn("installing without Wi-Fi and Bluetooth", logs.output[0])
+                self.assertEqual(package.added, [("apple/centauri/j815-ftab.bin",
+                                                  ("apple/centauri/j815-ftab.bin", expected_ftab))])
+                self.assertIn("continuing with apple/centauri/j815-ftab.bin in vendorfw", logs.output[0])
 
-        # Real truncated gzip tar archive on disk also warns and continues.
+        # Real truncated gzip tar archive on disk also keeps vendorfw, warns, and continues.
         with tempfile.TemporaryDirectory() as tmp, self.assertLogs(level="WARNING") as logs:
             root = Path(tmp)
             installer = make_installer(root, valid_identity)
@@ -3974,8 +3980,9 @@ class CentauriCollectionTest(unittest.TestCase):
             package.add_file = lambda n, d: package.added.append((n, d))
             with patch("omarchy_asahi.asahi_firmware", firmware):
                 _collect_centauri(installer, package, archive=str(archive))
-            self.assertEqual(package.added, [])
-            self.assertIn("installing without Wi-Fi and Bluetooth", logs.output[0])
+            self.assertEqual(package.added, [("apple/centauri/j815-ftab.bin",
+                                              ("apple/centauri/j815-ftab.bin", expected_ftab))])
+            self.assertIn("continuing with apple/centauri/j815-ftab.bin in vendorfw", logs.output[0])
 
 
 class DiskUtilPartitionLookupHardeningTests(unittest.TestCase):

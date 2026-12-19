@@ -138,6 +138,22 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(members, {"firmware/wifi/a.txt": b"wifi", "centauri/j815/ftab.bin": IMAGE,
                                    "centauri/j815/centauri.j815ap.im4m": TICKET})
 
+    def test_a_write_failure_removes_the_temporary_archive_and_keeps_the_original(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "all_firmware.tar.gz")
+            with tarfile.open(path, "w:gz") as archive:
+                info = tarfile.TarInfo("firmware/wifi/a.txt")
+                info.size = 4
+                archive.addfile(info, io.BytesIO(b"wifi"))
+            original = Path(path).read_bytes()
+            with mock.patch("omarchy_centauri.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    centauri.add_to_archive(path, {"centauri/j815/ftab.bin": IMAGE})
+            self.assertFalse(Path(path + ".centauri").exists())
+            self.assertEqual(Path(path).read_bytes(), original)
+
 
 if __name__ == "__main__":
     unittest.main()

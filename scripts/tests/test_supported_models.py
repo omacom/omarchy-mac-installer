@@ -53,8 +53,8 @@ class TodaysManifestTests(unittest.TestCase):
         # Older apps have no AuraStage1 in their native Recovery or Mach-O
         # removal recognition, so a catalog that admits one may not offer
         # execute-window boards (M4, the A18 Pro MacBook Neo, and M5).
-        # The M5 Pro bring-up board needs the same app for the same reason, and
-        # stays a developer board, which no channel offers.
+        # The untested M5 and M6 bring-up boards need the same app for the same
+        # reason, and stay developer boards, which no channel offers.
         macho_edge = M4_BOARDS | {"apple,j700", "apple,j815"}
         self.assertEqual(
             supported_models.app_minimums(),

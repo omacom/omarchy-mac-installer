@@ -148,11 +148,18 @@ def add_to_archive(path, members):
         kept = [(info, source.extractfile(info).read() if info.isreg() else None)
                 for info in source.getmembers() if info.name not in members]
     temporary = path + ".centauri"
-    with tarfile.open(temporary, "w:gz") as target:
-        for info, data in kept:
-            target.addfile(info, io.BytesIO(data) if data is not None else None)
-        for name, data in sorted(members.items()):
-            info = tarfile.TarInfo(name)
-            info.size, info.mode = len(data), 0o644
-            target.addfile(info, io.BytesIO(data))
-    os.replace(temporary, path)
+    try:
+        with tarfile.open(temporary, "w:gz") as target:
+            for info, data in kept:
+                target.addfile(info, io.BytesIO(data) if data is not None else None)
+            for name, data in sorted(members.items()):
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = len(data), 0o644
+                target.addfile(info, io.BytesIO(data))
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise

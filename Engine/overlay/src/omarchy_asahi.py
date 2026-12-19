@@ -1187,17 +1187,20 @@ def _collect_centauri(installer, pkg, archive="all_firmware.tar.gz"):
     try:
         bundle = os.path.join(installer.pb_vgid, installer.bootcaches["bless2"]["RestoreBundlePath"])
         prepared = omarchy_centauri.prepare(identity, bundle)
-        if prepared is None:
-            return
-        name, data, fallback = prepared
-        omarchy_centauri.add_to_archive(archive, fallback)
-    except (OSError, KeyError, TypeError, AttributeError, EOFError, zlib.error,
-            tarfile.TarError, omarchy_centauri.CentauriError) as error:
+    except (OSError, KeyError, TypeError, AttributeError, omarchy_centauri.CentauriError) as error:
         logging.warning("N1 Wi-Fi/Bluetooth firmware could not be prepared: %s; "
                         "installing without Wi-Fi and Bluetooth", error)
         return
+    if prepared is None:
+        return
+    name, data, fallback = prepared
     pkg.add_file(name, asahi_firmware.core.FWFile(name, data))
     logging.info("N1 Wi-Fi/Bluetooth firmware: %s, %d bytes", name, len(data))
+    try:
+        omarchy_centauri.add_to_archive(archive, fallback)
+    except (OSError, EOFError, zlib.error, tarfile.TarError) as error:
+        logging.warning("N1 Wi-Fi/Bluetooth fallback inputs could not be added to %s: %s; "
+                        "continuing with %s in vendorfw", archive, error, name)
 
 
 def _iboot_system_container(dutil):
