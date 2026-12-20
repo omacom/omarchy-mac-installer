@@ -50,7 +50,7 @@ Private documents never cross an app boundary in plaintext: the bundle manifest,
 
 ## Policy
 
-A policy is the trusted, versioned description of one source build. `revision` names it (for example `try-omarchy/90c8210/1`) and `source {provider, repository, commit}` pins the exact provider commit it was derived from.
+A policy is the trusted, versioned description of one source build. `revision` names it (for example `try-omarchy/bebaf2a/1`) and `source {provider, repository, commit}` pins the exact provider commit it was derived from.
 
 - **credential_stores** `{id, category, roots, adapter}` are matched first, before traversal, stat or open. A store is exported only when explicitly selected and only through an available adapter. Roots may not overlap each other or any rule.
 - **share_stores** `{id, category, directories, files}` recognize credential locations inside an explicitly selected shared folder by name only: `directories` are relative paths matched as trailing components at any depth (for example `.ssh` or `Library/Keychains`), `files` are file-name patterns (for example `*.pem`). Contents are never inspected. A matched entry is held back unopened unless the user selects that share store separately, so a UI can offer each one as its own choice.
@@ -93,3 +93,4 @@ Recorded 2026-10-02 with Scott.
 - Since `try-omarchy/4b948a8/1`, `.config/fcitx5/config` is excluded as a whole. Try edits its hotkeys in place for the Mac keyboard in the VM, with no marker to strip, so Fcitx customizations in that file stay behind and the native install keeps its own.
 - `try-omarchy/be96aee/1` (2026-10-25) changes only its evidence: Try's menu-entries gained the Move to Native Install row, which the menu transform already removed.
 - `try-omarchy/90c8210/1` (2026-10-26) changes only its evidence: Try's settings row went back to the fixed label Try Omarchy Settings, a row the menu transform already removed.
+- `try-omarchy/bebaf2a/1` (2026-12-20) removes both versions of the VM timezone menu entry and updates the evidence for display sync and factory boot setup.

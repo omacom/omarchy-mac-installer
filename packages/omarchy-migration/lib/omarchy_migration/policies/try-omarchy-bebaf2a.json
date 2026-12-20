@@ -194,7 +194,7 @@
       "reason": "mac_shared_folder"
     }
   ],
-  "revision": "try-omarchy/90c8210/1",
+  "revision": "try-omarchy/bebaf2a/1",
   "rules": [
     {
       "action": "exclude",
@@ -211,7 +211,7 @@
       "action": "transform",
       "evidence": {
         "path": "guest/package/try-omarchy/files/usr/lib/try-omarchy/menu-entries",
-        "sha256": "9ea475cc52cea21213d0632519193728bf0c6f8c32b0bd5996a16a40699ff7e0"
+        "sha256": "d2f19f790cdf29b8275693ae2108fd5bc223550587bd52fd5270ca41caf99aa5"
       },
       "id": "try-menu-entries",
       "match": "exact",
@@ -226,6 +226,7 @@
           "setup.import-previous-vm",
           "setup.move-to-native-install",
           "update.timezone",
+          "setup.region.timezone",
           "setup.direct-boot",
           "update.firmware",
           "update.hardware.wifi",
@@ -295,7 +296,7 @@
       "action": "exclude",
       "evidence": {
         "path": "guest/package/try-omarchy/files/usr/bin/omarchy-native-display-sync",
-        "sha256": "93d7b6d900aae76bf24379d58a6fd4f45f4dffa850b89a580d0c0bb504edca37"
+        "sha256": "27757ef06040acace3e0ea1e767ba57cc540e6df49da9ab9a83a1f2f76d13f63"
       },
       "id": "try-hypr-monitors",
       "match": "exact",
@@ -306,7 +307,7 @@
       "action": "exclude",
       "evidence": {
         "path": "guest/factory/build-image.sh",
-        "sha256": "05fd1ff21852719a413f6141a3f0f80789e7ff9e25b1da9bd8d7979915e83d39"
+        "sha256": "8785701b0284e9699cfe85a7f84e98ad9f8a190a266e928bfc63787aae22683f"
       },
       "id": "omarchy-runtime-link",
       "match": "exact",
@@ -317,7 +318,7 @@
       "action": "exclude",
       "evidence": {
         "path": "guest/factory/build-image.sh",
-        "sha256": "05fd1ff21852719a413f6141a3f0f80789e7ff9e25b1da9bd8d7979915e83d39"
+        "sha256": "8785701b0284e9699cfe85a7f84e98ad9f8a190a266e928bfc63787aae22683f"
       },
       "id": "mise-installs",
       "match": "tree",
@@ -328,7 +329,7 @@
       "action": "exclude",
       "evidence": {
         "path": "guest/factory/build-image.sh",
-        "sha256": "05fd1ff21852719a413f6141a3f0f80789e7ff9e25b1da9bd8d7979915e83d39"
+        "sha256": "8785701b0284e9699cfe85a7f84e98ad9f8a190a266e928bfc63787aae22683f"
       },
       "id": "voxtype-models",
       "match": "tree",
@@ -339,7 +340,7 @@
       "action": "exclude",
       "evidence": {
         "path": "guest/factory/build-image.sh",
-        "sha256": "05fd1ff21852719a413f6141a3f0f80789e7ff9e25b1da9bd8d7979915e83d39"
+        "sha256": "8785701b0284e9699cfe85a7f84e98ad9f8a190a266e928bfc63787aae22683f"
       },
       "id": "wireplumber-state",
       "match": "tree",
@@ -350,7 +351,7 @@
       "action": "exclude",
       "evidence": {
         "path": "guest/factory/build-image.sh",
-        "sha256": "05fd1ff21852719a413f6141a3f0f80789e7ff9e25b1da9bd8d7979915e83d39"
+        "sha256": "8785701b0284e9699cfe85a7f84e98ad9f8a190a266e928bfc63787aae22683f"
       },
       "id": "omarchy-clipboard-images",
       "match": "tree",
@@ -361,7 +362,7 @@
       "action": "exclude",
       "evidence": {
         "path": "guest/factory/build-image.sh",
-        "sha256": "05fd1ff21852719a413f6141a3f0f80789e7ff9e25b1da9bd8d7979915e83d39"
+        "sha256": "8785701b0284e9699cfe85a7f84e98ad9f8a190a266e928bfc63787aae22683f"
       },
       "id": "omarchy-clipboard-history",
       "match": "exact",
@@ -372,7 +373,7 @@
       "action": "exclude",
       "evidence": {
         "path": "guest/factory/build-image.sh",
-        "sha256": "05fd1ff21852719a413f6141a3f0f80789e7ff9e25b1da9bd8d7979915e83d39"
+        "sha256": "8785701b0284e9699cfe85a7f84e98ad9f8a190a266e928bfc63787aae22683f"
       },
       "id": "omarchy-migrations",
       "match": "tree",
@@ -383,7 +384,7 @@
       "action": "exclude",
       "evidence": {
         "path": "guest/factory/build-image.sh",
-        "sha256": "05fd1ff21852719a413f6141a3f0f80789e7ff9e25b1da9bd8d7979915e83d39"
+        "sha256": "8785701b0284e9699cfe85a7f84e98ad9f8a190a266e928bfc63787aae22683f"
       },
       "id": "omarchy-done",
       "match": "tree",
@@ -394,7 +395,7 @@
       "action": "exclude",
       "evidence": {
         "path": "guest/factory/build-image.sh",
-        "sha256": "05fd1ff21852719a413f6141a3f0f80789e7ff9e25b1da9bd8d7979915e83d39"
+        "sha256": "8785701b0284e9699cfe85a7f84e98ad9f8a190a266e928bfc63787aae22683f"
       },
       "id": "omarchy-first-run-log",
       "match": "exact",
@@ -405,7 +406,7 @@
       "action": "exclude",
       "evidence": {
         "path": "guest/factory/build-image.sh",
-        "sha256": "05fd1ff21852719a413f6141a3f0f80789e7ff9e25b1da9bd8d7979915e83d39"
+        "sha256": "8785701b0284e9699cfe85a7f84e98ad9f8a190a266e928bfc63787aae22683f"
       },
       "id": "omarchy-notifications",
       "match": "tree",
@@ -416,7 +417,7 @@
       "action": "exclude",
       "evidence": {
         "path": "guest/factory/build-image.sh",
-        "sha256": "05fd1ff21852719a413f6141a3f0f80789e7ff9e25b1da9bd8d7979915e83d39"
+        "sha256": "8785701b0284e9699cfe85a7f84e98ad9f8a190a266e928bfc63787aae22683f"
       },
       "id": "omarchy-notifications-file",
       "match": "exact",
@@ -427,7 +428,7 @@
       "action": "exclude",
       "evidence": {
         "path": "guest/factory/build-image.sh",
-        "sha256": "05fd1ff21852719a413f6141a3f0f80789e7ff9e25b1da9bd8d7979915e83d39"
+        "sha256": "8785701b0284e9699cfe85a7f84e98ad9f8a190a266e928bfc63787aae22683f"
       },
       "id": "omarchy-indicators",
       "match": "tree",
@@ -507,7 +508,7 @@
     }
   ],
   "source": {
-    "commit": "90c82105fe27656b1d6fc654bf4bb0528219b18b",
+    "commit": "bebaf2a0118a2eacb7543a66cd7fc459fc1cf922",
     "provider": "try-omarchy",
     "repository": "https://github.com/omacom/try-omarchy"
   }

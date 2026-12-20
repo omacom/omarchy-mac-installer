@@ -141,7 +141,7 @@ class MatchTests(unittest.TestCase):
         # v1.0.0 to v1.1.0 wrote, which later packages leave behind.
         try_keys = ["setup.try-omarchy", "setup.security.touch-id", "setup.security.onepassword-touch-id",
                     "setup.import-previous-vm", "setup.move-to-native-install", "update.timezone",
-                    "setup.direct-boot", "update.firmware", "update.hardware.wifi", "update.hardware.bluetooth",
+                    "setup.region.timezone", "setup.direct-boot", "update.firmware", "update.hardware.wifi", "update.hardware.bluetooth",
                     "appearance.top-bar.indicators.battery-percentage-on",
                     "appearance.top-bar.indicators.battery-percentage-off",
                     "install.gaming.geforce-now", "install.gaming.battlenet", "install.gaming.lutris",
