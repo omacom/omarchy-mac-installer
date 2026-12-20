@@ -26,6 +26,9 @@
     /// This Mac's system firmware is older than every OS firmware the release
     /// allows (`omarchy_firmware.require_available`): macOS must be updated.
     case macOSUpdateRequired = 6
+    /// APFS container `CapacityCeiling` does not match its physical store GPT
+    /// partition `Size` (`PlanningError: inconsistent macOS resize metrics`).
+    case inconsistentMacOSResizeMetrics = 7
 
     static let firmwareTooOldPrefix = "system firmware is older than macOS "
 
@@ -41,6 +44,10 @@
       if exception == "FirmwareRequirementError" {
         return requiredMacOSVersion(inMessage: message) != nil
           ? .macOSUpdateRequired : .unclassified
+      }
+      if exception == "PlanningError" {
+        return message == "inconsistent macOS resize metrics"
+          ? .inconsistentMacOSResizeMetrics : .unclassified
       }
       switch message {
       case "approved extent changed", "approved extent is too small",
@@ -64,7 +71,7 @@
 
     private static let knownExceptionTypes: Set<String> = [
       "ExecutionAdmissionError", "EngineRuntimeError", "AsahiAdapterError",
-      "ContractError", "FirmwareRequirementError",
+      "ContractError", "FirmwareRequirementError", "PlanningError",
     ]
 
     /// The macOS version a firmware-too-old message names, e.g. "26.6.2".
@@ -96,8 +103,9 @@
     /// or completion record, i.e. no disk mutation began. Every engine
     /// mutation stage journals its start event before it touches the disk.
     public let diskUnchanged: Bool
-    /// The engine's final exception line after redaction, printable ASCII,
-    /// display and diagnostics only.
+    /// The engine's final exception line (or an allowlisted upstream stdout
+    /// error summary when stderr carries no structured exception) after
+    /// redaction, printable ASCII, display and diagnostics only.
     public let summary: String
 
     public init(
@@ -140,15 +148,21 @@
   }
 
   /// A failed engine run as the privileged helper sees it: the notice that may
-  /// cross XPC plus the redacted stderr tail, which stays in the helper's
-  /// root-only diagnostics directory.
+  /// cross XPC plus the redacted stderr and stdout tails, which stay in the
+  /// helper's root-only diagnostics directory.
   public struct EngineFailureReport: Equatable, Sendable {
     public let notice: EngineFailureNotice
     public let redactedStandardErrorTail: String
+    public let redactedStandardOutputTail: String
 
-    public init(notice: EngineFailureNotice, redactedStandardErrorTail: String) {
+    public init(
+      notice: EngineFailureNotice,
+      redactedStandardErrorTail: String,
+      redactedStandardOutputTail: String = ""
+    ) {
       self.notice = notice
       self.redactedStandardErrorTail = redactedStandardErrorTail
+      self.redactedStandardOutputTail = redactedStandardOutputTail
     }
   }
 
@@ -205,12 +219,22 @@
         with: "b'\(redaction)'",
         options: .regularExpression
       )
-      // A credential-named key followed by `=` or `:` loses everything after
-      // the separator to the end of the line, so multiword values
-      // (`Authorization: Bearer x`) and escaped quotes cannot leave a tail.
+      // Redact quoted-key JSON/dict credential values first (handling multiple
+      // keys on one line and values wrapped across blank lines) so the
+      // line-scoped fallback below never needs to cross a newline.
       text = text.replacingOccurrences(
         of:
-          #"(?im)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(\s*[=:]).*$"#,
+          #"(?i)(["'][^"'\n]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[^"'\n]*["'][ \t\n]*:[ \t\n]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[(?:[^\]"']|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')*\]|[A-Za-z0-9._~+/=-]+)"#,
+        with: #"$1"\#(redaction)""#,
+        options: .regularExpression
+      )
+      // A credential-named key followed by `=` or `:` loses everything after
+      // the separator to the end of the line (never crossing `\n`), so
+      // multiword values (`Authorization: Bearer x`) and escaped quotes cannot
+      // leave a tail while an empty `token=` cannot eat the next line.
+      text = text.replacingOccurrences(
+        of:
+          #"(?im)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(["'`]?[ \t]*[=:]).*$"#,
         with: "$1$2 \(redaction)",
         options: .regularExpression
       )
@@ -276,6 +300,37 @@
       return nil
     }
 
+    /// Maps recognized upstream `main.py` stdout failure lines (`p_error()` /
+    /// `p_message()` before `sys.exit(1)`) to fixed, allowlisted summary
+    /// messages safe to cross XPC. Arbitrary unstructured stdout never crosses
+    /// XPC and remains only in the helper's root-only diagnostics log.
+    public static func upstreamStandardOutputSummary(in redacted: String) -> String? {
+      for rawLine in redacted.split(separator: "\n").reversed() {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        guard !line.isEmpty else { continue }
+        switch line {
+        case "Unable to determine primary OS.":
+          return "Unable to determine primary OS."
+        case "No admin users found in the primary OS. Cannot continue.":
+          return "No admin users found in the primary OS."
+        case "Could not detect logged in user.":
+          return "Could not detect logged in user."
+        case "Your macOS version is too old.":
+          return "macOS version is too old for the installer engine."
+        case "This device is not supported yet!":
+          return "Device is not supported by the installer engine."
+        default:
+          if line.hasPrefix("Your login user ") && line.hasSuffix(" is not a machine admin.") {
+            return "Login user is not a machine admin."
+          }
+          if line.hasPrefix("You have to be a machine admin to install ") && line.hasSuffix(".") {
+            return "Login user is not a machine admin."
+          }
+        }
+      }
+      return nil
+    }
+
     static func removingTerminalEscapes(_ text: String) -> String {
       let withoutEscapes = text.replacingOccurrences(
         of: #"\x1B\[[0-9;?]*[ -/]*[@-~]"#,
@@ -287,7 +342,9 @@
       where scalar == "\n" || scalar == "\t"
         || (scalar.value >= 0x20 && scalar.value != 0x7F
           && !(0x80...0x9F).contains(scalar.value)
-          && scalar.properties.generalCategory != .format)
+          && scalar.properties.generalCategory != .format
+          && scalar.properties.generalCategory != .lineSeparator
+          && scalar.properties.generalCategory != .paragraphSeparator)
       {
         result.append(scalar)
       }
@@ -337,11 +394,14 @@
     private var truncated = false
     private var source: (any DispatchSourceRead)?
     private let drained = DispatchSemaphore(value: 0)
-    private let queue = DispatchQueue(
-      label: InstallerProductIdentity.appIdentifier + ".engine-stderr")
+    private let queue: DispatchQueue
 
-    init(limit: Int = BoundedStandardErrorCollector.defaultLimit) {
+    init(
+      limit: Int = BoundedStandardErrorCollector.defaultLimit,
+      label: String = InstallerProductIdentity.appIdentifier + ".engine-stderr"
+    ) {
       self.limit = limit
+      self.queue = DispatchQueue(label: label)
     }
 
     deinit {
@@ -395,6 +455,7 @@
     func finish(timeout: DispatchTime = .now() + 5) -> (data: Data, truncated: Bool) {
       if let source = lock.withLock({ self.source }) {
         if drained.wait(timeout: timeout) == .timedOut {
+          lock.withLock { truncated = true }
           source.cancel()
           drained.wait()
         }
@@ -452,7 +513,7 @@
       guard descriptor >= 0 else { return nil }
       let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
       let notice = report.notice
-      let body = """
+      var body = """
         Omarchy installer engine failure
         time: \(timestamp(now))
         operation: \(operation)
@@ -464,6 +525,13 @@
         \(report.redactedStandardErrorTail)
 
         """
+      if !report.redactedStandardOutputTail.isEmpty {
+        body += """
+          --- engine stdout (redacted tail) ---
+          \(report.redactedStandardOutputTail)
+
+          """
+      }
       do {
         try handle.write(contentsOf: Data(body.utf8))
         try handle.synchronize()

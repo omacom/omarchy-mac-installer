@@ -8,75 +8,40 @@ public struct AppleInstallerTrustCore: Sendable {
     _ transcript: Data
   ) throws -> ValidatedEngineTranscript {
     let envelopes = try EngineTranscriptDecoder().decode(transcript)
-    var inspection: EngineInspectionMessage?
+    var deviceIdentifier: String?
+    var support: EngineSupport?
     var inventory: ValidatedEngineInventory?
     var plan: ValidatedEnginePlan?
     var checkpoints = [ValidatedEngineCheckpoint]()
     var completion: EngineCompletionOutcome?
 
-    for envelope in envelopes {
-      switch envelope.message {
-      case .inspection(let message):
-        inspection = message
-      case .inventory(let message):
-        inventory = ValidatedEngineInventory(
-          layoutDigest: message.layoutDigest,
-          systemStoreIdentifier: message.systemStoreIdentifier,
-          candidates: message.candidates.map {
-            ValidatedEngineCandidate(
-              kind: $0.kind,
-              sourceIdentifier: $0.sourceIdentifier,
-              offsetBytes: $0.offsetBytes,
-              lengthBytes: $0.lengthBytes,
-              minimumInstallBytes: $0.minimumInstallBytes,
-              minimumContainerBytes: $0.minimumContainerBytes,
-              identityDigest: $0.identityDigest,
-              recommendedInstallBytes: $0.recommendedInstallBytes,
-              recommendedContainerBytes: $0.recommendedContainerBytes
-            )
-          }
-        )
-      case .plan(let message):
-        plan = ValidatedEnginePlan(
-          planDigest: message.planDigest,
-          deviceIdentifier: message.deviceIdentifier,
-          storeIdentifier: message.storeIdentifier,
-          layoutDigest: message.layoutDigest,
-          candidateKind: message.candidateKind,
-          sourceIdentifier: message.sourceIdentifier,
-          offsetBytes: message.offsetBytes,
-          lengthBytes: message.lengthBytes,
-          engineVersion: message.engineVersion,
-          engineDigest: message.engineDigest,
-          metadataDigest: message.metadataDigest,
-          payloadDigest: message.payloadDigest,
-          repairManifestDigest: message.repairManifestDigest,
-          requiredHumanSteps: message.requiredHumanSteps
-        )
-      case .checkpoint(let message):
-        checkpoints.append(
-          ValidatedEngineCheckpoint(
-            identifier: message.identifier,
-            phase: message.phase,
-            evidenceDigest: message.evidenceDigest
-          )
-        )
-      case .completion(let message):
-        completion = EngineCompletionOutcome(rawValue: message.outcome)
+    for (index, envelope) in envelopes.enumerated() {
+      switch try EngineTranscriptStreamDecoder.validatedRecord(
+        for: envelope,
+        lineNumber: index + 1
+      ) {
+      case .inspection(let device, let supportStatus):
+        deviceIdentifier = device
+        support = supportStatus
+      case .inventory(let validatedInventory):
+        inventory = validatedInventory
+      case .plan(let validatedPlan):
+        plan = validatedPlan
+      case .checkpoint(let validatedCheckpoint):
+        checkpoints.append(validatedCheckpoint)
+      case .completion(let validatedCompletion):
+        completion = validatedCompletion
       case .event:
         break
       }
     }
 
-    guard
-      let inspection,
-      let support = EngineSupport(rawValue: inspection.support)
-    else {
+    guard let deviceIdentifier, let support else {
       throw EngineContractError.invalidMessage(1)
     }
 
     return ValidatedEngineTranscript(
-      deviceIdentifier: inspection.deviceIdentifier,
+      deviceIdentifier: deviceIdentifier,
       support: support,
       inventory: inventory,
       plan: plan,
@@ -85,18 +50,30 @@ public struct AppleInstallerTrustCore: Sendable {
     )
   }
 
+  /// `expectedChannel` names the channel whose URL the payload was fetched
+  /// from, so a catalog signed for one channel cannot be served at another's
+  /// URL. Pass nil only where there is genuinely no destination to check
+  /// against, such as inspecting a catalog file directly.
   public func validateSupportCatalog(
     payload: Data,
     signature: Data,
     trustRoot: AppOwnedTrustRoot,
     now: Date,
-    previouslyAccepted: AcceptedCatalogIdentity? = nil
+    expectedChannel: String?,
+    previouslyAccepted: AcceptedCatalogIdentity? = nil,
+    isSealedCatalog: Bool = false,
+    currentInstallerVersion: InstallerVersion? = nil,
+    installerVersionPolicy: InstallerVersionPolicy = .skipWhenUnknown
   ) throws -> ValidatedSupportCatalog {
     let catalog = try SignedSupportCatalogVerifier().verify(
       payload: payload,
       signature: signature,
       publicKey: trustRoot.rawRepresentation,
-      now: now
+      now: now,
+      expectedChannel: expectedChannel,
+      isSealedCatalog: isSealedCatalog,
+      currentInstallerVersion: currentInstallerVersion,
+      installerVersionPolicy: installerVersionPolicy
     )
     let payloadDigest = SHA256Digest(hashing: payload).rawValue
     let candidate = try AcceptedCatalogIdentity(
@@ -210,6 +187,154 @@ public struct ValidatedEngineCheckpoint: Equatable, Sendable {
   public let evidenceDigest: String
 }
 
+public enum ValidatedEngineRecord: Equatable, Sendable {
+  case inspection(deviceIdentifier: String, support: EngineSupport)
+  case inventory(ValidatedEngineInventory)
+  case plan(ValidatedEnginePlan)
+  case event(planDigest: String, name: String)
+  case checkpoint(ValidatedEngineCheckpoint)
+  case completion(EngineCompletionOutcome)
+}
+
+public struct ValidatedEngineJournalRecord: Equatable, Sendable {
+  public let sequence: UInt64
+  public let record: ValidatedEngineRecord
+}
+
+/// Incremental line-by-line decoder and validator sharing the exact contract
+/// rules of `AppleInstallerTrustCore.validateEngineTranscript(_:)`.
+///
+/// Each `append(_:)` call validates only the newly arrived lines in O(new lines)
+/// time on a transactional copy of the validation state so any invalid line
+/// throws without mutating previously validated state.
+public struct EngineTranscriptStreamDecoder: Sendable {
+  private var lineCount = 0
+  private var validationState = EngineTranscriptDecoder.ValidationState()
+  /// Total number of transcript lines decoded and validated across `append(_:)`
+  /// calls since initialization or the last `reset()`.
+  public private(set) var decodedLineCount = 0
+
+  public init() {}
+
+  public mutating func reset() {
+    lineCount = 0
+    validationState = EngineTranscriptDecoder.ValidationState()
+    decodedLineCount = 0
+  }
+
+  public mutating func append(_ chunk: Data) throws -> [ValidatedEngineJournalRecord] {
+    guard !chunk.isEmpty else {
+      if lineCount == 0 {
+        throw EngineContractError.emptyTranscript
+      }
+      return []
+    }
+    guard chunk.last == 0x0A else {
+      throw EngineContractError.truncatedTranscript
+    }
+    let lines = chunk.split(separator: 0x0A, omittingEmptySubsequences: true)
+    guard !lines.isEmpty else {
+      if lineCount == 0 {
+        throw EngineContractError.emptyTranscript
+      }
+      return []
+    }
+
+    let decoder = EngineTranscriptDecoder()
+    var next = self
+    var records = [ValidatedEngineJournalRecord]()
+    records.reserveCapacity(lines.count)
+
+    for line in lines {
+      let lineNumber = next.lineCount + 1
+      guard line.count <= EngineTranscriptDecoder.maximumLineBytes else {
+        throw EngineContractError.lineTooLong(lineNumber)
+      }
+      let envelope = try decoder.decodeLine(Data(line), lineNumber: lineNumber)
+      try next.validationState.validate(envelope, lineNumber: lineNumber, decoder: decoder)
+      let validatedRecord = try Self.validatedRecord(for: envelope, lineNumber: lineNumber)
+      next.lineCount = lineNumber
+      next.decodedLineCount += 1
+      records.append(
+        ValidatedEngineJournalRecord(
+          sequence: envelope.sequence,
+          record: validatedRecord
+        )
+      )
+    }
+
+    self = next
+    return records
+  }
+
+  static func validatedRecord(
+    for envelope: EngineContractEnvelope,
+    lineNumber: Int
+  ) throws -> ValidatedEngineRecord {
+    switch envelope.message {
+    case .inspection(let message):
+      guard let support = EngineSupport(rawValue: message.support) else {
+        throw EngineContractError.invalidMessage(lineNumber)
+      }
+      return .inspection(deviceIdentifier: message.deviceIdentifier, support: support)
+    case .inventory(let message):
+      return .inventory(
+        ValidatedEngineInventory(
+          layoutDigest: message.layoutDigest,
+          systemStoreIdentifier: message.systemStoreIdentifier,
+          candidates: message.candidates.map {
+            ValidatedEngineCandidate(
+              kind: $0.kind,
+              sourceIdentifier: $0.sourceIdentifier,
+              offsetBytes: $0.offsetBytes,
+              lengthBytes: $0.lengthBytes,
+              minimumInstallBytes: $0.minimumInstallBytes,
+              minimumContainerBytes: $0.minimumContainerBytes,
+              identityDigest: $0.identityDigest,
+              recommendedInstallBytes: $0.recommendedInstallBytes,
+              recommendedContainerBytes: $0.recommendedContainerBytes
+            )
+          }
+        )
+      )
+    case .plan(let message):
+      return .plan(
+        ValidatedEnginePlan(
+          planDigest: message.planDigest,
+          deviceIdentifier: message.deviceIdentifier,
+          storeIdentifier: message.storeIdentifier,
+          layoutDigest: message.layoutDigest,
+          candidateKind: message.candidateKind,
+          sourceIdentifier: message.sourceIdentifier,
+          offsetBytes: message.offsetBytes,
+          lengthBytes: message.lengthBytes,
+          engineVersion: message.engineVersion,
+          engineDigest: message.engineDigest,
+          metadataDigest: message.metadataDigest,
+          payloadDigest: message.payloadDigest,
+          repairManifestDigest: message.repairManifestDigest,
+          requiredHumanSteps: message.requiredHumanSteps
+        )
+      )
+    case .event(let message):
+      return .event(planDigest: message.planDigest, name: message.name)
+    case .checkpoint(let message):
+      return .checkpoint(
+        ValidatedEngineCheckpoint(
+          identifier: message.identifier,
+          phase: message.phase,
+          evidenceDigest: message.evidenceDigest
+        )
+      )
+    case .completion(let message):
+      guard let outcome = EngineCompletionOutcome(rawValue: message.outcome) else {
+        throw EngineContractError.invalidMessage(lineNumber)
+      }
+      return .completion(outcome)
+    }
+  }
+}
+
 public enum ModelAdmission: Equatable, Sendable {
   case admitted(PinnedInstallerRecord)
   case unsupported(deviceIdentifier: String)
@@ -227,12 +352,27 @@ public struct ValidatedSupportCatalog: Sendable {
     self.acceptedIdentity = acceptedIdentity
   }
 
+  public var schemaVersion: Int {
+    catalog.schemaVersion
+  }
+
   public var sequence: UInt64 {
     acceptedIdentity.sequence
   }
 
   public var installerCompatibility: InstallerCompatibility? {
     catalog.installerCompatibility
+  }
+
+  /// The channel the catalog was signed for, or nil for one published before
+  /// the field existed (or a sealed developer/offline catalog).
+  public var channel: String? {
+    catalog.channel
+  }
+
+  /// Optional declarative hardware profiles declared on Schema 5+.
+  public var hardwareProfiles: HardwareProfilesCatalog? {
+    catalog.hardwareProfiles
   }
 
   /// Every model identifier the signed catalog admits, sorted.
@@ -245,6 +385,37 @@ public struct ValidatedSupportCatalog: Sendable {
       return .unsupported(deviceIdentifier: deviceIdentifier)
     }
     return .admitted(record)
+  }
+
+  /// Effective minimum installer version for `deviceIdentifier`:
+  /// `max(topLevel.minimumVersion, model.minimumInstallerVersion)`.
+  public func effectiveMinimumInstallerVersion(
+    for deviceIdentifier: String
+  ) -> InstallerVersion? {
+    let topLevel = catalog.installerCompatibility?.minimumVersion
+    let perBoard = catalog.record(for: deviceIdentifier)?.minimumInstallerVersion
+    switch (topLevel, perBoard) {
+    case (let top?, let board?):
+      return max(top, board)
+    case (let top?, nil):
+      return top
+    case (nil, let board?):
+      return board
+    case (nil, nil):
+      return nil
+    }
+  }
+
+  /// Resolves a board's declarative hardware profile intersected with the
+  /// compiled capability ceiling (returns `nil` for any board not admitted
+  /// in `models`).
+  public func resolvedHardwareProfile(
+    for deviceIdentifier: String
+  ) -> ResolvedBoardHardwareProfile? {
+    CompiledHardwareCapabilityCeiling.resolve(
+      deviceIdentifier: deviceIdentifier,
+      in: self
+    )
   }
 }
 

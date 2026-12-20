@@ -33,17 +33,6 @@
   /// A per-job snapshot of the helper's own signed enrollment app. No source
   /// path, identity or inventory is accepted from the GUI or distro payload.
   enum NativeRecoveryTemplate {
-    private struct FileIdentity: Codable, Equatable {
-      let sha256: String
-      let bytes: Int
-    }
-
-    private struct Inventory: Encodable, Equatable {
-      let schema = 1
-      let buildMode = "recovery"
-      let files: [String: FileIdentity]
-    }
-
     static let archiveFileName = "native-recovery.json"
     static let maximumArchiveBytes: UInt64 = 64 << 20
 
@@ -69,7 +58,7 @@
     // This flat, bounded data container has no links, executable extraction
     // rules or archive paths. Only the reconstructed app's signature authorizes it.
     static func archiveData(from app: URL) throws -> Data {
-      let recorded = try inventory(app, owner: nil)
+      let recorded = try inventory(app, owner: nil, allowQuarantineXattr: true)
       var files = [String: Data]()
       for (name, identity) in recorded.files {
         let bytes = try Data(contentsOf: app.appendingPathComponent(name))
@@ -188,74 +177,30 @@
       else { throw NativeRecoveryTemplateError.unsafeTemplate }
     }
 
-    private static func inventory(_ app: URL, owner: uid_t?) throws -> Inventory {
-      try requireSafe(app, directory: true, owner: owner)
-      let app = app.resolvingSymlinksInPath()
-      let rootComponents = app.pathComponents
-      var failure: Error?
-      guard
-        let enumerator = FileManager.default.enumerator(
-          at: app, includingPropertiesForKeys: nil,
-          errorHandler: { _, error in
-            failure = error
-            return false
-          })
-      else { throw NativeRecoveryTemplateError.unsafeTemplate }
-      var files = [String: FileIdentity]()
-      var total = 0
-      var entries = 0
-      for case let path as URL in enumerator {
-        entries += 1
-        var status = stat()
-        guard entries <= 10_000, lstat(path.path, &status) == 0 else {
-          throw NativeRecoveryTemplateError.unsafeTemplate
-        }
-        if status.st_mode & S_IFMT == S_IFDIR {
-          try requireSafe(path, directory: true, owner: owner)
-          continue
-        }
-        try requireSafe(path, directory: false, owner: owner)
-        guard status.st_size >= 0, status.st_size <= 64 << 20 else {
-          throw NativeRecoveryTemplateError.unsafeTemplate
-        }
-        total += Int(status.st_size)
-        guard total <= 128 << 20 else { throw NativeRecoveryTemplateError.unsafeTemplate }
-        let data = try Data(contentsOf: path)
-        guard data.count == Int(status.st_size) else {
-          throw NativeRecoveryTemplateError.unsafeTemplate
-        }
-        let components = path.standardizedFileURL.pathComponents
-        guard components.starts(with: rootComponents), components.count > rootComponents.count
-        else {
-          throw NativeRecoveryTemplateError.unsafeTemplate
-        }
-        let relative = components.dropFirst(rootComponents.count).joined(separator: "/")
-        files[relative] = FileIdentity(
-          sha256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
-          bytes: data.count)
+    private static func inventory(
+      _ app: URL,
+      owner: uid_t?,
+      allowQuarantineXattr: Bool = false
+    ) throws -> RecoveryBundleInventory {
+      do {
+        return try RecoveryBundleInventory.compute(
+          for: app,
+          options: .init(
+            requiredOwner: owner,
+            rejectGroupOrWorldWritable: true,
+            requireExecutableBit: true,
+            ignoreAppleDoubleSidecars: false,
+            requireLocalizedLaunchName: false,
+            allowMacOSQuarantineXattr: allowQuarantineXattr
+          )
+        )
+      } catch RecoveryBundleInventoryError.invalidBundleMetadata {
+        throw NativeRecoveryTemplateError.invalidIdentity
+      } catch RecoveryBundleInventoryError.invalidExecutable {
+        throw NativeRecoveryTemplateError.invalidExecutable
+      } catch {
+        throw NativeRecoveryTemplateError.unsafeTemplate
       }
-      if let failure { throw failure }
-      guard
-        !files.keys.contains(where: {
-          $0 == "Contents/Resources/install-config.json"
-            || $0.hasPrefix("Contents/Resources/AuraPayloads/")
-        })
-      else { throw NativeRecoveryTemplateError.unsafeTemplate }
-      let info =
-        try PropertyListSerialization.propertyList(
-          from: Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")), format: nil)
-        as? [String: Any]
-      let executable = app.appendingPathComponent("Contents/MacOS/OmarchyRecovery")
-      var status = stat()
-      guard info?["OmarchyRecoveryBuildMode"] as? String == "recovery",
-        info?["OmarchyRecoveryDataLayout"] as? String == "external-install-data-v1",
-        info?["CFBundleExecutable"] as? String == "OmarchyRecovery",
-        info?["CFBundleDisplayName"] as? String == InstallerProductIdentity.appName
-      else { throw NativeRecoveryTemplateError.invalidIdentity }
-      guard lstat(executable.path, &status) == 0, status.st_mode & 0o111 != 0,
-        files["Contents/MacOS/OmarchyRecovery"] != nil
-      else { throw NativeRecoveryTemplateError.invalidExecutable }
-      return Inventory(files: files)
     }
   }
 #endif

@@ -7,8 +7,13 @@
     public let catalogSignature: Data
     public let trustRoot: AppOwnedTrustRoot
     public let validationTime: Date
+    /// The channel whose URL the catalog came from; nil only where there is no
+    /// destination to check against.
+    public let expectedChannel: String?
     public let previouslyAcceptedCatalog: AcceptedCatalogIdentity?
     public let installerVersion: InstallerVersion?
+    public let installerVersionPolicy: InstallerVersionPolicy
+    public let isSealedCatalog: Bool
     public let stagingDirectory: URL
 
     public init(
@@ -17,8 +22,11 @@
       catalogSignature: Data,
       trustRoot: AppOwnedTrustRoot,
       validationTime: Date,
+      expectedChannel: String?,
       previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil,
       installerVersion: InstallerVersion? = nil,
+      installerVersionPolicy: InstallerVersionPolicy = .failClosed,
+      isSealedCatalog: Bool = false,
       stagingDirectory: URL
     ) {
       self.host = host
@@ -26,8 +34,11 @@
       self.catalogSignature = catalogSignature
       self.trustRoot = trustRoot
       self.validationTime = validationTime
+      self.expectedChannel = expectedChannel
       self.previouslyAcceptedCatalog = previouslyAcceptedCatalog
       self.installerVersion = installerVersion
+      self.installerVersionPolicy = installerVersionPolicy
+      self.isSealedCatalog = isSealedCatalog
       self.stagingDirectory = stagingDirectory
     }
   }
@@ -40,6 +51,7 @@
     public let payload: StagedInstallerArtifact
     public let repairManifest: StagedInstallerArtifact?
     public let installerCompatibility: InstallerCompatibility?
+    public let resolvedHardwareProfile: ResolvedBoardHardwareProfile?
 
     /// Room beyond the staged downloads for the app handoff's full-copy
     /// fallback and the helper's verified copy, both of which remain on macOS
@@ -76,7 +88,8 @@
       metadata: StagedInstallerArtifact,
       payload: StagedInstallerArtifact,
       repairManifest: StagedInstallerArtifact? = nil,
-      installerCompatibility: InstallerCompatibility? = nil
+      installerCompatibility: InstallerCompatibility? = nil,
+      resolvedHardwareProfile: ResolvedBoardHardwareProfile? = nil
     ) {
       self.catalogIdentity = catalogIdentity
       self.installer = installer
@@ -85,6 +98,7 @@
       self.payload = payload
       self.repairManifest = repairManifest
       self.installerCompatibility = installerCompatibility
+      self.resolvedHardwareProfile = resolvedHardwareProfile
     }
   }
 
@@ -108,11 +122,15 @@
       minimum: InstallerVersion,
       downloadURL: URL
     )
+    /// The production build did not report a valid `X.Y.Z` bundle version
+    /// (fail-closed, whether or not the catalog carries an `installer` block).
+    case installerVersionUnavailable(
+      minimum: InstallerVersion?,
+      downloadURL: URL?
+    )
   }
 
   public struct InstallerAssetPreparer: Sendable {
-    private static let explicitlyUnsupportedDevices = ["apple,j614s"]
-
     private let trustCore: AppleInstallerTrustCore
     private let stager: VerifiedArtifactStager
 
@@ -130,26 +148,63 @@
       _ request: InstallerAssetPreparationRequest,
       progress: ArtifactStagingProgressHandler? = nil,
       previouslyPrepared: PreparedInstallerAssets? = nil,
-      includePayload: Bool = true
+      includePayload: Bool = true,
+      onCatalogValidated: (@Sendable (AcceptedCatalogIdentity) throws -> Void)? = nil
     ) async throws -> PreparedInstallerAssets {
       let deviceIdentifier = try validateHost(request.host)
 
-      let catalog = try trustCore.validateSupportCatalog(
-        payload: request.catalogPayload,
-        signature: request.catalogSignature,
-        trustRoot: request.trustRoot,
-        now: request.validationTime,
-        previouslyAccepted: request.previouslyAcceptedCatalog
-      )
-      if let compatibility = catalog.installerCompatibility,
-        let current = request.installerVersion,
-        !compatibility.accepts(current)
-      {
+      let catalog: ValidatedSupportCatalog
+      do {
+        catalog = try trustCore.validateSupportCatalog(
+          payload: request.catalogPayload,
+          signature: request.catalogSignature,
+          trustRoot: request.trustRoot,
+          now: request.validationTime,
+          expectedChannel: request.expectedChannel,
+          previouslyAccepted: request.previouslyAcceptedCatalog,
+          isSealedCatalog: request.isSealedCatalog,
+          currentInstallerVersion: request.installerVersion,
+          installerVersionPolicy: request.installerVersionPolicy
+        )
+      } catch SupportCatalogError.installerOutdated(
+        let current, let minimum, let downloadURL
+      ) {
         throw InstallerAssetPreparationError.installerOutdated(
           current: current,
-          minimum: compatibility.minimumVersion,
-          downloadURL: compatibility.downloadURL
+          minimum: minimum,
+          downloadURL: downloadURL
         )
+      } catch SupportCatalogError.installerVersionUnavailable(
+        let minimum, let downloadURL
+      ) {
+        throw InstallerAssetPreparationError.installerVersionUnavailable(
+          minimum: minimum,
+          downloadURL: downloadURL
+        )
+      }
+      try onCatalogValidated?(catalog.acceptedIdentity)
+      if request.installerVersion == nil,
+        request.installerVersionPolicy == .failClosed
+      {
+        throw InstallerAssetPreparationError.installerVersionUnavailable(
+          minimum: catalog.effectiveMinimumInstallerVersion(for: deviceIdentifier)
+            ?? catalog.installerCompatibility?.minimumVersion,
+          downloadURL: catalog.installerCompatibility?.downloadURL
+        )
+      }
+      if let compatibility = catalog.installerCompatibility,
+        let current = request.installerVersion
+      {
+        let effectiveMinimum =
+          catalog.effectiveMinimumInstallerVersion(for: deviceIdentifier)
+          ?? compatibility.minimumVersion
+        if current < effectiveMinimum {
+          throw InstallerAssetPreparationError.installerOutdated(
+            current: current,
+            minimum: effectiveMinimum,
+            downloadURL: compatibility.downloadURL
+          )
+        }
       }
       guard !catalog.deviceIdentifiers.isEmpty else {
         throw InstallerAssetPreparationError.noMacRelease
@@ -168,6 +223,10 @@
       guard let delivery = installer.delivery else {
         throw InstallerAssetPreparationError.deliveryMetadataUnavailable
       }
+      let resolvedHardwareProfile = CompiledHardwareCapabilityCeiling.resolve(
+        deviceIdentifier: deviceIdentifier,
+        in: catalog
+      )
       // Two releases can name an artifact identically (every channel ships an
       // installer_data.json) with different bytes. Staging by release keeps a
       // channel switch from tripping over the previous channel's download.
@@ -200,7 +259,8 @@
             catalogIdentity: catalog.acceptedIdentity, installer: installer,
             engine: previous.engine, metadata: previous.metadata, payload: previous.payload,
             repairManifest: previous.repairManifest,
-            installerCompatibility: catalog.installerCompatibility
+            installerCompatibility: catalog.installerCompatibility,
+            resolvedHardwareProfile: resolvedHardwareProfile
           )
         }
       }
@@ -233,7 +293,8 @@
           metadata: try await metadata,
           payload: try await payload,
           repairManifest: try await repairManifest,
-          installerCompatibility: catalog.installerCompatibility
+          installerCompatibility: catalog.installerCompatibility,
+          resolvedHardwareProfile: resolvedHardwareProfile
         )
       }
 
@@ -259,7 +320,8 @@
         metadata: try await metadata,
         payload: stagedPayload,
         repairManifest: try await repairManifest,
-        installerCompatibility: catalog.installerCompatibility
+        installerCompatibility: catalog.installerCompatibility,
+        resolvedHardwareProfile: resolvedHardwareProfile
       )
     }
 
@@ -322,11 +384,7 @@
       if case .blocked(let reason) = host.eligibility {
         throw InstallerAssetPreparationError.hostBlocked(reason)
       }
-      let deviceIdentifier = host.identity.deviceIdentifier
-      guard !Self.explicitlyUnsupportedDevices.contains(deviceIdentifier) else {
-        throw InstallerAssetPreparationError.unsupportedDevice(deviceIdentifier)
-      }
-      return deviceIdentifier
+      return host.identity.deviceIdentifier
     }
   }
 #endif

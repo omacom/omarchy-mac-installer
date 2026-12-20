@@ -34,6 +34,44 @@ rm -f "$info" "$launchd"
 /usr/bin/plutil -insert CFBundleName -string "$helper_identifier" "$info"
 /usr/bin/plutil -insert CFBundleVersion -string "$build_number" "$info"
 /usr/bin/plutil -insert CFBundleShortVersionString -string "$marketing_version" "$info"
+non_standard_profile=false
+if [[ ${OMARCHY_PRIVATE_PLAIN_TEST:-0} == "1" ]]; then
+  /usr/bin/plutil -insert OmarchyPrivatePlainTest -bool true "$info"
+  non_standard_profile=true
+fi
+if [[ ${OMARCHY_PRIVATE_LIMINE_TEST:-0} == "1" ]]; then
+  /usr/bin/plutil -insert OmarchyPrivateLimineTest -bool true "$info"
+  non_standard_profile=true
+fi
+if [[ ${OMARCHY_DEVELOPER_BUILD:-0} == "1" ]]; then
+  /usr/bin/plutil -insert OmarchyDeveloperBuild -bool true "$info"
+  non_standard_profile=true
+fi
+if [[ ${OMARCHY_OFFLINE_BUILD:-0} == "1" ]]; then
+  /usr/bin/plutil -insert OmarchyOfflineBundle -bool true "$info"
+  non_standard_profile=true
+fi
+if [[ -n ${OMARCHY_HELPER_TRUST_ROOT_FILE:-} ]]; then
+  trust_root_file="$OMARCHY_HELPER_TRUST_ROOT_FILE"
+  if [[ ! -f $trust_root_file || -L $trust_root_file ]]; then
+    echo "helper-plists: trust root file is missing or unsafe: $trust_root_file" >&2
+    exit 1
+  fi
+  if (( $(stat -f %z "$trust_root_file") != 32 )); then
+    echo "helper-plists: trust root file must contain exactly 32 bytes" >&2
+    exit 1
+  fi
+  if [[ $non_standard_profile == "true" ]]; then
+    trust_root_b64="$(/usr/bin/base64 -i "$trust_root_file" | tr -d '\r\n')"
+    /usr/bin/plutil -insert OmarchyCatalogTrustRootBase64 -string "$trust_root_b64" "$info"
+  else
+    repo_trust_root="$(cd "$(dirname "$0")/.." && pwd)/Release/trust-root.ed25519.pub"
+    if ! cmp -s "$trust_root_file" "$repo_trust_root"; then
+      echo "helper-plists: standard builds cannot override Release/trust-root.ed25519.pub" >&2
+      exit 1
+    fi
+  fi
+fi
 
 if [[ -n $client_requirement ]]; then
   /usr/bin/plutil -insert SMAuthorizedClients -array "$info"
@@ -46,6 +84,8 @@ if [[ -n $client_requirement ]]; then
   /usr/bin/plutil -insert EnvironmentVariables -json "{}" "$launchd"
   /usr/bin/plutil -insert EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
     -string "$client_requirement" "$launchd"
+  /usr/bin/plutil -insert AssociatedBundleIdentifiers \
+    -json "[\"$INSTALLER_APP_IDENTIFIER\"]" "$launchd"
   /usr/bin/plutil -lint "$launchd" >/dev/null
 fi
 /usr/bin/plutil -lint "$info" >/dev/null

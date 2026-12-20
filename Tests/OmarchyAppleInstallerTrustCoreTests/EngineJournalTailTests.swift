@@ -55,9 +55,9 @@
       // Tolerates a journal that does not exist yet.
       await tailer.start()
       try write("first\n", to: journal, append: false)
-      try await Task.sleep(for: .milliseconds(80))
+      try await waitForChunkCount(1, in: sink)
       try write("second\npart", to: journal, append: true)
-      try await Task.sleep(for: .milliseconds(80))
+      try await waitForChunkCount(2, in: sink)
       await tailer.stop()
 
       XCTAssertEqual(sink.text, "first\nsecond\n")
@@ -165,6 +165,190 @@
 
       XCTAssertEqual(sink.chunks.first.map { String(decoding: $0, as: UTF8.self) }, "aaaaaaaaaa\n")
       XCTAssertEqual(sink.text, "aaaaaaaaaa\nbb\n")
+    }
+
+    func testAtomicFourToThreeLineRollbackReplaysFromOffsetZero() async throws {
+      let journal = temporaryJournalURL()
+      defer { try? FileManager.default.removeItem(at: journal) }
+      let sink = RecordingJournalSink()
+      let tailer = EngineJournalTailer(
+        journalURL: journal,
+        expectedOwner: geteuid(),
+        pollInterval: .milliseconds(20),
+        sink: sink
+      )
+
+      await tailer.start()
+      try write("line1\nline2\nline3\nline4-uncommitted\n", to: journal, append: false)
+      try await waitForChunkCount(1, in: sink)
+      XCTAssertEqual(sink.chunks.count, 1)
+      XCTAssertEqual(
+        String(decoding: sink.chunks[0], as: UTF8.self),
+        "line1\nline2\nline3\nline4-uncommitted\n"
+      )
+
+      // Atomic os.replace publishing a smaller 3-line rollback journal (new inode + shorter size).
+      try write("line1\nline2\nline3\n", to: journal, append: false)
+      try await waitForChunkCount(2, in: sink)
+      await tailer.stop()
+
+      XCTAssertEqual(sink.chunks.count, 2)
+      XCTAssertEqual(String(decoding: sink.chunks[1], as: UTF8.self), "line1\nline2\nline3\n")
+    }
+
+    func testInPlaceTruncationReplaysFromOffsetZero() async throws {
+      let journal = temporaryJournalURL()
+      defer { try? FileManager.default.removeItem(at: journal) }
+      let sink = RecordingJournalSink()
+      let tailer = EngineJournalTailer(
+        journalURL: journal,
+        expectedOwner: geteuid(),
+        pollInterval: .milliseconds(20),
+        sink: sink
+      )
+
+      await tailer.start()
+      try write("line1\nline2\nline3\nline4\n", to: journal, append: false)
+      try await waitForChunkCount(1, in: sink)
+      XCTAssertEqual(sink.chunks.count, 1)
+
+      // Truncate in place (same inode, smaller size).
+      let handle = try FileHandle(forWritingTo: journal)
+      try handle.truncate(atOffset: 0)
+      try handle.write(contentsOf: Data("line1\nline2\n".utf8))
+      try handle.close()
+      try await waitForChunkCount(2, in: sink)
+      await tailer.stop()
+
+      XCTAssertEqual(sink.chunks.count, 2)
+      XCTAssertEqual(String(decoding: sink.chunks[1], as: UTF8.self), "line1\nline2\n")
+    }
+
+    func testInPlaceEqualSizeOverwriteWithUpdatedMtimeReplaysFromOffsetZero() async throws {
+      let journal = temporaryJournalURL()
+      defer { try? FileManager.default.removeItem(at: journal) }
+      let sink = RecordingJournalSink()
+      let tailer = EngineJournalTailer(
+        journalURL: journal,
+        expectedOwner: geteuid(),
+        pollInterval: .milliseconds(20),
+        sink: sink
+      )
+
+      await tailer.start()
+      try write("line1\nline2\n", to: journal, append: false)
+      try await waitForChunkCount(1, in: sink)
+      XCTAssertEqual(sink.chunks.count, 1)
+      XCTAssertEqual(String(decoding: sink.chunks[0], as: UTF8.self), "line1\nline2\n")
+
+      // Touching mtime without changing bytes must not spuriously replay.
+      let bumpedDate = Date().addingTimeInterval(2)
+      try FileManager.default.setAttributes(
+        [.modificationDate: bumpedDate],
+        ofItemAtPath: journal.path
+      )
+      try await Task.sleep(for: .milliseconds(120))
+      XCTAssertEqual(sink.chunks.count, 1)
+
+      // Overwrite in place on the same inode with the exact same byte length
+      // and a new modification timestamp.
+      let handle = try FileHandle(forWritingTo: journal)
+      try handle.seek(toOffset: 0)
+      try handle.write(contentsOf: Data("line1\nlineX\n".utf8))
+      try handle.close()
+      try FileManager.default.setAttributes(
+        [.modificationDate: bumpedDate.addingTimeInterval(2)],
+        ofItemAtPath: journal.path
+      )
+      try await waitForChunkCount(2, in: sink)
+      await tailer.stop()
+
+      XCTAssertEqual(sink.chunks.count, 2)
+      XCTAssertEqual(String(decoding: sink.chunks[1], as: UTF8.self), "line1\nlineX\n")
+    }
+
+    func testInPlaceRewriteWithGrowthAndTruncateToZeroReplayFromOffsetZero() async throws {
+      // 1. In-place same-inode rewrite to a LARGER size with altered prefix replays from 0.
+      do {
+        let journal = temporaryJournalURL()
+        defer { try? FileManager.default.removeItem(at: journal) }
+        let sink = RecordingJournalSink()
+        let tailer = EngineJournalTailer(
+          journalURL: journal,
+          expectedOwner: geteuid(),
+          pollInterval: .milliseconds(20),
+          sink: sink
+        )
+
+        await tailer.start()
+        try write("line1\nline2\n", to: journal, append: false)
+        try await waitForChunkCount(1, in: sink)
+        XCTAssertEqual(sink.chunks.count, 1)
+
+        let handle = try FileHandle(forWritingTo: journal)
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: Data("lineA\nlineB\nlineC\n".utf8))
+        try handle.close()
+        try FileManager.default.setAttributes(
+          [.modificationDate: Date().addingTimeInterval(2)],
+          ofItemAtPath: journal.path
+        )
+        try await waitForChunkCount(2, in: sink)
+        await tailer.stop()
+
+        XCTAssertEqual(sink.chunks.count, 2)
+        XCTAssertEqual(String(decoding: sink.chunks[1], as: UTF8.self), "lineA\nlineB\nlineC\n")
+      }
+
+      // 2. Truncate-to-0 followed by fresh lines replays from offset 0.
+      do {
+        let journal = temporaryJournalURL()
+        defer { try? FileManager.default.removeItem(at: journal) }
+        let sink = RecordingJournalSink()
+        let tailer = EngineJournalTailer(
+          journalURL: journal,
+          expectedOwner: geteuid(),
+          pollInterval: .milliseconds(20),
+          sink: sink
+        )
+
+        await tailer.start()
+        try write("first\nsecond\n", to: journal, append: false)
+        try await waitForChunkCount(1, in: sink)
+        XCTAssertEqual(sink.chunks.count, 1)
+
+        let truncateHandle = try FileHandle(forWritingTo: journal)
+        try truncateHandle.truncate(atOffset: 0)
+        try truncateHandle.close()
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(sink.chunks.count, 1)
+
+        let rewriteHandle = try FileHandle(forWritingTo: journal)
+        try rewriteHandle.seek(toOffset: 0)
+        try rewriteHandle.write(contentsOf: Data("fresh1\nfresh2\n".utf8))
+        try rewriteHandle.close()
+        try FileManager.default.setAttributes(
+          [.modificationDate: Date().addingTimeInterval(2)],
+          ofItemAtPath: journal.path
+        )
+        try await waitForChunkCount(2, in: sink)
+        await tailer.stop()
+
+        XCTAssertEqual(sink.chunks.count, 2)
+        XCTAssertEqual(String(decoding: sink.chunks[1], as: UTF8.self), "fresh1\nfresh2\n")
+      }
+    }
+
+    private func waitForChunkCount(
+      _ expected: Int,
+      in sink: RecordingJournalSink,
+      timeout: Duration = .seconds(2)
+    ) async throws {
+      let clock = ContinuousClock()
+      let deadline = clock.now.advanced(by: timeout)
+      while sink.chunks.count < expected, clock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+      }
     }
 
     private func temporaryJournalURL() -> URL {

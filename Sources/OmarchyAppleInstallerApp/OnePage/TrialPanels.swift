@@ -46,7 +46,7 @@ struct TrialStage: View {
               OmarchyTheme.secondaryText)
           }
         }
-        ProgressTrack(fraction: progress.fraction, height: 14)
+        ProgressTrack(fraction: progress.fraction)
       }
 
     case .running(let permissions):
@@ -96,7 +96,7 @@ struct TrialStage: View {
           .font(OmarchyTheme.body)
           .foregroundStyle(OmarchyTheme.secondaryText)
           .fixedSize(horizontal: false, vertical: true)
-        ProgressTrack(fraction: nil, height: 14)
+        ProgressTrack(fraction: nil)
       }
 
     case .failed(let failure):
@@ -210,11 +210,13 @@ struct TrialLandingButtons: View {
   private func button(
     _ title: String, isPrimary: Bool, isEnabled: Bool, action: @escaping () -> Void
   ) -> some View {
-    Button(title, action: action)
-      .buttonStyle(OmarchyButtonStyle(kind: isPrimary ? .primary : .secondary, fillsWidth: true))
-      .frame(width: 240)
-      .disabled(!isEnabled)
-      .keyboardShortcut(isPrimary && isEnabled ? .defaultAction : nil)
+    Button(action: action) {
+      Text(title).frame(maxWidth: .infinity)
+    }
+    .buttonStyle(OmarchyBorderedButtonStyle(role: isPrimary ? .primary : .secondary, size: .large))
+    .frame(width: 240)
+    .disabled(!isEnabled)
+    .keyboardShortcut(isPrimary && isEnabled ? .defaultAction : nil)
   }
 }
 

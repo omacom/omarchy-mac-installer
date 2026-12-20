@@ -1,10 +1,14 @@
 import Foundation
 import OmarchyAppleInstallerTrustCore
 import OmarchyInstallerUXCore
+import os
 
 /// The app's one way to check and install its privileged helper, shared by
 /// the install flow and the removal sheet. It keeps no credential.
 enum InstallerHelperSetup {
+  private static let logger = Logger(
+    subsystem: InstallerProductIdentity.appIdentifier, category: "helper")
+
   /// Builds that declare their helper for `SMJobBless` install it with that;
   /// builds signed ad hoc, which `SMJobBless` refuses, install it themselves.
   static let declared = SMJobBlessInstallerHelperBlesser.isDeclared()
@@ -43,6 +47,32 @@ enum InstallerHelperSetup {
     )
   }
 
+  /// A connection for Remove Omarchy that pins the live XPC peer to the exact
+  /// `cdhash` of this app's bundled helper binary whenever `canInstall` is true,
+  /// preventing a still-running older same-team / same-version daemon from
+  /// servicing review or confirmed removal after an in-place app upgrade.
+  @Sendable static func removalSubmitter() throws -> AuthenticatedEngineXPCSubmitter {
+    let configuration = try InstallerReleaseConfigurationLocator().loadFromMainBundle()
+    let requirement: String
+    if canInstall {
+      guard
+        let pinned = StartupHelperWorkProbe.bundledHelperPinnedCodeSigningRequirement(
+          baseRequirement: configuration.helperCodeSigningRequirement
+        )
+      else {
+        throw EngineXPCSubmissionError.invalidCodeSigningRequirement
+      }
+      requirement = pinned
+    } else {
+      requirement = configuration.helperCodeSigningRequirement
+    }
+    return try AuthenticatedEngineXPCSubmitter(
+      machServiceName: configuration.helperMachServiceName,
+      helperCodeSigningRequirement: requirement,
+      requireDirectRemovalEndpoint: canInstall
+    )
+  }
+
   /// Makes the helper ready for the action just authorized. Throws
   /// `EngineXPCSubmissionError.machineOwnerCredentialsRejected` for wrong
   /// credentials and `InstallerHelperSetupError` for everything else.
@@ -67,6 +97,7 @@ enum InstallerHelperSetup {
     case .unavailable:
       throw InstallerHelperSetupError.unavailable
     case .failed(let message):
+      logger.error("Helper setup failed: \(message, privacy: .public)")
       throw InstallerHelperSetupError.failed(message)
     }
   }

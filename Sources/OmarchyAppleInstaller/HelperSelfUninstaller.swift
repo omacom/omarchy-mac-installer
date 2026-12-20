@@ -167,7 +167,11 @@
     }
 
     private func removeFiles() {
-      for item in [jobFile, binary, workingDirectory] {
+      var items = [jobFile, binary, workingDirectory]
+      if let mirror = HelperActiveJobMarker.readableMirrorURL(for: workingDirectory) {
+        items.append(mirror)
+      }
+      for item in items {
         do {
           if FileManager.default.fileExists(atPath: item.path) {
             try FileManager.default.removeItem(at: item)

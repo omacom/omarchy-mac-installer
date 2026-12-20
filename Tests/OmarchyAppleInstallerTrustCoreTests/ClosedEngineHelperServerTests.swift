@@ -86,6 +86,908 @@
       XCTAssertEqual(summary, "not installed by SMJobBless; nothing changed")
     }
 
+    func testRequireCatalogAuthenticationRejectsLegacySubmitWithoutEnvelope() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+      let executor = RecordingHandoffExecutor(result: fixture.transcript)
+      let server = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: executor,
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        requireCatalogAuthentication: true
+      )
+
+      do {
+        _ = try await server.submit(
+          packageDirectory: source,
+          authorization: try machineOwnerAuthorization()
+        )
+        XCTFail("Expected missingCatalogEnvelope when requireCatalogAuthentication is true")
+      } catch let error as HelperCatalogAuthError {
+        XCTAssertEqual(error, .missingCatalogEnvelope)
+      }
+      let calls = await executor.executionCount
+      XCTAssertEqual(calls, 0)
+
+      // Production PinnedAsahiEngineExecutor defaults requireCatalogAuthentication to true.
+      let productionServer = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: PinnedAsahiEngineExecutor(effectiveUserID: { geteuid() }),
+        credentialValidator: AcceptingMachineOwnerCredentialValidator()
+      )
+      do {
+        _ = try await productionServer.submit(
+          packageDirectory: source,
+          authorization: try machineOwnerAuthorization()
+        )
+        XCTFail("Expected PinnedAsahiEngineExecutor server to require catalog authentication")
+      } catch let error as HelperCatalogAuthError {
+        XCTAssertEqual(error, .missingCatalogEnvelope)
+      }
+    }
+
+    func testPreImportCatalogPrecheckRejectsUnsupportedDeviceBeforeCloningPayload() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+
+      final class CloneCallCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func increment() { lock.withLock { count += 1 } }
+        var value: Int { lock.withLock { count } }
+      }
+      let cloneCalls = CloneCallCounter()
+      let countingPayloadImporter = HardenedPayloadImporter(
+        cloneFile: { srcFD, dirFD, name, flags in
+          cloneCalls.increment()
+          return HardenedPayloadImporter.defaultCloneFile(
+            srcFD: srcFD,
+            destDirFD: dirFD,
+            name: name,
+            flags: flags
+          )
+        }
+      )
+
+      // Sign a valid Schema-5 catalog that admits ONLY `apple,j414s` (NOT `apple,j314s`).
+      let privateKey = Curve25519.Signing.PrivateKey()
+      let publicKey = privateKey.publicKey.rawRepresentation
+      let trustRoot = try AppOwnedTrustRoot(
+        rawRepresentation: publicKey,
+        expectedFingerprint: SHA256Digest(hashing: publicKey).rawValue
+      )
+      let now = Date(timeIntervalSince1970: 1_788_000_000)
+      let issued = ISO8601DateFormatter().string(from: now.addingTimeInterval(-3_600))
+      let dummyDigest = "sha256:" + String(repeating: "a", count: 64)
+      let catalogJSON = """
+        {"schemaVersion":5,"channel":"stable","sequence":1,"issuedAt":"\(issued)","installer":{"minimumVersion":"2.5.0","latestVersion":"2.6.0","downloadURL":"https://downloads.example.com/Omarchy.zip"},"models":[{"deviceIdentifier":"apple,j414s","status":"enabled","asahiInstallerTag":"v0.9.0","asahiInstallerRevision":"\(String(repeating: "a", count: 40))","asahiInstallerDataRevision":"\(String(repeating: "b", count: 40))","downstreamRevision":"\(String(repeating: "c", count: 40))","engineVersion":"v0.9.0-omarchy.2","engineDigest":"\(dummyDigest)","metadataDigest":"\(dummyDigest)","payloadDigest":"\(dummyDigest)","evidenceRevision":"ev-1","engineArtifact":{"sourceURL":"https://downloads.example.com/e.tar.gz","fileName":"engine.tar.gz","sizeBytes":8},"metadataArtifact":{"sourceURL":"https://downloads.example.com/m.json","fileName":"installer-data.json","sizeBytes":8},"payloadArtifact":{"sourceURL":"https://downloads.example.com/p.img","fileName":"omarchy.img.zst","sizeBytes":9}}]}
+        """
+      let catalogPayload = Data(catalogJSON.utf8)
+      let catalogSignature = try privateKey.signature(for: catalogPayload)
+      let envelope = HelperCatalogEnvelope(
+        catalogPayload: catalogPayload,
+        catalogSignature: catalogSignature,
+        expectedChannel: "stable",
+        isSealedCatalog: false,
+        installerVersion: "2.6.0",
+        installerVersionPolicy: .failClosed
+      )
+      let authenticator = HelperCatalogAuthenticator(
+        trustRoot: trustRoot,
+        workingDirectory: fixture.destination,
+        expectedOwner: geteuid(),
+        helperInstallerVersion: InstallerVersion(major: 2, minor: 6, patch: 0),
+        installerVersionPolicy: .failClosed,
+        now: { now }
+      )
+      let executor = RecordingHandoffExecutor(result: fixture.transcript)
+      let server = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: executor,
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: UnusedRemovalDisks(),
+        removalAdminValidator: { _ in },
+        catalogAuthenticator: authenticator,
+        requireCatalogAuthentication: true,
+        importer: EngineHandoffPackageImporter(payloadImporter: countingPayloadImporter)
+      )
+
+      do {
+        _ = try await server.submit(
+          packageDirectory: source,
+          authorization: try machineOwnerAuthorization(),
+          catalogEnvelope: envelope
+        )
+        XCTFail("Expected unsupportedDevice rejection before multi-GB artifact import")
+      } catch let error as HelperCatalogAuthError {
+        XCTAssertEqual(error, .unsupportedDevice("apple,j314s"))
+      }
+      // Proof of B5(a): ZERO clone/import calls happened before failing closed.
+      XCTAssertEqual(cloneCalls.value, 0)
+      let execCalls = await executor.executionCount
+      XCTAssertEqual(execCalls, 0)
+    }
+
+    func testSubmitHoldsKeepAwakeThroughoutExecutionAndReleasesOnSuccessAndFailure() async throws {
+      for shouldFail in [false, true] {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let keepAwake = HelperKeepAwakeSpy()
+        let executor = ObservingHandoffExecutor(
+          onExecute: {
+            XCTAssertTrue(keepAwake.isHeld)
+            if shouldFail {
+              throw PinnedAsahiEngineExecutionError.engineFailed(
+                EngineFailureReport(
+                  notice: EngineFailureNotice(
+                    reason: .unclassified,
+                    exitStatus: 1,
+                    diskUnchanged: true,
+                    summary: "injected failure"
+                  ),
+                  redactedStandardErrorTail: "injected failure"
+                )
+              )
+            }
+            return fixture.transcript
+          }
+        )
+        let server = ClosedEngineHelperServer(
+          workingDirectory: fixture.destination,
+          executor: executor,
+          credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+          removalDisks: UnusedRemovalDisks(),
+          removalAdminValidator: { _ in },
+          keepAwakeFactory: { reason in
+            keepAwake.recordReason(reason)
+            return keepAwake
+          }
+        )
+        let source = try openDirectory(fixture.source)
+        defer { try? source.close() }
+        if shouldFail {
+          await assertThrowsErrorAsync(
+            try await server.submit(
+              packageDirectory: source,
+              authorization: try MachineOwnerAuthorization(
+                username: "owner", password: Data("password".utf8))
+            )
+          )
+        } else {
+          _ = try await server.submit(
+            packageDirectory: source,
+            authorization: try MachineOwnerAuthorization(
+              username: "owner", password: Data("password".utf8))
+          )
+        }
+        XCTAssertEqual(keepAwake.reasons, [ClosedEngineHelperServer.installKeepAwakeReason])
+        XCTAssertEqual(keepAwake.acquireCount, 1)
+        XCTAssertEqual(keepAwake.releaseCount, 1)
+        XCTAssertFalse(keepAwake.isHeld)
+      }
+    }
+
+    func testSubmitWritesBootSessionMarkerBeforeExecutingEngine() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let expectedUUID = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+      let destination = fixture.destination
+      let executor = ObservingHandoffExecutor(onExecute: {
+        let marker = InstallBootSessionMarker.read(in: destination)
+        XCTAssertEqual(marker, .present(expectedUUID))
+        return fixture.transcript
+      })
+      let server = ClosedEngineHelperServer(
+        workingDirectory: destination,
+        executor: executor,
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: UnusedRemovalDisks(),
+        removalAdminValidator: { _ in },
+        currentBootSessionUUID: { expectedUUID }
+      )
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+      _ = try await server.submit(
+        packageDirectory: source,
+        authorization: try MachineOwnerAuthorization(
+          username: "owner", password: Data("password".utf8))
+      )
+      XCTAssertEqual(InstallBootSessionMarker.read(in: destination), .present(expectedUUID))
+    }
+
+    func testSubmitCredentialRejectionAndConcurrentBusyDoNotLeakOrPrematurelyReleaseKeepAwake()
+      async throws
+    {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let rejectedKeepAwake = HelperKeepAwakeSpy()
+      let rejectingServer = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: RecordingHandoffExecutor(result: fixture.transcript),
+        credentialValidator: RejectingMachineOwnerCredentialValidator(),
+        removalDisks: UnusedRemovalDisks(),
+        removalAdminValidator: { _ in },
+        keepAwakeFactory: { reason in
+          rejectedKeepAwake.recordReason(reason)
+          return rejectedKeepAwake
+        }
+      )
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+      await assertThrowsErrorAsync(
+        try await rejectingServer.submit(
+          packageDirectory: source,
+          authorization: try MachineOwnerAuthorization(
+            username: "owner", password: Data("wrong".utf8))
+        )
+      ) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .invalidMachineOwnerCredentials)
+      }
+      XCTAssertEqual(rejectedKeepAwake.acquireCount, rejectedKeepAwake.releaseCount)
+
+      let busyFixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: busyFixture.root) }
+      let keepAwake = HelperKeepAwakeSpy()
+      let started = AsyncSignal()
+      let proceed = AsyncSignal()
+      let blockingExecutor = ObservingHandoffExecutor(onExecute: {
+        XCTAssertTrue(keepAwake.isHeld)
+        started.signal()
+        await proceed.wait()
+        XCTAssertTrue(
+          keepAwake.isHeld,
+          "Busy rejection must not release the active job's assertion"
+        )
+        return busyFixture.transcript
+      })
+      let server = ClosedEngineHelperServer(
+        workingDirectory: busyFixture.destination,
+        executor: blockingExecutor,
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: UnusedRemovalDisks(),
+        removalAdminValidator: { _ in },
+        keepAwakeFactory: { reason in
+          keepAwake.recordReason(reason)
+          return keepAwake
+        }
+      )
+      let firstSource = try openDirectory(busyFixture.source)
+      let secondSource = try openDirectory(busyFixture.source)
+      defer {
+        try? firstSource.close()
+        try? secondSource.close()
+      }
+      let auth = try MachineOwnerAuthorization(username: "owner", password: Data("password".utf8))
+      let firstTask = Task {
+        try await server.submit(packageDirectory: firstSource, authorization: auth)
+      }
+      await started.wait()
+
+      await assertThrowsErrorAsync(
+        try await server.submit(packageDirectory: secondSource, authorization: auth)
+      ) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+      XCTAssertTrue(keepAwake.isHeld)
+      XCTAssertEqual(keepAwake.acquireCount, 1)
+      XCTAssertEqual(keepAwake.releaseCount, 0)
+
+      proceed.signal()
+      _ = try await firstTask.value
+      XCTAssertEqual(keepAwake.acquireCount, 1)
+      XCTAssertEqual(keepAwake.releaseCount, 1)
+      XCTAssertFalse(keepAwake.isHeld)
+    }
+
+    func testRemovalHoldsKeepAwakeWithRemovalReasonAndBalancesOnSuccessAndFailure() async throws {
+      for shouldFail in [false, true] {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let keepAwake = HelperKeepAwakeSpy()
+        let disks = FakeRemovalDisk(
+          RemovalFixtures.freeSpaceOnly(),
+          install: nil,
+          failAt: shouldFail ? 1 : nil
+        )
+        let server = ClosedEngineHelperServer(
+          workingDirectory: fixture.destination,
+          executor: RecordingHandoffExecutor(result: fixture.transcript),
+          credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+          removalDisks: disks,
+          removalAdminValidator: { _ in },
+          keepAwakeFactory: { reason in
+            keepAwake.recordReason(reason)
+            return keepAwake
+          }
+        )
+        let review = try await server.removal(
+          ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        XCTAssertEqual(keepAwake.acquireCount, 0)
+        let reply = try await server.removal(
+          ticketID: ticket.id,
+          confirmation: ticket.confirmation,
+          authorization: try MachineOwnerAuthorization(
+            username: "owner", password: Data("password".utf8))
+        )
+        XCTAssertEqual(reply.completed, !shouldFail)
+        XCTAssertEqual(keepAwake.reasons, [ClosedEngineHelperServer.removalKeepAwakeReason])
+        XCTAssertEqual(keepAwake.acquireCount, 1)
+        XCTAssertEqual(keepAwake.releaseCount, 1)
+        XCTAssertFalse(keepAwake.isHeld)
+      }
+    }
+
+    func testRemovalGuardRequiresValidAdminCredentialsAndReleasesBeforeSelfUninstall() async throws
+    {
+      // 1. Rejected macOS credentials must never invoke the keep-awake factory.
+      do {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let keepAwake = HelperKeepAwakeSpy()
+        let server = ClosedEngineHelperServer(
+          workingDirectory: fixture.destination,
+          executor: RecordingHandoffExecutor(result: fixture.transcript),
+          credentialValidator: RejectingMachineOwnerCredentialValidator(),
+          removalDisks: FakeRemovalDisk(RemovalFixtures.freeSpaceOnly(), install: nil),
+          removalAdminValidator: { _ in },
+          keepAwakeFactory: { reason in
+            keepAwake.recordReason(reason)
+            return keepAwake
+          }
+        )
+        let review = try await server.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        let reply = try await server.removal(
+          ticketID: ticket.id,
+          confirmation: ticket.confirmation,
+          authorization: try MachineOwnerAuthorization(
+            username: "owner", password: Data("wrong".utf8))
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertTrue(reply.message.contains("not accepted"))
+        XCTAssertTrue(keepAwake.reasons.isEmpty)
+        XCTAssertEqual(keepAwake.acquireCount, 0)
+        XCTAssertEqual(keepAwake.releaseCount, 0)
+      }
+
+      // 2. Failed administrator validation must never invoke the keep-awake factory.
+      do {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let keepAwake = HelperKeepAwakeSpy()
+        let server = ClosedEngineHelperServer(
+          workingDirectory: fixture.destination,
+          executor: RecordingHandoffExecutor(result: fixture.transcript),
+          credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+          removalDisks: FakeRemovalDisk(RemovalFixtures.freeSpaceOnly(), install: nil),
+          removalAdminValidator: { _ in
+            throw RemovalFailure(message: "Administrator required.")
+          },
+          keepAwakeFactory: { reason in
+            keepAwake.recordReason(reason)
+            return keepAwake
+          }
+        )
+        let review = try await server.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        let reply = try await server.removal(
+          ticketID: ticket.id,
+          confirmation: ticket.confirmation,
+          authorization: try MachineOwnerAuthorization(
+            username: "standard", password: Data("password".utf8))
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertTrue(reply.message.contains("Administrator required."))
+        XCTAssertTrue(keepAwake.reasons.isEmpty)
+        XCTAssertEqual(keepAwake.acquireCount, 0)
+        XCTAssertEqual(keepAwake.releaseCount, 0)
+      }
+
+      // 3. Completed removal must release the guard before self-uninstall begins.
+      do {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let keepAwake = HelperKeepAwakeSpy()
+        let selfUninstaller = ObservingSelfUninstaller {
+          (
+            isHeld: keepAwake.isHeld,
+            acquireCount: keepAwake.acquireCount,
+            releaseCount: keepAwake.releaseCount
+          )
+        }
+        let server = ClosedEngineHelperServer(
+          workingDirectory: fixture.destination,
+          executor: RecordingHandoffExecutor(result: fixture.transcript),
+          credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+          removalDisks: FakeRemovalDisk(RemovalFixtures.freeSpaceOnly(), install: nil),
+          removalAdminValidator: { _ in },
+          selfUninstaller: selfUninstaller,
+          keepAwakeFactory: { reason in
+            keepAwake.recordReason(reason)
+            return keepAwake
+          }
+        )
+        let review = try await server.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        let reply = try await server.removal(
+          ticketID: ticket.id,
+          confirmation: ticket.confirmation,
+          authorization: try MachineOwnerAuthorization(
+            username: "owner", password: Data("password".utf8))
+        )
+        XCTAssertTrue(reply.completed)
+        let observed = try XCTUnwrap(selfUninstaller.observed)
+        XCTAssertEqual(selfUninstaller.callCount, 1)
+        XCTAssertFalse(observed.isHeld)
+        XCTAssertEqual(observed.acquireCount, 1)
+        XCTAssertEqual(observed.releaseCount, 1)
+      }
+    }
+
+    func testCompletedRemovalDoesNotSelfUninstallWhenJournalSettlementFails() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      let journalsDir = fixture.destination.appendingPathComponent(
+        "execution-journals", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: journalsDir, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+      let oldJournal = journalsDir.appendingPathComponent(
+        String(repeating: "a", count: 64) + ".jsonl")
+      try Data("{\"old\":1}\n".utf8).write(to: oldJournal)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o600], ofItemAtPath: oldJournal.path)
+
+      // Block retired-execution-journals with a regular file so settlement cannot archive journals.
+      let blockingRetired = fixture.destination.appendingPathComponent(
+        "retired-execution-journals", isDirectory: false)
+      try Data("blocked".utf8).write(to: blockingRetired)
+
+      let keepAwake = HelperKeepAwakeSpy()
+      let selfUninstaller = ObservingSelfUninstaller {
+        (
+          isHeld: keepAwake.isHeld,
+          acquireCount: keepAwake.acquireCount,
+          releaseCount: keepAwake.releaseCount
+        )
+      }
+      let server = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: RecordingHandoffExecutor(result: fixture.transcript),
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: FakeRemovalDisk(RemovalFixtures.freeSpaceOnly(), install: nil),
+        removalAdminValidator: { _ in },
+        selfUninstaller: selfUninstaller,
+        keepAwakeFactory: { reason in
+          keepAwake.recordReason(reason)
+          return keepAwake
+        }
+      )
+
+      let review = try await server.removal(ticketID: nil, confirmation: "", authorization: nil)
+      let ticket = try XCTUnwrap(review.ticket)
+      let reply = try await server.removal(
+        ticketID: ticket.id,
+        confirmation: ticket.confirmation,
+        authorization: try machineOwnerAuthorization()
+      )
+
+      XCTAssertTrue(reply.completed)
+      XCTAssertEqual(
+        selfUninstaller.callCount, 0,
+        "Helper must not self-uninstall when removal journal settlement fails")
+      XCTAssertFalse(
+        server.isRetiring,
+        "Helper must not mark itself retiring when removal journal settlement fails")
+      XCTAssertFalse(keepAwake.isHeld)
+
+      let removalRecord = fixture.destination.appendingPathComponent(
+        "removal-\(ticket.id.uuidString).json")
+      let recordJSON = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(contentsOf: removalRecord)) as? [String: Any]
+      )
+      XCTAssertEqual(recordJSON["executionJournalsRetired"] as? Bool, false)
+      XCTAssertTrue(FileManager.default.fileExists(atPath: oldJournal.path))
+
+      // Subsequent submit fails closed until retirement succeeds.
+      let source1 = try openDirectory(fixture.source)
+      defer { try? source1.close() }
+      await assertThrowsErrorAsync(
+        try await server.submit(
+          packageDirectory: source1,
+          authorization: try machineOwnerAuthorization()
+        )
+      ) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .earlierInstallRecordUncleared)
+      }
+
+      // Removing the obstruction allows the next submit to settle and proceed.
+      try FileManager.default.removeItem(at: blockingRetired)
+      let source2 = try openDirectory(fixture.source)
+      defer { try? source2.close() }
+      let result = try await server.submit(
+        packageDirectory: source2,
+        authorization: try machineOwnerAuthorization()
+      )
+      XCTAssertEqual(result, fixture.transcript)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: oldJournal.path))
+      let settledJSON = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(contentsOf: removalRecord)) as? [String: Any]
+      )
+      XCTAssertEqual(settledJSON["executionJournalsRetired"] as? Bool, true)
+    }
+
+    func testHelperWorkStateBeginJobGuardsAgainstOtherLiveHelperMarkerAndReplacesStaleMarkers()
+      throws
+    {
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("work-state-marker-guard-\(UUID().uuidString)", isDirectory: true)
+      let workDir = root.appendingPathComponent("state", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: workDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let currentBoot = "11111111-2222-4333-8444-555555555555"
+      let priorBoot = "99999999-8888-4777-8666-555555555555"
+
+      try HelperActiveJobMarker.write(
+        HelperActiveJobMarker(
+          pid: 9999,
+          bootSessionUUID: currentBoot,
+          startedAtUnixSeconds: Date().timeIntervalSince1970
+        ),
+        in: workDir
+      )
+
+      // 1. Live other helper PID -> throws .busy without overwriting active-job.json.
+      let busyState = HelperWorkState(
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 1234 },
+        isOtherHelperProcessAlive: { marker in marker.pid == 9999 ? true : false }
+      )
+      XCTAssertThrowsError(try busyState.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+      if case .present(let kept) = HelperActiveJobMarker.read(in: workDir, expectedOwner: geteuid())
+      {
+        XCTAssertEqual(kept.pid, 9999)
+      } else {
+        XCTFail("Existing marker for live other helper must remain intact")
+      }
+      // Replacement is also refused while another live helper holds active work.
+      XCTAssertFalse(busyState.beginReplacement(token: "replace-a"))
+
+      // 2. Unverifiable other helper PID (nil) -> fails closed as .busy without overwriting.
+      let unknownState = HelperWorkState(
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 1234 },
+        isOtherHelperProcessAlive: { _ in nil }
+      )
+      XCTAssertThrowsError(try unknownState.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+      XCTAssertFalse(unknownState.beginReplacement(token: "replace-b"))
+
+      // 3. Crashed/dead other helper PID (false) -> replaces stale marker cleanly.
+      let deadOtherState = HelperWorkState(
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 1234 },
+        isOtherHelperProcessAlive: { _ in false }
+      )
+      try deadOtherState.beginJob()
+      if case .present(let replaced) = HelperActiveJobMarker.read(
+        in: workDir, expectedOwner: geteuid())
+      {
+        XCTAssertEqual(replaced.pid, 1234)
+      } else {
+        XCTFail("Marker should be updated to current helper PID after stale crash")
+      }
+
+      // 4. Cross-process flock exclusion: while deadOtherState holds active-job.lock,
+      //    a second HelperWorkState fails beginJob() with .busy and beginReplacement() returns false,
+      //    and clearIfMatching for a foreign marker does not erase the holder's marker.
+      let competingState = HelperWorkState(
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 5678 },
+        isOtherHelperProcessAlive: { _ in false }
+      )
+      XCTAssertThrowsError(try competingState.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+      XCTAssertFalse(competingState.beginReplacement(token: "replace-c"))
+      HelperActiveJobMarker.clearIfMatching(
+        HelperActiveJobMarker(
+          pid: 5678,
+          bootSessionUUID: currentBoot,
+          startedAtUnixSeconds: Date().timeIntervalSince1970
+        ),
+        in: workDir,
+        expectedOwner: geteuid()
+      )
+      if case .present(let stillHeld) = HelperActiveJobMarker.read(
+        in: workDir, expectedOwner: geteuid())
+      {
+        XCTAssertEqual(stillHeld.pid, 1234)
+      } else {
+        XCTFail("clearIfMatching for a different PID must not delete the active holder's marker")
+      }
+      deadOtherState.endJob()
+
+      // 5. Stale marker from prior boot session -> replaced cleanly even if PID was reused.
+      try HelperActiveJobMarker.write(
+        HelperActiveJobMarker(
+          pid: 9999,
+          bootSessionUUID: priorBoot,
+          startedAtUnixSeconds: Date().timeIntervalSince1970 - 3600
+        ),
+        in: workDir
+      )
+      let afterRebootState = HelperWorkState(
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 2345 },
+        isOtherHelperProcessAlive: { _ in true }
+      )
+      try afterRebootState.beginJob()
+      if case .present(let current) = HelperActiveJobMarker.read(
+        in: workDir, expectedOwner: geteuid())
+      {
+        XCTAssertEqual(current.pid, 2345)
+        XCTAssertEqual(current.bootSessionUUID, currentBoot)
+      } else {
+        XCTFail("Marker from prior boot must be replaced cleanly")
+      }
+      afterRebootState.endJob()
+
+      // 6. Non-private (0755) primary workingDirectory fails closed on beginJob and write.
+      let relaxedDir = root.appendingPathComponent("relaxed", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: relaxedDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o755]
+      )
+      let relaxedState = HelperWorkState(
+        workingDirectory: relaxedDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 3456 }
+      )
+      XCTAssertThrowsError(try relaxedState.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .bootSessionUnavailable)
+      }
+      XCTAssertThrowsError(
+        try HelperActiveJobMarker.write(
+          HelperActiveJobMarker(
+            pid: 3456,
+            bootSessionUUID: currentBoot,
+            startedAtUnixSeconds: Date().timeIntervalSince1970
+          ),
+          in: relaxedDir
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperActiveJobMarker.WriteError, .unsafeDirectory)
+      }
+    }
+
+    func testCrossProcessReplacementHoldBlocksBeginJobAndHandlesSamePIDReuse() async throws {
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("work-state-replace-flock-\(UUID().uuidString)", isDirectory: true)
+      let workDir = root.appendingPathComponent("state", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: workDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let currentBoot = "11111111-2222-4333-8444-555555555555"
+      let helperA = HelperWorkState(
+        replacementLapse: 60,
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 7001 }
+      )
+      let helperB = HelperWorkState(
+        replacementLapse: 60,
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 7002 },
+        isOtherHelperProcessAlive: { _ in false }
+      )
+
+      // 1. helperA acquires replacement hold (holding directory flock without writing active-job.json).
+      XCTAssertTrue(helperA.beginReplacement(token: "app-1"))
+      XCTAssertEqual(
+        HelperActiveJobMarker.read(in: workDir, expectedOwner: geteuid()),
+        .absent,
+        "Replacement reservation must not write active-job.json so observeWork() stays .idle"
+      )
+
+      // 2. Competing helperB cannot begin a job while helperA holds the cross-process lock.
+      XCTAssertThrowsError(try helperB.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+
+      // 3. Same-token renewal reuses the lock without self-deadlock and keeps helperB blocked.
+      XCTAssertTrue(helperA.beginReplacement(token: "app-1"))
+      XCTAssertThrowsError(try helperB.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+
+      // 4. Cancelling replacement releases the cross-process lock and unblocks helperB.
+      helperA.cancelReplacement(token: "app-1")
+      try helperB.beginJob()
+      helperB.endJob()
+
+      // 5. An unrenewed hold automatically releases its cross-process lock once replacementLapse elapses.
+      let shortLapseA = HelperWorkState(
+        replacementLapse: 0.05,
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 7003 }
+      )
+      XCTAssertTrue(shortLapseA.beginReplacement(token: "app-2"))
+      XCTAssertThrowsError(try helperB.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+      try await Task.sleep(for: .milliseconds(150))
+      try helperB.beginJob()
+      helperB.endJob()
+
+      // 6. Same-PID reuse after a crash (different processStartTime) does not falsely block replacement.
+      let startOld = HelperActiveJobMarker.ProcessStartTime(
+        seconds: 1_750_000_000, microseconds: 100)
+      let startNew = HelperActiveJobMarker.ProcessStartTime(
+        seconds: 1_750_000_050, microseconds: 200)
+      try HelperActiveJobMarker.write(
+        HelperActiveJobMarker(
+          pid: 7004,
+          bootSessionUUID: currentBoot,
+          startedAtUnixSeconds: Date().timeIntervalSince1970 - 30,
+          processStartTime: startOld
+        ),
+        in: workDir
+      )
+      let reusedPIDHelper = HelperWorkState(
+        replacementLapse: 60,
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 7004 },
+        currentProcessStartTime: { _ in startNew }
+      )
+      XCTAssertTrue(reusedPIDHelper.beginReplacement(token: "app-3"))
+      reusedPIDHelper.cancelReplacement(token: "app-3")
+    }
+
+    func testSubmitRecordsCurrentBootSessionMarker() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let boot1 = "11111111-1111-4111-8111-111111111111"
+      let boot2 = "22222222-2222-4222-8222-222222222222"
+      final class BootClock: @unchecked Sendable {
+        let lock = NSLock()
+        var current: String
+        init(_ initial: String) { current = initial }
+      }
+      let clock = BootClock(boot1)
+      let server = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: RecordingHandoffExecutor(result: fixture.transcript),
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: UnusedRemovalDisks(),
+        removalAdminValidator: { _ in },
+        currentBootSessionUUID: { clock.lock.withLock { clock.current } }
+      )
+      let auth = try machineOwnerAuthorization()
+
+      let firstSource = try openDirectory(fixture.source)
+      defer { try? firstSource.close() }
+      _ = try await server.submit(packageDirectory: firstSource, authorization: auth)
+      XCTAssertEqual(
+        InstallBootSessionMarker.read(in: fixture.destination),
+        .present(boot1)
+      )
+
+      clock.lock.withLock { clock.current = boot2 }
+      let secondSource = try openDirectory(fixture.source)
+      defer { try? secondSource.close() }
+      _ = try await server.submit(packageDirectory: secondSource, authorization: auth)
+      XCTAssertEqual(
+        InstallBootSessionMarker.read(in: fixture.destination),
+        .present(boot2)
+      )
+    }
+
+    func testSubmitFailsClosedWhenBootSessionUnavailableOrMarkerWriteFails() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      final class RunFlag: @unchecked Sendable {
+        let lock = NSLock()
+        var ran = false
+      }
+      let executed = RunFlag()
+      let executor = ObservingHandoffExecutor(onExecute: {
+        executed.lock.withLock { executed.ran = true }
+        return fixture.transcript
+      })
+      let server = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: executor,
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: UnusedRemovalDisks(),
+        removalAdminValidator: { _ in },
+        currentBootSessionUUID: { nil }
+      )
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+      let auth = try machineOwnerAuthorization()
+      await assertThrowsErrorAsync(
+        try await server.submit(packageDirectory: source, authorization: auth)
+      ) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .bootSessionUnavailable)
+      }
+      XCTAssertFalse(executed.lock.withLock { executed.ran })
+
+      // When a directory occupies the marker path, rotation/write fails closed too.
+      let blockingMarker = fixture.destination.appendingPathComponent(
+        InstallBootSessionMarker.fileName)
+      try FileManager.default.createDirectory(at: blockingMarker, withIntermediateDirectories: true)
+      let server2 = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: executor,
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: UnusedRemovalDisks(),
+        removalAdminValidator: { _ in },
+        currentBootSessionUUID: { "33333333-3333-4333-8333-333333333333" }
+      )
+      let source2 = try openDirectory(fixture.source)
+      defer { try? source2.close() }
+      await assertThrowsErrorAsync(
+        try await server2.submit(packageDirectory: source2, authorization: auth)
+      ) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .bootSessionUnavailable)
+      }
+      XCTAssertFalse(executed.lock.withLock { executed.ran })
+    }
+
+    func testEndpointRemovalFinalizationReportsBusyImmediatelyWhileJobIsActive() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let work = HelperWorkState()
+      let server = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: RecordingHandoffExecutor(result: fixture.transcript),
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: UnusedRemovalDisks(), removalAdminValidator: { _ in },
+        work: work)
+      let endpoint = ClosedEngineXPCServiceEndpoint(server: server)
+      func queryFinalization() async -> String {
+        await withCheckedContinuation { continuation in
+          endpoint.removalFinalization(ticket: UUID().uuidString) {
+            continuation.resume(returning: $0)
+          }
+        }
+      }
+      try work.beginJob()
+      let whileWorking = await queryFinalization()
+      XCTAssertEqual(whileWorking, RemovalFinalization.busy.rawValue)
+      work.endJob()
+      let whenIdle = await queryFinalization()
+      XCTAssertEqual(whenIdle, RemovalFinalization.unknown.rawValue)
+    }
+
     func testWorkAndReplacementNeverBothGoAhead() throws {
       let work = HelperWorkState()
       try work.beginJob()
@@ -261,7 +1163,9 @@
         try importedEntries(in: fixture.destination).map(\.lastPathComponent), ["diagnostics"])
     }
 
-    func testM4PackageIsRejectedBeforeExecution() async throws {
+    /// The helper refuses no board by name: the package was bound to a signed
+    /// catalog and an engine plan before it got here.
+    func testAnM4PackageIsNotRefusedByName() async throws {
       let fixture = try makeFixture(deviceIdentifier: "apple,j614s")
       defer { try? FileManager.default.removeItem(at: fixture.root) }
       let source = try openDirectory(fixture.source)
@@ -273,20 +1177,13 @@
         credentialValidator: AcceptingMachineOwnerCredentialValidator()
       )
 
-      await assertThrowsErrorAsync(
-        try await server.submit(
-          packageDirectory: source,
-          authorization: try machineOwnerAuthorization()
-        )
-      ) {
-        XCTAssertEqual(
-          $0 as? ClosedEngineHelperError,
-          .unsupportedDevice("apple,j614s")
-        )
-      }
+      let result = try await server.submit(
+        packageDirectory: source,
+        authorization: try machineOwnerAuthorization()
+      )
       let executionCount = await executor.executionCount
-      XCTAssertEqual(executionCount, 0)
-      XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty)
+      XCTAssertEqual(result, fixture.transcript)
+      XCTAssertEqual(executionCount, 1)
     }
 
     func testTranscriptForSubstitutedPlanIsRejected() async throws {
@@ -502,6 +1399,105 @@
       XCTAssertEqual(disks.mountCalls, 1)
     }
 
+    func testHelperWorkStateWritesAndClearsDurableActiveJobMarkerAcrossSubmitAndFailures()
+      async throws
+    {
+      for shouldFail in [false, true] {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let expectedBootUUID = "12345678-1234-4234-8234-123456789ABC"
+        let destination = fixture.destination
+        let primaryMarker = HelperActiveJobMarker.markerURL(in: destination)
+        let mirrorMarker = try XCTUnwrap(HelperActiveJobMarker.readableMirrorURL(for: destination))
+
+        let executor = ObservingHandoffExecutor(onExecute: {
+          XCTAssertTrue(FileManager.default.fileExists(atPath: primaryMarker.path))
+          XCTAssertTrue(FileManager.default.fileExists(atPath: mirrorMarker.path))
+          let read = HelperActiveJobMarker.read(in: destination, expectedOwner: geteuid())
+          guard case .present(let marker) = read else {
+            XCTFail("Expected active-job marker during execution, got \(read)")
+            return fixture.transcript
+          }
+          XCTAssertEqual(marker.format, HelperActiveJobMarker.currentFormat)
+          XCTAssertEqual(marker.pid, getpid())
+          XCTAssertEqual(marker.bootSessionUUID, expectedBootUUID)
+          XCTAssertGreaterThan(marker.startedAtUnixSeconds, 0)
+          if shouldFail {
+            throw PinnedAsahiEngineExecutionError.engineFailed(
+              EngineFailureReport(
+                notice: EngineFailureNotice(
+                  reason: .unclassified,
+                  exitStatus: 1,
+                  diskUnchanged: true,
+                  summary: "injected failure"
+                ),
+                redactedStandardErrorTail: "injected failure"
+              )
+            )
+          }
+          return fixture.transcript
+        })
+        let server = ClosedEngineHelperServer(
+          workingDirectory: destination,
+          executor: executor,
+          credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+          removalDisks: UnusedRemovalDisks(),
+          removalAdminValidator: { _ in },
+          currentBootSessionUUID: { expectedBootUUID }
+        )
+        let source = try openDirectory(fixture.source)
+        defer { try? source.close() }
+        if shouldFail {
+          await assertThrowsErrorAsync(
+            try await server.submit(
+              packageDirectory: source,
+              authorization: try machineOwnerAuthorization()
+            )
+          )
+        } else {
+          _ = try await server.submit(
+            packageDirectory: source,
+            authorization: try machineOwnerAuthorization()
+          )
+        }
+        XCTAssertFalse(
+          FileManager.default.fileExists(atPath: primaryMarker.path),
+          "endJob() must remove active-job marker on \(shouldFail ? "failure" : "success")"
+        )
+        XCTAssertFalse(
+          FileManager.default.fileExists(atPath: mirrorMarker.path),
+          "endJob() must remove readable mirror on \(shouldFail ? "failure" : "success")"
+        )
+      }
+    }
+
+    func testHelperWorkStateBeginJobFailsClosedWithoutWedgingWhenActiveJobMarkerCannotBeWritten()
+      throws
+    {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let blockingDir = HelperActiveJobMarker.markerURL(in: fixture.destination)
+      try FileManager.default.createDirectory(at: blockingDir, withIntermediateDirectories: false)
+
+      let work = HelperWorkState(
+        workingDirectory: fixture.destination,
+        currentBootSessionUUID: { "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE" }
+      )
+      XCTAssertThrowsError(try work.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .bootSessionUnavailable)
+      }
+      XCTAssertFalse(
+        work.isWorking,
+        "Failed marker write must not leave HelperWorkState wedged in working phase"
+      )
+      // Removing the obstacle lets the next job start cleanly.
+      try FileManager.default.removeItem(at: blockingDir)
+      XCTAssertNoThrow(try work.beginJob())
+      XCTAssertTrue(work.isWorking)
+      work.endJob()
+      XCTAssertFalse(work.isWorking)
+    }
+
     private func makeFixture(
       deviceIdentifier: String = "apple,j314s",
       transcriptPlanMismatch: Bool = false,
@@ -580,7 +1576,7 @@
         : payloadDigest
       let transcriptPlanDigest = lengthPrefixedDigest(
         [
-          "apple,j314s", "disk0", layoutDigest, "free", "disk0s3",
+          deviceIdentifier, "disk0", layoutDigest, "free", "disk0s3",
           "447750000000", "107374182400", engineVersion,
           transcriptEngineDigest, transcriptMetadataDigest,
           transcriptPayloadDigest,
@@ -622,9 +1618,9 @@
       )
 
       var lines = [
-        #"{"schema_version":1,"sequence":1,"type":"inspection","payload":{"device_identifier":"apple,j314s","support":"supported"}}"#,
+        #"{"schema_version":1,"sequence":1,"type":"inspection","payload":{"device_identifier":"\#(deviceIdentifier)","support":"supported"}}"#,
         #"{"schema_version":1,"sequence":2,"type":"inventory","payload":{"layout_digest":"\#(layoutDigest)","system_store_identifier":"disk0","candidates":[{"kind":"free","source_identifier":"disk0s3","offset_bytes":447750000000,"length_bytes":107374182400,"minimum_install_bytes":67501226240,"minimum_container_bytes":0}]}}"#,
-        #"{"schema_version":1,"sequence":3,"type":"plan","payload":{"plan_digest":"\#(transcriptPlanDigest)","device_identifier":"apple,j314s","store_identifier":"disk0","layout_digest":"\#(layoutDigest)","candidate_kind":"free","source_identifier":"disk0s3","offset_bytes":447750000000,"length_bytes":107374182400,"engine_version":"\#(engineVersion)","engine_digest":"\#(transcriptEngineDigest)","metadata_digest":"\#(transcriptMetadataDigest)","payload_digest":"\#(transcriptPayloadDigest)","required_human_steps":["enterOneTrueRecovery","authenticateMachineOwner"]}}"#,
+        #"{"schema_version":1,"sequence":3,"type":"plan","payload":{"plan_digest":"\#(transcriptPlanDigest)","device_identifier":"\#(deviceIdentifier)","store_identifier":"disk0","layout_digest":"\#(layoutDigest)","candidate_kind":"free","source_identifier":"disk0s3","offset_bytes":447750000000,"length_bytes":107374182400,"engine_version":"\#(engineVersion)","engine_digest":"\#(transcriptEngineDigest)","metadata_digest":"\#(transcriptMetadataDigest)","payload_digest":"\#(transcriptPayloadDigest)","required_human_steps":["enterOneTrueRecovery","authenticateMachineOwner"]}}"#,
       ]
       if includeCompletion {
         lines.append(
@@ -663,7 +1659,9 @@
       try FileManager.default.contentsOfDirectory(
         at: directory,
         includingPropertiesForKeys: nil
-      )
+      ).filter {
+        $0.lastPathComponent != InstallBootSessionMarker.fileName
+      }
     }
 
     private func digest(_ data: Data) -> String {
@@ -770,7 +1768,12 @@
     func growLimit(_ macOS: RemovalPartition, disk: String) throws -> UInt64 { 0 }
     func deleteContainer(_ stub: RemovalPartition, disk: String) throws {}
     func erasePartition(_ partition: RemovalPartition, disk: String) throws {}
-    func growContainer(_ macOS: RemovalPartition, disk: String) throws {}
+    func growContainer(
+      _ macOS: RemovalPartition,
+      expectedContainerUUID: String,
+      expectedCeiling: UInt64?,
+      disk: String
+    ) throws {}
   }
 
   private final class RecordingESPDisks: InstallConfESPDiskOperating, @unchecked Sendable {
@@ -790,10 +1793,13 @@
       partitionsToReturn.filter { $0.storeIdentifier == storeIdentifier }
     }
 
-    func mount(_ identifier: String, at mountPoint: URL) throws {
+    func mount(_ identifier: String, at mountPoint: URL) throws -> Int32 {
       mountCalls += 1
       try FileManager.default.createDirectory(
         at: mountPoint, withIntermediateDirectories: true)
+      let descriptor = Darwin.open(mountPoint.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+      guard descriptor >= 0 else { throw InstallConfESPError.mountFailed }
+      return descriptor
     }
 
     func unmount(_ identifier: String) throws {
@@ -814,6 +1820,105 @@
       XCTFail("Expected expression to throw")
     } catch {
       errorHandler(error)
+    }
+  }
+
+  private final class HelperKeepAwakeSpy: InstallerKeepAwakeHolding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _acquireCount = 0
+    private var _releaseCount = 0
+    private var _reasons = [String]()
+
+    func recordReason(_ reason: String) {
+      lock.withLock { _reasons.append(reason) }
+    }
+    func acquire() {
+      lock.withLock { _acquireCount += 1 }
+    }
+    func release() {
+      lock.withLock { _releaseCount += 1 }
+    }
+    var acquireCount: Int { lock.withLock { _acquireCount } }
+    var releaseCount: Int { lock.withLock { _releaseCount } }
+    var isHeld: Bool { lock.withLock { _acquireCount > _releaseCount } }
+    var reasons: [String] { lock.withLock { _reasons } }
+  }
+
+  private final class ObservingSelfUninstaller: HelperSelfUninstalling, @unchecked Sendable {
+    struct GuardSnapshot: Sendable {
+      let isHeld: Bool
+      let acquireCount: Int
+      let releaseCount: Int
+    }
+
+    private let lock = NSLock()
+    private let capture: @Sendable () -> (isHeld: Bool, acquireCount: Int, releaseCount: Int)
+    private var _callCount = 0
+    private var _observed: GuardSnapshot?
+
+    init(
+      capture: @escaping @Sendable () -> (isHeld: Bool, acquireCount: Int, releaseCount: Int)
+    ) {
+      self.capture = capture
+    }
+
+    var uninstallsAfterRemoval: Bool { true }
+    var callCount: Int { lock.withLock { _callCount } }
+    var observed: GuardSnapshot? { lock.withLock { _observed } }
+
+    func uninstallAfterRemoval() {
+      let state = capture()
+      lock.withLock {
+        _callCount += 1
+        _observed = GuardSnapshot(
+          isHeld: state.isHeld,
+          acquireCount: state.acquireCount,
+          releaseCount: state.releaseCount
+        )
+      }
+    }
+  }
+
+  private struct ObservingHandoffExecutor: ImportedEngineHandoffExecuting {
+    let onExecute: @Sendable () async throws -> Data
+
+    func execute(
+      _ package: ImportedEngineHandoffPackage,
+      authorization: MachineOwnerAuthorization,
+      operation: EngineHandoffOperation
+    ) async throws -> Data {
+      _ = (package, authorization, operation)
+      return try await onExecute()
+    }
+  }
+
+  private final class AsyncSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var signalled = false
+    private var waiters = [CheckedContinuation<Void, Never>]()
+
+    func signal() {
+      let pending: [CheckedContinuation<Void, Never>] = lock.withLock {
+        guard !signalled else { return [] }
+        signalled = true
+        let current = waiters
+        waiters.removeAll()
+        return current
+      }
+      for waiter in pending { waiter.resume() }
+    }
+
+    func wait() async {
+      await withCheckedContinuation { continuation in
+        let alreadySignalled: Bool = lock.withLock {
+          if signalled { return true }
+          waiters.append(continuation)
+          return false
+        }
+        if alreadySignalled {
+          continuation.resume()
+        }
+      }
     }
   }
 #endif
