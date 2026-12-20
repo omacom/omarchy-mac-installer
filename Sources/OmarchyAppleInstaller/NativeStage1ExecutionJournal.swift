@@ -1078,9 +1078,17 @@
 
     private func writeAtomicPrivateFile(_ data: Data, to destinationURL: URL) throws {
       let parent = destinationURL.deletingLastPathComponent()
-      let tmpName =
-        ".\(destinationURL.lastPathComponent).tmp.\(getpid()).\(UUID().uuidString.prefix(12).lowercased())"
-      let tmpURL = parent.appendingPathComponent(tmpName, isDirectory: false)
+      // Use the canonical `<journal>.<suffix>.new` companion naming convention
+      // (matching `omarchy_contract.py:314`) so an interrupted checkpoint write
+      // during retryable Stage 3 never leaves a leading-dot entry that blocks
+      // `UncommittedAPFSJournalReconciler.scanJournalDirectory`, while at
+      // record 4 (`apfs_preparation_started`) `hasOtherCompanion` still keeps
+      // the ambiguous journal fail-closed.
+      let tmpURL = URL(fileURLWithPath: "\(destinationURL.path).new", isDirectory: false)
+      if Darwin.unlink(tmpURL.path) != 0 && errno != ENOENT {
+        throw NativeStage1JournalError.ioFailed(
+          operation: "unlink(stale evidence tmp)", errno: errno)
+      }
       let fd = Darwin.open(
         tmpURL.path,
         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,

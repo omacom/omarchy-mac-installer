@@ -1373,6 +1373,10 @@
       return disposition
     }
 
+    static func temporaryURL(for url: URL) -> URL {
+      URL(fileURLWithPath: "\(url.path).new", isDirectory: false)
+    }
+
     static func save(
       disposition: ReadWriteMountDisposition,
       systemVolume: String,
@@ -1387,10 +1391,15 @@
         ],
         options: [.sortedKeys]
       )
-      let tmpURL = parentDir.appendingPathComponent(
-        ".\(url.lastPathComponent).tmp.\(UUID().uuidString.lowercased())",
-        isDirectory: false
-      )
+      // Use the canonical `<journal>.<suffix>.new` companion convention
+      // (matching `omarchy_contract.py:314`) instead of a leading-dot temp
+      // name so an abrupt crash before `rename` never wedges
+      // `UncommittedAPFSJournalReconciler.scanJournalDirectory` at record 7/8.
+      let tmpURL = temporaryURL(for: url)
+      if Darwin.unlink(tmpURL.path) != 0 && errno != ENOENT {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "unable to clear stale mount-restoration temp file (errno=\(errno))")
+      }
       let fd = Darwin.open(
         tmpURL.path,
         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
@@ -1444,6 +1453,11 @@
         throw NativeStage1LiveAdapterError.mountFailed(
           "unlink pending mount-restoration sidecar failed (errno=\(errno))")
       }
+      let tmpURL = temporaryURL(for: url)
+      if Darwin.unlink(tmpURL.path) != 0 && errno != ENOENT {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "unlink stale mount-restoration temp file failed (errno=\(errno))")
+      }
       let parentDir = url.deletingLastPathComponent()
       let dirFD = Darwin.open(parentDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
       guard dirFD >= 0 else {
@@ -1454,6 +1468,29 @@
       guard fsyncFile(dirFD) == 0 else {
         throw NativeStage1LiveAdapterError.mountFailed(
           "fsync parent dir clearing pending mount-restoration sidecar failed (errno=\(errno))")
+      }
+    }
+
+    static func clearStaleTemporary(
+      for url: URL,
+      fsyncFile: (Int32) -> Int32
+    ) throws {
+      let tmpURL = temporaryURL(for: url)
+      if Darwin.unlink(tmpURL.path) != 0 {
+        if errno == ENOENT { return }
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "unlink stale mount-restoration temp file failed (errno=\(errno))")
+      }
+      let parentDir = url.deletingLastPathComponent()
+      let dirFD = Darwin.open(parentDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard dirFD >= 0 else {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "open parent dir clearing stale mount-restoration temp file failed (errno=\(errno))")
+      }
+      defer { Darwin.close(dirFD) }
+      guard fsyncFile(dirFD) == 0 else {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "fsync parent dir clearing stale mount-restoration temp file failed (errno=\(errno))")
       }
     }
   }
@@ -2034,10 +2071,13 @@
           identifier: installedEvidence.systemVolume,
           inspector: inspector
         )
-        if let restoreURL = pendingSystemMountRestoreURL,
-          effectiveDisposition != .alreadyWritable
-        {
-          try PendingSystemMountRestorationStore.clear(at: restoreURL, fsyncFile: fsyncFile)
+        if let restoreURL = pendingSystemMountRestoreURL {
+          if effectiveDisposition != .alreadyWritable {
+            try PendingSystemMountRestorationStore.clear(at: restoreURL, fsyncFile: fsyncFile)
+          } else {
+            try PendingSystemMountRestorationStore.clearStaleTemporary(
+              for: restoreURL, fsyncFile: fsyncFile)
+          }
         }
         return value
       case .failure(let primaryError):
@@ -2046,10 +2086,14 @@
           identifier: installedEvidence.systemVolume,
           inspector: inspector
         )) != nil,
-          let restoreURL = pendingSystemMountRestoreURL,
-          effectiveDisposition != .alreadyWritable
+          let restoreURL = pendingSystemMountRestoreURL
         {
-          try? PendingSystemMountRestorationStore.clear(at: restoreURL, fsyncFile: fsyncFile)
+          if effectiveDisposition != .alreadyWritable {
+            try? PendingSystemMountRestorationStore.clear(at: restoreURL, fsyncFile: fsyncFile)
+          } else {
+            try? PendingSystemMountRestorationStore.clearStaleTemporary(
+              for: restoreURL, fsyncFile: fsyncFile)
+          }
         }
         throw primaryError
       }

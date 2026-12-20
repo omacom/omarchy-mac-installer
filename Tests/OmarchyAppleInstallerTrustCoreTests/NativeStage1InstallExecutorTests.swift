@@ -2768,6 +2768,133 @@
       XCTAssertFalse(FileManager.default.fileExists(atPath: jAfterD3.systemMountRestoreURL.path))
     }
 
+    func testInterruptedSidecarAndEvidenceTempFilesDoNotBlockReconcilerOrResume() async throws {
+      let s = try buildScenario(candidateKind: "free")
+      defer { try? FileManager.default.removeItem(at: s.workDir) }
+      let fullTranscript = try await s.executor.execute(
+        s.package, authorization: s.authorization, operation: .install)
+      let journal = try NativeStage1ExecutionJournal(
+        workingDirectory: s.workDir, bindingDigest: s.package.bindingDigest)
+      let allLines = fullTranscript.dropLast().split(
+        separator: 0x0A, omittingEmptySubsequences: false)
+      func resetToRecordCount(_ count: Int) throws {
+        var prefix = Data()
+        for idx in 0..<count {
+          prefix.append(allLines[idx])
+          prefix.append(0x0A)
+        }
+        try prefix.write(to: journal.journalURL)
+        _ = Darwin.chmod(journal.journalURL.path, 0o600)
+        try? FileManager.default.removeItem(at: journal.systemMountRestoreURL)
+        try? FileManager.default.removeItem(
+          at: PendingSystemMountRestorationStore.temporaryURL(for: journal.systemMountRestoreURL))
+        let handoffEvidence = journal.evidenceURL(for: "recovery-handoff-prepared")
+        try? FileManager.default.removeItem(at: handoffEvidence)
+        try? FileManager.default.removeItem(
+          at: URL(fileURLWithPath: "\(handoffEvidence.path).new", isDirectory: false))
+      }
+
+      let journalsDir = s.workDir.appendingPathComponent("execution-journals", isDirectory: true)
+      let sidecarTmpURL = PendingSystemMountRestorationStore.temporaryURL(
+        for: journal.systemMountRestoreURL)
+      XCTAssertTrue(
+        sidecarTmpURL.lastPathComponent.hasPrefix("\(journal.journalURL.lastPathComponent)."),
+        "sidecar temp file must use canonical <journal>.<suffix> companion prefix"
+      )
+
+      let unusedDisks = MacRemovalDiskOperator(commands: { args in
+        throw NSError(
+          domain: "NativeStage1InstallExecutorTests", code: 99,
+          userInfo: [NSLocalizedDescriptionKey: "unexpected diskutil invocation: \(args)"])
+      })
+
+      // 1. Interrupted sidecar write at record 7 (initially READ-ONLY System volume):
+      //    `.install` passes `UncommittedAPFSJournalReconciler`, completes Stage 3,
+      //    restores READ-ONLY state, and leaves zero `.new` temp files.
+      try resetToRecordCount(7)
+      try Data("{\"disposition\":".utf8).write(to: sidecarTmpURL)
+      _ = Darwin.chmod(sidecarTmpURL.path, 0o600)
+      s.disk.systemCurrentlyMounted = true
+      s.disk.systemCurrentlyWritable = false
+      s.blesser.shouldFail = false
+
+      let reconcileRec7RO = try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+        package: s.package,
+        workingDirectory: s.workDir,
+        disks: unusedDisks,
+        expectedOwner: geteuid()
+      )
+      XCTAssertEqual(reconcileRec7RO, .notApplicable)
+
+      let resumedRec7RO = try await s.executor.execute(
+        s.package, authorization: s.authorization, operation: .install)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(resumedRec7RO).completion,
+        .awaitingRecovery
+      )
+      XCTAssertTrue(s.disk.systemCurrentlyMounted)
+      XCTAssertFalse(s.disk.systemCurrentlyWritable)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: journal.systemMountRestoreURL.path))
+      XCTAssertFalse(FileManager.default.fileExists(atPath: sidecarTmpURL.path))
+
+      // 2. Interrupted sidecar write at record 7 (already-writable System volume):
+      //    reconciler allows resume and `clearStaleTemporary` cleans up the leftover `.new`.
+      try resetToRecordCount(7)
+      try Data("partial".utf8).write(to: sidecarTmpURL)
+      _ = Darwin.chmod(sidecarTmpURL.path, 0o600)
+      s.disk.systemCurrentlyMounted = true
+      s.disk.systemCurrentlyWritable = true
+
+      let reconcileRec7RW = try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+        package: s.package,
+        workingDirectory: s.workDir,
+        disks: unusedDisks,
+        expectedOwner: geteuid()
+      )
+      XCTAssertEqual(reconcileRec7RW, .notApplicable)
+
+      let resumedRec7RW = try await s.executor.execute(
+        s.package, authorization: s.authorization, operation: .install)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(resumedRec7RW).completion,
+        .awaitingRecovery
+      )
+      XCTAssertFalse(FileManager.default.fileExists(atPath: sidecarTmpURL.path))
+
+      // 3. Interrupted checkpoint evidence write at record 8 (`recovery-handoff-prepared.evidence.new`):
+      //    reconciler allows `.install` resume and `writeAtomicPrivateFile` recovers cleanly.
+      try resetToRecordCount(8)
+      let evidenceTmpURL = URL(
+        fileURLWithPath: "\(journal.evidenceURL(for: "recovery-handoff-prepared").path).new",
+        isDirectory: false
+      )
+      try Data("truncated".utf8).write(to: evidenceTmpURL)
+      _ = Darwin.chmod(evidenceTmpURL.path, 0o600)
+      s.disk.systemCurrentlyMounted = false
+      s.disk.systemCurrentlyWritable = false
+
+      let reconcileRec8 = try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+        package: s.package,
+        workingDirectory: s.workDir,
+        disks: unusedDisks,
+        expectedOwner: geteuid()
+      )
+      XCTAssertEqual(reconcileRec8, .notApplicable)
+
+      let resumedRec8 = try await s.executor.execute(
+        s.package, authorization: s.authorization, operation: .install)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(resumedRec8).completion,
+        .awaitingRecovery
+      )
+      XCTAssertFalse(s.disk.systemCurrentlyMounted)
+      let remainingEntries = try FileManager.default.contentsOfDirectory(atPath: journalsDir.path)
+      XCTAssertFalse(
+        remainingEntries.contains { $0.hasSuffix(".new") },
+        "no leftover .new temporary companion files may remain: \(remainingEntries)"
+      )
+    }
+
     func testUnflushedRollbackDirectoryForcesDiskUnchangedFalseAndFsyncFailureBlocksCheckpoint7()
       async throws
     {
