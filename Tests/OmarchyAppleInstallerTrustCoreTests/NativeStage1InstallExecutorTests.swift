@@ -519,7 +519,11 @@
             mountURL: espMountURL, disposition: .newlyMountedWritable)
         }
         if identifier == "disk3s1" {
+          onBeforeMountSystemReadWrite?()
           mountReadWriteCalls += 1
+          if failSystemMountReadWrite {
+            throw NativeStage1LiveAdapterError.mountFailed("injected read-write mount failure")
+          }
           let disposition: ReadWriteMountDisposition
           if systemCurrentlyMounted && systemCurrentlyWritable {
             disposition = .alreadyWritable
@@ -535,6 +539,8 @@
         throw NativeStage1LiveAdapterError.mountFailed(identifier)
       }
 
+      var onBeforeMountSystemReadWrite: (() -> Void)?
+      var failSystemMountReadWrite = false
       var failSystemUnmount = false
       var failSystemMountReadOnly = false
       var leaveSystemMountedAfterUnmount = false
@@ -2809,14 +2815,23 @@
       })
 
       // 1. Interrupted sidecar write at record 7 (initially READ-ONLY System volume):
-      //    `.install` passes `UncommittedAPFSJournalReconciler`, completes Stage 3,
-      //    restores READ-ONLY state, and leaves zero `.new` temp files.
+      //    `.install` passes `UncommittedAPFSJournalReconciler`, durably commits
+      //    the mount-restoration sidecar BEFORE mutating the System mount,
+      //    completes Stage 3, restores READ-ONLY state, and leaves zero `.new` temp files.
       try resetToRecordCount(7)
       try Data("{\"disposition\":".utf8).write(to: sidecarTmpURL)
       _ = Darwin.chmod(sidecarTmpURL.path, 0o600)
       s.disk.systemCurrentlyMounted = true
       s.disk.systemCurrentlyWritable = false
       s.blesser.shouldFail = false
+      var sidecarCommittedBeforeMount = false
+      var staleTempRemovedBeforeMount = false
+      s.disk.onBeforeMountSystemReadWrite = {
+        sidecarCommittedBeforeMount = FileManager.default.fileExists(
+          atPath: journal.systemMountRestoreURL.path)
+        staleTempRemovedBeforeMount = !FileManager.default.fileExists(atPath: sidecarTmpURL.path)
+      }
+      defer { s.disk.onBeforeMountSystemReadWrite = nil }
 
       let reconcileRec7RO = try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
         package: s.package,
@@ -2828,6 +2843,15 @@
 
       let resumedRec7RO = try await s.executor.execute(
         s.package, authorization: s.authorization, operation: .install)
+      s.disk.onBeforeMountSystemReadWrite = nil
+      XCTAssertTrue(
+        sidecarCommittedBeforeMount,
+        "mount-restoration sidecar must be durably committed BEFORE mountVolumeReadWrite mutates the mount"
+      )
+      XCTAssertTrue(
+        staleTempRemovedBeforeMount,
+        "stale .new sidecar temp file must be replaced BEFORE mountVolumeReadWrite mutates the mount"
+      )
       XCTAssertEqual(
         try AppleInstallerTrustCore().validateEngineTranscript(resumedRec7RO).completion,
         .awaitingRecovery
@@ -2836,6 +2860,27 @@
       XCTAssertFalse(s.disk.systemCurrentlyWritable)
       XCTAssertFalse(FileManager.default.fileExists(atPath: journal.systemMountRestoreURL.path))
       XCTAssertFalse(FileManager.default.fileExists(atPath: sidecarTmpURL.path))
+
+      // 1b. If `mountVolumeReadWrite` fails without elevating the mount, the
+      //     write-ahead sidecar is cleaned up when the volume remains in its
+      //     original unmounted/read-only state.
+      try resetToRecordCount(7)
+      s.disk.systemCurrentlyMounted = false
+      s.disk.systemCurrentlyWritable = false
+      s.disk.failSystemMountReadWrite = true
+      do {
+        _ = try await s.executor.execute(
+          s.package, authorization: s.authorization, operation: .install)
+        XCTFail("expected mountVolumeReadWrite failure")
+      } catch PinnedAsahiEngineExecutionError.engineFailed(let report) {
+        XCTAssertTrue(
+          report.redactedStandardErrorTail.contains("injected read-write mount failure"))
+      }
+      s.disk.failSystemMountReadWrite = false
+      XCTAssertFalse(
+        FileManager.default.fileExists(atPath: journal.systemMountRestoreURL.path),
+        "write-ahead sidecar must be cleared when mount fails without altering original state"
+      )
 
       // 2. Interrupted sidecar write at record 7 (already-writable System volume):
       //    reconciler allows resume and `clearStaleTemporary` cleans up the leftover `.new`.
