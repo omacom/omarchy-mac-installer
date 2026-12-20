@@ -647,7 +647,7 @@
       }
     }
 
-    /// Extracts `esp/aurora/recovery/Omarchy Installer.app` and
+    /// Extracts `esp/aurora/recovery/<recoveryAppBundleName>` and
     /// `esp/aurora/recovery/omarchy-recovery-app.json` into a fresh private
     /// `0700` scratch directory under `scratchParent` with exact template modes
     /// matching `NativeRecoveryTemplate.swift:137-145` (`0700` dirs, `0700`

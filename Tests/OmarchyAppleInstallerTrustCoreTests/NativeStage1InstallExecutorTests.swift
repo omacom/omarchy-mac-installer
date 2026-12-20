@@ -876,7 +876,8 @@
         throw POSIXError(.EIO)
       }
       defer { try? FileManager.default.removeItem(at: tmp) }
-      let appDir = tmp.appendingPathComponent("Omarchy Installer.app", isDirectory: true)
+      let recoveryAppName = InstallerProductIdentity.recoveryAppBundleName
+      let appDir = tmp.appendingPathComponent(recoveryAppName, isDirectory: true)
       let contentsDir = appDir.appendingPathComponent("Contents", isDirectory: true)
       let macOSDir = contentsDir.appendingPathComponent("MacOS", isDirectory: true)
       guard Darwin.mkdir(appDir.path, 0o700) == 0,
@@ -922,10 +923,10 @@
 
       return [
         .init(
-          path: "esp/aurora/recovery/Omarchy Installer.app/Contents/Info.plist",
+          path: "esp/aurora/recovery/\(recoveryAppName)/Contents/Info.plist",
           data: infoPlistData, externalMode: 0o100400),
         .init(
-          path: "esp/aurora/recovery/Omarchy Installer.app/Contents/MacOS/OmarchyRecovery",
+          path: "esp/aurora/recovery/\(recoveryAppName)/Contents/MacOS/OmarchyRecovery",
           data: execData, externalMode: 0o100700),
         .init(
           path: "esp/aurora/recovery/omarchy-recovery-app.json",
@@ -1275,7 +1276,8 @@
             "helper-staged-\(UUID().uuidString)", isDirectory: true)
           guard Darwin.mkdir(staging.path, 0o700) == 0 else { throw POSIXError(.EIO) }
           let entries = try Self.buildRecoveryBundleZIPEntries()
-          let appURL = staging.appendingPathComponent("Omarchy Installer.app", isDirectory: true)
+          let appURL = staging.appendingPathComponent(
+            InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
           let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
           let macOSURL = contentsURL.appendingPathComponent("MacOS", isDirectory: true)
           _ = Darwin.mkdir(appURL.path, 0o700)
