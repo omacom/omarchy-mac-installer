@@ -189,17 +189,7 @@ struct OmarchyAppleInstallerApp: App {
           }, onClose: { showsRemoval = false }, onRequiresReview: { removalNeedsReview = true },
           simulationScenario: previewRemovalScenario)
       }
-      .alert(
-        installReason?.headline ?? "", isPresented: presented($installReason),
-        presenting: installReason
-      ) { reason in
-        if reason.canCheckAgain {
-          Button(PlainLanguage.trialCheckAgainMenuItem) { checkAgain() }
-        }
-        Button("OK", role: .cancel) {}
-      } message: { reason in
-        Text(reason.detail)
-      }
+      .trialInstallDetails($installReason, onCheckAgain: checkAgain)
       .alert(
         PlainLanguage.trialBridgedNetworkChangeFailed,
         isPresented: presented($trial.bridgedNetworkChangeFailure),

@@ -146,15 +146,19 @@
       } else {
         line = failure.headline
       }
+      var detail = [failure.plainDetail, failure.remedy].compactMap { $0 }.joined(separator: " ")
+      let technical = failure.technicalDetail.flatMap { $0.isEmpty ? nil : $0 }
+      if let technical, !detail.contains(technical) {
+        detail += "\n\n" + technical
+      }
       return TrialInstallReason(
         line: line, headline: failure.headline,
-        detail: [failure.plainDetail, failure.remedy].compactMap { $0 }.joined(separator: " "),
-        canCheckAgain: true)
+        detail: detail, technicalDetail: technical, canCheckAgain: true)
     }
 
     public static let trialInstalledReason = TrialInstallReason(
       line: trialInstalledLine, headline: existingInstallHeadline, detail: trialInstalledDetail,
-      canCheckAgain: false)
+      technicalDetail: nil, canCheckAgain: false)
 
     private static func firstSentence(_ text: String) -> String {
       guard let end = text.range(of: ". ") else { return text }

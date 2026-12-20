@@ -173,18 +173,33 @@ struct TrialLandingMessage: View {
     .font(OmarchyTheme.body)
     .multilineTextAlignment(.center)
     .frame(maxWidth: .infinity, minHeight: 72)
-    .alert(details?.headline ?? "", isPresented: detailsShown, presenting: details) { reason in
+    .trialInstallDetails($details, onCheckAgain: onCheckAgain)
+  }
+}
+
+extension View {
+  func trialInstallDetails(
+    _ details: Binding<TrialInstallReason?>, onCheckAgain: @escaping () -> Void
+  ) -> some View {
+    let shown = Binding(
+      get: { details.wrappedValue != nil },
+      set: { if !$0 { details.wrappedValue = nil } })
+    return alert(
+      details.wrappedValue?.headline ?? "", isPresented: shown, presenting: details.wrappedValue
+    ) { reason in
       if reason.canCheckAgain {
         Button(PlainLanguage.checkAgain) { onCheckAgain() }
+      }
+      if let technical = reason.technicalDetail {
+        Button("Copy error details") {
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(technical, forType: .string)
+        }
       }
       Button("OK", role: .cancel) {}
     } message: { reason in
       Text(reason.detail)
     }
-  }
-
-  private var detailsShown: Binding<Bool> {
-    Binding(get: { details != nil }, set: { if !$0 { details = nil } })
   }
 }
 

@@ -256,6 +256,27 @@
       XCTAssertFalse(landing(.installerPage).showsLanding)
     }
 
+    func testLandingAndMenuKeepTheMacCheckDiagnosticsForCopying() {
+      let diagnostic = "Inspection failed\nUnexpected response from helper"
+      let failure = FailureDisplay(
+        headline: "Mac check failed", plainDetail: "Couldn’t check this Mac.",
+        technicalDetail: diagnostic, remedy: "Copy the error details.")
+      let trial = landing(.unsupported(failure))
+      guard case .unavailable(let reason) = trial.landing.install else {
+        return XCTFail("Expected an unavailable install")
+      }
+      XCTAssertEqual(reason.line, failure.headline)
+      XCTAssertEqual(
+        reason.detail, "Couldn’t check this Mac. Copy the error details.\n\n" + diagnostic)
+      XCTAssertEqual(reason.technicalDetail, diagnostic)
+      XCTAssertEqual(trial.installMenuAction, .explain(reason))
+
+      let repeated = FailureDisplay(
+        headline: failure.headline, plainDetail: diagnostic, technicalDetail: diagnostic)
+      XCTAssertEqual(PlainLanguage.trialInstallReason(repeated).detail, diagnostic)
+      XCTAssertNil(PlainLanguage.trialInstallReason(tooLittleSpace).technicalDetail)
+    }
+
     func testInstallIsDisabledWithItsReason() throws {
       func reason(_ status: TrialInstallStatus) throws -> TrialInstallReason {
         guard case .unavailable(let reason) = landing(status).landing.install else {

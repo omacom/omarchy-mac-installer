@@ -175,6 +175,7 @@
     public let line: String
     public let headline: String
     public let detail: String
+    public let technicalDetail: String?
     public let canCheckAgain: Bool
   }
 
