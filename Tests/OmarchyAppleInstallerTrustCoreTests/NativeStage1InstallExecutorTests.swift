@@ -480,8 +480,10 @@
             "APFSVolumeGroupID": stubVGID,
             "APFSContainerReference": "disk3",
             "VolumeName": "Omarchy",
-            "WritableVolume": systemCurrentlyWritable,
           ]
+          if !omitSystemWritableKeyInDiskInfo {
+            dict["WritableVolume"] = systemCurrentlyWritable
+          }
           if systemCurrentlyMounted {
             dict["MountPoint"] = stubSystemMountURL.path
           } else {
@@ -521,6 +523,12 @@
         if identifier == "disk3s1" {
           onBeforeMountSystemReadWrite?()
           mountReadWriteCalls += 1
+          if failSystemMountReadWriteAfterMutatingToUnmounted {
+            systemCurrentlyMounted = false
+            systemCurrentlyWritable = false
+            throw NativeStage1LiveAdapterError.mountFailed(
+              "injected partial-mutation mount failure")
+          }
           if failSystemMountReadWrite {
             throw NativeStage1LiveAdapterError.mountFailed("injected read-write mount failure")
           }
@@ -540,7 +548,9 @@
       }
 
       var onBeforeMountSystemReadWrite: (() -> Void)?
+      var omitSystemWritableKeyInDiskInfo = false
       var failSystemMountReadWrite = false
+      var failSystemMountReadWriteAfterMutatingToUnmounted = false
       var failSystemUnmount = false
       var failSystemMountReadOnly = false
       var leaveSystemMountedAfterUnmount = false
@@ -2881,6 +2891,86 @@
         FileManager.default.fileExists(atPath: journal.systemMountRestoreURL.path),
         "write-ahead sidecar must be cleared when mount fails without altering original state"
       )
+
+      // 1c. If `mountVolumeReadWrite` fails AFTER partially mutating a read-only
+      //     mount (e.g., unmounted before remount failed), the sidecar MUST be
+      //     preserved so retry restores the original read-only state!
+      try resetToRecordCount(7)
+      s.disk.systemCurrentlyMounted = true
+      s.disk.systemCurrentlyWritable = false
+      s.disk.failSystemMountReadWriteAfterMutatingToUnmounted = true
+      do {
+        _ = try await s.executor.execute(
+          s.package, authorization: s.authorization, operation: .install)
+        XCTFail("expected partial-mutation mount failure")
+      } catch PinnedAsahiEngineExecutionError.engineFailed(let report) {
+        XCTAssertTrue(
+          report.redactedStandardErrorTail.contains("injected partial-mutation mount failure"))
+      }
+      s.disk.failSystemMountReadWriteAfterMutatingToUnmounted = false
+      XCTAssertFalse(s.disk.systemCurrentlyMounted)
+      XCTAssertTrue(
+        FileManager.default.fileExists(atPath: journal.systemMountRestoreURL.path),
+        "partial-mutation mount failure must preserve restoration sidecar across retry"
+      )
+      _ = try await s.executor.execute(
+        s.package, authorization: s.authorization, operation: .install)
+      XCTAssertTrue(s.disk.systemCurrentlyMounted)
+      XCTAssertFalse(
+        s.disk.systemCurrentlyWritable,
+        "retry after partial-mutation mount failure must restore original read-only mount"
+      )
+      XCTAssertFalse(FileManager.default.fileExists(atPath: journal.systemMountRestoreURL.path))
+
+      // 1d. If `mountVolumeReadWrite` fails on a read-only volume and post-failure
+      //     `diskInfoPlist` omits writability keys (inconclusive), the sidecar MUST
+      //     be preserved rather than treating nil writability as read-only.
+      try resetToRecordCount(7)
+      s.disk.systemCurrentlyMounted = true
+      s.disk.systemCurrentlyWritable = false
+      s.disk.failSystemMountReadWrite = true
+      s.disk.onBeforeMountSystemReadWrite = {
+        s.disk.omitSystemWritableKeyInDiskInfo = true
+      }
+      do {
+        _ = try await s.executor.execute(
+          s.package, authorization: s.authorization, operation: .install)
+        XCTFail("expected mount failure with inconclusive post-failure writability")
+      } catch PinnedAsahiEngineExecutionError.engineFailed {}
+      s.disk.onBeforeMountSystemReadWrite = nil
+      s.disk.failSystemMountReadWrite = false
+      s.disk.omitSystemWritableKeyInDiskInfo = false
+      XCTAssertTrue(
+        FileManager.default.fileExists(atPath: journal.systemMountRestoreURL.path),
+        "inconclusive post-failure writability must preserve restoration sidecar"
+      )
+
+      // 1e. Reverse transition: initially unmounted at `systemInfo`, then another
+      //     owner mounts the volume RW before `mountVolumeReadWrite` runs. The
+      //     speculative sidecar MUST be cleared and the external RW mount MUST
+      //     remain mounted writable (never unmounted by cleanup)!
+      try resetToRecordCount(7)
+      s.disk.systemCurrentlyMounted = false
+      s.disk.systemCurrentlyWritable = false
+      let unmountsBeforeReverse = s.disk.unmountSystemCalls
+      s.disk.onBeforeMountSystemReadWrite = {
+        // Simulate another process mounting the System volume RW right before acquisition.
+        s.disk.systemCurrentlyMounted = true
+        s.disk.systemCurrentlyWritable = true
+      }
+      let resumedReverse = try await s.executor.execute(
+        s.package, authorization: s.authorization, operation: .install)
+      s.disk.onBeforeMountSystemReadWrite = nil
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(resumedReverse).completion,
+        .awaitingRecovery
+      )
+      XCTAssertEqual(
+        s.disk.unmountSystemCalls, unmountsBeforeReverse,
+        "must never unmount a volume independently mounted writable before acquisition"
+      )
+      XCTAssertTrue(s.disk.systemCurrentlyMounted && s.disk.systemCurrentlyWritable)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: journal.systemMountRestoreURL.path))
 
       // 2. Interrupted sidecar write at record 7 (already-writable System volume):
       //    reconciler allows resume and `clearStaleTemporary` cleans up the leftover `.new`.

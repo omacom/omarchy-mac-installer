@@ -1936,48 +1936,45 @@
           let postMount = (postFailInfo["MountPoint"] as? String) ?? ""
           let postWritable =
             (postFailInfo["WritableVolume"] as? Bool) ?? (postFailInfo["Writable"] as? Bool)
-            ?? false
           let stillOriginal =
             (plannedDisposition == .newlyMountedWritable && postMount.isEmpty)
             || (plannedDisposition == .remountedWritableFromReadOnly
-              && !postMount.isEmpty && !postWritable)
+              && !postMount.isEmpty && postWritable == false)
           if stillOriginal {
             try? PendingSystemMountRestorationStore.clear(at: restoreURL, fsyncFile: fsyncFile)
           }
         }
         throw error
       }
-      let effectiveDisposition: ReadWriteMountDisposition
-      if let priorDisposition {
-        effectiveDisposition = priorDisposition
-      } else if plannedDisposition != .alreadyWritable {
-        effectiveDisposition = plannedDisposition
-      } else {
-        effectiveDisposition = scopedSystemMount.disposition
-      }
+      let effectiveDisposition = priorDisposition ?? scopedSystemMount.disposition
       let effectiveScopedMount = ScopedReadWriteMount(
         mountURL: scopedSystemMount.mountURL,
         disposition: effectiveDisposition
       )
-      if let restoreURL = pendingSystemMountRestoreURL,
-        priorDisposition == nil,
-        plannedDisposition == .alreadyWritable,
-        effectiveDisposition != .alreadyWritable
-      {
-        do {
-          try PendingSystemMountRestorationStore.save(
-            disposition: effectiveDisposition,
-            systemVolume: installedEvidence.systemVolume,
-            to: restoreURL,
-            fsyncFile: fsyncFile
-          )
-        } catch {
-          try? Self.restoreScopedReadWriteMount(
-            effectiveScopedMount,
-            identifier: installedEvidence.systemVolume,
-            inspector: inspector
-          )
-          throw error
+      if let restoreURL = pendingSystemMountRestoreURL, priorDisposition == nil {
+        if effectiveDisposition == .alreadyWritable && plannedDisposition != .alreadyWritable {
+          // Another owner mounted the volume writable between `systemInfo` and
+          // `mountVolumeReadWrite`; drop the speculative sidecar so we never
+          // claim ownership of or unmount an externally acquired RW mount.
+          try PendingSystemMountRestorationStore.clear(at: restoreURL, fsyncFile: fsyncFile)
+        } else if effectiveDisposition != .alreadyWritable
+          && effectiveDisposition != plannedDisposition
+        {
+          do {
+            try PendingSystemMountRestorationStore.save(
+              disposition: effectiveDisposition,
+              systemVolume: installedEvidence.systemVolume,
+              to: restoreURL,
+              fsyncFile: fsyncFile
+            )
+          } catch {
+            try? Self.restoreScopedReadWriteMount(
+              effectiveScopedMount,
+              identifier: installedEvidence.systemVolume,
+              inspector: inspector
+            )
+            throw error
+          }
         }
       }
       let systemMountURL = scopedSystemMount.mountURL
