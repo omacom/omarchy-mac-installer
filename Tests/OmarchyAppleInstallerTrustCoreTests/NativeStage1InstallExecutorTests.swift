@@ -535,6 +535,10 @@
         throw NativeStage1LiveAdapterError.mountFailed(identifier)
       }
 
+      var failSystemUnmount = false
+      var failSystemMountReadOnly = false
+      var leaveSystemMountedAfterUnmount = false
+
       func mountPartitionReadOnly(identifier: String) throws -> URL {
         if identifier == "disk0s5" {
           espMountCalls += 1
@@ -542,6 +546,9 @@
         }
         if identifier == "disk3s1" {
           mountReadOnlySystemCalls += 1
+          if failSystemMountReadOnly {
+            throw NativeStage1LiveAdapterError.mountFailed("simulated read-only remount failure")
+          }
           systemCurrentlyMounted = true
           systemCurrentlyWritable = false
           return stubSystemMountURL
@@ -554,8 +561,13 @@
           espUnmountCalls += 1
         } else if identifier == "disk3s1" {
           unmountSystemCalls += 1
-          systemCurrentlyMounted = false
-          systemCurrentlyWritable = false
+          if failSystemUnmount {
+            throw NativeStage1LiveAdapterError.mountFailed("simulated busy unmount failure")
+          }
+          if !leaveSystemMountedAfterUnmount {
+            systemCurrentlyMounted = false
+            systemCurrentlyWritable = false
+          }
         }
       }
     }
@@ -701,6 +713,10 @@
     }
 
     private struct MockOfflineFirmwareParser: OfflineFirmwareParsing {
+      let warnings: [OfflineFirmwareWarning]
+      init(warnings: [OfflineFirmwareWarning] = []) {
+        self.warnings = warnings
+      }
       func parse(bundle: AcquiredFirmwareBundle, outputDirectory: URL) throws
         -> ParsedFirmwareArtifacts
       {
@@ -735,7 +751,7 @@
           optionalASMediaBinary: nil,
           fallbackArchiveTarGz: artifact("asahi/all_firmware.tar.gz", fallbackBytes),
           manifestEntryCount: 1,
-          warnings: [],
+          warnings: warnings,
           paritySnapshot: FirmwareOutputParitySnapshot(
             manifestEntries: [:], tarEntries: [:], cpioEntries: [:],
             asmediaSHA256: nil, fallbackArchiveEntries: [:]
@@ -1529,9 +1545,14 @@
         boardS.package, authorization: boardS.authorization, operation: .install)
 
       // 3a. confinedMachO on J700 (triggers async prepareNeo25G83Radio + verifies non-empty
-      //     Neo warning records `outcome: "completed"` with `"warning"` field in performance sidecar!)
+      //     Neo warning AND offline firmware warning both record `outcome: "completed"` with
+      //     `"warning"` field in performance sidecar!)
       let neoWarningText =
         "Optional MacBook Neo 25G83 radio range extraction unavailable: simulated"
+      let firmwareWarning = OfflineFirmwareWarning(
+        code: "optional_touch_id_skipped",
+        message: "Optional Touch ID firmware skipped: simulated"
+      )
       let neoS = try buildScenario(
         hostFirmware: HostFirmwareProfile(
           deviceClass: "j700ap", chipID: 0x8140, systemFirmwareVersion: "mBoot-18000.161.10",
@@ -1541,6 +1562,7 @@
           .init(path: "esp/m1n1/boot-ctxr-j700.bin", data: Data("CONFINED_STAGE2".utf8)),
         ],
         requiredNeoPeripherals: ["radio"],
+        offlineParserOverride: MockOfflineFirmwareParser(warnings: [firmwareWarning]),
         neoWarningsToEmit: [neoWarningText]
       )
       defer { try? FileManager.default.removeItem(at: neoS.workDir) }
@@ -1559,6 +1581,11 @@
         neoPerfObjs.first { ($0["phase"] as? String) == "neo_radio_firmware" })
       XCTAssertEqual(neoWarnRecord["outcome"] as? String, "completed")
       XCTAssertEqual(neoWarnRecord["warning"] as? String, neoWarningText)
+      let fwWarnRecord = try XCTUnwrap(
+        neoPerfObjs.first { ($0["phase"] as? String) == "firmware_extract" })
+      XCTAssertEqual(fwWarnRecord["outcome"] as? String, "completed")
+      XCTAssertEqual(fwWarnRecord["warning_code"] as? String, firmwareWarning.code)
+      XCTAssertEqual(fwWarnRecord["warning"] as? String, firmwareWarning.message)
 
       // 3b. confinedMachO on M4 Pro (j614sap, chip 0x6040 -> zero Neo radio calls!)
       let m4S = try buildScenario(
@@ -2440,6 +2467,52 @@
       } catch PinnedAsahiEngineExecutionError.recoveryAuthorizationFailed {}
       XCTAssertEqual(s.disk.unmountSystemCalls, unmountsBefore + 1)
       XCTAssertFalse(s.disk.systemCurrentlyMounted)
+
+      // Case D: Mount cleanup/restoration failures MUST propagate instead of silently succeeding!
+      // D1: Busy unmount failure on previously read-only System volume.
+      try resetToRecord8()
+      s.disk.systemCurrentlyMounted = true
+      s.disk.systemCurrentlyWritable = false
+      s.blesser.shouldFail = false
+      s.disk.failSystemUnmount = true
+      do {
+        _ = try await s.executor.execute(
+          s.package, authorization: s.authorization, operation: .retryRecoveryAuthorization)
+        XCTFail("expected busy unmount restoration failure to propagate")
+      } catch {
+        // expected
+      }
+      s.disk.failSystemUnmount = false
+
+      // D2: Read-only remount failure leaves volume unmounted -> MUST propagate!
+      try resetToRecord8()
+      s.disk.systemCurrentlyMounted = true
+      s.disk.systemCurrentlyWritable = false
+      s.blesser.shouldFail = false
+      s.disk.failSystemMountReadOnly = true
+      do {
+        _ = try await s.executor.execute(
+          s.package, authorization: s.authorization, operation: .retryRecoveryAuthorization)
+        XCTFail("expected read-only remount restoration failure to propagate")
+      } catch {
+        // expected
+      }
+      s.disk.failSystemMountReadOnly = false
+
+      // D3: Unmount returns 0 without clearing MountPoint -> post-restoration state check fails!
+      try resetToRecord8()
+      s.disk.systemCurrentlyMounted = false
+      s.disk.systemCurrentlyWritable = false
+      s.blesser.shouldFail = false
+      s.disk.leaveSystemMountedAfterUnmount = true
+      do {
+        _ = try await s.executor.execute(
+          s.package, authorization: s.authorization, operation: .retryRecoveryAuthorization)
+        XCTFail("expected post-unmount state drift to fail restoration verification")
+      } catch {
+        // expected
+      }
+      s.disk.leaveSystemMountedAfterUnmount = false
     }
 
     func testUnflushedRollbackDirectoryForcesDiskUnchangedFalseAndFsyncFailureBlocksCheckpoint7()

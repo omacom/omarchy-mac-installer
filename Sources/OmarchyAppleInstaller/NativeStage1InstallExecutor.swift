@@ -1296,6 +1296,7 @@
         else {
           throw NativeStage1JournalError.ioFailed(operation: "mkdir(fw dirs)", errno: errno)
         }
+        let firmwareStart = Date()
         let acquiredBundle = try PrivilegedFirmwareAcquisition(
           expectedOwner: dependencies.expectedOwner
         ).acquire(
@@ -1307,22 +1308,32 @@
           bundle: acquiredBundle,
           outputDirectory: parserOutputDir
         )
+        let firmwareSeconds = Date().timeIntervalSince(firmwareStart)
+        for warning in parsedFirmware.warnings {
+          journal.recordPerformance(
+            phase: "firmware_extract",
+            seconds: firmwareSeconds,
+            outcome: "completed",
+            extraFields: [
+              "warning_code": warning.code,
+              "warning": warning.message,
+            ]
+          )
+        }
 
         // 5. Mount formatted FAT32 EFI partition and populate ESP, firmware,
         //    installer records, per-board layout (#288), boot object, and Recovery.
         let scopedESPMount = try dependencies.stage3DiskInspector.mountVolumeReadWrite(
           identifier: layout.efi.identifier)
         let espMountURL = scopedESPMount.mountURL
+        var restoredESPMount = false
         defer {
-          switch scopedESPMount.disposition {
-          case .alreadyWritable:
-            break
-          case .newlyMountedWritable:
-            try? dependencies.stage3DiskInspector.unmount(identifier: layout.efi.identifier)
-          case .remountedWritableFromReadOnly:
-            try? dependencies.stage3DiskInspector.unmount(identifier: layout.efi.identifier)
-            _ = try? dependencies.stage3DiskInspector.mountPartitionReadOnly(
-              identifier: layout.efi.identifier)
+          if !restoredESPMount {
+            try? InstalledStubReconstructor.restoreScopedReadWriteMount(
+              scopedESPMount,
+              identifier: layout.efi.identifier,
+              inspector: dependencies.stage3DiskInspector
+            )
           }
         }
 
@@ -1442,6 +1453,13 @@
           payloadZIP: payloadZIP,
           layout: preflight.swiftESPLayout
         )
+        // Restore and verify ESP mount state explicitly before publishing checkpoint 7.
+        try InstalledStubReconstructor.restoreScopedReadWriteMount(
+          scopedESPMount,
+          identifier: layout.efi.identifier,
+          inspector: dependencies.stage3DiskInspector
+        )
+        restoredESPMount = true
         let (iconBytes, iconDigestRaw) = try payloadZIP.verifyMatchingFile(
           memberPath: fullMetadata.icon,
           onDiskURL: stubResult.volumeIconURL

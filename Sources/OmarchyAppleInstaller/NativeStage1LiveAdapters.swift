@@ -23,7 +23,10 @@
   /// and explicit command-specific `BoundedProcessRunner` timeouts/output limits.
   public struct LiveTargetPartitionCommandRunner: TargetPartitionCommandRunning, Sendable {
     public static let diskutilLimitsTimeout: TimeInterval = 30
-    public static let diskutilResizeTimeout: TimeInterval = 600
+    /// APFS container resizes on large or fragmented SSDs legitimately take
+    /// 10–60+ minutes while keep-awake guards hold the machine active, so
+    /// resize execution intentionally imposes no short wall-clock deadline.
+    public static let diskutilResizeTimeout: TimeInterval? = nil
     public static let diskutilAddPartitionTimeout: TimeInterval = 120
     public static let newfsMSDOSTimeout: TimeInterval = 60
     public static let diskutilOutputLimit = 4 * 1_024 * 1_024
@@ -31,11 +34,14 @@
     public static let topologyRetryAttempts = 6
     public static let topologyRetryDelaySeconds: TimeInterval = 0.5
 
+    public let resizeTimeout: TimeInterval?
     private let probeFactory: @Sendable () -> StorageTopologyProbe
 
     public init(
+      resizeTimeout: TimeInterval? = Self.diskutilResizeTimeout,
       probeFactory: @escaping @Sendable () -> StorageTopologyProbe = { StorageTopologyProbe() }
     ) {
+      self.resizeTimeout = resizeTimeout
       self.probeFactory = probeFactory
     }
 
@@ -83,7 +89,7 @@
       _ = try BoundedProcessRunner.run(
         executable: "/usr/sbin/diskutil",
         arguments: args,
-        timeout: Self.diskutilResizeTimeout,
+        timeout: resizeTimeout,
         outputLimit: Self.diskutilOutputLimit
       )
     }
@@ -510,7 +516,7 @@
       ) { mountedRoot in
         var budget = maxBytes
 
-        // 1. Wi-Fi (allowlisted regular files under usr/share/firmware/wifi)
+        // 1. Wi-Fi (allowlisted regular files & confined board aliases under usr/share/firmware/wifi)
         let wifiRoot = mountedRoot.appendingPathComponent(
           "usr/share/firmware/wifi", isDirectory: true)
         let wifiFiles = try Self.collectRegularFiles(
@@ -518,6 +524,7 @@
           relativePrefix: nil,
           maxTotalBytes: budget,
           optionalIfMissing: true,
+          resolveConfinedFileSymlinks: true,
           filter: { FirmwareAcquisitionManifest.isAllowlistedWiFiRelativePath($0) }
         )
         budget = budget.saturatingSubtract(Self.sumBytes(wifiFiles))
@@ -671,6 +678,7 @@
         relativePrefix: nil,
         maxTotalBytes: maxBytes,
         optionalIfMissing: true,
+        resolveConfinedFileSymlinks: true,
         filter: { FirmwareAcquisitionManifest.isAllowlistedWiFiRelativePath($0) }
       )
       return LiveInstalledSystemWiFiTree(sourceVolumeReadOnly: isReadOnly, files: files)
@@ -763,6 +771,7 @@
       relativePrefix: String?,
       maxTotalBytes: UInt64,
       optionalIfMissing: Bool = false,
+      resolveConfinedFileSymlinks: Bool = false,
       filter: ((String) -> Bool)? = nil
     ) throws -> [LiveCapturedFileSource] {
       let rootFD = Darwin.open(rootDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -774,6 +783,144 @@
 
       var results = [LiveCapturedFileSource]()
       var usedBytes: UInt64 = 0
+
+      func readlinkAt(dirFD: Int32, name: String) throws -> String? {
+        var buf = [UInt8](repeating: 0, count: Int(PATH_MAX))
+        let count = readlinkat(dirFD, name, &buf, buf.count)
+        if count < 0 {
+          if errno == ENOENT || errno == ENOTDIR { return nil }
+          throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard count < buf.count else {
+          throw PrivilegedFirmwareAcquisitionError.symlinkInputRejected(name)
+        }
+        return String(decoding: buf[0..<count], as: UTF8.self)
+      }
+
+      /// Resolves a file symlink strictly inside `rootFD` using only `readlinkat`
+      /// and `openat(..., O_NOFOLLOW)` (zero path-based TOCTOU), rejecting absolute
+      /// targets, `..` escapes above `rootFD`, or symlink loops (>8 hops), while
+      /// returning `nil` for dangling links so they can be skipped cleanly.
+      func openConfinedSymlinkTarget(
+        startingRelativeComponents: [String],
+        aliasOutputRelativePath: String
+      ) throws -> Int32? {
+        let maxHops = 8
+        var components = startingRelativeComponents
+        var hops = 0
+
+        while true {
+          guard !components.isEmpty else {
+            throw PrivilegedFirmwareAcquisitionError.symlinkInputRejected(aliasOutputRelativePath)
+          }
+          var currentDirFD = rootFD
+          var openedDirFDs = [Int32]()
+          defer {
+            for fd in openedDirFDs.reversed() { Darwin.close(fd) }
+          }
+
+          var resolvedIntermediateLink: [String]?
+          for index in 0..<(components.count - 1) {
+            let segment = components[index]
+            var segStat = stat()
+            if fstatat(currentDirFD, segment, &segStat, AT_SYMLINK_NOFOLLOW) != 0 {
+              if errno == ENOENT || errno == ENOTDIR { return nil }
+              throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            let segType = segStat.st_mode & S_IFMT
+            if segType == S_IFLNK {
+              hops += 1
+              guard hops <= maxHops else {
+                throw PrivilegedFirmwareAcquisitionError.symlinkInputRejected(
+                  aliasOutputRelativePath)
+              }
+              guard let target = try readlinkAt(dirFD: currentDirFD, name: segment) else {
+                return nil
+              }
+              guard !target.isEmpty, !target.hasPrefix("/") else {
+                throw PrivilegedFirmwareAcquisitionError.symlinkInputRejected(
+                  aliasOutputRelativePath)
+              }
+              var base = Array(components[0..<index])
+              for part in target.split(separator: "/", omittingEmptySubsequences: true) {
+                let s = String(part)
+                if s == "." { continue }
+                if s == ".." {
+                  guard !base.isEmpty else {
+                    throw PrivilegedFirmwareAcquisitionError.symlinkInputRejected(
+                      aliasOutputRelativePath)
+                  }
+                  base.removeLast()
+                } else {
+                  base.append(s)
+                }
+              }
+              base.append(contentsOf: components[(index + 1)...])
+              resolvedIntermediateLink = base
+              break
+            }
+            guard segType == S_IFDIR else { return nil }
+            let nextFD = Darwin.openat(
+              currentDirFD, segment, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard nextFD >= 0 else {
+              if errno == ENOENT || errno == ENOTDIR { return nil }
+              throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            openedDirFDs.append(nextFD)
+            currentDirFD = nextFD
+          }
+
+          if let rewritten = resolvedIntermediateLink {
+            components = rewritten
+            continue
+          }
+
+          let leaf = components[components.count - 1]
+          var leafStat = stat()
+          if fstatat(currentDirFD, leaf, &leafStat, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT || errno == ENOTDIR { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+          }
+          let leafType = leafStat.st_mode & S_IFMT
+          if leafType == S_IFLNK {
+            hops += 1
+            guard hops <= maxHops else {
+              throw PrivilegedFirmwareAcquisitionError.symlinkInputRejected(
+                aliasOutputRelativePath)
+            }
+            guard let target = try readlinkAt(dirFD: currentDirFD, name: leaf) else {
+              return nil
+            }
+            guard !target.isEmpty, !target.hasPrefix("/") else {
+              throw PrivilegedFirmwareAcquisitionError.symlinkInputRejected(
+                aliasOutputRelativePath)
+            }
+            var base = Array(components.dropLast())
+            for part in target.split(separator: "/", omittingEmptySubsequences: true) {
+              let s = String(part)
+              if s == "." { continue }
+              if s == ".." {
+                guard !base.isEmpty else {
+                  throw PrivilegedFirmwareAcquisitionError.symlinkInputRejected(
+                    aliasOutputRelativePath)
+                }
+                base.removeLast()
+              } else {
+                base.append(s)
+              }
+            }
+            components = base
+            continue
+          }
+          guard leafType == S_IFREG else { return nil }
+          let fileFD = Darwin.openat(currentDirFD, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+          guard fileFD >= 0 else {
+            if errno == ENOENT || errno == ENOTDIR { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+          }
+          return fileFD
+        }
+      }
 
       func walk(dirFD: Int32, relativeDir: String) throws {
         let dupFD = Darwin.dup(dirFD)
@@ -810,6 +957,24 @@
             defer { Darwin.close(fd) }
             let remaining = maxTotalBytes.saturatingSubtract(usedBytes)
             let data = try readBoundedRegularFD(fd: fd, maxBytes: remaining)
+            usedBytes += UInt64(data.count)
+            results.append(LiveCapturedFileSource(relativePath: outputRel, data: data))
+          } else if fileType == S_IFLNK && resolveConfinedFileSymlinks {
+            let outputRel = relativePrefix.map { "\($0)/\(rel)" } ?? rel
+            if let filter, !filter(outputRel) { continue }
+            let relComponents = rel.split(separator: "/").map(String.init)
+            guard
+              let resolvedFD = try openConfinedSymlinkTarget(
+                startingRelativeComponents: relComponents,
+                aliasOutputRelativePath: outputRel
+              )
+            else {
+              // Skip dangling or non-regular symlinks cleanly.
+              continue
+            }
+            defer { Darwin.close(resolvedFD) }
+            let remaining = maxTotalBytes.saturatingSubtract(usedBytes)
+            let data = try readBoundedRegularFD(fd: resolvedFD, maxBytes: remaining)
             usedBytes += UInt64(data.count)
             results.append(LiveCapturedFileSource(relativePath: outputRel, data: data))
           }
@@ -1553,146 +1718,197 @@
       try recoveryTarget.validate()
 
       // 3. Acquire scoped read-write mount on System volume (held alive through Stage 3)
-      //    and restore exact original mount state on exit (whether success or failure).
+      //    and restore + verify its exact original mount state before returning.
       let scopedSystemMount = try inspector.mountVolumeReadWrite(
         identifier: installedEvidence.systemVolume)
       let systemMountURL = scopedSystemMount.mountURL
-      defer {
-        switch scopedSystemMount.disposition {
-        case .alreadyWritable:
-          break
-        case .newlyMountedWritable:
-          try? inspector.unmount(identifier: installedEvidence.systemVolume)
-        case .remountedWritableFromReadOnly:
-          try? inspector.unmount(identifier: installedEvidence.systemVolume)
-          _ = try? inspector.mountPartitionReadOnly(identifier: installedEvidence.systemVolume)
-        }
-      }
 
-      // 4. Verify stub files, Startup Options icon, ESP tree, and Boot + Root raw prefixes.
-      guard AppleStubBuilder.checkExistingStub(systemMount: systemMountURL) else {
-        throw NativeStage1LiveAdapterError.reconstructionFailed(
-          "existing stub at \(systemMountURL.path) is incomplete")
-      }
-
-      // Verify Recovery config UUIDs if native Recovery is staged (converting
-      // lowercase checkpoint efi_partition to uppercase for Recovery config match).
-      if let configURL = try? RecoveryInstallData.configuration(
-        system: systemMountURL,
-        appName: InstallerProductIdentity.recoveryAppBundleName
-      ),
-        let configBytes = try? Data(contentsOf: configURL),
-        let config = try? JSONSerialization.jsonObject(with: configBytes) as? [String: Any]
-      {
-        guard config["systemUUID"] as? String == systemUUID,
-          config["groupUUID"] as? String == installedEvidence.apfsVGID,
-          config["espUUID"] as? String == installedEvidence.efiPartition.uppercased(),
-          config["prebootUUID"] as? String == prebootUUID
-        else {
-          throw NativeStage1LiveAdapterError.reconstructionFailed(
-            "staged Recovery configuration disagrees with recorded checkpoint")
-        }
-      }
-
-      // Verify Startup Options icon byte-for-byte against ZIP member (`omarchy_asahi.py:2740-2765`).
-      let iconURL = systemMountURL.appendingPathComponent(".VolumeIcon.icns", isDirectory: false)
-      let (iconBytes, iconDigestRaw) = try payloadZIP.verifyMatchingFile(
-        memberPath: installedEvidence.startupVolumeIcon.member,
-        onDiskURL: iconURL
-      )
-      let iconDigestHex = iconDigestRaw.map { String(format: "%02x", $0) }.joined()
-      guard iconBytes == installedEvidence.startupVolumeIcon.installedBytes,
-        iconDigestHex == installedEvidence.startupVolumeIcon.contentSHA256.lowercased(),
-        installedEvidence.startupVolumeIcon.verification
-          == StartupVolumeIconEvidence.expectedVerification
-      else {
-        throw NativeStage1LiveAdapterError.reconstructionFailed(
-          "startup volume icon differs from checkpoint evidence")
-      }
-
-      // Verify ESP tree (mounting EFI read-only temporarily if not mounted).
-      let efiRecorded = installedEvidence.populatedPartitions[0]
-      let efiInfo = try inspector.diskInfoPlist(identifier: efiRecorded.partitionIdentifier)
-      let existingEFIMount = (efiInfo["MountPoint"] as? String).flatMap {
-        $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true)
-      }
-      let espMountURL: URL
-      let mountedEFITemporarily: Bool
-      if let existingEFIMount {
-        espMountURL = existingEFIMount
-        mountedEFITemporarily = false
-      } else {
-        espMountURL = try inspector.mountPartitionReadOnly(
-          identifier: efiRecorded.partitionIdentifier)
-        mountedEFITemporarily = true
-      }
+      let bodyOutcome: Result<T, Error>
       do {
-        try ESPTreeVerifier.verifyRecordedESPCheckpoint(
-          espMountURL: espMountURL,
-          payloadZIP: payloadZIP,
-          deviceClass: deviceClass,
-          osFirmware: osFirmware,
-          strategy: strategy,
-          expectedBytes: efiRecorded.installedBytes,
-          expectedSHA256: efiRecorded.contentSHA256
-        )
-      } catch {
-        if mountedEFITemporarily {
-          try? inspector.unmount(identifier: efiRecorded.partitionIdentifier)
+        // 4. Verify stub files, Startup Options icon, ESP tree, and Boot + Root raw prefixes.
+        guard AppleStubBuilder.checkExistingStub(systemMount: systemMountURL) else {
+          throw NativeStage1LiveAdapterError.reconstructionFailed(
+            "existing stub at \(systemMountURL.path) is incomplete")
         }
-        throw error
-      }
-      if mountedEFITemporarily {
-        try? inspector.unmount(identifier: efiRecorded.partitionIdentifier)
-      }
 
-      // Verify BOTH Boot and Root raw prefixes AND match their recorded
-      // installed_bytes against original ZIP uncompressed member lengths
-      // (`omarchy_asahi.py:2675-2699`), preserving original verification labels.
-      for rawRecorded in installedEvidence.populatedPartitions.dropFirst() {
-        guard let memberInfo = payloadZIP.memberInfo(at: rawRecorded.population),
-          memberInfo.uncompressedSize == rawRecorded.installedBytes
+        // Verify Recovery config UUIDs if native Recovery is staged (converting
+        // lowercase checkpoint efi_partition to uppercase for Recovery config match).
+        if let configURL = try? RecoveryInstallData.configuration(
+          system: systemMountURL,
+          appName: InstallerProductIdentity.recoveryAppBundleName
+        ),
+          let configBytes = try? Data(contentsOf: configURL),
+          let config = try? JSONSerialization.jsonObject(with: configBytes) as? [String: Any]
+        {
+          guard config["systemUUID"] as? String == systemUUID,
+            config["groupUUID"] as? String == installedEvidence.apfsVGID,
+            config["espUUID"] as? String == installedEvidence.efiPartition.uppercased(),
+            config["prebootUUID"] as? String == prebootUUID
+          else {
+            throw NativeStage1LiveAdapterError.reconstructionFailed(
+              "staged Recovery configuration disagrees with recorded checkpoint")
+          }
+        }
+
+        // Verify Startup Options icon byte-for-byte against ZIP member (`omarchy_asahi.py:2740-2765`).
+        let iconURL = systemMountURL.appendingPathComponent(".VolumeIcon.icns", isDirectory: false)
+        let (iconBytes, iconDigestRaw) = try payloadZIP.verifyMatchingFile(
+          memberPath: installedEvidence.startupVolumeIcon.member,
+          onDiskURL: iconURL
+        )
+        let iconDigestHex = iconDigestRaw.map { String(format: "%02x", $0) }.joined()
+        guard iconBytes == installedEvidence.startupVolumeIcon.installedBytes,
+          iconDigestHex == installedEvidence.startupVolumeIcon.contentSHA256.lowercased(),
+          installedEvidence.startupVolumeIcon.verification
+            == StartupVolumeIconEvidence.expectedVerification
         else {
           throw NativeStage1LiveAdapterError.reconstructionFailed(
-            "recorded \(rawRecorded.name) length does not match payload member \(rawRecorded.population)"
-          )
+            "startup volume icon differs from checkpoint evidence")
         }
-        let start = Date()
-        let actualHex: String
+
+        // Verify ESP tree (mounting EFI read-only temporarily if not mounted).
+        let efiRecorded = installedEvidence.populatedPartitions[0]
+        let efiInfo = try inspector.diskInfoPlist(identifier: efiRecorded.partitionIdentifier)
+        let existingEFIMount = (efiInfo["MountPoint"] as? String).flatMap {
+          $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true)
+        }
+        let espMountURL: URL
+        let mountedEFITemporarily: Bool
+        if let existingEFIMount {
+          espMountURL = existingEFIMount
+          mountedEFITemporarily = false
+        } else {
+          espMountURL = try inspector.mountPartitionReadOnly(
+            identifier: efiRecorded.partitionIdentifier)
+          mountedEFITemporarily = true
+        }
         do {
-          actualHex = try rawPrefixReader.readPrefixSHA256(
-            partitionIdentifier: rawRecorded.partitionIdentifier,
-            byteCount: rawRecorded.installedBytes
-          )
-          performanceRecorder?(
-            "image_readback",
-            Date().timeIntervalSince(start),
-            "completed",
-            ["partition": rawRecorded.partitionIdentifier, "bytes": rawRecorded.installedBytes]
+          try ESPTreeVerifier.verifyRecordedESPCheckpoint(
+            espMountURL: espMountURL,
+            payloadZIP: payloadZIP,
+            deviceClass: deviceClass,
+            osFirmware: osFirmware,
+            strategy: strategy,
+            expectedBytes: efiRecorded.installedBytes,
+            expectedSHA256: efiRecorded.contentSHA256
           )
         } catch {
-          performanceRecorder?(
-            "image_readback",
-            Date().timeIntervalSince(start),
-            "failed",
-            ["partition": rawRecorded.partitionIdentifier, "bytes": rawRecorded.installedBytes]
-          )
+          if mountedEFITemporarily {
+            try? inspector.unmount(identifier: efiRecorded.partitionIdentifier)
+          }
           throw error
         }
-        guard actualHex.lowercased() == rawRecorded.contentSHA256.lowercased() else {
-          throw NativeStage1LiveAdapterError.reconstructionFailed(
-            "raw readback digest mismatch for \(rawRecorded.name) (\(rawRecorded.partitionIdentifier))"
+        if mountedEFITemporarily {
+          try Self.restoreScopedReadWriteMount(
+            ScopedReadWriteMount(mountURL: espMountURL, disposition: .newlyMountedWritable),
+            identifier: efiRecorded.partitionIdentifier,
+            inspector: inspector
           )
         }
+
+        // Verify BOTH Boot and Root raw prefixes AND match their recorded
+        // installed_bytes against original ZIP uncompressed member lengths
+        // (`omarchy_asahi.py:2675-2699`), preserving original verification labels.
+        for rawRecorded in installedEvidence.populatedPartitions.dropFirst() {
+          guard let memberInfo = payloadZIP.memberInfo(at: rawRecorded.population),
+            memberInfo.uncompressedSize == rawRecorded.installedBytes
+          else {
+            throw NativeStage1LiveAdapterError.reconstructionFailed(
+              "recorded \(rawRecorded.name) length does not match payload member \(rawRecorded.population)"
+            )
+          }
+          let start = Date()
+          let actualHex: String
+          do {
+            actualHex = try rawPrefixReader.readPrefixSHA256(
+              partitionIdentifier: rawRecorded.partitionIdentifier,
+              byteCount: rawRecorded.installedBytes
+            )
+            performanceRecorder?(
+              "image_readback",
+              Date().timeIntervalSince(start),
+              "completed",
+              ["partition": rawRecorded.partitionIdentifier, "bytes": rawRecorded.installedBytes]
+            )
+          } catch {
+            performanceRecorder?(
+              "image_readback",
+              Date().timeIntervalSince(start),
+              "failed",
+              ["partition": rawRecorded.partitionIdentifier, "bytes": rawRecorded.installedBytes]
+            )
+            throw error
+          }
+          guard actualHex.lowercased() == rawRecorded.contentSHA256.lowercased() else {
+            throw NativeStage1LiveAdapterError.reconstructionFailed(
+              "raw readback digest mismatch for \(rawRecorded.name) (\(rawRecorded.partitionIdentifier))"
+            )
+          }
+        }
+
+        let target = ReconstructedStage3Target(
+          systemVolumeIdentifier: installedEvidence.systemVolume,
+          systemMountURL: systemMountURL,
+          volumeGroupUUID: installedEvidence.apfsVGID,
+          recoveryTarget: recoveryTarget
+        )
+        bodyOutcome = .success(try body(target))
+      } catch {
+        bodyOutcome = .failure(error)
       }
 
-      let target = ReconstructedStage3Target(
-        systemVolumeIdentifier: installedEvidence.systemVolume,
-        systemMountURL: systemMountURL,
-        volumeGroupUUID: installedEvidence.apfsVGID,
-        recoveryTarget: recoveryTarget
-      )
-      return try body(target)
+      switch bodyOutcome {
+      case .success(let value):
+        try Self.restoreScopedReadWriteMount(
+          scopedSystemMount,
+          identifier: installedEvidence.systemVolume,
+          inspector: inspector
+        )
+        return value
+      case .failure(let primaryError):
+        try? Self.restoreScopedReadWriteMount(
+          scopedSystemMount,
+          identifier: installedEvidence.systemVolume,
+          inspector: inspector
+        )
+        throw primaryError
+      }
+    }
+
+    /// Restores a volume whose mount state was elevated by `mountVolumeReadWrite`
+    /// and verifies the post-restoration mount state via `diskInfoPlist`, throwing
+    /// on unmount/remount errors or state drift instead of silently claiming success.
+    public static func restoreScopedReadWriteMount(
+      _ scopedMount: ScopedReadWriteMount,
+      identifier: String,
+      inspector: any Stage3DiskInspecting
+    ) throws {
+      switch scopedMount.disposition {
+      case .alreadyWritable:
+        return
+      case .newlyMountedWritable:
+        try inspector.unmount(identifier: identifier)
+        let infoAfter = try inspector.diskInfoPlist(identifier: identifier)
+        if let mountPath = infoAfter["MountPoint"] as? String, !mountPath.isEmpty {
+          throw NativeStage1LiveAdapterError.mountFailed(
+            "volume \(identifier) remained mounted at \(mountPath) after unmount")
+        }
+      case .remountedWritableFromReadOnly:
+        try inspector.unmount(identifier: identifier)
+        _ = try inspector.mountPartitionReadOnly(identifier: identifier)
+        let infoAfter = try inspector.diskInfoPlist(identifier: identifier)
+        guard let mountPath = infoAfter["MountPoint"] as? String, !mountPath.isEmpty else {
+          throw NativeStage1LiveAdapterError.mountFailed(
+            "volume \(identifier) did not report MountPoint after read-only restoration")
+        }
+        if let writable = (infoAfter["WritableVolume"] as? Bool)
+          ?? (infoAfter["Writable"] as? Bool),
+          writable
+        {
+          throw NativeStage1LiveAdapterError.mountFailed(
+            "volume \(identifier) remained writable after read-only restoration")
+        }
+      }
     }
   }
 

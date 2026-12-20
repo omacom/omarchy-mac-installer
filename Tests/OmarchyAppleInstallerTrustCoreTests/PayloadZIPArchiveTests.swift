@@ -983,10 +983,15 @@
       let fakeDMG = tempDir.appendingPathComponent("arm64eBaseSystem.dmg")
       try Data("dmg".utf8).write(to: fakeDMG)
 
+      // Verify resize runner uses no premature short deadline (healthy APFS resizes can take 10-60+ minutes).
+      XCTAssertNil(LiveTargetPartitionCommandRunner.diskutilResizeTimeout)
+      XCTAssertNil(LiveTargetPartitionCommandRunner().resizeTimeout)
+
       let mountController = MockRamdiskMountController { root in
         let fm = FileManager.default
         let files: [(String, String)] = [
           ("usr/share/firmware/wifi/C-4387__s-C2/trinidad.trx", "wifi"),
+          ("usr/share/firmware/wifi/C-4388__s-C2/guam.trx", "guam-fw-bytes"),
           ("usr/share/firmware/bluetooth/bt.bin", "bt"),
           ("usr/sbin/appleh13camerad", "cam13"),
           ("usr/libexec/appleh16camerad", "cam16"),
@@ -1003,7 +1008,35 @@
             at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
           try Data(body.utf8).write(to: dest)
         }
+        // Valid confined Wi-Fi board aliases (same-dir + cross-subdir) and a dangling link.
+        let c4388 = root.appendingPathComponent("usr/share/firmware/wifi/C-4388__s-C2")
+        try fm.createSymbolicLink(
+          atPath: c4388.appendingPathComponent("hostomel.trx").path,
+          withDestinationPath: "guam.trx"
+        )
+        try fm.createSymbolicLink(
+          atPath: c4388.appendingPathComponent("alt-trinidad.trx").path,
+          withDestinationPath: "../C-4387__s-C2/trinidad.trx"
+        )
+        try fm.createSymbolicLink(
+          atPath: c4388.appendingPathComponent("dangling.trx").path,
+          withDestinationPath: "nonexistent.trx"
+        )
       }
+
+      // Also test installed-macOS Wi-Fi tree with valid confined alias + dangling link.
+      let installedWiFiDir = tempDir.appendingPathComponent("installed-wifi", isDirectory: true)
+      let instSub = installedWiFiDir.appendingPathComponent("C-4388__s-C2", isDirectory: true)
+      try FileManager.default.createDirectory(at: instSub, withIntermediateDirectories: true)
+      try Data("installed-guam".utf8).write(to: instSub.appendingPathComponent("guam.trx"))
+      try FileManager.default.createSymbolicLink(
+        atPath: instSub.appendingPathComponent("hostomel.trx").path,
+        withDestinationPath: "guam.trx"
+      )
+      try FileManager.default.createSymbolicLink(
+        atPath: instSub.appendingPathComponent("broken.trx").path,
+        withDestinationPath: "missing.trx"
+      )
 
       let reader = LiveHostFirmwareInputReader(
         storeIdentifier: "disk0",
@@ -1012,6 +1045,7 @@
         kernelcacheURL: kcURL,
         scratchParentDirectory: tempDir,
         factoryDataCachePath: factoryDir.path,
+        installedSystemWiFiPath: installedWiFiDir.path,
         mountController: mountController
       )
 
@@ -1023,7 +1057,56 @@
 
       let recoveryTree = try reader.readRecoveryInputs(maxBytes: 10_000_000)
       XCTAssertTrue(mountController.detachCalled)
-      XCTAssertEqual(recoveryTree.wifiFiles.map(\.relativePath), ["C-4387__s-C2/trinidad.trx"])
+      let wifiByPath = Dictionary(
+        uniqueKeysWithValues: recoveryTree.wifiFiles.map { ($0.relativePath, $0) })
+      XCTAssertEqual(
+        Set(wifiByPath.keys),
+        Set([
+          "C-4387__s-C2/trinidad.trx",
+          "C-4388__s-C2/guam.trx",
+          "C-4388__s-C2/hostomel.trx",
+          "C-4388__s-C2/alt-trinidad.trx",
+        ])
+      )
+      XCTAssertEqual(wifiByPath["C-4388__s-C2/hostomel.trx"]?.data, Data("guam-fw-bytes".utf8))
+      XCTAssertEqual(wifiByPath["C-4388__s-C2/hostomel.trx"]?.isSymlink, false)
+      XCTAssertEqual(wifiByPath["C-4388__s-C2/alt-trinidad.trx"]?.data, Data("wifi".utf8))
+      XCTAssertNil(wifiByPath["C-4388__s-C2/dangling.trx"], "dangling alias must be skipped")
+
+      let installedWiFi = try XCTUnwrap(try reader.readInstalledSystemWiFi(maxBytes: 10_000_000))
+      let instByPath = Dictionary(
+        uniqueKeysWithValues: installedWiFi.files.map { ($0.relativePath, $0) })
+      XCTAssertEqual(
+        Set(instByPath.keys),
+        Set(["C-4388__s-C2/guam.trx", "C-4388__s-C2/hostomel.trx"])
+      )
+      XCTAssertEqual(instByPath["C-4388__s-C2/hostomel.trx"]?.data, Data("installed-guam".utf8))
+
+      // Escaping Wi-Fi symlink (`../../outside.trx`) MUST fail closed!
+      let escapeWiFiDir = tempDir.appendingPathComponent("escape-wifi", isDirectory: true)
+      let escSub = escapeWiFiDir.appendingPathComponent("C-4388__s-C2", isDirectory: true)
+      try FileManager.default.createDirectory(at: escSub, withIntermediateDirectories: true)
+      try Data("secret-outside".utf8).write(to: tempDir.appendingPathComponent("outside.trx"))
+      try FileManager.default.createSymbolicLink(
+        atPath: escSub.appendingPathComponent("escape.trx").path,
+        withDestinationPath: "../../outside.trx"
+      )
+      let escapeReader = LiveHostFirmwareInputReader(
+        storeIdentifier: "disk0",
+        recoveryBaseSystemURL: fakeDMG,
+        fudFirmwareDirectory: nil,
+        kernelcacheURL: nil,
+        scratchParentDirectory: tempDir,
+        installedSystemWiFiPath: escapeWiFiDir.path,
+        mountController: mountController
+      )
+      XCTAssertThrowsError(try escapeReader.readInstalledSystemWiFi(maxBytes: 10_000_000)) {
+        XCTAssertEqual(
+          $0 as? PrivilegedFirmwareAcquisitionError,
+          .symlinkInputRejected("C-4388__s-C2/escape.trx")
+        )
+      }
+
       XCTAssertEqual(recoveryTree.bluetoothFiles.map(\.relativePath), ["bt.bin"])
       XCTAssertEqual(
         Set(recoveryTree.cameraDaemons.map(\.relativePath)),
