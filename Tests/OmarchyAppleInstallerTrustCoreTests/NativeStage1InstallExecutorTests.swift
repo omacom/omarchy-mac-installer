@@ -950,6 +950,124 @@
       ]
     }
 
+    /// Builds a real single-arch arm64 Mach-O ad-hoc-signed Recovery app bundle
+    /// (matching `Recovery/build-app.sh`) so tests can exercise the real
+    /// `LiveCodesignBundleVerifier` and `resolvePayloadRecoveryRequirement`.
+    private static func buildAdHocSignedRecoveryBundleZIPEntries(
+      bundleIdentifier: String = RecoveryTemplateIdentity.identifier,
+      tamperAfterSigning: Bool = false
+    ) throws -> [PayloadZIPArchiveTests.SyntheticZIPEntry] {
+      let tmp = FileManager.default.temporaryDirectory
+        .appendingPathComponent("adhoc-rec-tpl-\(UUID().uuidString)", isDirectory: true)
+      guard Darwin.mkdir(tmp.path, 0o700) == 0 else {
+        throw POSIXError(.EIO)
+      }
+      defer { try? FileManager.default.removeItem(at: tmp) }
+
+      let recoveryAppName = InstallerProductIdentity.recoveryAppBundleName
+      let appDir = tmp.appendingPathComponent(recoveryAppName, isDirectory: true)
+      let contentsDir = appDir.appendingPathComponent("Contents", isDirectory: true)
+      let macOSDir = contentsDir.appendingPathComponent("MacOS", isDirectory: true)
+      let resourcesDir = contentsDir.appendingPathComponent("Resources", isDirectory: true)
+      let enLprojDir = resourcesDir.appendingPathComponent("en.lproj", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: macOSDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      try FileManager.default.createDirectory(
+        at: enLprojDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+      let infoPlistData = try PropertyListSerialization.data(
+        fromPropertyList: [
+          "CFBundleExecutable": "OmarchyRecovery",
+          "CFBundleIdentifier": bundleIdentifier,
+          "CFBundlePackageType": "APPL",
+          "CFBundleShortVersionString": "1.0",
+          "CFBundleDisplayName": InstallerProductIdentity.appName,
+          "OmarchyRecoveryBuildMode": "recovery",
+          "OmarchyRecoveryDataLayout": "external-install-data-v1",
+        ],
+        format: .xml,
+        options: 0
+      )
+      try infoPlistData.write(to: contentsDir.appendingPathComponent("Info.plist"))
+      let localizedStrings = Data(
+        "\"CFBundleDisplayName\" = \"\(InstallerProductIdentity.appName)\";\n".utf8)
+      try localizedStrings.write(to: enLprojDir.appendingPathComponent("InfoPlist.strings"))
+
+      let execURL = macOSDir.appendingPathComponent("OmarchyRecovery")
+      // Extract a single arm64e slice from /bin/echo (matching Recovery/build-app.sh single-arch arm64).
+      _ = try BoundedProcessRunner.run(
+        executable: "/usr/bin/lipo",
+        arguments: ["-thin", "arm64e", "/bin/echo", "-output", execURL.path],
+        timeout: 30,
+        outputLimit: 1_048_576
+      )
+      _ = Darwin.chmod(execURL.path, 0o700)
+
+      _ = try BoundedProcessRunner.run(
+        executable: "/usr/bin/codesign",
+        arguments: ["--force", "--sign", "-", appDir.path],
+        timeout: 30,
+        outputLimit: 1_048_576
+      )
+      if tamperAfterSigning {
+        // Append trailing whitespace to InfoPlist.strings after signing so the
+        // manifest matches the tampered files while the sealed code signature fails!
+        var broken = localizedStrings
+        broken.append(Data("/* tampered */\n".utf8))
+        try broken.write(to: enLprojDir.appendingPathComponent("InfoPlist.strings"))
+      }
+
+      // Normalize permissions and strip any macOS provenance xattrs before computing manifest.
+      let resolvedAppDir = appDir.resolvingSymlinksInPath()
+      let enumerator = try XCTUnwrap(
+        FileManager.default.enumerator(
+          at: resolvedAppDir, includingPropertiesForKeys: [.isRegularFileKey], options: []))
+      var zipEntries = [PayloadZIPArchiveTests.SyntheticZIPEntry]()
+      let rootPath =
+        resolvedAppDir.path.hasSuffix("/") ? resolvedAppDir.path : resolvedAppDir.path + "/"
+      while let itemURL = enumerator.nextObject() as? URL {
+        let resolvedItem = itemURL.resolvingSymlinksInPath()
+        _ = removexattr(resolvedItem.path, "com.apple.provenance", XATTR_NOFOLLOW)
+        let values = try resolvedItem.resourceValues(forKeys: [.isRegularFileKey])
+        guard values.isRegularFile == true else { continue }
+        let rel = String(resolvedItem.path.dropFirst(rootPath.count))
+        let isExec = rel == "Contents/MacOS/OmarchyRecovery"
+        _ = Darwin.chmod(resolvedItem.path, isExec ? 0o700 : 0o400)
+        let bytes = try Data(contentsOf: resolvedItem)
+        zipEntries.append(
+          .init(
+            path: "esp/aurora/recovery/\(recoveryAppName)/\(rel)",
+            data: bytes,
+            externalMode: isExec ? 0o100700 : 0o100400
+          )
+        )
+      }
+      _ = removexattr(resolvedAppDir.path, "com.apple.provenance", XATTR_NOFOLLOW)
+
+      let audit = try RecoveryBundleInventory.computeAudit(
+        for: appDir,
+        options: .init(
+          requiredOwner: geteuid(),
+          rejectGroupOrWorldWritable: true,
+          requireExecutableBit: true,
+          ignoreAppleDoubleSidecars: false,
+          requireLocalizedLaunchName: false,
+          allowMacOSQuarantineXattr: false
+        )
+      )
+      let manifestEncoder = JSONEncoder()
+      manifestEncoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+      let manifestData = try manifestEncoder.encode(audit.inventory)
+      zipEntries.append(
+        .init(
+          path: "esp/aurora/recovery/omarchy-recovery-app.json",
+          data: manifestData,
+          externalMode: 0o100600
+        )
+      )
+      return zipEntries
+    }
+
     private struct Scenario {
       let workDir: URL
       let package: ImportedEngineHandoffPackage
@@ -986,6 +1104,8 @@
         boardID: 0x06
       ),
       includeNativeRecoveryInPayload: Bool = true,
+      customPayloadRecoveryEntries: [PayloadZIPArchiveTests.SyntheticZIPEntry]? = nil,
+      useLiveCodesignForPayloadRecovery: Bool = false,
       supplyHelperRecoveryTemplate: Bool = false,
       extraESPEntries: [PayloadZIPArchiveTests.SyntheticZIPEntry] = [],
       auroraStage1JSON: [String: Any]? = nil,
@@ -1036,7 +1156,8 @@
         .init(path: "esp/m1n1/boot.bin", data: Data("STAGE2_STANDARD".utf8), method: 0),
       ]
       if includeNativeRecoveryInPayload {
-        zipEntries.append(contentsOf: try Self.buildRecoveryBundleZIPEntries())
+        zipEntries.append(
+          contentsOf: try customPayloadRecoveryEntries ?? Self.buildRecoveryBundleZIPEntries())
       }
       zipEntries.append(contentsOf: extraESPEntries)
 
@@ -1248,8 +1369,10 @@
         rawDeviceOpener: disk,
         stage3DiskInspector: disk,
         rawPrefixReader: disk,
-        recoverySigningRequirementProvider: { capturedRequirement },
-        recoverySignatureVerifier: AlwaysPassSignatureVerifier(),
+        payloadRecoverySigningRequirementResolver: useLiveCodesignForPayloadRecovery
+          ? nil : { @Sendable _ in capturedRequirement },
+        recoverySignatureVerifier: useLiveCodesignForPayloadRecovery
+          ? LiveCodesignBundleVerifier() : AlwaysPassSignatureVerifier(),
         recoveryStagingVerifierFactory: { username, req in
           HelperLiveRecoveryStagingVerifier(
             hostReader: StaticFirmwareReader(profile: hostFirmware),
@@ -1813,6 +1936,59 @@
         _ = try await noTpl.executor.execute(
           noTpl.package, authorization: noTpl.authorization, operation: .install)
         XCTFail("expected missing recovery template refusal")
+      } catch let PinnedAsahiEngineExecutionError.engineFailed(report) {
+        XCTAssertTrue(report.notice.diskUnchanged)
+      }
+
+      // Live `/usr/bin/codesign` end-to-end test for channel images carrying an
+      // ad-hoc-signed arm64 Recovery app (`esp/aurora/recovery/`): MUST SUCCEED
+      // using the payload-bound CDHash derived from the authenticated ZIP, without
+      // requiring the installer app's Developer ID / bundled-template identity!
+      let validAdHocEntries = try Self.buildAdHocSignedRecoveryBundleZIPEntries()
+      let adHocS = try buildScenario(
+        includeNativeRecoveryInPayload: true,
+        customPayloadRecoveryEntries: validAdHocEntries,
+        useLiveCodesignForPayloadRecovery: true
+      )
+      defer { try? FileManager.default.removeItem(at: adHocS.workDir) }
+      let adHocTranscript = try await adHocS.executor.execute(
+        adHocS.package, authorization: adHocS.authorization, operation: .install)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(adHocTranscript).completion,
+        .awaitingRecovery
+      )
+
+      // Tampered ad-hoc-signed payload Recovery app (valid manifest, broken code signature)
+      // MUST fail closed pre-mutation with real `LiveCodesignBundleVerifier`!
+      let tamperedEntries = try Self.buildAdHocSignedRecoveryBundleZIPEntries(
+        tamperAfterSigning: true)
+      let tamperedS = try buildScenario(
+        includeNativeRecoveryInPayload: true,
+        customPayloadRecoveryEntries: tamperedEntries,
+        useLiveCodesignForPayloadRecovery: true
+      )
+      defer { try? FileManager.default.removeItem(at: tamperedS.workDir) }
+      do {
+        _ = try await tamperedS.executor.execute(
+          tamperedS.package, authorization: tamperedS.authorization, operation: .install)
+        XCTFail("expected tampered payload Recovery app signature rejection")
+      } catch let PinnedAsahiEngineExecutionError.engineFailed(report) {
+        XCTAssertTrue(report.notice.diskUnchanged)
+      }
+
+      // Ad-hoc-signed payload Recovery app with wrong CFBundleIdentifier MUST fail closed!
+      let wrongIDEntries = try Self.buildAdHocSignedRecoveryBundleZIPEntries(
+        bundleIdentifier: "com.example.wrong.recovery")
+      let wrongIDS = try buildScenario(
+        includeNativeRecoveryInPayload: true,
+        customPayloadRecoveryEntries: wrongIDEntries,
+        useLiveCodesignForPayloadRecovery: true
+      )
+      defer { try? FileManager.default.removeItem(at: wrongIDS.workDir) }
+      do {
+        _ = try await wrongIDS.executor.execute(
+          wrongIDS.package, authorization: wrongIDS.authorization, operation: .install)
+        XCTFail("expected wrong CFBundleIdentifier payload Recovery app rejection")
       } catch let PinnedAsahiEngineExecutionError.engineFailed(report) {
         XCTAssertTrue(report.notice.diskUnchanged)
       }

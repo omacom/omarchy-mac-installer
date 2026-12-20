@@ -92,5 +92,61 @@
         throw RecoveryBundleInventoryError.signatureRejected
       }
     }
+
+    /// Validates an already catalog-authenticated payload Recovery app bundle
+    /// (`esp/aurora/recovery/`) with `/usr/bin/codesign --verify --deep --strict`
+    /// and derives a payload-bound pinned CDHash requirement (`cdhash H"..."`)
+    /// tied to `RecoveryTemplateIdentity.identifier`.
+    ///
+    /// Channel OS images ship an ad-hoc-signed arm64 Recovery app authenticated
+    /// by the signed catalog's payload SHA-256 and `omarchy-recovery-app.json`,
+    /// whereas the installer app's own bundled template is re-signed under the
+    /// installer's Developer ID team or build-specific CDHash. Pinning the
+    /// payload app's own verified CDHash enforces signature integrity both at
+    /// preflight and after staging onto the stub APFS volume without rejecting
+    /// valid ad-hoc-signed channel images.
+    public static func resolvePayloadRecoveryRequirement(at url: URL) throws -> String {
+      let verifyResult = try AccountNativeCommand.run(
+        "/usr/bin/codesign",
+        ["--verify", "--deep", "--strict", url.path]
+      )
+      guard verifyResult.status == 0 else {
+        throw RecoveryBundleInventoryError.signatureRejected
+      }
+
+      let displayResult = try AccountNativeCommand.run(
+        "/usr/bin/codesign",
+        ["--display", "--verbose=4", url.path]
+      )
+      guard displayResult.status == 0,
+        let details = String(data: displayResult.output, encoding: .utf8)
+      else {
+        throw RecoveryBundleInventoryError.signatureRejected
+      }
+
+      var identifiers = Set<String>()
+      var cdhashes = Set<String>()
+      for rawLine in details.split(whereSeparator: \.isNewline) {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        if line.hasPrefix("Identifier=") {
+          identifiers.insert(String(line.dropFirst("Identifier=".count)))
+        } else if line.hasPrefix("CDHash=") {
+          cdhashes.insert(String(line.dropFirst("CDHash=".count)))
+        }
+      }
+
+      guard identifiers == [RecoveryTemplateIdentity.identifier],
+        cdhashes.count == 1,
+        let cdhash = cdhashes.first
+      else {
+        throw RecoveryBundleInventoryError.signatureRejected
+      }
+
+      let requirement = "cdhash H\"\(cdhash)\""
+      guard HelperCodeSigningIdentity.isValidRecoveryPinnedCDHashRequirement(requirement) else {
+        throw RecoveryBundleInventoryError.signatureRejected
+      }
+      return requirement
+    }
   }
 #endif

@@ -41,7 +41,7 @@
     public let rawDeviceOpener: any RawPartitionDeviceOpening
     public let stage3DiskInspector: any Stage3DiskInspecting
     public let rawPrefixReader: any RawPartitionPrefixReading
-    public let recoverySigningRequirementProvider: @Sendable () -> String?
+    public let payloadRecoverySigningRequirementResolver: @Sendable (URL) throws -> String
     public let recoverySignatureVerifier: any BundleCodeSigningVerifying
     public let recoveryStagingVerifierFactory:
       @Sendable (_ username: String, _ requirement: String) -> any LiveRecoveryStagingVerifying
@@ -83,7 +83,7 @@
       rawDeviceOpener: any RawPartitionDeviceOpening = POSIXRawPartitionDeviceOpener(),
       stage3DiskInspector: any Stage3DiskInspecting = LiveStage3DiskInspector(),
       rawPrefixReader: any RawPartitionPrefixReading = LiveRawPartitionPrefixReader(),
-      recoverySigningRequirementProvider: (@Sendable () -> String?)? = nil,
+      payloadRecoverySigningRequirementResolver: (@Sendable (URL) throws -> String)? = nil,
       recoverySignatureVerifier: any BundleCodeSigningVerifying = LiveCodesignBundleVerifier(),
       recoveryStagingVerifierFactory:
         (
@@ -109,7 +109,7 @@
         rawDeviceOpener: rawDeviceOpener,
         stage3DiskInspector: stage3DiskInspector,
         rawPrefixReader: rawPrefixReader,
-        recoverySigningRequirementProvider: recoverySigningRequirementProvider,
+        payloadRecoverySigningRequirementResolver: payloadRecoverySigningRequirementResolver,
         recoverySignatureVerifier: recoverySignatureVerifier,
         recoveryStagingVerifierFactory: recoveryStagingVerifierFactory,
         prepareHelperRecoveryTemplate: nil,
@@ -149,7 +149,7 @@
       rawDeviceOpener: any RawPartitionDeviceOpening = POSIXRawPartitionDeviceOpener(),
       stage3DiskInspector: any Stage3DiskInspecting = LiveStage3DiskInspector(),
       rawPrefixReader: any RawPartitionPrefixReading = LiveRawPartitionPrefixReader(),
-      recoverySigningRequirementProvider: (@Sendable () -> String?)? = nil,
+      payloadRecoverySigningRequirementResolver: (@Sendable (URL) throws -> String)? = nil,
       recoverySignatureVerifier: any BundleCodeSigningVerifying = LiveCodesignBundleVerifier(),
       recoveryStagingVerifierFactory:
         (
@@ -207,11 +207,9 @@
       self.rawDeviceOpener = rawDeviceOpener
       self.stage3DiskInspector = stage3DiskInspector
       self.rawPrefixReader = rawPrefixReader
-      self.recoverySigningRequirementProvider =
-        recoverySigningRequirementProvider
-        ?? {
-          RecoveryTemplateIdentity.requirement(environment: ProcessInfo.processInfo.environment)
-        }
+      self.payloadRecoverySigningRequirementResolver =
+        payloadRecoverySigningRequirementResolver
+        ?? { try LiveCodesignBundleVerifier.resolvePayloadRecoveryRequirement(at: $0) }
       self.recoverySignatureVerifier = recoverySignatureVerifier
       self.recoveryStagingVerifierFactory =
         recoveryStagingVerifierFactory
@@ -1021,12 +1019,6 @@
       scratchDirectory: URL
     ) throws -> PreflightRecoveryTemplate {
       if fullMetadata.usesNativeRecoveryPayload {
-        guard let requirement = dependencies.recoverySigningRequirementProvider(),
-          HelperCodeSigningIdentity.isAcceptedRecoveryRequirement(requirement)
-        else {
-          throw BootAndRecoveryStagingError.invalidSigningRequirement(
-            "Recovery template signing requirement is unavailable")
-        }
         let extracted = try payloadZIP.extractPayloadRecoveryTemplate(into: scratchDirectory)
         do {
           let audit = try RecoveryBundleInventory.computeAudit(
@@ -1045,6 +1037,16 @@
           guard expectedManifest == audit.inventory else {
             throw BootAndRecoveryStagingError.recoveryStagingFailed(
               "payload Recovery template differs from manifest")
+          }
+          // Derive a payload-bound pinned CDHash requirement directly from the
+          // catalog-authenticated payload app (handling ad-hoc-signed channel
+          // images without conflating them with the installer's bundled template
+          // Developer ID or CDHash identity).
+          let requirement = try dependencies.payloadRecoverySigningRequirementResolver(
+            extracted.appURL)
+          guard HelperCodeSigningIdentity.isAcceptedRecoveryRequirement(requirement) else {
+            throw BootAndRecoveryStagingError.invalidSigningRequirement(
+              "payload Recovery template signing requirement is invalid")
           }
           try dependencies.recoverySignatureVerifier.verifyBundle(
             at: extracted.appURL,
