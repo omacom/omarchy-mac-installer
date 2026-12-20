@@ -2468,7 +2468,9 @@
       XCTAssertEqual(s.disk.unmountSystemCalls, unmountsBefore + 1)
       XCTAssertFalse(s.disk.systemCurrentlyMounted)
 
-      // Case D: Mount cleanup/restoration failures MUST propagate instead of silently succeeding!
+      // Case D: Mount cleanup/restoration failures MUST propagate as retryable
+      // `.recoveryAuthorizationFailed`, leave the journal at 8 records (NOT 9!),
+      // and allow a subsequent `.retryRecoveryAuthorization` to succeed once cleared!
       // D1: Busy unmount failure on previously read-only System volume.
       try resetToRecord8()
       s.disk.systemCurrentlyMounted = true
@@ -2479,12 +2481,25 @@
         _ = try await s.executor.execute(
           s.package, authorization: s.authorization, operation: .retryRecoveryAuthorization)
         XCTFail("expected busy unmount restoration failure to propagate")
-      } catch {
-        // expected
+      } catch PinnedAsahiEngineExecutionError.recoveryAuthorizationFailed {
+        // expected retryable failure
       }
+      let jAfterD1 = try NativeStage1ExecutionJournal(
+        workingDirectory: s.workDir, bindingDigest: s.package.bindingDigest)
+      XCTAssertEqual(
+        jAfterD1.records.count, 8,
+        "busy unmount failure must NOT advance journal to checkpoint 9"
+      )
       s.disk.failSystemUnmount = false
+      // Recovery retry MUST succeed cleanly once the volume is released!
+      let retryAfterD1 = try await s.executor.execute(
+        s.package, authorization: s.authorization, operation: .retryRecoveryAuthorization)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(retryAfterD1).completion,
+        .awaitingRecovery
+      )
 
-      // D2: Read-only remount failure leaves volume unmounted -> MUST propagate!
+      // D2: Read-only remount failure leaves volume unmounted -> MUST propagate & stay at 8 records!
       try resetToRecord8()
       s.disk.systemCurrentlyMounted = true
       s.disk.systemCurrentlyWritable = false
@@ -2494,12 +2509,15 @@
         _ = try await s.executor.execute(
           s.package, authorization: s.authorization, operation: .retryRecoveryAuthorization)
         XCTFail("expected read-only remount restoration failure to propagate")
-      } catch {
-        // expected
+      } catch PinnedAsahiEngineExecutionError.recoveryAuthorizationFailed {
+        // expected retryable failure
       }
+      let jAfterD2 = try NativeStage1ExecutionJournal(
+        workingDirectory: s.workDir, bindingDigest: s.package.bindingDigest)
+      XCTAssertEqual(jAfterD2.records.count, 8)
       s.disk.failSystemMountReadOnly = false
 
-      // D3: Unmount returns 0 without clearing MountPoint -> post-restoration state check fails!
+      // D3: Unmount returns 0 without clearing MountPoint -> post-restoration state check fails & stays at 8 records!
       try resetToRecord8()
       s.disk.systemCurrentlyMounted = false
       s.disk.systemCurrentlyWritable = false
@@ -2509,9 +2527,12 @@
         _ = try await s.executor.execute(
           s.package, authorization: s.authorization, operation: .retryRecoveryAuthorization)
         XCTFail("expected post-unmount state drift to fail restoration verification")
-      } catch {
-        // expected
+      } catch PinnedAsahiEngineExecutionError.recoveryAuthorizationFailed {
+        // expected retryable failure
       }
+      let jAfterD3 = try NativeStage1ExecutionJournal(
+        workingDirectory: s.workDir, bindingDigest: s.package.bindingDigest)
+      XCTAssertEqual(jAfterD3.records.count, 8)
       s.disk.leaveSystemMountedAfterUnmount = false
     }
 

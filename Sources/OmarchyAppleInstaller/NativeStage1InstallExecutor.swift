@@ -571,28 +571,52 @@
               phase: phase, seconds: seconds, outcome: outcome, extraFields: extra)
           }
         )
-        try reconstructor.withReconstructedStage3Target(
-          storeIdentifier: request.storeIdentifier,
-          planOffsetBytes: request.offsetBytes,
-          planLengthBytes: request.lengthBytes,
-          apfsEvidence: apfsEvidence,
-          installedEvidence: installedEvidence,
-          payloadZIP: payloadZIP,
-          deviceClass: hostFirmware.deviceClass,
-          osFirmware: selectedIPSW.version,
-          strategy: strategy
-        ) { target in
-          if state == .stubAndESPInstalled {
-            try journal.appendEvent(
-              planDigest: request.planDigest, name: "recovery_handoff_started")
+        let blessStart = Date()
+        var blessSucceeded = false
+        let blessSeconds: TimeInterval
+        do {
+          blessSeconds = try reconstructor.withReconstructedStage3Target(
+            storeIdentifier: request.storeIdentifier,
+            planOffsetBytes: request.offsetBytes,
+            planLengthBytes: request.lengthBytes,
+            apfsEvidence: apfsEvidence,
+            installedEvidence: installedEvidence,
+            payloadZIP: payloadZIP,
+            deviceClass: hostFirmware.deviceClass,
+            osFirmware: selectedIPSW.version,
+            strategy: strategy
+          ) { target in
+            if state == .stubAndESPInstalled {
+              try journal.appendEvent(
+                planDigest: request.planDigest, name: "recovery_handoff_started")
+            }
+            let elapsed = try performStage3Bless(
+              target: target,
+              authorization: authorization,
+              journal: journal
+            )
+            blessSucceeded = true
+            return elapsed
           }
-          try runStage3Bless(
-            target: target,
-            authorization: authorization,
-            planDigest: request.planDigest,
-            journal: journal
-          )
+        } catch {
+          if blessSucceeded {
+            journal.recordPerformance(
+              phase: "prepare_recovery_handoff",
+              seconds: Date().timeIntervalSince(blessStart),
+              outcome: "failed"
+            )
+          }
+          throw error
         }
+        // Only publish checkpoint 9 (`recovery-handoff-prepared`) AFTER the
+        // scoped System volume mount restoration has succeeded and been verified,
+        // so a transient unmount/remount failure leaves the journal at 8 records
+        // and keeps `.retryRecoveryAuthorization` available!
+        try commitStage3RecoveryHandoffCheckpoint(
+          planDigest: request.planDigest,
+          elapsedSeconds: blessSeconds,
+          journal: journal
+        )
         try journal.appendCompletion(planDigest: request.planDigest, outcome: "awaiting_recovery")
         return try journal.readTranscriptData()
       }
@@ -1326,9 +1350,9 @@
         let scopedESPMount = try dependencies.stage3DiskInspector.mountVolumeReadWrite(
           identifier: layout.efi.identifier)
         let espMountURL = scopedESPMount.mountURL
-        var restoredESPMount = false
+        var attemptedESPRestore = false
         defer {
-          if !restoredESPMount {
+          if !attemptedESPRestore {
             try? InstalledStubReconstructor.restoreScopedReadWriteMount(
               scopedESPMount,
               identifier: layout.efi.identifier,
@@ -1454,12 +1478,12 @@
           layout: preflight.swiftESPLayout
         )
         // Restore and verify ESP mount state explicitly before publishing checkpoint 7.
+        attemptedESPRestore = true
         try InstalledStubReconstructor.restoreScopedReadWriteMount(
           scopedESPMount,
           identifier: layout.efi.identifier,
           inspector: dependencies.stage3DiskInspector
         )
-        restoredESPMount = true
         let (iconBytes, iconDigestRaw) = try payloadZIP.verifyMatchingFile(
           memberPath: fullMetadata.icon,
           onDiskURL: stubResult.volumeIconURL
@@ -1546,6 +1570,23 @@
       planDigest: String,
       journal: NativeStage1ExecutionJournal
     ) throws {
+      let elapsedSeconds = try performStage3Bless(
+        target: target,
+        authorization: authorization,
+        journal: journal
+      )
+      try commitStage3RecoveryHandoffCheckpoint(
+        planDigest: planDigest,
+        elapsedSeconds: elapsedSeconds,
+        journal: journal
+      )
+    }
+
+    private func performStage3Bless(
+      target: ReconstructedStage3Target,
+      authorization: MachineOwnerAuthorization,
+      journal: NativeStage1ExecutionJournal
+    ) throws -> TimeInterval {
       let start = Date()
       do {
         try dependencies.startupDiskBlesser.blessAndPrepareForStep2(
@@ -1554,21 +1595,7 @@
           recoveryTarget: target.recoveryTarget,
           authorization: authorization
         )
-        let handoffEvidence = RecoveryHandoffPreparedEvidence(
-          planDigest: planDigest,
-          outcome: "awaiting_recovery"
-        )
-        try journal.appendCheckpoint(
-          planDigest: planDigest,
-          identifier: "recovery-handoff-prepared",
-          phase: "awaiting_recovery",
-          evidenceData: try handoffEvidence.canonicalJSONData()
-        )
-        journal.recordPerformance(
-          phase: "prepare_recovery_handoff",
-          seconds: Date().timeIntervalSince(start),
-          outcome: "completed"
-        )
+        return Date().timeIntervalSince(start)
       } catch {
         journal.recordPerformance(
           phase: "prepare_recovery_handoff",
@@ -1577,6 +1604,28 @@
         )
         throw error
       }
+    }
+
+    private func commitStage3RecoveryHandoffCheckpoint(
+      planDigest: String,
+      elapsedSeconds: TimeInterval,
+      journal: NativeStage1ExecutionJournal
+    ) throws {
+      let handoffEvidence = RecoveryHandoffPreparedEvidence(
+        planDigest: planDigest,
+        outcome: "awaiting_recovery"
+      )
+      try journal.appendCheckpoint(
+        planDigest: planDigest,
+        identifier: "recovery-handoff-prepared",
+        phase: "awaiting_recovery",
+        evidenceData: try handoffEvidence.canonicalJSONData()
+      )
+      journal.recordPerformance(
+        phase: "prepare_recovery_handoff",
+        seconds: elapsedSeconds,
+        outcome: "completed"
+      )
     }
 
     // MARK: - Boot Object, Firmware Copy & Helpers

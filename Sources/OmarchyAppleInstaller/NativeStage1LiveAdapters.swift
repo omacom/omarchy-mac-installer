@@ -1901,12 +1901,13 @@
           throw NativeStage1LiveAdapterError.mountFailed(
             "volume \(identifier) did not report MountPoint after read-only restoration")
         }
-        if let writable = (infoAfter["WritableVolume"] as? Bool)
-          ?? (infoAfter["Writable"] as? Bool),
-          writable
-        {
+        guard
+          let writable = (infoAfter["WritableVolume"] as? Bool)
+            ?? (infoAfter["Writable"] as? Bool),
+          !writable
+        else {
           throw NativeStage1LiveAdapterError.mountFailed(
-            "volume \(identifier) remained writable after read-only restoration")
+            "volume \(identifier) did not confirm read-only state after restoration")
         }
       }
     }

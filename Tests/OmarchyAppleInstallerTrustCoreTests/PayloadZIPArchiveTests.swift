@@ -1149,12 +1149,58 @@
       try fh.truncate(atOffset: 64 * 1_024 * 1_024)
       try fh.close()
 
+      // Attach the raw image as a virtual block device so `/sbin/newfs_msdos`
+      // runs with the exact production flags (`-F 32 -v "EFI - Omarc"`) across
+      // both macOS 26 (where regular files reject DKIOCGETBASE) and macOS 27+.
+      let attachOut = try BoundedProcessRunner.run(
+        executable: "/usr/bin/hdiutil",
+        arguments: [
+          "attach", "-imagekey", "diskimage-class=CRawDiskImage", "-nomount", tempImg.path,
+        ],
+        timeout: 30,
+        outputLimit: 65_536
+      )
+      let rawDevicePath = try XCTUnwrap(
+        String(decoding: attachOut, as: UTF8.self)
+          .split(whereSeparator: { $0.isWhitespace })
+          .first
+          .map(String.init)
+      )
+      XCTAssertTrue(
+        rawDevicePath.hasPrefix("/dev/disk"), "unexpected hdiutil dev: \(rawDevicePath)")
+      var detached = false
+      defer {
+        if !detached {
+          _ = try? BoundedProcessRunner.run(
+            executable: "/usr/bin/hdiutil",
+            arguments: ["detach", "-force", rawDevicePath],
+            timeout: 30,
+            outputLimit: 65_536
+          )
+        }
+      }
+      XCTAssertEqual(
+        try TargetPartitionCommandBuilder.formatFAT32Arguments(
+          partitionIdentifier: "disk0s5",
+          volumeLabel: cleaned,
+          volumeID: nil
+        ),
+        ["-F", "32", "-v", cleaned, "/dev/rdisk0s5"]
+      )
       _ = try BoundedProcessRunner.run(
         executable: "/sbin/newfs_msdos",
-        arguments: ["-F", "32", "-S", "512", "-s", "131072", "-v", cleaned, tempImg.path],
+        arguments: ["-F", "32", "-v", cleaned, rawDevicePath],
         timeout: 30,
         outputLimit: 1_048_576
       )
+      _ = try BoundedProcessRunner.run(
+        executable: "/usr/bin/hdiutil",
+        arguments: ["detach", rawDevicePath],
+        timeout: 30,
+        outputLimit: 65_536
+      )
+      detached = true
+
       let bootSector = try Data(contentsOf: tempImg).prefix(512)
       let bpbLabel = String(decoding: bootSector[71..<82], as: UTF8.self)
         .trimmingCharacters(in: .whitespaces)
