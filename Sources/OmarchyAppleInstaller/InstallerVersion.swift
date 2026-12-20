@@ -48,9 +48,10 @@ public struct InstallerVersion: Comparable, Hashable, Sendable,
     (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
   }
 
-  /// The running app's version, or `nil` when there is no bundle to read it
-  /// from — a bare SwiftPM build. Callers treat `nil` as "unknown" and skip
-  /// the compatibility check rather than refusing to run.
+  /// The running app's version, or `nil` when there is no parseable `X.Y.Z`
+  /// bundle version — a bare SwiftPM build or a suffixed dry-run build.
+  /// Production `.standard` builds combine this with `InstallerVersionPolicy`
+  /// so a `nil` version fails closed instead of bypassing catalog minimums.
   public static func current(bundle: Bundle = .main) -> InstallerVersion? {
     guard
       let value = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString")
@@ -59,5 +60,38 @@ public struct InstallerVersion: Comparable, Hashable, Sendable,
       return nil
     }
     return InstallerVersion(value)
+  }
+}
+
+/// How catalog installer-version checks behave when `InstallerVersion.current()`
+/// is `nil` (for example, a suffixed `2.4.0-rc.1` dry-run build or an unbundled
+/// SwiftPM executable).
+///
+/// Production `.standard` builds fail closed (`.failClosed`) so a missing or
+/// suffixed `CFBundleShortVersionString` can never silently bypass
+/// `installer.minimumVersion` or per-board `minimumInstallerVersion`.
+/// Developer, private-test, and unbundled SwiftPM runs without a bundle version
+/// use `.skipWhenUnknown`.
+public enum InstallerVersionPolicy: Equatable, Sendable {
+  case failClosed
+  case skipWhenUnknown
+
+  public static func current(bundle: Bundle = .main) -> Self {
+    let info = bundle.infoDictionary ?? [:]
+    if info["OmarchyDeveloperBuild"] as? Bool == true
+      || info["OmarchyPrivatePlainTest"] as? Bool == true
+      || info["OmarchyPrivateLimineTest"] as? Bool == true
+    {
+      return .skipWhenUnknown
+    }
+    if bundle.bundleURL.pathExtension == "app" {
+      return .failClosed
+    }
+    if let raw = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+      !raw.isEmpty
+    {
+      return .failClosed
+    }
+    return .skipWhenUnknown
   }
 }

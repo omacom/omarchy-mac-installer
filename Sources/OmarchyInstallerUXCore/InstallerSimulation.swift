@@ -1,9 +1,12 @@
 #if DEBUG && os(macOS)
   import Foundation
   import OmarchyAppleInstallerTrustCore
+  import RecoveryAccountCore
 
   public enum InstallerSimulationScenario: String, CaseIterable, Identifiable, Sendable {
-    case success, freeSpace, unsupported, engineUnavailable, existingInstall, missingHelper
+    case success, freeSpace
+    case apfsShrinkActive, apfsShrinkExtendedWaitActive, apfsShrinkExtendedWaitQuiet
+    case unsupported, engineUnavailable, existingInstall, missingHelper
     case downloadFailure, invalidDownload, outdatedInstaller, planFailure, insufficientSpace,
       tightDisk, reserveColorPreview, lowReserve
     case noMacRelease, modelNotOnChannel, channelUnreachable
@@ -11,15 +14,21 @@
     case emptyReply, helperFailure, degradedProgress, recoveryRetry, manualRecovery
     case shutdownFailure, completed, installationMedia, spaceChanged, preparedResumeMismatch
     case tryExport, tryExportOnThisMac
+    case skippedRecoveryAccount, startedRecoveryAccount
 
     public var id: String { rawValue }
     public var title: String {
       switch self {
       case .success: "Successful installation → Recovery"
       case .freeSpace: "Free space available · retain macOS"
+      case .apfsShrinkActive: "APFS shrink · active (~4 min, ~140 MB/s)"
+      case .apfsShrinkExtendedWaitActive: "APFS shrink · extended wait (>30 min, active)"
+      case .apfsShrinkExtendedWaitQuiet: "APFS shrink · extended wait (>30 min, quiet)"
       case .unsupported: "Unsupported Mac"
       case .engineUnavailable: "Engine unavailable"
       case .existingInstall: "Existing installation"
+      case .skippedRecoveryAccount: "Existing installation · recovery account skipped"
+      case .startedRecoveryAccount: "Existing installation · recovery account unfinished"
       case .missingHelper: "Installation service missing"
       case .downloadFailure: "Download interrupted"
       case .invalidDownload: "Download verification failed"
@@ -54,6 +63,12 @@
 
     public var guidance: String {
       switch self {
+      case .apfsShrinkActive:
+        "Holds during APFS shrinking (~4 min elapsed, ~140 MB/s active throughput) so you can inspect the indeterminate progress bar and live disk activity line, then finishes the remaining stages cleanly."
+      case .apfsShrinkExtendedWaitActive:
+        "Holds past the 30-minute threshold (~34 min elapsed) with active ~140 MB/s disk throughput so you can inspect the indeterminate bar, live throughput readout, and extended-wait banner together."
+      case .apfsShrinkExtendedWaitQuiet:
+        "Holds past the 30-minute threshold (~36 min elapsed) with quiet disk throughput (~0.04 MB/s) so you can compare the quiet indicator and extended-wait guidance against an active shrink."
       case .reserveColorPreview:
         "UI-only fixture with a wider slider range: choose 42 GB for exactly 38 GB free in macOS, then drag above and below it. The macOS segment and warning should change together. The real planner normally caps the slider at the reserve."
       case .lowReserve:
@@ -84,6 +99,10 @@
         "Two test exports and one incomplete folder. Tick Bring it to this Omarchy install: the newest export checks out. Choose the older one: it doesn't match its receipt. The card stays on the first page only."
       case .tryExportOnThisMac:
         "Reads this Mac's real Try Omarchy Exports folder, read-only, and checks each export you choose against its receipt. Nothing is copied or decrypted, and the rest of the installer stays simulated."
+      case .skippedRecoveryAccount:
+        "Recovery finished but the optional recovery account was skipped. The page says Omarchy is already installed without an inline recovery-password note. Installation → Set Up Recovery Password… shows the Recovery steps with Shut down, which shows the simulated shutdown message, and Cancel returns."
+      case .startedRecoveryAccount:
+        "Recovery finished and a recovery account was started but never authorized. The page says Omarchy is already installed with an Optional note about finishing it. Installation → Finish Recovery Password… shows the resume and authorize steps with Shut down, and Cancel returns."
       case .channelUnreachable:
         "The test channel's catalog address returns 404. Its channel label says Couldn’t load, and Continue reports a server problem, never a missing Mac release."
       default:
@@ -100,25 +119,36 @@
   public final class InstallerSimulationEnvironment: InstallerEnvironment, @unchecked Sendable {
     public let scenario: InstallerSimulationScenario
     private let delay: Duration
+    public let simulatesBackgroundDownload: Bool
     private let lock = NSLock()
     private var approved = false
     private var attempts = 0
     private var cancelled = false
     private var tryExportForInstall: String?
+    private var prefetchGeneration = UUID()
+    private var prefetchTask: Task<Void, Never>?
+    private var currentPrefetchState: PayloadPrefetchState
+    private var prefetchObservers = [UUID: @Sendable (PayloadPrefetchState) -> Void]()
+    private var prefetchWaiters = [UUID: CheckedContinuation<Void, any Error>]()
     public let channel: ReleaseChannel
     private let tryExportShelf: TryOmarchyExportShelf?
+    private static let simulatedPayloadBytes: UInt64 = 4_000_000_000
 
     /// `tryExportShelf` replaces the home Exports folder for
     /// `tryExportOnThisMac`; other scenarios never read one.
     public init(
       scenario: InstallerSimulationScenario, channel: ReleaseChannel = .edge,
-      delay: Duration = .milliseconds(600), tryExportShelf: TryOmarchyExportShelf? = nil
+      delay: Duration = .milliseconds(600),
+      simulatesBackgroundDownload: Bool? = nil, tryExportShelf: TryOmarchyExportShelf? = nil
     ) {
+      let backgroundDownload = simulatesBackgroundDownload ?? (delay > .zero)
       self.scenario = scenario
       self.channel = channel
       self.delay = delay
       self.tryExportShelf =
         scenario == .tryExportOnThisMac ? tryExportShelf ?? .home() : nil
+      self.simulatesBackgroundDownload = backgroundDownload
+      self.currentPrefetchState = backgroundDownload ? .idle : .verified
     }
 
     public var isSimulation: Bool { true }
@@ -127,6 +157,35 @@
     }
     public func useTryExportForInstall(_ exportID: String?) {
       lock.withLock { tryExportForInstall = exportID }
+    }
+
+    public var payloadPrefetchRequired: Bool { simulatesBackgroundDownload }
+    public var payloadPrefetchState: PayloadPrefetchState {
+      lock.withLock { currentPrefetchState }
+    }
+    public var simulatedShrinkDisplay: SimulatedShrinkDisplay? {
+      switch scenario {
+      case .apfsShrinkActive:
+        SimulatedShrinkDisplay(
+          initialElapsed: 4 * 60,
+          throughputBytesPerSecond: 140_000_000,
+          throughputJitterBytesPerSecond: 8_500_000
+        )
+      case .apfsShrinkExtendedWaitActive:
+        SimulatedShrinkDisplay(
+          initialElapsed: 34 * 60 + 12,
+          throughputBytesPerSecond: 140_000_000,
+          throughputJitterBytesPerSecond: 8_500_000
+        )
+      case .apfsShrinkExtendedWaitQuiet:
+        SimulatedShrinkDisplay(
+          initialElapsed: 36 * 60 + 45,
+          throughputBytesPerSecond: 40_000,
+          throughputJitterBytesPerSecond: 20_000
+        )
+      default:
+        nil
+      }
     }
     public var installationBlocked: Bool { scenario == .unsupported }
     public var engineSupported: Bool { scenario != .unsupported && scenario != .engineUnavailable }
@@ -139,7 +198,187 @@
     public func ensureHelper(
       _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool
     ) async throws {}
-    public func cancel() { lock.withLock { cancelled = true } }
+    public func cancel() {
+      lock.withLock { cancelled = true }
+      cancelPayloadPrefetch()
+    }
+
+    public func cancelPayloadPrefetch() {
+      let (task, waiters) = lock.withLock {
+        () -> (Task<Void, Never>?, [CheckedContinuation<Void, any Error>]) in
+        prefetchGeneration = UUID()
+        let task = prefetchTask
+        prefetchTask = nil
+        currentPrefetchState = simulatesBackgroundDownload ? .idle : .verified
+        let waiters = Array(prefetchWaiters.values)
+        prefetchWaiters.removeAll()
+        return (task, waiters)
+      }
+      task?.cancel()
+      for waiter in waiters {
+        waiter.resume(throwing: PayloadPrefetchError.cancelled)
+      }
+    }
+
+    public func restartPayloadPrefetch() {
+      guard simulatesBackgroundDownload else { return }
+      cancelPayloadPrefetch()
+      beginSimulatedPrefetchIfNeeded()
+    }
+
+    public func prefetchPayload(
+      progress: @escaping @Sendable (PayloadPrefetchState) -> Void
+    ) async throws {
+      guard simulatesBackgroundDownload else {
+        progress(.verified)
+        return
+      }
+      beginSimulatedPrefetchIfNeeded()
+      let token = UUID()
+      let current = lock.withLock { () -> PayloadPrefetchState in
+        prefetchObservers[token] = progress
+        return currentPrefetchState
+      }
+      defer { lock.withLock { prefetchObservers[token] = nil } }
+      progress(current)
+      switch current {
+      case .verified:
+        return
+      case .failed(let message):
+        throw PayloadPrefetchError.failed(message)
+      case .cancelled:
+        throw PayloadPrefetchError.cancelled
+      default:
+        break
+      }
+      try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation {
+          (continuation: CheckedContinuation<Void, any Error>) in
+          lock.lock()
+          if Task.isCancelled || cancelled {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+          }
+          switch currentPrefetchState {
+          case .verified:
+            lock.unlock()
+            continuation.resume()
+          case .failed(let message):
+            lock.unlock()
+            continuation.resume(throwing: PayloadPrefetchError.failed(message))
+          case .cancelled:
+            lock.unlock()
+            continuation.resume(throwing: PayloadPrefetchError.cancelled)
+          default:
+            prefetchWaiters[token] = continuation
+            lock.unlock()
+          }
+        }
+      } onCancel: {
+        let waiter = lock.withLock { prefetchWaiters.removeValue(forKey: token) }
+        waiter?.resume(throwing: CancellationError())
+      }
+    }
+
+    public func waitUntilPayloadVerified() async throws {
+      try await prefetchPayload(progress: { _ in })
+    }
+
+    private func beginSimulatedPrefetchIfNeeded() {
+      guard simulatesBackgroundDownload else { return }
+      let generation: UUID? = lock.withLock {
+        if cancelled { return nil }
+        if prefetchTask != nil || currentPrefetchState == .verified {
+          return nil
+        }
+        let next = UUID()
+        prefetchGeneration = next
+        currentPrefetchState = .downloading(completed: 0, total: Self.simulatedPayloadBytes)
+        return next
+      }
+      guard let generation else { return }
+      let stepDuration: Duration =
+        delay == .zero
+        ? .milliseconds(5) : (delay >= .seconds(2) ? .seconds(1) : .milliseconds(450))
+      let task = Task { [weak self] in
+        guard let self else { return }
+        let steps: UInt64 = 16
+        let stepBytes = Self.simulatedPayloadBytes / steps
+        for step in 1...steps {
+          do {
+            try await Task.sleep(for: stepDuration)
+          } catch {
+            return
+          }
+          guard
+            self.publishSimulatedPrefetch(
+              .downloading(completed: step * stepBytes, total: Self.simulatedPayloadBytes),
+              for: generation)
+          else { return }
+        }
+        guard self.publishSimulatedPrefetch(.verifying, for: generation) else { return }
+        do {
+          try await Task.sleep(for: stepDuration)
+        } catch {
+          return
+        }
+        _ = self.publishSimulatedPrefetch(.verified, for: generation)
+      }
+      lock.withLock {
+        if prefetchGeneration == generation {
+          prefetchTask = task
+        } else {
+          task.cancel()
+        }
+      }
+    }
+
+    private func publishSimulatedPrefetch(
+      _ state: PayloadPrefetchState, for generation: UUID
+    ) -> Bool {
+      let published:
+        ([@Sendable (PayloadPrefetchState) -> Void], [CheckedContinuation<Void, any Error>])? =
+          lock.withLock {
+            guard !cancelled, prefetchGeneration == generation else { return nil }
+            currentPrefetchState = state
+            let observers = Array(prefetchObservers.values)
+            if state == .verified {
+              prefetchTask = nil
+              let waiters = Array(prefetchWaiters.values)
+              prefetchWaiters.removeAll()
+              return (observers, waiters)
+            }
+            return (observers, [])
+          }
+      guard let (observers, waiters) = published else { return false }
+      for observer in observers {
+        observer(state)
+      }
+      for waiter in waiters {
+        waiter.resume()
+      }
+      return true
+    }
+
+    public func inspectRecoveryAccount() async throws -> RecoveryAccountReply? {
+      guard [.skippedRecoveryAccount, .startedRecoveryAccount].contains(scenario) else {
+        return nil
+      }
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy", systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444")
+      return RecoveryAccountReply(
+        ticket: "simulated", target: target,
+        record: scenario == .startedRecoveryAccount
+          ? RecoveryAccountRecord(
+            target: target, username: "omarchy-owner",
+            generatedUID: "55555555-5555-4555-8555-555555555555", phase: "awaiting-ownership")
+          : nil,
+        accountDeferred: true)
+    }
 
     private func tick() async throws {
       try Task.checkCancellation()
@@ -148,12 +387,36 @@
       guard !lock.withLock({ cancelled }) else { throw CancellationError() }
     }
 
+    private func dwell(for duration: Duration) async throws {
+      guard delay > .zero else { return }
+      let step = Duration.milliseconds(200)
+      let steps = max(1, Int(duration / step))
+      for _ in 0..<steps {
+        try Task.checkCancellation()
+        guard !lock.withLock({ cancelled }) else { throw CancellationError() }
+        try await Task.sleep(for: step)
+      }
+      guard !lock.withLock({ cancelled }) else { throw CancellationError() }
+    }
+
+    private var shrinkDwellDuration: Duration? {
+      switch scenario {
+      case .apfsShrinkActive:
+        delay >= .seconds(2) ? .seconds(45) : .seconds(20)
+      case .apfsShrinkExtendedWaitActive, .apfsShrinkExtendedWaitQuiet:
+        .seconds(45)
+      default:
+        nil
+      }
+    }
+
     public func inspect() async throws -> HostDisplay {
       try await tick()
       return HostDisplay(
         chipAndSpace: "Simulated Mac · 464 GB free", supported: engineSupported,
         blockingReason: scenario == .engineUnavailable ? PlainLanguage.engineUnavailable : nil,
-        existingInstalls: scenario == .existingInstall
+        existingInstalls: [.existingInstall, .skippedRecoveryAccount, .startedRecoveryAccount]
+          .contains(scenario)
           ? [ExistingInstallDisplay(sourceIdentifier: "Simulated disk", sizeDescription: "137 GB")]
           : [],
         unsupportedModel: scenario == .unsupported
@@ -180,7 +443,7 @@
       return availability
     }
 
-    /// The 35 Macs every catalog enables (scripts/supported-models.json): every
+    /// The 35 Macs every channel enables (scripts/supported-models.json): every
     /// M1, M2 and M3 Mac and the MacBook Neo.
     public static let simulatedCatalogDevices = [
       "apple,j274", "apple,j293", "apple,j313", "apple,j456", "apple,j457", "apple,j314s",
@@ -249,18 +512,8 @@
           downloadURL: URL(string: "https://example.invalid/simulation")!)
       default: break
       }
-      for step in 1...5 {
-        progress(
-          AssetProgressUpdate(
-            stage: .downloading,
-            rows: [
-              AssetProgressRow(
-                role: "payload", fileName: "Simulated Omarchy release",
-                bytesCompleted: UInt64(step) * 800_000_000,
-                totalBytes: 4_000_000_000, phase: step == 5 ? .verified : .downloading)
-            ]))
-        try await tick()
-        if step == 2 && scenario == .downloadFailure { throw URLError(.networkConnectionLost) }
+      if scenario == .downloadFailure {
+        throw URLError(.networkConnectionLost)
       }
       if scenario == .invalidDownload {
         throw ArtifactStageError.digestMismatch(
@@ -283,6 +536,7 @@
         let maximum: UInt64 =
           scenario == .reserveColorPreview ? 60_000_000_000 : 42_000_000_000
         let chosen = min(maximum, max(40_000_000_000, omarchyBytes ?? 40_000_000_000))
+        beginSimulatedPrefetchIfNeeded()
         return .plan(
           PlanDisplay(
             diskTotalBytes: 245_000_000_000, omarchyBytes: chosen,
@@ -293,6 +547,7 @@
       }
       progress(AssetProgressUpdate(stage: .planning))
       try await tick()
+      beginSimulatedPrefetchIfNeeded()
       let initial: UInt64 = 137_438_953_472
       let maximum: UInt64 =
         scenario == .allocationClamped && omarchyBytes != nil
@@ -306,10 +561,6 @@
           omarchyBytes: length,
           bindingDigest: "simulation-\(length)", minimumBytes: 80_000_000_000,
           maximumBytes: maximum,
-          releaseDescription:
-            "SIMULATION · \(channel.rawValue.uppercased()) · Omarchy test release",
-          targetDescription:
-            "Simulated internal disk · \(scenario == .freeSpace ? "Use free space" : "Resize macOS container")",
           fixedMacOSBytes: scenario == .freeSpace ? 100_000_000_000 : nil, tryExport: tryExportPlan)
       )
     }
@@ -346,6 +597,9 @@
       for (index, line) in Self.journalLines.enumerated() {
         try await tick()
         journal(scenario == .degradedProgress && index == 5 ? Data("broken\n".utf8) : line)
+        if index == 3, let shrinkDwellDuration {
+          try await dwell(for: shrinkDwellDuration)
+        }
         if index == 4 && scenario == .preparedResumeMismatch {
           throw EngineXPCSubmissionError.engineFailed(
             EngineFailureNotice(

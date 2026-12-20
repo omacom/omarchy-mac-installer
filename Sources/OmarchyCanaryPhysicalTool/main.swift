@@ -88,6 +88,26 @@ private struct SignedReceiptDocument: Decodable {
   }
 }
 
+// Phase 3 canary `AsahiInPlaceRepairAdapter` alignment & repair-manifest invariants:
+// - This CLI remains strictly lab-only (never exposed in the GUI app). The live
+//   GUI helper (`HelperCatalogAuthenticator`) explicitly rejects
+//   `"repair-installed-system"` until native repair migration lands, because
+//   `LiveMacGeometryObserver` / `NativeInstallPlanner` emits only `free`,
+//   `resize`, and `replace` candidates.
+// - Every in-place repair binds `repair_manifest_digest` inside `plan_digest`
+//   (verified here via `HelperCatalogAuthenticator.reconstructPlanDigest`) and
+//   binds `plan_digest` inside `binding_digest` (computed via
+//   `HelperCatalogAuthenticator.reconstructBindingDigest`), alongside
+//   `operation == "repair-installed-system"`, `candidate_kind == "repair"`, and
+//   `required_human_steps == ["authenticateMachineOwner"]`.
+// - All canary artifacts (`engine`, `metadata`, `payload`, `repair-manifest`,
+//   and the required signed `omarchy-restore-image` decoder configured via
+//   `OMARCHY_RESTORE_IMAGE` + `OMARCHY_RESTORE_IMAGE_REQUIREMENT`) are
+//   imported through `HardenedPayloadImporter` and passed to
+//   `PinnedAsahiEngineExecutor` with retained `VerifiedImportedArtifactHandles`.
+// - Standard `"install"` operations must never carry a `repair_manifest_digest`
+//   or `repair_manifest` artifact (enforced in `EngineHandoffPackageImporter`,
+//   `ClosedEngineHandoffProcess`, and `HelperCatalogAuthenticator`).
 @main
 private enum OmarchyCanaryPhysicalTool {
   static func main() async {
@@ -170,6 +190,22 @@ private enum OmarchyCanaryPhysicalTool {
     }
     try verifyRunningTool(physicalToolArtifact)
 
+    guard
+      let restoreImagePath = ProcessInfo.processInfo.environment[
+        RestoreImageHelper.pathEnvironmentVariable
+      ],
+      !restoreImagePath.isEmpty,
+      let restoreImageRequirement = RestoreImageHelper.requirement(
+        environment: ProcessInfo.processInfo.environment
+      )
+    else {
+      throw PhysicalError.admission(
+        "canary execution requires \(RestoreImageHelper.pathEnvironmentVariable) and \(RestoreImageHelper.requirementEnvironmentVariable)"
+      )
+    }
+    let sourceRestoreImageURL = URL(fileURLWithPath: restoreImagePath)
+    try RestoreImageHelper.verify(sourceRestoreImageURL, requirement: restoreImageRequirement)
+
     let payloadURL = URL(fileURLWithPath: signedReceipt.receipt.path)
     try verifyCachedPayload(payloadURL, receipt: signedReceipt.receipt)
 
@@ -188,23 +224,65 @@ private enum OmarchyCanaryPhysicalTool {
       withIntermediateDirectories: false,
       attributes: [.posixPermissions: 0o700]
     )
-    let engineURL = try stage(
+    defer { try? FileManager.default.removeItem(at: securedBundle) }
+    let importer = HardenedPayloadImporter(expectedOwner: 0)
+    let engineImported = try stageHardened(
       engineArtifact,
+      role: "engine",
       from: bundle,
-      into: securedBundle
+      into: securedBundle,
+      importer: importer
     )
-    let metadataURL = try stage(
+    let metadataImported = try stageHardened(
       metadataArtifact,
+      role: "metadata",
       from: bundle,
-      into: securedBundle
+      into: securedBundle,
+      importer: importer
     )
-    let repairURL = try stage(
+    let repairImported = try stageHardened(
       candidate.repairManifest,
+      role: "repair-manifest",
       from: bundle,
-      into: securedBundle
+      into: securedBundle,
+      importer: importer
     )
+    let payloadImported = try stageHardenedFile(
+      at: payloadURL,
+      fileName: payloadURL.lastPathComponent,
+      role: "payload",
+      expectedSizeBytes: signedReceipt.receipt.sizeBytes,
+      expectedDigest: candidate.payload.digest,
+      permissions: S_IRUSR,
+      into: securedBundle,
+      importer: importer
+    )
+    let restoreImageImported = try stageHardenedDecoder(
+      at: sourceRestoreImageURL,
+      into: securedBundle,
+      importer: importer
+    )
+    let verifiedHandles = VerifiedImportedArtifactHandles(
+      engine: VerifiedImportedArtifactHandle(engineImported),
+      metadata: VerifiedImportedArtifactHandle(metadataImported),
+      payload: VerifiedImportedArtifactHandle(payloadImported),
+      restoreImage: VerifiedImportedArtifactHandle(restoreImageImported),
+      repairManifest: VerifiedImportedArtifactHandle(repairImported)
+    )
+    defer { verifiedHandles.closeAll() }
+    let verifiedArtifacts = VerifiedImportedArtifacts(
+      engine: VerifiedImportedArtifact(engineImported),
+      metadata: VerifiedImportedArtifact(metadataImported),
+      payload: VerifiedImportedArtifact(payloadImported),
+      repairManifest: VerifiedImportedArtifact(repairImported)
+    )
+    let engineURL = engineImported.fileURL
+    let metadataURL = metadataImported.fileURL
+    let repairURL = repairImported.fileURL
 
-    let executor = PinnedAsahiEngineExecutor()
+    let executor = PinnedAsahiEngineExecutor(
+      restoreImageRequirement: restoreImageRequirement
+    )
     let archive = try PinnedAsahiEngineArchive(
       fileURL: engineURL,
       expectedDigest: engineArtifact.digest,
@@ -262,24 +340,43 @@ private enum OmarchyCanaryPhysicalTool {
       throw PhysicalError.admission("canary plan binding changed")
     }
 
-    let bindingDigest = lengthPrefixedDigest([
-      "omarchy.apple.candidate-bound-plan",
-      "1",
-      trustFingerprint,
-      String(admitted.sequence),
-      admitted.identityDigest,
-      plan.planDigest,
-      plan.deviceIdentifier,
-      plan.storeIdentifier,
-      plan.layoutDigest,
-      plan.candidateKind,
-      plan.sourceIdentifier,
-      String(plan.offsetBytes),
-      String(plan.lengthBytes),
-      plan.engineDigest,
-      plan.metadataDigest,
-      plan.payloadDigest,
-    ])
+    let expectedPlanDigest = HelperCatalogAuthenticator.reconstructPlanDigest(
+      deviceIdentifier: plan.deviceIdentifier,
+      storeIdentifier: plan.storeIdentifier,
+      layoutDigest: plan.layoutDigest,
+      candidateKind: plan.candidateKind,
+      sourceIdentifier: plan.sourceIdentifier,
+      offsetBytes: plan.offsetBytes,
+      lengthBytes: plan.lengthBytes,
+      engineVersion: plan.engineVersion,
+      engineDigest: plan.engineDigest,
+      metadataDigest: plan.metadataDigest,
+      payloadDigest: plan.payloadDigest,
+      repairManifestDigest: plan.repairManifestDigest,
+      requiredHumanSteps: plan.requiredHumanSteps
+    )
+    guard plan.planDigest == expectedPlanDigest else {
+      throw PhysicalError.admission("canary plan digest reconstruction mismatch")
+    }
+    let canaryCatalogIdentity = try AcceptedCatalogIdentity(
+      sequence: admitted.sequence,
+      payloadDigest: admitted.identityDigest
+    )
+    let bindingDigest = HelperCatalogAuthenticator.reconstructBindingDigest(
+      trustRootFingerprint: trustFingerprint,
+      catalogIdentity: canaryCatalogIdentity,
+      planDigest: plan.planDigest,
+      deviceIdentifier: plan.deviceIdentifier,
+      storeIdentifier: plan.storeIdentifier,
+      layoutDigest: plan.layoutDigest,
+      candidateKind: plan.candidateKind,
+      sourceIdentifier: plan.sourceIdentifier,
+      offsetBytes: plan.offsetBytes,
+      lengthBytes: plan.lengthBytes,
+      engineDigest: plan.engineDigest,
+      metadataDigest: plan.metadataDigest,
+      payloadDigest: plan.payloadDigest
+    )
     let requestURL = securedBundle.appendingPathComponent("request.json")
     let identityURL = securedBundle.appendingPathComponent("identity.json")
     try writePrivate(
@@ -328,12 +425,15 @@ private enum OmarchyCanaryPhysicalTool {
       identityURL: identityURL,
       engineURL: engineURL,
       metadataURL: metadataURL,
-      payloadURL: payloadURL,
+      payloadURL: payloadImported.fileURL,
       repairManifestURL: repairURL,
+      restoreImageURL: restoreImageImported.fileURL,
       bindingDigest: bindingDigest,
       planDigest: plan.planDigest,
       deviceIdentifier: plan.deviceIdentifier,
-      storeIdentifier: plan.storeIdentifier
+      storeIdentifier: plan.storeIdentifier,
+      verifiedArtifacts: verifiedArtifacts,
+      verifiedArtifactHandles: verifiedHandles
     )
     let result = try await executor.execute(
       package,
@@ -360,27 +460,88 @@ private enum OmarchyCanaryPhysicalTool {
     return matches[0]
   }
 
-  private static func stage(
+  private static func stageHardened(
     _ artifact: CanaryArtifact,
+    role: String,
     from bundle: URL,
-    into destinationRoot: URL
-  ) throws -> URL {
+    into destinationRoot: URL,
+    importer: HardenedPayloadImporter
+  ) throws -> HardenedImportedArtifact {
     let source = bundle.appendingPathComponent(artifact.relativePath)
-    let destination = destinationRoot.appendingPathComponent(
-      URL(fileURLWithPath: artifact.relativePath).lastPathComponent
+    return try stageHardenedFile(
+      at: source,
+      fileName: URL(fileURLWithPath: artifact.relativePath).lastPathComponent,
+      role: role,
+      expectedSizeBytes: artifact.sizeBytes,
+      expectedDigest: artifact.digest,
+      permissions: S_IRUSR,
+      into: destinationRoot,
+      importer: importer
     )
-    let data = try Data(contentsOf: source)
-    guard UInt64(data.count) == artifact.sizeBytes,
-      SHA256Digest(hashing: data).rawValue == artifact.digest
-    else {
-      throw PhysicalError.unsafeInput("artifact changed during secure staging")
+  }
+
+  private static func stageHardenedFile(
+    at source: URL,
+    fileName: String,
+    role: String,
+    expectedSizeBytes: UInt64,
+    expectedDigest: String,
+    permissions: mode_t,
+    into destinationRoot: URL,
+    importer: HardenedPayloadImporter
+  ) throws -> HardenedImportedArtifact {
+    let fd = Darwin.open(source.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else {
+      throw PhysicalError.unsafeInput("cannot open \(role) artifact")
     }
-    try data.write(to: destination, options: .withoutOverwriting)
-    try FileManager.default.setAttributes(
-      [.posixPermissions: 0o400, .ownerAccountID: 0, .groupOwnerAccountID: 0],
-      ofItemAtPath: destination.path
+    defer { Darwin.close(fd) }
+    return try importer.importArtifact(
+      from: fd,
+      into: destinationRoot,
+      fileName: fileName,
+      role: role,
+      expectedSizeBytes: expectedSizeBytes,
+      expectedDigest: expectedDigest,
+      permissions: permissions
     )
-    return destination
+  }
+
+  private static func stageHardenedDecoder(
+    at source: URL,
+    into destinationRoot: URL,
+    importer: HardenedPayloadImporter
+  ) throws -> HardenedImportedArtifact {
+    let fd = Darwin.open(source.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else {
+      throw PhysicalError.unsafeInput("cannot open restore-image decoder")
+    }
+    defer { Darwin.close(fd) }
+    var status = stat()
+    guard fstat(fd, &status) == 0,
+      (status.st_mode & S_IFMT) == S_IFREG,
+      status.st_size > 0,
+      UInt64(status.st_size) <= RestoreImageHelper.maximumBytes
+    else {
+      throw PhysicalError.unsafeInput("unsafe restore-image decoder")
+    }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+    guard let bytes = try handle.read(upToCount: Int(status.st_size) + 1),
+      bytes.count == Int(status.st_size)
+    else {
+      throw PhysicalError.unsafeInput("restore-image decoder changed during read")
+    }
+    guard Darwin.lseek(fd, 0, SEEK_SET) == 0 else {
+      throw PhysicalError.unsafeInput("cannot rewind restore-image decoder")
+    }
+    return try importer.importArtifact(
+      from: fd,
+      into: destinationRoot,
+      fileName: RestoreImageHelper.fileName,
+      role: "restore-image",
+      expectedSizeBytes: UInt64(bytes.count),
+      expectedDigest: SHA256Digest(hashing: bytes).rawValue,
+      permissions: S_IRUSR | S_IXUSR
+    )
   }
 
   private static func ensurePrivateRootDirectory(_ url: URL) throws {
@@ -468,11 +629,6 @@ private enum OmarchyCanaryPhysicalTool {
       [.posixPermissions: 0o400],
       ofItemAtPath: url.path
     )
-  }
-
-  private static func lengthPrefixedDigest(_ fields: [String]) -> String {
-    let canonical = fields.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
-    return SHA256Digest(hashing: Data(canonical.utf8)).rawValue
   }
 
   private static func readAndValidateAuthorization(

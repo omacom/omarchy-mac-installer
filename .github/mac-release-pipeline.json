@@ -1,10 +1,10 @@
 {
   "engine": {
-    "downstreamRevision": "32fe594a31217c98841127c49044eb77f8b74536"
+    "downstreamRevision": "07f07b9f07403117df2c3573f9d5a6c849f74267"
   },
   "installer": {
-    "minimumVersion": "2.3.8",
-    "latestVersion": "2.3.8",
-    "downloadURL": "https://mac.omarchy.org/v1/installer/2.3.8/Omarchy-Mac-Installer-2.3.8.dmg"
+    "minimumVersion": "2.3.17",
+    "latestVersion": "2.4.2",
+    "downloadURL": "https://mac.omarchy.org/v1/installer/2.4.2/Omarchy-Mac-Installer-2.4.2.dmg"
   }
 }

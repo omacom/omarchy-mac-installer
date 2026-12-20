@@ -130,6 +130,15 @@
           .rc, availability: .modelUnavailable(supportedDeviceIdentifiers: ["apple,j274"])),
         "Release candidate — Not available for this Mac")
       XCTAssertEqual(
+        PlainLanguage.channelMenuItem(
+          .edge,
+          availability: .installerOutdated(
+            minimumVersion: InstallerVersion("2.6.0")!,
+            downloadURL: URL(
+              string: "https://downloads.example.invalid/v1/installer/Omarchy-2.6.0.dmg")!
+          )),
+        "Edge — Requires installer 2.6.0")
+      XCTAssertEqual(
         PlainLanguage.channelMenuItem(.rc, availability: .checkFailed(.network)),
         "Release candidate — Couldn’t load")
       XCTAssertEqual(
@@ -143,6 +152,14 @@
       }
       XCTAssertFalse(enabled(.stable, .noRelease))
       XCTAssertFalse(enabled(.rc, .modelUnavailable(supportedDeviceIdentifiers: [])))
+      XCTAssertTrue(
+        enabled(
+          .rc,
+          .installerOutdated(
+            minimumVersion: InstallerVersion("2.6.0")!,
+            downloadURL: URL(
+              string: "https://downloads.example.invalid/v1/installer/Omarchy-2.6.0.dmg")!
+          )))
       XCTAssertTrue(enabled(.rc, .checkFailed(.network)))
       XCTAssertTrue(enabled(.rc, .checkFailed(.verification)))
       XCTAssertTrue(enabled(.rc, .available))
@@ -286,14 +303,31 @@
       XCTAssertEqual(identifiers, Set(everyM1M2M3Mac + ["apple,j700"]))
       let manifest = try JSONSerialization.jsonObject(
         with: Data(contentsOf: scripts.appendingPathComponent("supported-models.json")))
-      let supported = try XCTUnwrap((manifest as? [String: Any])?["supported"] as? [String])
+      let macs = try XCTUnwrap((manifest as? [String: Any])?["macs"] as? [String: Any])
+      let supported = macs.compactMap { identifier, record -> String? in
+        (record as? [String: Any])?["qualified"] as? String == "stable" ? identifier : nil
+      }
       XCTAssertEqual(Set(supported), Set(everyM1M2M3Mac + ["apple,j700"]))
       #if DEBUG
         XCTAssertEqual(
           InstallerSimulationEnvironment.simulatedCatalogDevices.sorted(),
           (everyM1M2M3Mac + ["apple,j700"]).sorted())
       #endif
-      for identifier in identifiers {
+      // Every Mac a channel offers has a name, the edge-only ones too.
+      let offered = macs.compactMap { identifier, record -> String? in
+        let qualified = (record as? [String: Any])?["qualified"] as? String
+        return qualified == nil || qualified == "developer" ? nil : identifier
+      }
+      XCTAssertTrue(offered.contains("apple,j616s"))
+      // Every Mac in supported-models.json (stable, rc, edge, developer, and
+      // refused — including apple,j575d) has a friendly name in MacModelNames.
+      for identifier in macs.keys.sorted() {
+        XCTAssertNotNil(MacModelNames.name(for: identifier), identifier)
+      }
+      XCTAssertEqual(MacModelNames.name(for: "apple,j575d"), "Mac Studio (M3 Ultra, 2025)")
+      XCTAssertEqual(MacModelNames.entry(for: "apple,j575d")?.chipGeneration, "M3")
+      XCTAssertEqual(MacModelNames.entry(for: "apple,j575d")?.family, "Mac Studio")
+      for identifier in identifiers.union(offered) {
         XCTAssertNotNil(MacModelNames.name(for: identifier), identifier)
       }
     }
@@ -363,6 +397,13 @@
       XCTAssertEqual(steps.count, 3)
       XCTAssertEqual(steps.map(\.number), [1, 2, 3])
       XCTAssertTrue(steps.allSatisfy { !($0.detail ?? "").isEmpty })
+      XCTAssertTrue((steps[0].detail ?? "").contains("20 seconds"))
+      XCTAssertEqual(steps[1].title, "Hold the power button")
+      XCTAssertEqual(
+        steps[1].detail,
+        "Press and hold once continuously until “Loading startup options” appears.")
+      XCTAssertEqual(
+        steps[2].detail, "Choose Omarchy, click Continue, then sign in with your macOS account.")
 
       let unknown = PlainLanguage.recoverySteps(for: ["somethingNew"])
       XCTAssertEqual(unknown.count, 1)
@@ -445,6 +486,71 @@
       XCTAssertEqual(failure.actionURL, url)
       XCTAssertEqual(failure.actionTitle, PlainLanguage.downloadInstaller)
       XCTAssertFalse(failure.retryRecoveryAvailable)
+    }
+
+    func testPreambleOutdatedAndUnknownVersionErrorsOfferTheDownloadLink() {
+      let url = URL(string: "https://downloads.example.invalid/v1/installer/Omarchy-3.0.0.dmg")!
+      let fromCatalog = PlainLanguage.failure(
+        for: SupportCatalogError.installerOutdated(
+          current: InstallerVersion("2.5.0")!,
+          minimum: InstallerVersion("3.0.0")!,
+          downloadURL: url
+        )
+      )
+      XCTAssertEqual(fromCatalog.headline, "This installer is out of date")
+      XCTAssertTrue(fromCatalog.plainDetail.contains("3.0.0"))
+      XCTAssertTrue(fromCatalog.plainDetail.contains("2.5.0"))
+      XCTAssertEqual(fromCatalog.actionURL, url)
+      XCTAssertEqual(fromCatalog.actionTitle, PlainLanguage.downloadInstaller)
+
+      for unavailable in [
+        InstallerAssetPreparationError.installerVersionUnavailable(
+          minimum: InstallerVersion("2.5.0")!,
+          downloadURL: url
+        ) as any Error,
+        SupportCatalogError.installerVersionUnavailable(
+          minimum: InstallerVersion("2.5.0")!,
+          downloadURL: url
+        ) as any Error,
+      ] {
+        let display = PlainLanguage.failure(for: unavailable)
+        XCTAssertEqual(display.headline, "This installer’s version couldn’t be verified")
+        XCTAssertTrue(display.plainDetail.contains("2.5.0"))
+        XCTAssertEqual(display.actionURL, url)
+        XCTAssertEqual(display.actionTitle, PlainLanguage.downloadInstaller)
+      }
+
+      let withoutCatalogBlock = PlainLanguage.failure(
+        for: InstallerAssetPreparationError.installerVersionUnavailable(
+          minimum: nil,
+          downloadURL: nil
+        )
+      )
+      XCTAssertEqual(withoutCatalogBlock.headline, "This installer’s version couldn’t be verified")
+      XCTAssertNil(withoutCatalogBlock.actionURL)
+      XCTAssertNil(withoutCatalogBlock.actionTitle)
+    }
+
+    func testCatalogSequenceAndIdentityStoreErrorsHaveDedicatedPlainLanguageMessages() {
+      let genericHeadline = PlainLanguage.failure(for: InstallerAppErrorStub.unknown).headline
+      let errors: [any Error] = [
+        SupportCatalogSequenceError.rollback(stored: 20, candidate: 19),
+        SupportCatalogSequenceError.sequenceReuse(20),
+        SupportCatalogSequenceError.invalidStoredIdentity,
+        AcceptedCatalogIdentityStoreError.unsafeDirectory,
+        AcceptedCatalogIdentityStoreError.unsafeState,
+        AcceptedCatalogIdentityStoreError.writeFailed,
+      ]
+      var headlines = Set<String>()
+      for error in errors {
+        let display = PlainLanguage.failure(for: error)
+        XCTAssertNotEqual(display.headline, genericHeadline, "\(error)")
+        XCTAssertFalse(display.plainDetail.isEmpty, "\(error)")
+        XCTAssertNotNil(display.remedy, "\(error)")
+        XCTAssertEqual(display.technicalDetail, String(describing: error))
+        headlines.insert(display.headline)
+      }
+      XCTAssertEqual(headlines.count, errors.count)
     }
 
     func testFailuresWithoutAnActionCarryNoLink() {
@@ -557,14 +663,19 @@
       XCTAssertTrue(PlainLanguage.planAcknowledgement(resizesMacOS: false).contains("backup"))
     }
 
-    func testEncryptionCopyNamesTheCheckboxAndDefaultOnFailure() {
-      XCTAssertEqual(
-        PlainLanguage.encryptLinuxDiskTitle, "Encrypt the Omarchy disk")
-      XCTAssertEqual(
-        PlainLanguage.encryptLinuxDiskPassword,
-        "The Omarchy password you create at first boot will unlock the encrypted disk after installation."
-      )
-      XCTAssertFalse(PlainLanguage.encryptLinuxDiskPassword.lowercased().contains("macos"))
+    func testEncryptionNoteIsOneLineWithThePasswordWarning() {
+      let note = PlainLanguage.encryptionNote
+      XCTAssertTrue(note.contains("encrypts Omarchy"), note)
+      XCTAssertTrue(note.contains("first-boot password"), note)
+      XCTAssertTrue(note.contains("Keep it safe"), note)
+      XCTAssertFalse(note.contains("recovery key"), note)
+      XCTAssertFalse(note.contains("\n"))
+      // One line: 10-point SF Mono is about 6.2 points per character, and
+      // the help text has 552 points of the page column.
+      XCTAssertLessThanOrEqual(note.count, 84, note)
+    }
+
+    func testEncryptionHandoffCopyDefaultsToEncryptingOnFailure() {
       XCTAssertEqual(
         PlainLanguage.encryptionChoiceNotRecorded,
         "The encryption choice wasn’t saved, so Omarchy will encrypt its disk at first boot."

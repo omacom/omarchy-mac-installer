@@ -81,14 +81,25 @@ func parse(_ source: String) -> [IdentityEntry] {
   return entries
 }
 
-func render(_ entries: [IdentityEntry]) -> String {
+func render(_ entries: [IdentityEntry], trustRootBytes: [UInt8]) -> String {
   var lines = [
-    "// Generated from Packaging/identity.conf. Edit that file, not this one.",
+    "// Generated from Packaging/identity.conf and Release/trust-root.ed25519.pub.",
+    "// Edit those files, not this generated source.",
     "enum InstallerBuildConfiguration {",
   ]
   for entry in entries {
     lines.append("  static let \(entry.propertyName) = \"\(entry.value)\"")
   }
+  lines.append("")
+  lines.append("  static let productionTrustRootPublicKeyBytes: [UInt8] = [")
+  for chunkStart in stride(from: 0, to: trustRootBytes.count, by: 8) {
+    let chunkEnd = min(chunkStart + 8, trustRootBytes.count)
+    let formatted = trustRootBytes[chunkStart..<chunkEnd]
+      .map { String(format: "0x%02x", $0) }
+      .joined(separator: ", ")
+    lines.append("    \(formatted),")
+  }
+  lines.append("  ]")
   lines.append("")
   lines.append("  static let entries: [String: String] = [")
   for entry in entries {
@@ -100,18 +111,28 @@ func render(_ entries: [IdentityEntry]) -> String {
 }
 
 let arguments = CommandLine.arguments
-guard arguments.count == 3 else {
-  fail("usage: OmarchyInstallerIdentityGenerator CONFIGURATION OUTPUT")
+guard arguments.count == 4 else {
+  fail("usage: OmarchyInstallerIdentityGenerator CONFIGURATION OUTPUT TRUST_ROOT")
 }
 let configuration = URL(fileURLWithPath: arguments[1])
 let output = URL(fileURLWithPath: arguments[2])
+let trustRoot = URL(fileURLWithPath: arguments[3])
 let source: String
 do {
   source = try String(contentsOf: configuration, encoding: .utf8)
 } catch {
   fail("cannot read \(configuration.path): \(error)")
 }
-let rendered = Data(render(parse(source)).utf8)
+let trustRootData: Data
+do {
+  trustRootData = try Data(contentsOf: trustRoot)
+} catch {
+  fail("cannot read \(trustRoot.path): \(error)")
+}
+guard trustRootData.count == 32 else {
+  fail("\(trustRoot.path) must contain exactly 32 bytes (found \(trustRootData.count))")
+}
+let rendered = Data(render(parse(source), trustRootBytes: [UInt8](trustRootData)).utf8)
 if (try? Data(contentsOf: output)) != rendered {
   do {
     try rendered.write(to: output, options: .atomic)

@@ -40,15 +40,18 @@ struct MigrationSheet: View {
       }
       HStack(spacing: 16) {
         Button(PlainLanguage.trialInstallWithoutMigrating, action: onInstallWithoutMigrating)
-          .buttonStyle(OmarchyButtonStyle(kind: .secondary))
+          .omarchySecondaryButton()
           .disabled(offer == .waiting(stopping: true))
         Spacer(minLength: 0)
         Button(PlainLanguage.cancel, action: onCancel)
-          .buttonStyle(OmarchyButtonStyle(kind: offer.primary == nil ? .primary : .secondary))
+          .buttonStyle(
+            OmarchyBorderedButtonStyle(
+              role: offer.primary == nil ? .primary : .secondary, size: .large)
+          )
           .keyboardShortcut(offer.primary == nil ? .defaultAction : .cancelAction)
         if let primary = offer.primary {
           Button(primary.title, action: onPrimary)
-            .buttonStyle(OmarchyButtonStyle(kind: .primary))
+            .omarchyPrimaryButton()
             .keyboardShortcut(.defaultAction)
             .disabled(!primary.isEnabled)
         }

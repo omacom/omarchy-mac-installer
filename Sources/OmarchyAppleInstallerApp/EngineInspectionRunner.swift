@@ -2,6 +2,34 @@ import Foundation
 import OmarchyAppleInstallerTrustCore
 
 struct EngineInspectionRunner: Sendable {
+  /// Native Swift inspection using an already-probed `StorageTopology` and
+  /// `HostFirmwareProfile` (zero engine archive unpack, zero Python subprocess).
+  func inspectNative(
+    topology: StorageTopology,
+    firmware: HostFirmwareProfile,
+    metadata: InstallerPayloadMetadata,
+    firmwareCatalog: FirmwareCatalog = .current,
+    signedHardwareProfile: ResolvedBoardHardwareProfile? = nil,
+    requireFirmwareEligibility: Bool = false
+  ) throws -> EngineInspectionResult {
+    let output = try NativeInstallPlanner(
+      firmwareCatalog: firmwareCatalog,
+      signedHardwareProfile: signedHardwareProfile
+    ).inspect(
+      topology: topology,
+      firmware: firmware,
+      metadata: metadata,
+      requireFirmwareEligibility: requireFirmwareEligibility
+    )
+    return EngineInspectionResult(
+      transcript: output.transcript,
+      validated: output.validated,
+      recognition: output.recognition
+    )
+  }
+
+  /// Explicit Python engine archive inspection adapter retained for fallback,
+  /// repair manifests, and canary verification.
   func inspect() async throws -> EngineInspectionResult {
     let scratch = try scratchDirectory()
     let archive = try ValidationEngineArtifactLocator().locate()
@@ -48,6 +76,17 @@ struct EngineInspectionRunner: Sendable {
 struct EngineInspectionResult: Sendable {
   let transcript: Data
   let validated: ValidatedEngineTranscript
+  let recognition: StorageInstallRecognition?
+
+  init(
+    transcript: Data,
+    validated: ValidatedEngineTranscript,
+    recognition: StorageInstallRecognition? = nil
+  ) {
+    self.transcript = transcript
+    self.validated = validated
+    self.recognition = recognition
+  }
 }
 
 enum InstallerAppError: Error {

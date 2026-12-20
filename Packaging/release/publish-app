@@ -42,7 +42,9 @@ dmg=$1
 checksum=$2
 
 # shellcheck source=../identity.conf
-source "$(cd "$(dirname "$0")/.." && pwd -P)/identity.conf"
+packaging_dir=$(cd "$(dirname "$0")/.." && pwd -P)
+repo_root=$(cd "$packaging_dir/.." && pwd -P)
+source "$packaging_dir/identity.conf"
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)*$ ]] || fail "not an app version: $version"
 [[ ${dmg##*/} == "$INSTALLER_FILE_STEM-$version.dmg" && -f $dmg && ! -L $dmg ]] ||
   fail "the dmg must be $INSTALLER_FILE_STEM-$version.dmg"
@@ -51,17 +53,75 @@ source "$(cd "$(dirname "$0")/.." && pwd -P)/identity.conf"
 digest=$(shasum -a 256 "$dmg" | cut -d' ' -f1)
 [[ $(cat "$checksum") == "$digest  ${dmg##*/}" ]] || fail "${checksum##*/} does not match the dmg"
 
+# Extract the body of `## <version>` (or `## v<version>`) from CHANGELOG.md,
+# stopping at the next `##` heading outside fenced code blocks. Handles LF and
+# CRLF line endings and space or tab heading separators. Prints nothing when absent.
+changelog_section() {
+  local file=$1 ver=$2
+  [[ -f $file && ! -L $file ]] || return 0
+  awk -v ver="$ver" '
+    BEGIN { found = 0; started = 0; in_fence = 0; fence_char = ""; fence_len = 0 }
+    {
+      sub(/\r$/, "")
+      if (match($0, /^[ ]{0,3}(`{3,}|~{3,})/)) {
+        fc = substr($0, RSTART, RLENGTH)
+        sub(/^[ ]+/, "", fc)
+        ch = substr(fc, 1, 1)
+        fl = length(fc)
+        if (!in_fence) {
+          rest = substr($0, RSTART + RLENGTH)
+          if (ch != "`" || index(rest, "`") == 0) {
+            in_fence = 1
+            fence_char = ch
+            fence_len = fl
+          }
+        } else if (ch == fence_char && fl >= fence_len && $0 ~ /^[ ]{0,3}(`{3,}|~{3,})[[:space:]]*$/) {
+          in_fence = 0
+          fence_char = ""
+          fence_len = 0
+        }
+      }
+      if (!in_fence && $0 ~ /^##[[:space:]]+/) {
+        if (found) exit
+        heading = $0
+        sub(/^##[[:space:]]+/, "", heading)
+        sub(/^v/, "", heading)
+        if (heading == ver || index(heading, ver " ") == 1 || index(heading, ver "\t") == 1) {
+          found = 1
+        }
+        next
+      }
+      if (found) {
+        if (!started && $0 ~ /^[[:space:]]*$/) next
+        started = 1
+        lines[++n] = $0
+      }
+    }
+    END {
+      while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+      for (i = 1; i <= n; i++) print lines[i]
+    }
+  ' "$file"
+}
+
 publish_github_release() {
   local repo=${GITHUB_REPOSITORY:?GITHUB_REPOSITORY names the repository} tag="v$version" state assets file
   local commit=${RELEASE_COMMIT:?RELEASE_COMMIT names the commit that was built} tagged missing=()
+  local changelog=${OMARCHY_CHANGELOG_FILE:-$repo_root/CHANGELOG.md} section notes
   tagged=$(gh api "repos/$repo/commits/$tag" -q .sha) || fail "cannot resolve $tag on $repo"
   [[ $tagged == "$commit" ]] || fail "$tag names $tagged, not the built commit $commit"
   if state=$(gh release view "$tag" -R "$repo" --json isDraft -q .isDraft 2>&1); then
     [[ $state == "true" ]] || fail "$tag on $repo is already published; a release is never changed"
   elif [[ $state == *"release not found"* ]]; then
+    section=$(changelog_section "$changelog" "$version")
+    if [[ -n $section ]]; then
+      notes="Notarized installer app $version from main ${commit:0:7}. sha256 $digest."$'\n\n'"$section"
+    else
+      notes="Draft: notarized installer app $version. sha256 $digest. Publish after review; never mark latest without the owner."
+    fi
     gh release create "$tag" -R "$repo" --verify-tag --draft --prerelease --latest=false \
       --title "$INSTALLER_APP_NAME $version" \
-      --notes "Draft: notarized installer app $version. sha256 $digest. Publish after review; never mark latest without the owner." \
+      --notes "$notes" \
       >/dev/null
   else
     fail "cannot read $tag on $repo: $state"

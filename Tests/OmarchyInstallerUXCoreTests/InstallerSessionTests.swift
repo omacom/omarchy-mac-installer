@@ -89,6 +89,385 @@
       XCTAssertEqual(environment.prepareCount, 0)
       XCTAssertEqual(environment.prefetchStartCount, 0)
     }
+    func testSkippedRecoveryAccountIsInstalledAndOffersTheAccountOnRequest() async {
+      let environment = MockInstallerEnvironment()
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple A18 Pro", supported: true,
+        existingInstalls: [
+          ExistingInstallDisplay(sourceIdentifier: "disk0s3", sizeDescription: "89 GB")
+        ])
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy",
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444")
+      for deferred in [false, true] {
+        environment.accountReply = RecoveryAccountReply(
+          ticket: "bound-ticket", target: target, accountDeferred: deferred)
+        let session = InstallerSession(environment: environment)
+        await session.inspect()
+        guard case .existingInstallRefused = session.phase else {
+          return XCTFail("An existing installation must stay refused")
+        }
+        XCTAssertEqual(session.recoveryAccountDeferred, deferred)
+        XCTAssertEqual(session.trialInstallStatus, deferred ? .installed : .finishingInstall)
+        XCTAssertEqual(session.canSetUpRecoveryAccount, deferred)
+        XCTAssertFalse(session.showsRecoveryAccountSetup)
+        session.setUpRecoveryAccount()
+        XCTAssertEqual(session.showsRecoveryAccountSetup, deferred)
+        XCTAssertEqual(session.trialInstallStatus, .finishingInstall)
+        XCTAssertFalse(session.canSetUpRecoveryAccount)
+        session.cancelRecoveryAccountSetup()
+        XCTAssertFalse(session.showsRecoveryAccountSetup)
+        session.setUpRecoveryAccount()
+        // Inspecting again starts from the installed page.
+        await session.inspect()
+        XCTAssertFalse(session.showsRecoveryAccountSetup)
+        XCTAssertEqual(environment.executeCount, 0)
+      }
+    }
+
+    func testAStartedRecoveryAccountResumesAndItsStepsShutDown() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple A18 Pro", supported: true,
+        existingInstalls: [
+          ExistingInstallDisplay(sourceIdentifier: "disk0s3", sizeDescription: "89 GB")
+        ])
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy",
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444")
+      func record(_ phase: String) -> RecoveryAccountRecord {
+        RecoveryAccountRecord(
+          target: target, username: "omarchy-owner",
+          generatedUID: "55555555-5555-4555-8555-555555555555", phase: phase)
+      }
+      let cases: [(RecoveryAccountRecord?, Bool, Bool)] = [
+        (nil, true, false),
+        (record("awaiting-ownership"), true, true),
+        (record("prepared"), true, true),
+        (record("finalized"), true, false),
+        (record("awaiting-ownership"), false, false),
+      ]
+      for (record, deferred, started) in cases {
+        environment.accountReply = RecoveryAccountReply(
+          ticket: "bound-ticket", target: target, record: record, accountDeferred: deferred)
+        let session = InstallerSession(environment: environment)
+        await session.inspect()
+        XCTAssertEqual(session.recoveryAccountStarted, started, String(describing: record?.phase))
+      }
+
+      // The setup steps' Shut down works although the page is not waiting
+      // for Recovery; the installed page alone never shuts down.
+      let session = InstallerSession(environment: environment)
+      environment.accountReply = RecoveryAccountReply(
+        ticket: "bound-ticket", target: target, accountDeferred: true)
+      await session.inspect()
+      environment.shutdownAccepted = true
+      let before = environment.requestShutdownCount
+      XCTAssertFalse(session.shutDown())
+      XCTAssertNil(session.shutdownMessage)
+      session.setUpRecoveryAccount()
+      XCTAssertTrue(session.shutDown())
+      XCTAssertNotNil(session.shutdownMessage)
+      XCTAssertEqual(environment.requestShutdownCount, before + 1)
+    }
+
+    func testTrappedContainerBlocksInstallAndAllowsRemovalWhenEligible() async {
+      let environment = MockInstallerEnvironment()
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 842_663_104_512,
+          partitionBytes: 994_662_584_320,
+          trappedBytes: 151_999_479_808,
+          canRecoverViaRemoval: true,
+          middlePartitionsPresent: false
+        )
+      )
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+
+      guard case .unsupported(let failure) = session.phase else {
+        return XCTFail("Expected .unsupported for trapped container, got \(session.phase)")
+      }
+      XCTAssertTrue(session.installationBlocked)
+      XCTAssertFalse(session.canStartInstallation)
+      XCTAssertTrue(session.canOpenRemoval)
+      XCTAssertFalse(failure.isBlockedModel)
+      XCTAssertTrue(failure.remedy?.contains("Remove Omarchy") == true)
+      XCTAssertTrue(failure.plainDetail.contains("No disk changes were made"))
+      XCTAssertFalse(failure.plainDetail.contains("Your macOS data is intact"))
+
+      // Middle partitions present must NOT promise non-destructive trapped-space removal.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 842_663_104_512,
+          partitionBytes: 994_662_584_320,
+          trappedBytes: 151_999_479_808,
+          canRecoverViaRemoval: false,
+          middlePartitionsPresent: true
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let occupiedFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for occupied middle")
+      }
+      XCTAssertFalse(occupiedFailure.remedy?.contains("nothing in macOS will be deleted") == true)
+      XCTAssertTrue(occupiedFailure.plainDetail.contains("another partition"))
+
+      // Unexpected layout (for example extra partition after Recovery) MUST NOT
+      // falsely claim another partition sits between macOS and Apple Recovery.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 842_663_104_512,
+          partitionBytes: 994_662_584_320,
+          trappedBytes: 151_999_479_808,
+          physicalStoreIdentifier: "disk1s2",
+          canRecoverViaRemoval: false,
+          topology: .unexpectedLayout
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let unexpectedFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for unexpected layout")
+      }
+      XCTAssertFalse(unexpectedFailure.plainDetail.contains("another partition"))
+      XCTAssertTrue(unexpectedFailure.plainDetail.contains("unexpected partition layout"))
+
+      // Unreadable partition map MUST NOT falsely claim another partition exists.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 842_663_104_512,
+          partitionBytes: 994_662_584_320,
+          trappedBytes: 151_999_479_808,
+          physicalStoreIdentifier: "disk1s2",
+          canRecoverViaRemoval: false,
+          topology: .unreadable
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let unreadableFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for unreadable topology")
+      }
+      XCTAssertFalse(unreadableFailure.plainDetail.contains("another partition"))
+      XCTAssertTrue(unreadableFailure.plainDetail.contains("couldn’t read"))
+
+      // Support fallback names the actual physicalStoreIdentifier instead of hardcoding disk0s2.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 499_500_000_000,
+          partitionBytes: 500_000_000_000,
+          trappedBytes: 500_000_000,
+          physicalStoreIdentifier: "disk1s2",
+          canRecoverViaRemoval: false,
+          topology: .directToRecovery
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let smallGapFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for small trapped gap")
+      }
+      XCTAssertTrue(
+        smallGapFailure.remedy?.contains("diskutil apfs resizeContainer disk1s2 limits") == true
+      )
+      XCTAssertFalse(smallGapFailure.remedy?.contains("disk0s2") == true)
+
+      // Ultra-low free space (including MiB-aligned 32.5 MiB trapped + 40 MiB free)
+      // tells user to free space rather than falsely claiming the gap is too small.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M2 Max · 42 MB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 500 * (1 << 30) - (32 << 20) - (512 << 10),
+          partitionBytes: 500 * (1 << 30),
+          trappedBytes: (32 << 20) + (512 << 10),
+          containerFreeBytes: 40 << 20,
+          notchBlockedByLowFreeSpace: true,
+          physicalStoreIdentifier: "disk0s2",
+          canRecoverViaRemoval: false,
+          topology: .directToRecovery
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let lowFreeFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for ultra-low free space trapped container")
+      }
+      XCTAssertTrue(lowFreeFailure.plainDetail.contains("currently free inside macOS"))
+      XCTAssertTrue(lowFreeFailure.remedy?.contains("Free at least 200 MB") == true)
+    }
+
+    func testActiveWorkAndUnknownWorkStatesSurfaceAccurateCopyAndAllowRetry() async {
+      let environment = MockInstallerEnvironment()
+      environment.host = HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        activeWork: ActiveWorkDisplay(helperWorking: true)
+      )
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      guard case .unsupported(let busyFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for active work")
+      }
+      XCTAssertTrue(busyFailure.plainDetail.contains("another copy"))
+      XCTAssertTrue(busyFailure.plainDetail.contains("background"))
+      XCTAssertTrue(session.canInspect)
+      XCTAssertFalse(session.canOpenRemoval)
+
+      environment.host = HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        workStateUnknown: true,
+        workStateUnknownReason: .helperUnverifiable
+      )
+      await session.inspect()
+      guard case .unsupported(let unknownFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for unknown work state")
+      }
+      XCTAssertEqual(unknownFailure.headline, PlainLanguage.workStateUnknown.headline)
+      XCTAssertTrue(unknownFailure.remedy?.contains("restart your Mac") == true)
+      XCTAssertTrue(session.canInspect)
+      XCTAssertFalse(session.canOpenRemoval)
+
+      // Failed resize probe shows dedicated copy with ZERO post-update restart advice.
+      environment.host = HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        workStateUnknown: true,
+        workStateUnknownReason: .resizeProbeFailed
+      )
+      await session.inspect()
+      guard case .unsupported(let resizeUnknownFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for unreadable resize status")
+      }
+      XCTAssertEqual(resizeUnknownFailure.headline, PlainLanguage.resizeStatusUnknown.headline)
+      XCTAssertFalse(resizeUnknownFailure.remedy?.lowercased().contains("restart") == true)
+      XCTAssertTrue(session.canInspect)
+      XCTAssertFalse(session.canOpenRemoval)
+
+      // Extended-wait guidance is direction-neutral and never recommends Force
+      // Quit or Restart during an active install or unverified relaunch resize.
+      XCTAssertFalse(PlainLanguage.resizeExtendedWaitGuidance.contains("Force Quit"))
+      let bootGuidance = PlainLanguage.bootContainerResizeExtendedWaitGuidance(
+        storeIdentifier: "disk0s2"
+      )
+      XCTAssertTrue(bootGuidance.contains("startup disk"))
+      XCTAssertFalse(bootGuidance.contains("restart macOS"))
+      XCTAssertFalse(bootGuidance.contains("expanding"))
+      XCTAssertFalse(bootGuidance.contains("shrink"))
+      XCTAssertTrue(
+        PlainLanguage.otherContainerResizeExtendedWaitGuidance(storeIdentifier: "disk0s5")
+          .contains("another storage container")
+      )
+      XCTAssertFalse(
+        PlainLanguage.otherContainerResizeExtendedWaitGuidance(storeIdentifier: "disk0s5")
+          .contains("non-boot disk")
+      )
+      XCTAssertTrue(
+        PlainLanguage.unknownTargetResizeExtendedWaitGuidance(storeIdentifier: "disk0s2")
+          .contains("couldn’t confirm which disk")
+      )
+      XCTAssertTrue(
+        PlainLanguage.relaunchResizeFinishedHeadline(storeIdentifier: "disk0s2")
+          .contains("disk0s2")
+      )
+      XCTAssertTrue(
+        PlainLanguage.relaunchResizeFinishedGuidance(storeIdentifier: "disk0s2")
+          .contains("disk0s2")
+      )
+      XCTAssertTrue(
+        PlainLanguage.relaunchResizeUnverifiableHeadline(storeIdentifier: "disk0s2")
+          .contains("disk0s2")
+      )
+      XCTAssertTrue(
+        PlainLanguage.relaunchResizeUnverifiableGuidance(storeIdentifier: "disk0s2")
+          .contains("disk0s2")
+      )
+
+      // Persistent on-disk removal service mismatch never suggests an ineffective
+      // restart; live in-memory service mismatch directs restart or package reinstall.
+      XCTAssertFalse(PlainLanguage.removalServiceMismatch.lowercased().contains("restart"))
+      XCTAssertTrue(PlainLanguage.removalServiceMismatch.contains("matching build"))
+      XCTAssertTrue(PlainLanguage.removalRunningServiceMismatch.contains("Restart your Mac"))
+      XCTAssertTrue(PlainLanguage.removalRunningServiceMismatch.contains("No disk changes"))
+
+      let metricsNotice = EngineFailureNotice(
+        reason: .inconsistentMacOSResizeMetrics,
+        exitStatus: 1,
+        diskUnchanged: true,
+        summary: "omarchy_planner.PlanningError: inconsistent macOS resize metrics"
+      )
+      let mapped = PlainLanguage.engineFailure(metricsNotice, technicalDetail: "detail")
+      XCTAssertTrue(mapped.remedy?.contains("Remove Omarchy") == true)
+      XCTAssertFalse(mapped.plainDetail.contains("Your macOS data is intact"))
+
+      let trappedPrep = PlainLanguage.failure(
+        for: InstallerPlanPreparationError.trappedMacOSContainer(
+          partitionSizeBytes: 994_662_584_320,
+          containerCeilingBytes: 842_663_104_512
+        )
+      )
+      XCTAssertTrue(trappedPrep.headline.contains("trapped space"))
+      XCTAssertTrue(trappedPrep.remedy?.contains("Remove Omarchy") == true)
+
+      let bootUnavailable = PlainLanguage.failure(
+        for: ClosedEngineHelperError.bootSessionUnavailable
+      )
+      XCTAssertTrue(bootUnavailable.plainDetail.contains("No disk changes"))
+    }
+
+    func testAHandoffThatTurnsDeferredKeepsTheSetupStepsOnScreen() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple A18 Pro", supported: true,
+        existingInstalls: [
+          ExistingInstallDisplay(sourceIdentifier: "disk0s3", sizeDescription: "89 GB")
+        ])
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy",
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444")
+      environment.accountReply = RecoveryAccountReply(ticket: "bound-ticket", target: target)
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      XCTAssertFalse(session.recoveryAccountDeferred)
+      environment.accountReply = RecoveryAccountReply(
+        ticket: "bound-ticket", target: target, accountDeferred: true)
+      _ = try await session.prepareRecoveryHandoffAndShutdown()
+      XCTAssertTrue(session.recoveryAccountDeferred)
+      XCTAssertTrue(session.showsRecoveryAccountSetup)
+    }
+
+    func testRecoveryAccountStepsNameWhatRecoveryShows() {
+      let create = PlainLanguage.recoveryAccountSteps(
+        volumeName: "Omarchy", holdInstruction: "Hold it.", resuming: false)
+      XCTAssertEqual(create.map(\.number), [1, 2, 3, 4])
+      XCTAssertEqual(
+        create[2].title, "Choose “Omarchy”, click Continue, then sign in with your macOS account.")
+      XCTAssertTrue(
+        create[3].title.contains("Utilities → Create Recovery Account…"), create[3].title)
+      let resume = PlainLanguage.recoveryAccountSteps(
+        volumeName: "Omarchy", holdInstruction: "Hold it.", resuming: true)
+      XCTAssertEqual(resume.map(\.number), [1, 2, 3, 4, 5])
+      XCTAssertTrue(resume[3].title.contains("Resume recovery setup"), resume[3].title)
+      XCTAssertTrue(resume[4].title.contains("authorize"), resume[4].title)
+    }
+
     func testChannelAvailabilityKeepsTheLatestCheck() async {
       let environment = MockInstallerEnvironment()
       let slow = OperationGate()
@@ -115,56 +494,38 @@
       XCTAssertEqual(session.channelAvailability, current)
     }
 
-    func testPrivateLimineProfileSubmitsExplicitEncryptionChoice() async throws {
-      for encrypt in [false, true] {
-        let environment = MockInstallerEnvironment()
-        let profile = InstallerBuildProfile.resolve(infoDictionary: [
-          "OmarchyPrivateLimineTest": true
-        ])
-        let session = InstallerSession(
-          environment: environment, allowsEncryption: profile.allowsEncryption)
-        XCTAssertTrue(session.encryptLinuxDisk)
-        await session.inspect()
-        await session.continueToPlan()
-        session.continueToPlanReview()
-        session.setEncryptLinuxDisk(encrypt)
-        XCTAssertEqual(environment.storedEncryptLinuxDisk, encrypt)
-        session.setAcknowledged(true)
-        session.approve()
-        session.presentInstallCredentials()
-        await session.submit(try authorization())
-        XCTAssertEqual(environment.lastEncryptLinuxDisk, encrypt)
-      }
-    }
-
-    func testPlainOnlyProfileCannotEnableEncryptionOrResetIntoIt() async throws {
+    func testPrivateLimineProfileAlwaysSubmitsAnEncryptedInstallation() async throws {
       let environment = MockInstallerEnvironment()
-      let session = InstallerSession(environment: environment, allowsEncryption: false)
-      XCTAssertFalse(session.encryptLinuxDisk)
-      XCTAssertFalse(environment.storedEncryptLinuxDisk)
+      let profile = InstallerBuildProfile.resolve(infoDictionary: [
+        "OmarchyPrivateLimineTest": true
+      ])
+      let session = InstallerSession(
+        environment: environment, allowsEncryption: profile.allowsEncryption)
+      XCTAssertTrue(session.allowsEncryption)
       await session.inspect()
       await session.continueToPlan()
       session.continueToPlanReview()
-      session.setEncryptLinuxDisk(true)
-      XCTAssertFalse(session.encryptLinuxDisk)
-      XCTAssertFalse(environment.storedEncryptLinuxDisk)
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+      await session.submit(try authorization())
+      XCTAssertEqual(environment.lastEncryptLinuxDisk, true)
+    }
+
+    func testPlainOnlyProfileSubmitsAPlainInstallationAfterReinspection() async throws {
+      let environment = MockInstallerEnvironment()
+      let session = InstallerSession(environment: environment, allowsEncryption: false)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
       session.setAcknowledged(true)
       session.approve()
       session.presentInstallCredentials()
       await session.submit(try authorization())
       XCTAssertEqual(environment.lastEncryptLinuxDisk, false)
-    }
-
-    func testPlainOnlyProfileReinspectKeepsPlainState() async {
-      let environment = MockInstallerEnvironment()
-      let session = InstallerSession(environment: environment, allowsEncryption: false)
-      await session.inspect()
-      await session.continueToPlan()
-      session.continueToPlanReview()
-      session.setEncryptLinuxDisk(true)
-      await session.inspect()
-      XCTAssertFalse(session.encryptLinuxDisk)
-      XCTAssertFalse(environment.storedEncryptLinuxDisk)
     }
 
     func testMissingLiveInstallationCannotReachShutdownAfterCompletion() async throws {
@@ -639,6 +1000,73 @@
       XCTAssertEqual(environment.executeCount, 2)
     }
 
+    func testTypedHelperRefusalWithDiskUnchangedReleasesLatchAndPreservesFreshPlanRoute()
+      async throws
+    {
+      let layoutMismatch = TypedHelperErrorPayload(
+        category: .invalidRequest,
+        code: "live_layout_digest_mismatch",
+        diskUnchanged: true,
+        summary: "live disk layout changed after approval"
+      )
+      let environment = MockInstallerEnvironment()
+      environment.executeResults = [
+        .failure(EngineXPCSubmissionError.typedHelperError(layoutMismatch))
+      ]
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+
+      await session.submit(try authorization())
+
+      XCTAssertFalse(session.hasExecutionStarted)
+      XCTAssertTrue(session.canInspect)
+      guard case .failed(let display) = session.phase else {
+        return XCTFail("Expected .failed, got \(session.phase)")
+      }
+      XCTAssertNotEqual(display.headline, "The installation result is unknown")
+      XCTAssertTrue(
+        display.plainDetail.contains("No disk changes") || display.plainDetail.contains("unchanged")
+      )
+
+      // Re-inspection and fresh plan route remain unblocked.
+      await session.inspect()
+      await session.continueToPlan()
+      switch session.phase {
+      case .planPrepared, .planReview:
+        break
+      default:
+        return XCTFail("Expected fresh plan after re-inspect, got \(session.phase)")
+      }
+
+      // Conversely, a typed helper error without diskUnchanged keeps the one-shot latch locked.
+      let ambiguousError = TypedHelperErrorPayload(
+        category: .internalFailure,
+        code: "post_mutation_failure",
+        diskUnchanged: false,
+        summary: "mutation state unknown"
+      )
+      let lockedEnv = MockInstallerEnvironment()
+      lockedEnv.executeResults = [
+        .failure(EngineXPCSubmissionError.typedHelperError(ambiguousError))
+      ]
+      let lockedSession = InstallerSession(environment: lockedEnv)
+      await lockedSession.inspect()
+      await lockedSession.continueToPlan()
+      lockedSession.continueToPlanReview()
+      lockedSession.setAcknowledged(true)
+      lockedSession.approve()
+      lockedSession.presentInstallCredentials()
+
+      await lockedSession.submit(try authorization())
+      XCTAssertTrue(lockedSession.hasExecutionStarted)
+      XCTAssertFalse(lockedSession.canInspect)
+    }
+
     func testNonCredentialFailureKeepsTheOneShotLatch() async throws {
       let environment = MockInstallerEnvironment()
       environment.executeResults = [
@@ -660,6 +1088,29 @@
       XCTAssertFalse(failure.retryRecoveryAvailable)
       XCTAssertTrue(session.hasExecutionStarted)
       XCTAssertNotNil(failure.technicalDetail)
+      // The engine may still be running: nothing else may touch the disk.
+      XCTAssertFalse(session.canOpenRemoval)
+    }
+
+    func testAnEngineFailureAfterDiskChangesLetsRemovalOpenButNotARerun() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.executeResults = [
+        .failure(
+          EngineXPCSubmissionError.engineFailed(
+            EngineFailureNotice(
+              reason: .unclassified, exitStatus: 1, diskUnchanged: false,
+              summary:
+                "omarchy_recovery.RecoveryError: native Recovery app differs from its engine manifest"
+            )))
+      ]
+      let session = await ready(environment)
+      session.presentInstallCredentials()
+      await session.submit(try authorization())
+      guard case .failed = session.phase else { return XCTFail("Expected failure") }
+      XCTAssertTrue(session.hasExecutionStarted)
+      XCTAssertFalse(session.canInspect)
+      XCTAssertFalse(session.canChangeChannel)
+      XCTAssertTrue(session.canOpenRemoval)
     }
 
     func testQuitBlockedDuringHelperSetupAndExecutionButAllowedDuringPayloadWait() async throws {
@@ -805,6 +1256,26 @@
       guard case .awaitingRecovery = session.phase else {
         return XCTFail("Expected awaitingRecovery, got \(session.phase)")
       }
+    }
+
+    func testARecoveryRetryThatLosesItsConnectionKeepsRemovalLocked() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.executeResults = [
+        .failure(EngineXPCSubmissionError.recoveryAuthorizationFailed),
+        .failure(EngineXPCSubmissionError.connectionFailed),
+      ]
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+      await session.submit(try authorization())
+      session.presentRecoveryRetryCredentials()
+      await session.submit(try authorization())
+      guard case .failed = session.phase else { return XCTFail("Expected failure") }
+      XCTAssertFalse(session.canOpenRemoval)
     }
 
     func testRetrySheetStaysClosedWithoutEligibility() async throws {
@@ -1292,6 +1763,58 @@
       XCTAssertNotNil(failure.device)
     }
 
+    func testUnlistedJ704ShowsItsNameAndCannotStartInstallation() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M5 · 262 GB free", supported: false,
+        unsupportedModel: UnsupportedModelDisplay(
+          deviceIdentifier: "apple,j704", modelIdentifier: "Mac17,2",
+          supportedDeviceIdentifiers: ["apple,j314s"]))
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      guard case .unsupported(let failure) = session.phase else {
+        return XCTFail("Expected unsupported, got \(session.phase)")
+      }
+      XCTAssertTrue(failure.isBlockedModel)
+      XCTAssertEqual(
+        failure.plainDetail,
+        "This Mac (MacBook Pro 14-inch (M5, 2025) · Mac17,2 · apple,j704) isn’t included in this release."
+      )
+
+      await session.continueToPlan()
+      XCTAssertFalse(session.canStartInstallation)
+      session.presentInstallCredentials()
+      XCTAssertNil(session.credentialSheet.context)
+      XCTAssertEqual(environment.prepareCount, 0)
+      XCTAssertTrue(environment.calls.isEmpty)
+    }
+
+    func testUnlistedJ714sShowsItsNameAndCannotStartInstallation() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M5 Pro · 867 GB free", supported: false,
+        unsupportedModel: UnsupportedModelDisplay(
+          deviceIdentifier: "apple,j714s", modelIdentifier: "Mac17,9",
+          supportedDeviceIdentifiers: ["apple,j314s"]))
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      guard case .unsupported(let failure) = session.phase else {
+        return XCTFail("Expected unsupported, got \(session.phase)")
+      }
+      XCTAssertTrue(failure.isBlockedModel)
+      XCTAssertEqual(
+        failure.plainDetail,
+        "This Mac (MacBook Pro 14-inch (M5 Pro, 2026) · Mac17,9 · apple,j714s) isn’t included in this release."
+      )
+
+      await session.continueToPlan()
+      XCTAssertFalse(session.canStartInstallation)
+      session.presentInstallCredentials()
+      XCTAssertNil(session.credentialSheet.context)
+      XCTAssertEqual(environment.prepareCount, 0)
+      XCTAssertTrue(environment.calls.isEmpty)
+    }
+
     func testShutdownRetainsInstructionsForAcceptedAndFailedRequests() async throws {
       for accepted in [false, true] {
         let environment = MockInstallerEnvironment()
@@ -1534,34 +2057,18 @@
       }
     }
 
-    func testReinspectResetsDisplayedAndStoredEncryptionChoice() async {
+    func testStandardInstallAlwaysSubmitsAnEncryptedInstallation() async throws {
       let environment = MockInstallerEnvironment()
       let session = InstallerSession(environment: environment)
+      XCTAssertTrue(session.allowsEncryption)
       await session.inspect()
       await session.continueToPlan()
       session.continueToPlanReview()
-      session.setEncryptLinuxDisk(false)
-      XCTAssertFalse(session.encryptLinuxDisk)
-      XCTAssertFalse(environment.storedEncryptLinuxDisk)
-
-      await session.inspect()
-
-      XCTAssertTrue(session.encryptLinuxDisk)
-      XCTAssertTrue(environment.storedEncryptLinuxDisk)
-    }
-
-    func testInstallReadsEncryptionChoiceFromTheSession() async throws {
-      let environment = MockInstallerEnvironment()
-      let session = InstallerSession(environment: environment)
-      await session.inspect()
-      await session.continueToPlan()
-      session.continueToPlanReview()
-      session.setEncryptLinuxDisk(false)
       session.setAcknowledged(true)
       session.approve()
       session.presentInstallCredentials()
       await session.submit(try authorization())
-      XCTAssertEqual(environment.lastEncryptLinuxDisk, false)
+      XCTAssertEqual(environment.lastEncryptLinuxDisk, true)
     }
 
     func testAwaitingRecoveryRendersTheHandoffWarning() async throws {
@@ -1594,25 +2101,52 @@
       XCTAssertEqual(handoff.warning, PlainLanguage.encryptionChoiceNotRecorded)
     }
 
-    func testRecoveryRetrySubmitStillUsesTheSessionEncryptionChoice() async throws {
+    func testRecoveryRetrySubmitKeepsTheBuildEncryptionSetting() async throws {
+      for allowsEncryption in [true, false] {
+        let environment = MockInstallerEnvironment()
+        environment.executeResults = [
+          .failure(EngineXPCSubmissionError.recoveryAuthorizationFailed),
+          .success(MockInstallerEnvironment.recoveryCompletion),
+        ]
+        let session = InstallerSession(
+          environment: environment, allowsEncryption: allowsEncryption)
+        await session.inspect()
+        await session.continueToPlan()
+        session.continueToPlanReview()
+        session.setAcknowledged(true)
+        session.approve()
+        session.presentInstallCredentials()
+        await session.submit(try authorization())
+        session.presentRecoveryRetryCredentials()
+        await session.submit(try authorization())
+        XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)
+        XCTAssertEqual(environment.lastEncryptLinuxDisk, allowsEncryption)
+      }
+    }
+
+    func testSessionConsumesSharedIncrementalJournalUpdatesWithoutDuplicateParsing() async throws {
+      let lines = try JournalFixture.lines()
       let environment = MockInstallerEnvironment()
-      environment.executeResults = [
-        .failure(EngineXPCSubmissionError.recoveryAuthorizationFailed),
-        .success(MockInstallerEnvironment.recoveryCompletion),
-      ]
+      environment.journalChunks = lines
+      environment.executeResults = [.success(MockInstallerEnvironment.recoveryCompletion)]
+
       let session = InstallerSession(environment: environment)
       await session.inspect()
       await session.continueToPlan()
       session.continueToPlanReview()
-      session.setEncryptLinuxDisk(false)
       session.setAcknowledged(true)
       session.approve()
       session.presentInstallCredentials()
       await session.submit(try authorization())
-      session.presentRecoveryRetryCredentials()
-      await session.submit(try authorization())
-      XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)
-      XCTAssertEqual(environment.lastEncryptLinuxDisk, false)
+
+      XCTAssertFalse(session.journal.degraded)
+      XCTAssertEqual(session.journal.completion, .awaitingRecovery)
+      XCTAssertEqual(session.journal.checkpoints.count, 3)
+      XCTAssertEqual(
+        session.journal.decodedLineCount,
+        lines.count,
+        "Session must apply shared incremental updates without re-parsing prior lines"
+      )
     }
   }
 
@@ -1693,7 +2227,6 @@
     private(set) var prepareCount = 0
     private(set) var lastOperation: InstallOperationKind?
     private(set) var lastEncryptLinuxDisk: Bool?
-    private(set) var storedEncryptLinuxDisk = true
     private var approved = false
 
     var hasApprovedPlan: Bool { approved }
@@ -1817,10 +2350,6 @@
     func requestShutdown() -> Bool {
       requestShutdownCount += 1
       return shutdownAccepted
-    }
-
-    func setEncryptLinuxDisk(_ encrypt: Bool) {
-      storedEncryptLinuxDisk = encrypt
     }
 
     func prefetchPayload(

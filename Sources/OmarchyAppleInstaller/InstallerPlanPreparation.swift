@@ -7,6 +7,7 @@
     case unsupportedDevice(String)
     case inventoryUnavailable
     case engineVersionUnavailable
+    case trappedMacOSContainer(partitionSizeBytes: UInt64, containerCeilingBytes: UInt64)
   }
 
   public protocol InstallerPlanExecuting: Sendable {
@@ -70,18 +71,30 @@
 
   public struct InstallerPlanPreparationCoordinator: Sendable {
     private let trustCore: AppleInstallerTrustCore
-    private let planner: any InstallerPlanExecuting
+    private let planner: (any InstallerPlanExecuting)?
+    private let nativePlanner: NativeInstallPlanner
     private let reviewCoordinator: InstallerPlanReviewCoordinator
 
+    /// Defaults to native Swift planning via `NativeInstallPlanner`, eliminating
+    /// the catalog engine tarball unpack during planning and committed replans.
     public init() {
       trustCore = AppleInstallerTrustCore()
-      planner = PinnedAsahiEngineExecutor()
+      planner = nil
+      nativePlanner = NativeInstallPlanner()
       reviewCoordinator = InstallerPlanReviewCoordinator()
     }
 
-    init(planner: any InstallerPlanExecuting) {
+    public init(nativePlanner: NativeInstallPlanner) {
+      trustCore = AppleInstallerTrustCore()
+      planner = nil
+      self.nativePlanner = nativePlanner
+      reviewCoordinator = InstallerPlanReviewCoordinator()
+    }
+
+    public init(planner: any InstallerPlanExecuting) {
       trustCore = AppleInstallerTrustCore()
       self.planner = planner
+      nativePlanner = NativeInstallPlanner()
       reviewCoordinator = InstallerPlanReviewCoordinator()
     }
 
@@ -128,13 +141,23 @@
         expectedDigest: engine.artifact.expectedDigest,
         expectedSizeBytes: engine.artifact.expectedSizeBytes
       )
-      let planningTranscript = try await planner.plan(
-        archive,
-        request: planRequest,
-        identity: planIdentity,
-        repairManifestURL: request.release.assets.repairManifest?.fileURL,
-        in: request.scratchDirectory
-      )
+      let planningTranscript: Data
+      if let planner {
+        planningTranscript = try await planner.plan(
+          archive,
+          request: planRequest,
+          identity: planIdentity,
+          repairManifestURL: request.release.assets.repairManifest?.fileURL,
+          in: request.scratchDirectory
+        )
+      } else {
+        planningTranscript = try nativePlanner.plan(
+          inspectionTranscript: request.inspectionTranscript,
+          request: planRequest,
+          identity: planIdentity,
+          deviceIdentifier: deviceIdentifier
+        )
+      }
       let review = try reviewCoordinator.prepare(
         InstallerPlanReviewRequest(
           host: request.host,
@@ -151,7 +174,9 @@
         catalogSignature: request.release.catalogDocuments.signature,
         trustRoot: request.configuration.trustRoot,
         validationTime: request.validationTime,
-        previouslyAcceptedCatalog: request.previouslyAcceptedCatalog
+        expectedChannel: request.release.channel.rawValue,
+        previouslyAcceptedCatalog: request.previouslyAcceptedCatalog,
+        isSealedCatalog: request.configuration.sealedCatalogDocuments != nil
       )
       return PreparedInstallerPlanExecution(
         review: review,

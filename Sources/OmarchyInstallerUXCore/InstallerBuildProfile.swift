@@ -32,6 +32,16 @@
     public var allowsEncryption: Bool { self != .privatePlain }
     public var showsReleaseChannels: Bool { self == .standard }
 
+    /// Single source of truth connecting the build profile with
+    /// `InstallerVersionPolicy.current(bundle:)`. Non-standard profiles opt
+    /// into `.skipWhenUnknown`; `.standard` defers to
+    /// `InstallerVersionPolicy.current(bundle:)` so packaged `.app` builds and
+    /// suffixed versions fail closed while bare SwiftPM test runs stay usable.
+    public func installerVersionPolicy(bundle: Bundle = .main) -> InstallerVersionPolicy {
+      guard self == .standard else { return .skipWhenUnknown }
+      return InstallerVersionPolicy.current(bundle: bundle)
+    }
+
     public var workspaceName: String {
       switch self {
       case .standard: InstallerProductIdentity.appIdentifier

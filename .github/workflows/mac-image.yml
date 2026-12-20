@@ -1,12 +1,17 @@
-name: Mac image (edge)
+name: Mac image
 
-# Builds the public Apple Silicon image from the edge channel as it is now
-# (image-builder channel mode: the pinned edge omarchy.db, every package
-# checked against it and the Omarchy package key) with the native Recovery app
-# built from this checkout (recovery-app.yml), runs the release guard, and
-# keeps the image, its records and a build provenance attestation as workflow
-# artifacts. It publishes nothing: no release, no catalog, no upload. It uses
-# no secrets, takes no inputs, and never runs for pull requests.
+# Builds the public Apple Silicon image for a lane from its channel as it is
+# now (image-builder channel mode: the pinned omarchy.db of the lane, every
+# package checked against it and the Omarchy package key) with the native
+# Recovery app built from this checkout (recovery-app.yml), runs the release
+# guard, and keeps the image, its records and a build provenance attestation as
+# workflow artifacts. It publishes nothing: no release, no catalog, no upload.
+# It uses no secrets and never runs for pull requests.
+#
+# The lane is edge by default. An rc or stable image takes its release tag
+# (v4.5.0-rc2, v4.5.0)
+# and Mac revision: it is built from the RC channel with the clean runtime of
+# that release and named from the tag (image-builder/bin/mac-image-check name).
 #
 # The installer finishes every public install with the native Recovery app
 # (its handoff needs the app's install configuration on the stub), so the
@@ -20,12 +25,39 @@ name: Mac image (edge)
 # image installs). A caller grants contents: read, id-token: write and
 # attestations: write; the attestation's signer workflow is this file either
 # way, which is what the upload checks.
+#
+# builder-ref builds with an earlier image-builder from main instead of this
+# one: a 4.5 rc or stable respin, whose runtime's Apple template still names
+# [asahi-alarm], takes the last builder that pins it (format 2 inputs
+# records), the commit before omacom/omarchy-mac-installer#225 merged. An edge
+# image always builds with this one.
 
 on:
   workflow_call:
+    inputs:
+      lane:
+        description: The lane to build, edge, rc or stable
+        type: string
+        default: edge
+      release-tag:
+        description: An rc or stable image's release tag (v4.5.0-rc2, v4.5.0); empty for edge
+        type: string
+        default: ''
+      mac-revision:
+        description: An rc or stable image's Mac revision (1 to 999); empty for 1
+        type: string
+        default: ''
+      builder-ref:
+        description: An rc or stable respin's main commit (full sha) whose image-builder builds the image; empty for this checkout's
+        type: string
+        default: ''
+      dry-run:
+        description: Dry-run build (uses a run-scoped concurrency group so dry runs never evict real builds)
+        type: boolean
+        default: false
     outputs:
       name:
-        description: The image name and artifact name, omarchy-mac-edge-<YYYY.MM.DD>-<package set id>-<image id>
+        description: The image name and artifact name, omarchy-mac-edge-<YYYY.MM.DD>-<package set id>-<image id> or omarchy-mac-<X.Y.Z[-rcN]>-r<revision>-<YYYY.MM.DD>-<package set id>
         value: ${{ jobs.build.outputs.name }}
       payload:
         description: The image zip's file name
@@ -33,13 +65,38 @@ on:
       sha256:
         description: The image zip's sha256
         value: ${{ jobs.build.outputs.sha256 }}
+      built-at:
+        description: UTC unix timestamp when the image build completed (monotonic per lane)
+        value: ${{ jobs.build.outputs.built-at }}
   workflow_dispatch:
+    inputs:
+      lane:
+        description: The lane to build
+        type: choice
+        options: [edge, rc, stable]
+        default: edge
+      release-tag:
+        description: An rc or stable image's release tag (v4.5.0-rc2, v4.5.0); empty for edge
+        type: string
+        default: ''
+      mac-revision:
+        description: An rc or stable image's Mac revision (1 to 999); empty for 1
+        type: string
+        default: ''
+      builder-ref:
+        description: An rc or stable respin's main commit (full sha) whose image-builder builds the image; empty for this checkout's
+        type: string
+        default: ''
+      dry-run:
+        description: Dry-run build (uses a run-scoped concurrency group so dry runs never evict real builds)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: mac-image-edge
+  group: mac-image-${{ inputs.lane || 'edge' }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
   cancel-in-progress: false
 
 defaults:
@@ -47,8 +104,34 @@ defaults:
     shell: bash
 
 jobs:
+  check:
+    name: Check the lane and builder
+    # The build's own condition: nothing is built for a run that builds no image.
+    if: >-
+      github.repository == 'omacom/omarchy-mac-installer' &&
+      github.event_name != 'pull_request' &&
+      github.event_name != 'pull_request_target' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Refuse a lane or builder the build would refuse
+        env:
+          LANE: ${{ inputs.lane || 'edge' }}
+          BUILDER_REF: ${{ inputs.builder-ref }}
+        run: |
+          set -euo pipefail
+          # Before the Recovery app's macOS job, which takes up to 15 minutes.
+          [[ $LANE == edge || $LANE == rc || $LANE == stable ]] || { echo "::error::the lane must be edge, rc or stable, not $LANE"; exit 1; }
+          if [[ -n $BUILDER_REF ]]; then
+            [[ $BUILDER_REF =~ ^[0-9a-f]{40}$ ]] || { echo "::error::builder-ref must be a full commit sha, not $BUILDER_REF"; exit 1; }
+            [[ $LANE != edge ]] || { echo "::error::builder-ref builds an rc or stable respin only; an edge image builds with main's builder"; exit 1; }
+          fi
+
   recovery:
     name: Native Recovery app
+    needs: check
     # The build's own condition: nothing is built for a run that builds no image.
     if: >-
       github.repository == 'omacom/omarchy-mac-installer' &&
@@ -60,7 +143,7 @@ jobs:
       contents: read
 
   build:
-    name: Build the edge image
+    name: Build the ${{ inputs.lane || 'edge' }} image
     needs: recovery
     # Namespace's runners are ours: nothing a pull request starts reaches
     # them, and a build starts only from main, as the acceptance of its image.
@@ -76,14 +159,34 @@ jobs:
     timeout-minutes: 90
     env:
       RECOVERY_SHA256: ${{ needs.recovery.outputs.manifest-sha256 }}
+      LANE: ${{ inputs.lane || 'edge' }}
+      RELEASE_TAG: ${{ inputs.release-tag }}
+      MAC_REVISION: ${{ inputs.mac-revision }}
+      BUILDER_REF: ${{ inputs.builder-ref }}
     outputs:
       name: ${{ steps.stage.outputs.name }}
       payload: ${{ steps.stage.outputs.payload }}
       sha256: ${{ steps.stage.outputs.sha256 }}
+      built-at: ${{ steps.stage.outputs.built-at }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ inputs.builder-ref }}
+          fetch-depth: ${{ inputs.builder-ref == '' && '1' || '0' }}
           persist-credentials: false
+
+      - name: Check the builder
+        run: |
+          set -euo pipefail
+          # Every builder this job runs is on main: an earlier one, never a branch's,
+          # and for an rc or stable respin only.
+          if [[ -n $BUILDER_REF ]]; then
+            [[ $BUILDER_REF =~ ^[0-9a-f]{40}$ ]] || { echo "::error::builder-ref must be a full commit sha, not $BUILDER_REF"; exit 1; }
+            [[ $LANE == rc || $LANE == stable ]] || { echo "::error::builder-ref builds an rc or stable respin only, not $LANE"; exit 1; }
+            [[ $(git rev-parse HEAD) == "$BUILDER_REF" ]] && git merge-base --is-ancestor HEAD origin/main ||
+              { echo "::error::builder-ref $BUILDER_REF is not a commit on main"; exit 1; }
+          fi
+          echo "builder: $(git rev-parse HEAD)"
 
       - name: Record the host
         run: |
@@ -125,10 +228,13 @@ jobs:
           grep -Fxq "recovery_app_manifest_sha256=$RECOVERY_SHA256" "$WORK/recovery-input/source.txt"
           cp "$WORK/recovery-input/source.txt" "$WORK/evidence/recovery-source.txt"
 
-      - name: Resolve the edge inputs
+      - name: Resolve the lane's inputs
         run: |
           set -euo pipefail
-          bash image-builder/bin/mac-image-inputs resolve "$WORK/inputs" --channel-set --channel edge \
+          # The builder refuses a lane it does not enable and a tag that is not the lane's.
+          [[ $LANE == edge || $LANE == rc || $LANE == stable ]] || { echo "::error::the lane must be edge, rc or stable, not $LANE"; exit 1; }
+          bash image-builder/bin/mac-image-inputs resolve "$WORK/inputs" --channel-set --channel "$LANE" \
+            ${RELEASE_TAG:+--release-tag "$RELEASE_TAG"} ${MAC_REVISION:+--mac-revision "$MAC_REVISION"} \
             --recovery-app "$WORK/recovery" --cache "$WORK/cache"
           tee "$WORK/evidence/inputs" <"$WORK/inputs"
           grep -Fxq "recovery_app_manifest_sha256=$RECOVERY_SHA256" "$WORK/inputs" ||
@@ -147,7 +253,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" "$WORK/out" "$WORK/cache"
           # Both hold a channel image to the native Recovery app: pinned, declared and in the ESP.
           for check in provenance descriptor; do
-            python3 image-builder/bin/mac-image-check "$check" edge "$WORK/out"
+            python3 image-builder/bin/mac-image-check "$check" "$LANE" "$WORK/out"
           done
           jq -e '.os_list[0].recovery_gui == "omarchy-native-v1"' "$WORK/out/installer_data.json" >/dev/null
           # Channel packages were verified after install from pacman's cache (builder/channel_set.py verify-installed).
@@ -169,7 +275,7 @@ jobs:
         id: stage
         run: |
           set -euo pipefail
-          name=$(python3 image-builder/bin/mac-image-check name edge "$WORK/out")
+          name=$(python3 image-builder/bin/mac-image-check name "$LANE" "$WORK/out")
           stage=$WORK/stage/$name
           mkdir -p "$stage"
           zip=$(cd "$WORK/out" && ls ./*.zip)
@@ -177,9 +283,11 @@ jobs:
           mv "$WORK/out/$zip" "$stage/"
           (cd "$stage" && sha256sum "$zip" >"$zip.sha256")
           sha256=$(cut -d' ' -f1 "$stage/$zip.sha256")
-          [[ $zip =~ ^omarchy-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-aarch64-apple-silicon-mac-edge-os-package\.zip$ && $sha256 =~ ^[0-9a-f]{64}$ ]]
-          # The name ends in the zip's image id, so each build gets its own release.
-          [[ $name == *-"${sha256:0:12}" ]] || { echo "::error::$name does not name the zip's sha256 $sha256"; exit 1; }
+          [[ $zip =~ ^omarchy-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-aarch64-apple-silicon-mac-[a-z]+-os-package\.zip$ &&
+            $zip == *-mac-"$LANE"-os-package.zip && $sha256 =~ ^[0-9a-f]{64}$ ]]
+          # An edge name ends in the zip's image id, so each build gets its own
+          # release; an rc or stable name is its tag and revision, and a respin takes the next.
+          [[ $LANE != edge || $name == *-"${sha256:0:12}" ]] || { echo "::error::$name does not name the zip's sha256 $sha256"; exit 1; }
           for file in installer_data.json IMAGE PROVENANCE INSPECTION inputs; do
             cp "$WORK/out/$file" "$stage/"
           done
@@ -190,13 +298,14 @@ jobs:
             echo "stage=$stage"
             echo "payload=$zip"
             echo "sha256=$sha256"
+            echo "built-at=$(date -u +%s)"
           } >>"$GITHUB_OUTPUT"
           {
             echo "### \`$name\`"
             echo '```'
             echo "payload $zip, $(stat -c %s "$stage/$zip") bytes"
             echo "sha256  $sha256"
-            grep -E '^(channel_set|omarchy_db_sha256|recovery_app_manifest_sha256|package_set_sha256|built|builder_commit)=' "$stage/IMAGE"
+            grep -E '^(channel_set|omarchy_db_sha256|release_tag|mac_revision|recovery_app_manifest_sha256|package_set_sha256|built|builder_commit)=' "$stage/IMAGE"
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
 

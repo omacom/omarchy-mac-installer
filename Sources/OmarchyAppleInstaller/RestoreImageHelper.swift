@@ -35,10 +35,7 @@
     /// intermediate and the leaf's Developer ID Application marker) of the
     /// app's team, not just any Apple-issued certificate with that team.
     public static func developerIDRequirement(team: String) -> String {
-      "anchor apple generic and identifier \"\(identifier)\""
-        + " and certificate 1[field.1.2.840.113635.100.6.2.6]"
-        + " and certificate leaf[field.1.2.840.113635.100.6.1.13]"
-        + " and certificate leaf[subject.OU] = \"\(team)\""
+      HelperCodeSigningIdentity.developerIDRequirement(identifier: identifier, team: team)
     }
 
     /// An ad hoc build is identified by its exact code hash: an ad hoc
@@ -82,15 +79,7 @@
     }
 
     static func teamIdentifier(inClientRequirement client: String) -> String? {
-      let prefix =
-        "anchor apple generic and identifier \"\(InstallerProductIdentity.appIdentifier)\""
-        + " and certificate leaf[subject.OU] = \""
-      guard client.hasPrefix(prefix), client.hasSuffix("\"") else { return nil }
-      let team = String(client.dropFirst(prefix.count).dropLast())
-      guard team.range(of: "\\A[A-Z0-9]{10}\\z", options: .regularExpression) != nil else {
-        return nil
-      }
-      return team
+      HelperCodeSigningIdentity.teamIdentifier(inClientRequirement: client)
     }
 
     /// Checks the signature of `file` against `requirement` with codesign, strictly.

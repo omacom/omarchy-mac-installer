@@ -119,7 +119,125 @@ def canonical_member(member):
     return member
 
 
-def rebuild(checkout, base, output):
+def should_exclude_member(member_name, excluded_members):
+    """Delegate exclusion matching to verify-source-lock.py so rules stay unified."""
+    return VERIFY.should_exclude_member(member_name, excluded_members)
+
+
+def resolve_exclude_members(
+    lock=None,
+    cli_exclude_members=(),
+    *,
+    overlay_names=(),
+    delta_names=(),
+    macho_paths=None,
+):
+    macho_set = set(MACHO.inventory()) if macho_paths is None else set(macho_paths)
+    lock_excluded = ()
+    if lock is not None:
+        lock_excluded = VERIFY.require_exclude_members(lock, macho_paths=macho_set)
+    cli_excluded = VERIFY.validate_exclude_member_paths(
+        list(cli_exclude_members), macho_paths=macho_set
+    )
+    combined = frozenset(lock_excluded) | frozenset(cli_excluded)
+    if not combined:
+        return frozenset()
+    for macho in sorted(macho_set):
+        if VERIFY.should_exclude_member(macho, combined):
+            raise ValueError('exclude_members cannot exclude native Mach-O: ' + macho)
+    overlay_conflict = sorted(combined & set(overlay_names))
+    if overlay_conflict:
+        raise ValueError(
+            'exclude_members conflicts with overlay: ' + ', '.join(overlay_conflict)
+        )
+    delta_conflict = sorted(combined & set(delta_names))
+    if delta_conflict:
+        raise ValueError(
+            'exclude_members conflicts with upstream_delta: ' + ', '.join(delta_conflict)
+        )
+    return combined
+
+
+def repack_archive(
+    base_bytes,
+    overlay,
+    output,
+    *,
+    exclude_members=(),
+    macho_paths=None,
+    verify_macho=True,
+):
+    macho_dict = MACHO.inventory() if macho_paths is None else dict(macho_paths)
+    excluded = resolve_exclude_members(
+        None,
+        exclude_members,
+        overlay_names=overlay.keys(),
+        macho_paths=set(macho_dict),
+    )
+    with tarfile.open(fileobj=io.BytesIO(base_bytes), mode='r:gz') as archive:
+        members = archive.getmembers()
+        excluded_indices = (
+            VERIFY.collect_excluded_member_indices(members, excluded) if excluded else set()
+        )
+        if excluded_indices:
+            for idx in sorted(excluded_indices):
+                member = members[idx]
+                if member.isfile():
+                    header = archive.extractfile(member).read(4)
+                    if MACHO.is_macho(header):
+                        canon = VERIFY.canonicalize_archive_member(member.name)
+                        raise ValueError(
+                            'exclude_members cannot exclude native Mach-O: ' + canon
+                        )
+        output.parent.mkdir(parents=True, exist_ok=True)
+        # Open with 'xb' before arming cleanup so FileExistsError never deletes an existing output.
+        raw = output.open('xb')
+        created_output = True
+        try:
+            with raw, gzip.GzipFile(
+                filename='', mode='wb', fileobj=raw, mtime=0, compresslevel=9
+            ) as gz:
+                with tarfile.open(fileobj=gz, mode='w|', format=tarfile.PAX_FORMAT) as result:
+                    for idx, member in enumerate(members):
+                        if idx in excluded_indices:
+                            continue
+                        name = member.name.removeprefix('./')
+                        if name in overlay or (name.startswith('._') and name[2:] in overlay):
+                            continue
+                        if '__pycache__' in name and any(Path(p).stem in name for p in overlay):
+                            continue
+                        result.addfile(
+                            canonical_member(member),
+                            archive.extractfile(member) if member.isfile() else None,
+                        )
+                    for name, content in sorted(overlay.items()):
+                        member = tarfile.TarInfo('./' + name)
+                        member.mode = 0o644
+                        member.mtime = 1786436181
+                        member.size = len(content)
+                        result.addfile(member, io.BytesIO(content))
+        except BaseException:
+            if created_output:
+                output.unlink(missing_ok=True)
+            raise
+    if excluded:
+        exclusion_findings = VERIFY.verify_archive_exclusions(output, sorted(excluded))
+        if exclusion_findings:
+            output.unlink(missing_ok=True)
+            raise ValueError(
+                'excluded archive members survived repack: ' + '; '.join(exclusion_findings)
+            )
+    if verify_macho:
+        findings = MACHO.verify(output, pinned=macho_dict)
+        if findings:
+            output.unlink(missing_ok=True)
+            raise ValueError(
+                'engine native code differs from the authenticated runtime: '
+                + '; '.join(findings)
+            )
+
+
+def rebuild(checkout, base, output, exclude_members=()):
     root = Path(__file__).resolve().parent
     data = base.read_bytes()
     lock = json.loads((root / 'source-lock.json').read_text())
@@ -166,26 +284,13 @@ def rebuild(checkout, base, output):
             if archive.extractfile('./' + name).read() != patched:
                 raise ValueError('bootstrap hook differs from the locked source patch: ' + source)
             overlay[name] = patched
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with output.open('xb') as raw, gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=0, compresslevel=9) as gz:
-            with tarfile.open(fileobj=gz, mode='w|', format=tarfile.PAX_FORMAT) as result:
-                for member in archive.getmembers():
-                    name = member.name.removeprefix('./')
-                    if name in overlay or (name.startswith('._') and name[2:] in overlay):
-                        continue
-                    if '__pycache__' in name and any(Path(p).stem in name for p in overlay):
-                        continue
-                    result.addfile(canonical_member(member), archive.extractfile(member) if member.isfile() else None)
-                for name, content in sorted(overlay.items()):
-                    member = tarfile.TarInfo('./' + name)
-                    member.mode = 0o644
-                    member.mtime = 1786436181
-                    member.size = len(content)
-                    result.addfile(member, io.BytesIO(content))
-    findings = MACHO.verify(output)
-    if findings:
-        output.unlink()
-        raise ValueError('engine native code differs from the authenticated runtime: ' + '; '.join(findings))
+    excluded = resolve_exclude_members(
+        lock,
+        exclude_members,
+        overlay_names=overlay.keys(),
+        delta_names=delta.keys(),
+    )
+    repack_archive(data, overlay, output, exclude_members=sorted(excluded))
     artifact = output.read_bytes()
     print(json.dumps({'file': str(output), 'size': len(artifact),
                       'sha256': sha256(artifact),
@@ -197,5 +302,12 @@ if __name__ == '__main__':
     parser.add_argument('checkout', type=Path, help='asahi-installer checkout at the locked commit')
     parser.add_argument('base', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument(
+        '--exclude-member',
+        action='append',
+        default=[],
+        dest='exclude_members',
+        help='Canonical relative archive path to strip from the .28 base archive (repeatable)',
+    )
     args = parser.parse_args()
-    rebuild(args.checkout.resolve(), args.base, args.output)
+    rebuild(args.checkout.resolve(), args.base, args.output, exclude_members=args.exclude_members)

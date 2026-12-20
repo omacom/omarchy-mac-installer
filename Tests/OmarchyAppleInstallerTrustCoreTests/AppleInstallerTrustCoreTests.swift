@@ -258,7 +258,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
       payload: fixture.payload,
       signature: fixture.signature,
       trustRoot: fixture.trustRoot,
-      now: now
+      now: now,
+      expectedChannel: nil
     )
 
     XCTAssertEqual(result.sequence, 7)
@@ -281,7 +282,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         payload: mutatedPayload,
         signature: fixture.signature,
         trustRoot: fixture.trustRoot,
-        now: now
+        now: now,
+        expectedChannel: nil
       )
     ) {
       XCTAssertEqual($0 as? SupportCatalogError, .invalidSignature)
@@ -315,7 +317,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         rawRepresentation: publicKey,
         expectedFingerprint: fingerprint
       ),
-      now: now
+      now: now,
+      expectedChannel: nil
     )
     guard case .admitted(let record) = catalog.admission(for: "apple,j314s")
     else {
@@ -344,7 +347,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
       payload: fixture.payload,
       signature: fixture.signature,
       trustRoot: fixture.trustRoot,
-      now: now.addingTimeInterval(10 * 365 * 86_400)
+      now: now.addingTimeInterval(10 * 365 * 86_400),
+      expectedChannel: nil
     )
 
     XCTAssertEqual(validated.sequence, 40)
@@ -361,7 +365,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
       payload: fixture.payload,
       signature: fixture.signature,
       trustRoot: fixture.trustRoot,
-      now: now.addingTimeInterval(-10 * 365 * 86_400)
+      now: now.addingTimeInterval(-10 * 365 * 86_400),
+      expectedChannel: nil
     )
 
     XCTAssertEqual(validated.sequence, 41)
@@ -380,7 +385,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         payload: fixture.payload,
         signature: fixture.signature,
         trustRoot: fixture.trustRoot,
-        now: now
+        now: now,
+        expectedChannel: nil
       )
     ) {
       XCTAssertEqual($0 as? SupportCatalogError, .expired)
@@ -399,7 +405,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         payload: fixture.payload,
         signature: fixture.signature,
         trustRoot: fixture.trustRoot,
-        now: now
+        now: now,
+        expectedChannel: nil
       )
     ) {
       XCTAssertEqual($0 as? SupportCatalogError, .invalidField("expiresAt"))
@@ -409,6 +416,185 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
   func testAnUnsupportedSchemaIsStillRejected() throws {
     let fixture = try makeCatalog(
       sequence: 44,
+      schemaVersion: 6,
+      includeExpiry: false
+    )
+
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: fixture.payload,
+        signature: fixture.signature,
+        trustRoot: fixture.trustRoot,
+        now: now,
+        expectedChannel: nil
+      )
+    ) {
+      XCTAssertEqual($0 as? SupportCatalogError, .unsupportedSchema(6))
+    }
+  }
+
+  // MARK: Frozen compatibility preamble & Schema 5
+
+  func testFrozenPreambleOnFutureSchemaSixTriggersOutdatedInstallerBeforeFullDecode() throws {
+    let privateKey = Curve25519.Signing.PrivateKey()
+    let publicKey = privateKey.publicKey.rawRepresentation
+    let trustRoot = try AppOwnedTrustRoot(
+      rawRepresentation: publicKey,
+      expectedFingerprint: "sha256:"
+        + SHA256.hash(data: publicKey).map { String(format: "%02x", $0) }.joined()
+    )
+    let downloadURL = "https://downloads.example.invalid/v1/installer/Omarchy-3.0.0.dmg"
+    // Deliberately omits `models`, `sequence`, and `issuedAt` to simulate a
+    // breaking future schema 6 where full Manifest decoding cannot succeed.
+    let payload = Data(
+      """
+      {"schemaVersion":6,"channel":"stable","installer":{"minimumVersion":"3.0.0","latestVersion":"3.0.0","downloadURL":"\(downloadURL)"},"futureManifestBody":{"v":6}}
+      """.utf8
+    )
+    let signature = try privateKey.signature(for: payload)
+
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: payload,
+        signature: signature,
+        trustRoot: trustRoot,
+        now: now,
+        expectedChannel: "stable",
+        currentInstallerVersion: InstallerVersion("2.5.0")
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? SupportCatalogError,
+        .installerOutdated(
+          current: InstallerVersion("2.5.0")!,
+          minimum: InstallerVersion("3.0.0")!,
+          downloadURL: URL(string: downloadURL)!
+        )
+      )
+    }
+
+    // An installer already at 3.0.0 still rejects unknown schema 6 cleanly.
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: payload,
+        signature: signature,
+        trustRoot: trustRoot,
+        now: now,
+        expectedChannel: "stable",
+        currentInstallerVersion: InstallerVersion("3.0.0")
+      )
+    ) { error in
+      XCTAssertEqual(error as? SupportCatalogError, .unsupportedSchema(6))
+    }
+
+    // Fail-closed production policy rejects unknown version instead of generic invalidPayload.
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: payload,
+        signature: signature,
+        trustRoot: trustRoot,
+        now: now,
+        expectedChannel: "stable",
+        currentInstallerVersion: nil,
+        installerVersionPolicy: .failClosed
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? SupportCatalogError,
+        .installerVersionUnavailable(
+          minimum: InstallerVersion("3.0.0")!,
+          downloadURL: URL(string: downloadURL)!
+        )
+      )
+    }
+
+    // A mismatched channel NEVER triggers a false upgrade prompt.
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: payload,
+        signature: signature,
+        trustRoot: trustRoot,
+        now: now,
+        expectedChannel: "edge",
+        currentInstallerVersion: InstallerVersion("2.5.0")
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? SupportCatalogError,
+        .channelMismatch(expected: "edge", found: "stable")
+      )
+    }
+
+    // An invalid signature NEVER triggers an upgrade prompt.
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: payload,
+        signature: Data(repeating: 0, count: 64),
+        trustRoot: trustRoot,
+        now: now,
+        expectedChannel: "stable",
+        currentInstallerVersion: InstallerVersion("2.5.0")
+      )
+    ) { error in
+      XCTAssertEqual(error as? SupportCatalogError, .invalidSignature)
+    }
+  }
+
+  func testFrozenPreambleOnSchemaFiveDecodeFailureSurfacesOutdatedInstaller() throws {
+    let privateKey = Curve25519.Signing.PrivateKey()
+    let publicKey = privateKey.publicKey.rawRepresentation
+    let trustRoot = try AppOwnedTrustRoot(
+      rawRepresentation: publicKey,
+      expectedFingerprint: "sha256:"
+        + SHA256.hash(data: publicKey).map { String(format: "%02x", $0) }.joined()
+    )
+    let downloadURL = "https://downloads.example.invalid/v1/installer/Omarchy-2.9.0.dmg"
+    // `models` has a breaking shape so full Manifest decode fails.
+    let payload = Data(
+      """
+      {"schemaVersion":5,"channel":"edge","sequence":100,"issuedAt":"2026-10-01T00:00:00Z","installer":{"minimumVersion":"2.9.0","latestVersion":"2.9.0","downloadURL":"\(downloadURL)"},"models":"reshaped"}
+      """.utf8
+    )
+    let signature = try privateKey.signature(for: payload)
+
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: payload,
+        signature: signature,
+        trustRoot: trustRoot,
+        now: now,
+        expectedChannel: "edge",
+        currentInstallerVersion: InstallerVersion("2.5.0")
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? SupportCatalogError,
+        .installerOutdated(
+          current: InstallerVersion("2.5.0")!,
+          minimum: InstallerVersion("2.9.0")!,
+          downloadURL: URL(string: downloadURL)!
+        )
+      )
+    }
+
+    // If the app already satisfies minimumVersion, full decode failure stays .invalidPayload.
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: payload,
+        signature: signature,
+        trustRoot: trustRoot,
+        now: now,
+        expectedChannel: "edge",
+        currentInstallerVersion: InstallerVersion("2.9.0")
+      )
+    ) { error in
+      XCTAssertEqual(error as? SupportCatalogError, .invalidPayload)
+    }
+  }
+
+  func testSchemaFiveRequiresChannelOnNonSealedFetchedCatalogsOnly() throws {
+    let fixture = try makeCatalog(
+      sequence: 55,
       schemaVersion: 5,
       includeExpiry: false
     )
@@ -418,10 +604,302 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         payload: fixture.payload,
         signature: fixture.signature,
         trustRoot: fixture.trustRoot,
-        now: now
+        now: now,
+        expectedChannel: "stable",
+        isSealedCatalog: false
       )
-    ) {
-      XCTAssertEqual($0 as? SupportCatalogError, .unsupportedSchema(5))
+    ) { error in
+      XCTAssertEqual(error as? SupportCatalogError, .invalidField("channel"))
+    }
+
+    let sealed = try core.validateSupportCatalog(
+      payload: fixture.payload,
+      signature: fixture.signature,
+      trustRoot: fixture.trustRoot,
+      now: now,
+      expectedChannel: "stable",
+      isSealedCatalog: true
+    )
+    XCTAssertEqual(sealed.schemaVersion, 5)
+    XCTAssertNil(sealed.channel)
+  }
+
+  func testSchemaFiveDecodesPerModelMinimumVersionAndPreviewNote() throws {
+    let signed = try makeSchemaFiveCatalog(
+      channel: "edge",
+      installerMinimum: "2.5.0",
+      installerLatest: "2.6.0",
+      models: [
+        (
+          device: "apple,j314s",
+          minimumInstallerVersion: nil,
+          previewNote: nil
+        ),
+        (
+          device: "apple,j715",
+          minimumInstallerVersion: "2.6.0",
+          previewNote: "Edge preview: expect missing hardware support."
+        ),
+      ]
+    )
+
+    let catalog = try core.validateSupportCatalog(
+      payload: signed.payload,
+      signature: signed.signature,
+      trustRoot: signed.trustRoot,
+      now: now,
+      expectedChannel: "edge"
+    )
+    XCTAssertEqual(catalog.schemaVersion, 5)
+    XCTAssertEqual(catalog.channel, "edge")
+    XCTAssertEqual(
+      catalog.effectiveMinimumInstallerVersion(for: "apple,j314s"),
+      InstallerVersion("2.5.0")
+    )
+    XCTAssertEqual(
+      catalog.effectiveMinimumInstallerVersion(for: "apple,j715"),
+      InstallerVersion("2.6.0")
+    )
+    guard case .admitted(let j715) = catalog.admission(for: "apple,j715") else {
+      return XCTFail("Expected apple,j715 to be admitted")
+    }
+    XCTAssertEqual(j715.minimumInstallerVersion, InstallerVersion("2.6.0"))
+    XCTAssertEqual(j715.previewNote, "Edge preview: expect missing hardware support.")
+  }
+
+  func testSchemaFiveRejectsModelMinimumAboveLatestOrEmptyPreviewNote() throws {
+    let aboveLatest = try makeSchemaFiveCatalog(
+      channel: "edge",
+      installerMinimum: "2.5.0",
+      installerLatest: "2.5.0",
+      models: [
+        (device: "apple,j715", minimumInstallerVersion: "2.6.0", previewNote: "Edge only")
+      ]
+    )
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: aboveLatest.payload,
+        signature: aboveLatest.signature,
+        trustRoot: aboveLatest.trustRoot,
+        now: now,
+        expectedChannel: "edge"
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? SupportCatalogError,
+        .invalidField("models[0].minimumInstallerVersion")
+      )
+    }
+
+    let emptyNote = try makeSchemaFiveCatalog(
+      channel: "edge",
+      installerMinimum: "2.5.0",
+      installerLatest: "2.5.0",
+      models: [
+        (device: "apple,j715", minimumInstallerVersion: nil, previewNote: "   ")
+      ]
+    )
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: emptyNote.payload,
+        signature: emptyNote.signature,
+        trustRoot: emptyNote.trustRoot,
+        now: now,
+        expectedChannel: "edge"
+      )
+    ) { error in
+      XCTAssertEqual(error as? SupportCatalogError, .invalidField("models[0].previewNote"))
+    }
+  }
+
+  func testSchemaFiveHardwareProfilesRespectCompiledCapabilityCeiling() throws {
+    let hardwareProfilesJSON = """
+      {
+        "chips": {
+          "0x8132": {"minMacOSVersion": "26.6"},
+          "0x8140": {"minMacOSVersion": "26.6"}
+        },
+        "boards": {
+          "apple,j715": {
+            "displayName": "MacBook Air 15-inch (M4, 2025)",
+            "chipIdentifier": "0x8132",
+            "minMacOSVersion": "26.6.2",
+            "cameraDaemons": ["appleh13camerad", "appleh16camerad"],
+            "ispSetfiles": [
+              {"sensorID": 2392, "configVersion": 572784902, "fileNameTag": "2224_01XX", "sizeBytes": 28660}
+            ]
+          },
+          "apple,j700": {
+            "displayName": "MacBook Neo (A18 Pro, 2026)",
+            "chipIdentifier": "0x8140",
+            "minMacOSVersion": "26.6",
+            "cameraDaemons": ["appleh16camerad"],
+            "ispSetfiles": []
+          },
+          "apple,j999": {
+            "displayName": "Unqualified Bring-up Mac",
+            "chipIdentifier": "0x8132",
+            "minMacOSVersion": "26.6.2",
+            "cameraDaemons": ["appleh16camerad"],
+            "ispSetfiles": []
+          }
+        },
+        "ipsws": [
+          {
+            "version": "26.6.2",
+            "minMacOSVersion": "26.0",
+            "minIBootVersion": "mBoot-18000.161.10",
+            "minSFRVersion": "25.7.83.0.0,0",
+            "expertOnly": false,
+            "deviceIdentifiers": ["apple,j715", "apple,j700"],
+            "url": "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"
+          }
+        ]
+      }
+      """
+    let signed = try makeSchemaFiveCatalog(
+      channel: "edge",
+      installerMinimum: "2.5.0",
+      installerLatest: "2.5.0",
+      models: [
+        (device: "apple,j715", minimumInstallerVersion: "2.5.0", previewNote: "Edge preview"),
+        (device: "apple,j700", minimumInstallerVersion: "2.3.17", previewNote: nil),
+      ],
+      hardwareProfilesJSON: hardwareProfilesJSON
+    )
+
+    let catalog = try core.validateSupportCatalog(
+      payload: signed.payload,
+      signature: signed.signature,
+      trustRoot: signed.trustRoot,
+      now: now,
+      expectedChannel: "edge"
+    )
+
+    // Admitted M4 board gets profile with compiled ceiling: NO custom boot args.
+    let j715 = try XCTUnwrap(catalog.resolvedHardwareProfile(for: "apple,j715"))
+    XCTAssertEqual(j715.profile.displayName, "MacBook Air 15-inch (M4, 2025)")
+    XCTAssertEqual(j715.chip?.minMacOSVersion, "26.6")
+    XCTAssertEqual(j715.profile.cameraDaemons, ["appleh13camerad", "appleh16camerad"])
+    XCTAssertEqual(j715.profile.ispSetfiles.first?.fileNameTag, "2224_01XX")
+    XCTAssertEqual(j715.ipsws.count, 1)
+    XCTAssertFalse(j715.allowsCustomBootArguments)
+
+    // Only compiled-in apple,j700 allows custom bputil boot arguments.
+    let j700 = try XCTUnwrap(catalog.resolvedHardwareProfile(for: "apple,j700"))
+    XCTAssertTrue(j700.allowsCustomBootArguments)
+
+    // Unqualified board present only in hardwareProfiles.boards is NEVER admitted.
+    XCTAssertEqual(
+      catalog.admission(for: "apple,j999"), .unsupported(deviceIdentifier: "apple,j999"))
+    XCTAssertNil(catalog.resolvedHardwareProfile(for: "apple,j999"))
+  }
+
+  func testSchemaFiveRejectsPrivilegeWideningAndCeilingViolationsInHardwareProfiles() throws {
+    let privilegeAttempt = try makeSchemaFiveCatalog(
+      channel: "edge",
+      installerMinimum: "2.5.0",
+      installerLatest: "2.5.0",
+      models: [
+        (device: "apple,j715", minimumInstallerVersion: nil, previewNote: nil)
+      ],
+      hardwareProfilesJSON: """
+        {
+          "boards": {
+            "apple,j715": {
+              "displayName": "MacBook Air 15-inch (M4, 2025)",
+              "minMacOSVersion": "26.6.2",
+              "allowCustomBootArguments": true
+            }
+          }
+        }
+        """
+    )
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: privilegeAttempt.payload,
+        signature: privilegeAttempt.signature,
+        trustRoot: privilegeAttempt.trustRoot,
+        now: now,
+        expectedChannel: "edge"
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? SupportCatalogError,
+        .invalidField("hardwareProfiles.boards.allowCustomBootArguments")
+      )
+    }
+
+    let evilDaemon = try makeSchemaFiveCatalog(
+      channel: "edge",
+      installerMinimum: "2.5.0",
+      installerLatest: "2.5.0",
+      models: [
+        (device: "apple,j715", minimumInstallerVersion: nil, previewNote: nil)
+      ],
+      hardwareProfilesJSON: """
+        {
+          "boards": {
+            "apple,j715": {
+              "displayName": "MacBook Air 15-inch (M4, 2025)",
+              "minMacOSVersion": "26.6.2",
+              "cameraDaemons": ["../sbin/sshd"]
+            }
+          }
+        }
+        """
+    )
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: evilDaemon.payload,
+        signature: evilDaemon.signature,
+        trustRoot: evilDaemon.trustRoot,
+        now: now,
+        expectedChannel: "edge"
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? SupportCatalogError,
+        .invalidField("hardwareProfiles.boards.apple,j715.cameraDaemons[0]")
+      )
+    }
+
+    let evilIPSW = try makeSchemaFiveCatalog(
+      channel: "edge",
+      installerMinimum: "2.5.0",
+      installerLatest: "2.5.0",
+      models: [
+        (device: "apple,j715", minimumInstallerVersion: nil, previewNote: nil)
+      ],
+      hardwareProfilesJSON: """
+        {
+          "ipsws": [
+            {
+              "version": "26.6.2",
+              "minMacOSVersion": "26.0",
+              "minIBootVersion": "mBoot-18000.161.10",
+              "minSFRVersion": "25.7.83.0.0,0",
+              "expertOnly": false,
+              "deviceIdentifiers": ["apple,j715"],
+              "url": "https://evil.example.com/UniversalMac_26.6.2.ipsw"
+            }
+          ]
+        }
+        """
+    )
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: evilIPSW.payload,
+        signature: evilIPSW.signature,
+        trustRoot: evilIPSW.trustRoot,
+        now: now,
+        expectedChannel: "edge"
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? SupportCatalogError,
+        .invalidField("hardwareProfiles.ipsws[0].url")
+      )
     }
   }
 
@@ -434,7 +912,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
       payload: fixture.payload,
       signature: fixture.signature,
       trustRoot: fixture.trustRoot,
-      now: now
+      now: now,
+      expectedChannel: nil
     )
 
     XCTAssertNil(validated.installerCompatibility)
@@ -452,7 +931,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
       payload: fixture.payload,
       signature: fixture.signature,
       trustRoot: fixture.trustRoot,
-      now: now
+      now: now,
+      expectedChannel: nil
     )
 
     let compatibility = try XCTUnwrap(validated.installerCompatibility)
@@ -479,7 +959,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         payload: fixture.payload,
         signature: fixture.signature,
         trustRoot: fixture.trustRoot,
-        now: now
+        now: now,
+        expectedChannel: nil
       )
     ) {
       XCTAssertEqual(
@@ -502,7 +983,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         payload: fixture.payload,
         signature: fixture.signature,
         trustRoot: fixture.trustRoot,
-        now: now
+        now: now,
+        expectedChannel: nil
       )
     ) {
       XCTAssertEqual(
@@ -529,7 +1011,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         payload: fixture.payload,
         signature: fixture.signature,
         trustRoot: fixture.trustRoot,
-        now: now
+        now: now,
+        expectedChannel: nil
       )
     ) {
       XCTAssertEqual(
@@ -569,7 +1052,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         rawRepresentation: publicKey,
         expectedFingerprint: fingerprint
       ),
-      now: now
+      now: now,
+      expectedChannel: nil
     )
 
     XCTAssertEqual(validated.sequence, 50)
@@ -587,7 +1071,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         payload: fixture.payload,
         signature: fixture.signature,
         trustRoot: fixture.trustRoot,
-        now: now
+        now: now,
+        expectedChannel: nil
       )
     ) {
       XCTAssertEqual($0 as? SupportCatalogError, .expired)
@@ -604,6 +1089,7 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         signature: older.signature,
         trustRoot: older.trustRoot,
         now: now,
+        expectedChannel: nil,
         previouslyAccepted: current.acceptedIdentity
       )
     ) {
@@ -629,6 +1115,7 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         signature: replacement.signature,
         trustRoot: replacement.trustRoot,
         now: now,
+        expectedChannel: nil,
         previouslyAccepted: first.acceptedIdentity
       )
     ) {
@@ -644,6 +1131,7 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
       signature: fixture.signature,
       trustRoot: fixture.trustRoot,
       now: now,
+      expectedChannel: nil,
       previouslyAccepted: first.acceptedIdentity
     )
 
@@ -802,7 +1290,8 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         rawRepresentation: publicKey,
         expectedFingerprint: fingerprint
       ),
-      now: now
+      now: now,
+      expectedChannel: nil
     )
   }
 
@@ -813,8 +1302,123 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
       payload: fixture.payload,
       signature: fixture.signature,
       trustRoot: fixture.trustRoot,
-      now: now
+      now: now,
+      expectedChannel: nil
     )
+  }
+
+  func testACatalogIsRefusedAtAnotherChannelsURL() throws {
+    let fixture = try makeCatalog(sequence: 9, channel: "edge")
+
+    let served = try core.validateSupportCatalog(
+      payload: fixture.payload,
+      signature: fixture.signature,
+      trustRoot: fixture.trustRoot,
+      now: now,
+      expectedChannel: "edge"
+    )
+    XCTAssertEqual(served.channel, "edge")
+
+    for destination in ["stable", "rc"] {
+      XCTAssertThrowsError(
+        try core.validateSupportCatalog(
+          payload: fixture.payload,
+          signature: fixture.signature,
+          trustRoot: fixture.trustRoot,
+          now: now,
+          expectedChannel: destination
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? SupportCatalogError,
+          .channelMismatch(expected: destination, found: "edge")
+        )
+      }
+    }
+  }
+
+  func testACatalogPublishedBeforeTheChannelFieldStillInstalls() throws {
+    let fixture = try makeCatalog(sequence: 9)
+
+    let validated = try core.validateSupportCatalog(
+      payload: fixture.payload,
+      signature: fixture.signature,
+      trustRoot: fixture.trustRoot,
+      now: now,
+      expectedChannel: "stable"
+    )
+
+    // Nothing to contradict: the field is signed, so an absent one means the
+    // catalog predates it rather than that someone removed it.
+    XCTAssertNil(validated.channel)
+    XCTAssertEqual(validated.sequence, 9)
+  }
+
+  func testAMalformedChannelIsRefusedEvenWithNothingToCompareAgainst() throws {
+    for declared in ["", "Edge", "edge-1", "rc ", "sTaBlE"] {
+      let fixture = try makeCatalog(sequence: 9, channel: declared)
+      XCTAssertThrowsError(
+        try core.validateSupportCatalog(
+          payload: fixture.payload,
+          signature: fixture.signature,
+          trustRoot: fixture.trustRoot,
+          now: now,
+          expectedChannel: nil
+        )
+      ) { error in
+        XCTAssertEqual(error as? SupportCatalogError, .invalidField("channel"))
+      }
+    }
+  }
+
+  func testAMacCannotReturnToTheCatalogThatOfferedItAfterItsWithdrawal() throws {
+    // Raising a board's floor withdraws it. The app must not then be talked
+    // back to the older catalog that still admitted it.
+    let offering = try makeCatalog(sequence: 10, channel: "rc")
+    let admitted = try core.validateSupportCatalog(
+      payload: offering.payload,
+      signature: offering.signature,
+      trustRoot: offering.trustRoot,
+      now: now,
+      expectedChannel: "rc"
+    )
+    guard case .admitted = admitted.admission(for: "apple,j314s") else {
+      return XCTFail("The M1 Pro must start out admitted")
+    }
+
+    let withdrawing = try makeCatalog(
+      sequence: 11,
+      channel: "rc",
+      withdrawing: ["apple,j314s"]
+    )
+    let withdrawn = try core.validateSupportCatalog(
+      payload: withdrawing.payload,
+      signature: withdrawing.signature,
+      trustRoot: withdrawing.trustRoot,
+      now: now,
+      expectedChannel: "rc",
+      previouslyAccepted: admitted.acceptedIdentity
+    )
+    XCTAssertEqual(
+      withdrawn.admission(for: "apple,j314s"),
+      .unsupported(deviceIdentifier: "apple,j314s")
+    )
+
+    XCTAssertThrowsError(
+      try core.validateSupportCatalog(
+        payload: offering.payload,
+        signature: offering.signature,
+        trustRoot: offering.trustRoot,
+        now: now,
+        expectedChannel: "rc",
+        previouslyAccepted: withdrawn.acceptedIdentity
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? SupportCatalogSequenceError,
+        .rollback(stored: 11, candidate: 10)
+      )
+    }
   }
 
   private func makeCatalog(
@@ -824,7 +1428,9 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
     expiresAt: Date? = nil,
     schemaVersion: Int = 1,
     includeExpiry: Bool = true,
-    installer: String? = nil
+    installer: String? = nil,
+    channel: String? = nil,
+    withdrawing: Set<String> = []
   ) throws -> CatalogFixture {
     let privateKey = Curve25519.Signing.PrivateKey()
     let issued = ISO8601DateFormatter().string(
@@ -836,7 +1442,7 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
     let models = [
       catalogModel(
         deviceIdentifier: "apple,j314s",
-        status: "enabled",
+        status: withdrawing.contains("apple,j314s") ? "disabled" : "enabled",
         evidence: evidence,
         withDelivery: schemaVersion >= 2
       ),
@@ -849,9 +1455,10 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
     ].joined(separator: ",")
     let expiryField = includeExpiry ? ",\"expiresAt\":\"\(expires)\"" : ""
     let installerField = installer.map { ",\"installer\":\($0)" } ?? ""
+    let channelField = channel.map { ",\"channel\":\"\($0)\"" } ?? ""
     let payload = Data(
       """
-      {"schemaVersion":\(schemaVersion),"sequence":\(sequence),"issuedAt":"\(issued)"\(expiryField)\(installerField),"models":[\(models)]}
+      {"schemaVersion":\(schemaVersion),"sequence":\(sequence),"issuedAt":"\(issued)"\(expiryField)\(channelField)\(installerField),"models":[\(models)]}
       """.utf8
     )
     let publicKey = privateKey.publicKey.rawRepresentation
@@ -1008,6 +1615,150 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
       )
     }
     return lines.joined(separator: "\n") + "\n"
+  }
+
+  private func makeSchemaFiveCatalog(
+    sequence: UInt64 = 60,
+    channel: String?,
+    installerMinimum: String?,
+    installerLatest: String? = nil,
+    models: [(device: String, minimumInstallerVersion: String?, previewNote: String?)],
+    hardwareProfilesJSON: String? = nil
+  ) throws -> CatalogFixture {
+    let privateKey = Curve25519.Signing.PrivateKey()
+    let publicKey = privateKey.publicKey.rawRepresentation
+    let fingerprint =
+      "sha256:"
+      + SHA256.hash(data: publicKey)
+      .map { String(format: "%02x", $0) }
+      .joined()
+    let issued = ISO8601DateFormatter().string(from: now.addingTimeInterval(-3_600))
+    let channelField = channel.map { ",\"channel\":\"\($0)\"" } ?? ""
+    let installerField =
+      installerMinimum.map { minimum in
+        let latest = installerLatest ?? minimum
+        return
+          ",\"installer\":{\"minimumVersion\":\"\(minimum)\",\"latestVersion\":\"\(latest)\",\"downloadURL\":\"https://downloads.example.invalid/v1/installer/Omarchy-\(latest).dmg\"}"
+      } ?? ""
+    let profilesField = hardwareProfilesJSON.map { ",\"hardwareProfiles\":\($0)" } ?? ""
+    let encodedModels = models.map { entry -> String in
+      let minField =
+        entry.minimumInstallerVersion.map { ",\"minimumInstallerVersion\":\"\($0)\"" } ?? ""
+      let noteField = entry.previewNote.map { ",\"previewNote\":\"\($0)\"" } ?? ""
+      return """
+        {"deviceIdentifier":"\(entry.device)","status":"enabled","asahiInstallerTag":"v0.9.2","asahiInstallerRevision":"\(String(repeating: "a", count: 40))","asahiInstallerDataRevision":"\(String(repeating: "b", count: 40))","downstreamRevision":"\(String(repeating: "c", count: 40))","engineVersion":"v0.9.2-omarchy.28","engineDigest":"sha256:\(String(repeating: "d", count: 64))","metadataDigest":"sha256:\(String(repeating: "e", count: 64))","payloadDigest":"sha256:\(String(repeating: "f", count: 64))","evidenceRevision":"evidence-s5","engineArtifact":{"sourceURL":"https://downloads.example.invalid/v1/engine/v0.9.2-omarchy.28/engine.tar.gz","fileName":"engine.tar.gz","sizeBytes":10},"metadataArtifact":{"sourceURL":"https://downloads.example.invalid/v1/releases/img/installer_data.json","fileName":"installer_data.json","sizeBytes":10},"payloadArtifact":{"sourceURL":"https://downloads.example.invalid/v1/releases/img/payload.zip","fileName":"payload.zip","sizeBytes":10}\(minField)\(noteField)}
+        """
+    }
+    let payload = Data(
+      """
+      {"schemaVersion":5\(channelField),"sequence":\(sequence),"issuedAt":"\(issued)"\(installerField)\(profilesField),"models":[\(encodedModels.joined(separator: ","))]}
+      """.utf8
+    )
+    return CatalogFixture(
+      payload: payload,
+      signature: try privateKey.signature(for: payload),
+      trustRoot: try AppOwnedTrustRoot(
+        rawRepresentation: publicKey,
+        expectedFingerprint: fingerprint
+      )
+    )
+  }
+
+  func testHardwareProfilesValidationMatchesPythonSupportedModels() throws {
+    let repoRoot = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let scriptsDir = repoRoot.appendingPathComponent("scripts", isDirectory: true)
+    let validProfiles =
+      #"{"chips":{"0x8132":{"minMacOSVersion":"15.1"}},"#
+      + #""boards":{"apple,j715":{"displayName":"MacBook Air","chipIdentifier":"0x8132","#
+      + #""minMacOSVersion":"15.3","cameraDaemons":["appleh13camerad","appleh16camerad"],"#
+      + #""ispSetfiles":[{"sensorID":1,"configVersion":0,"fileNameTag":"imx958","#
+      + #""sizeBytes":4096}]}},"ipsws":[{"version":"15.3.1","minMacOSVersion":"15.3","#
+      + #""minIBootVersion":"iBoot-11881.81.4","minSFRVersion":"24.4.120,2","#
+      + #""expertOnly":false,"deviceIdentifiers":["apple,j715"],"#
+      + #""url":"https://updates.cdn-apple.com/2025/UniversalMac_15.3.1_Restore.ipsw"}]}"#
+    let cases: [(name: String, profilesJSON: String, expectValid: Bool)] = [
+      ("valid_profiles", validProfiles, true),
+      (
+        "unknown_camera_daemon",
+        #"{"boards":{"apple,j715":{"displayName":"MacBook Air","minMacOSVersion":"15.3","#
+          + #""cameraDaemons":["appleh99camerad"]}}}"#,
+        false
+      ),
+      (
+        "non_apple_ipsw_host",
+        #"{"ipsws":[{"version":"15.3.1","minMacOSVersion":"15.3","#
+          + #""minIBootVersion":"iBoot-11881.81.4","minSFRVersion":"24.4.120","#
+          + #""url":"https://downloads.example.invalid/Restore.ipsw"}]}"#,
+        false
+      ),
+      ("forbidden_privilege_key", #"{"allowCustomBootArguments":true}"#, false),
+      (
+        "oversized_setfile",
+        #"{"boards":{"apple,j715":{"displayName":"MacBook Air","minMacOSVersion":"15.3","#
+          + #""ispSetfiles":[{"sensorID":1,"configVersion":0,"fileNameTag":"imx958","#
+          + #""sizeBytes":16777217}]}}}"#,
+        false
+      ),
+    ]
+
+    let core = AppleInstallerTrustCore()
+    for testCase in cases {
+      let fixture = try makeSchemaFiveCatalog(
+        sequence: 10,
+        channel: "edge",
+        installerMinimum: "2.5.0",
+        installerLatest: "2.6.0",
+        models: [(device: "apple,j715", minimumInstallerVersion: nil, previewNote: nil)],
+        hardwareProfilesJSON: testCase.profilesJSON
+      )
+      let swiftAccepted: Bool
+      do {
+        _ = try core.validateSupportCatalog(
+          payload: fixture.payload,
+          signature: fixture.signature,
+          trustRoot: fixture.trustRoot,
+          now: now,
+          expectedChannel: "edge",
+          currentInstallerVersion: InstallerVersion("2.6.0")
+        )
+        swiftAccepted = true
+      } catch {
+        swiftAccepted = false
+      }
+
+      let process = Process()
+      process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+      process.arguments = [
+        "python3",
+        "-c",
+        """
+        import json, sys
+        sys.path.insert(0, sys.argv[1])
+        import supported_models
+        doc = json.loads(sys.stdin.read())
+        errs = supported_models.hardware_profiles_errors(
+            doc, schema_version=doc.get("schemaVersion")
+        )
+        sys.exit(0 if not errs else 1)
+        """,
+        scriptsDir.path,
+      ]
+      let stdinPipe = Pipe()
+      process.standardInput = stdinPipe
+      process.standardOutput = Pipe()
+      process.standardError = Pipe()
+      try process.run()
+      stdinPipe.fileHandleForWriting.write(fixture.payload)
+      try stdinPipe.fileHandleForWriting.close()
+      process.waitUntilExit()
+      let pythonAccepted = (process.terminationStatus == 0)
+
+      XCTAssertEqual(swiftAccepted, testCase.expectValid, "Swift mismatch on \(testCase.name)")
+      XCTAssertEqual(pythonAccepted, swiftAccepted, "Python/Swift drift on \(testCase.name)")
+    }
   }
 
   private func lengthPrefixedDigest(

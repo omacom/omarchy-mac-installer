@@ -533,6 +533,7 @@ those exact bytes must be what gets published under \`\$TAG\`, forever.
 ## 4. Build the app
 
 \`\`\`bash
+OMARCHY_DEVELOPER_BUILD=1 \\
 OMARCHY_APP_VERSION=$app_version \\
 OMARCHY_APP_BUILD_NUMBER=$build_number \\
 OMARCHY_APP_SIGNING_IDENTITY="<Developer ID Application SHA-1 fingerprint>" \\
@@ -621,7 +622,7 @@ NEXTSTEPS
   echo "  4. OWNER: ephemeral-key signing ritual (mint in a 0700 mktemp dir,"
   echo "     sign, write release.json, verify -> catalog_signature=passed,"
   echo "     destroy the key). Section 3 of NEXT-STEPS.md."
-  echo "  5. build: OMARCHY_APP_VERSION=$app_version OMARCHY_APP_BUILD_NUMBER=$build_number \\"
+  echo "  5. build: OMARCHY_DEVELOPER_BUILD=1 OMARCHY_APP_VERSION=$app_version OMARCHY_APP_BUILD_NUMBER=$build_number \\"
   echo "       OMARCHY_TEAM_ID=$team_id OMARCHY_APP_SIGNING_IDENTITY=<Developer ID SHA-1> \\"
   echo "       $build_app $out/catalog/release $out/app/build"
   echo "  6. notarize: OMARCHY_NOTARY_PROFILE=omarchy-notary $notarize_app \\"

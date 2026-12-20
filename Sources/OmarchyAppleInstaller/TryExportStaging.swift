@@ -268,7 +268,7 @@
         length: length, sha256: expected, receipt: receiptDocument)
       do {
         try InstallConfESPMountWriter(disks: disks, workingDirectory: workingDirectory).write(
-          try marker.serializedData(), named: TryExportStagingMarker.fileName,
+          marker,
           storeIdentifier: storeIdentifier, offsetBytes: offsetBytes, lengthBytes: lengthBytes)
       } catch let error as InstallConfESPError where error == .unmountFailed {
         return marker
@@ -344,7 +344,7 @@
       try esp.partitions(on: storeIdentifier)
     }
 
-    func mount(_ identifier: String, at mountPoint: URL) throws {
+    func mount(_ identifier: String, at mountPoint: URL) throws -> Int32 {
       try esp.mount(identifier, at: mountPoint)
     }
 
@@ -392,7 +392,7 @@
 
     /// DKIOCSYNCHRONIZE, as the engine flushes the images it writes.
     func synchronize(_ descriptor: Int32) throws {
-      guard omarchy_installer_synchronize_disk(descriptor) == 0 else {
+      guard omarchy_synchronize_raw_disk(descriptor) == 0 else {
         throw TryExportStagingError(.writeFailed)
       }
     }

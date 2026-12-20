@@ -108,22 +108,75 @@ bucket_key() {
   printf '%s/%s\n' "$STREAM_PATH" "$1"
 }
 
+assert_sequence_exceeds() {
+  local candidate=$1 floor=$2 subject=$3 relation=$4
+  python3 - "$candidate" "$floor" "$subject" "$relation" <<'PY' || exit 1
+import sys
+
+raw_candidate, raw_floor, subject, relation = sys.argv[1:5]
+UINT64_MAX = (1 << 64) - 1
+
+
+def parse_u64(raw: str, allow_zero: bool) -> int:
+    if not raw or len(raw) > 20 or not raw.isascii() or not raw.isdigit():
+        raise ValueError
+    if len(raw) > 1 and raw.startswith("0"):
+        raise ValueError
+    value = int(raw)
+    if value > UINT64_MAX or (not allow_zero and value < 1):
+        raise ValueError
+    return value
+
+
+try:
+    candidate = parse_u64(raw_candidate, allow_zero=False)
+    floor = parse_u64(raw_floor, allow_zero=True)
+except ValueError:
+    print(f"publish-channels: invalid sequence for {subject} {relation}: {raw_candidate} vs {raw_floor}", file=sys.stderr)
+    sys.exit(1)
+if candidate <= floor:
+    print(f"publish-channels: {subject} {candidate} {relation} {floor}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
 # A channel with no Mac release yet still serves a signed catalog, so the app
 # can tell "nothing here yet" from a channel it cannot reach or verify.
 write_empty_catalog() {
   local sequence=$1 output=$2 now
   now=$(date +%s)
   [[ -n $sequence ]] || sequence=$now
-  [[ $sequence =~ ^[1-9][0-9]*$ ]] || die "the sequence must be a positive integer: $sequence"
-  (( sequence <= now )) ||
-    die "the sequence $sequence is later than now ($now); real catalogs could not follow it"
   [[ ! -e $output ]] || die "refusing to overwrite $output"
-  python3 - "$sequence" "$output" <<'PY'
+  python3 - "$sequence" "$now" "$output" <<'PY' || exit 1
 import datetime
 import json
 import sys
 
-sequence, output = int(sys.argv[1]), sys.argv[2]
+raw_sequence, raw_now, output = sys.argv[1:4]
+UINT64_MAX = (1 << 64) - 1
+if (
+    not raw_sequence
+    or len(raw_sequence) > 20
+    or not raw_sequence.isascii()
+    or not raw_sequence.isdigit()
+    or raw_sequence.startswith("0")
+):
+    print(f"publish-channels: the sequence must be a positive integer: {raw_sequence}", file=sys.stderr)
+    sys.exit(1)
+sequence = int(raw_sequence)
+if not (1 <= sequence <= UINT64_MAX):
+    print(
+        f"publish-channels: the sequence must be a positive integer within uint64 range: {raw_sequence}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+now = int(raw_now)
+if sequence > now:
+    print(
+        f"publish-channels: the sequence {sequence} is later than now ({now}); real catalogs could not follow it",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 catalog = {
     "schemaVersion": 4,
     "sequence": sequence,
@@ -141,13 +194,37 @@ PY
 }
 
 build_envelope() {
-  local catalog=$1 signature=$2 output=$3
+  local catalog=$1 signature=$2 output=$3 tombstone=${4:-false}
   require_file "$catalog"
   require_file "$signature"
-  # A catalog offering any Mac enables every supported Mac
-  # (scripts/supported-models.json); only an empty catalog lists none.
-  python3 "$script_directory/supported_models.py" check-catalog "$catalog" ||
-    die "$catalog does not enable every supported Mac"
+  if [[ $tombstone == "true" ]]; then
+    python3 - "$catalog" "$script_directory" <<'PY' || die "$catalog is not a valid tombstone catalog"
+import sys
+from pathlib import Path
+
+catalog_path, scripts = sys.argv[1:3]
+sys.path.insert(0, scripts)
+import catalog_release
+import supported_models
+
+document = supported_models.read_json(Path(catalog_path).read_text(encoding="utf-8"))
+if not isinstance(document, dict):
+    raise SystemExit("tombstone envelope requires a JSON object")
+channel = document.get("channel")
+if channel not in supported_models.CHANNELS:
+    raise SystemExit(f"tombstone envelope requires a valid channel, got {channel!r}")
+try:
+    catalog_release.validate_tombstone_catalog(document, channel)
+except catalog_release.Refusal as error:
+    raise SystemExit(str(error)) from None
+PY
+  else
+    # A catalog offering any Mac enables exactly the Macs its own channel offers
+    # (scripts/supported-models.json); only an empty catalog lists none. The
+    # channel comes from the catalog itself, which says which one it is signed for.
+    python3 "$script_directory/supported_models.py" check-catalog "$catalog" ||
+      die "$catalog does not enable exactly the Macs its channel offers"
+  fi
   (( $(file_size "$signature") == 64 )) || die "a catalog signature must be 64 bytes"
   python3 - "$catalog" "$signature" "$output" <<'PY'
 import base64
@@ -168,13 +245,15 @@ PY
 decode_envelope() {
   local envelope=$1 catalog=$2 signature=$3
   require_file "$envelope"
-  python3 - "$envelope" "$catalog" "$signature" <<'PY'
+  python3 - "$envelope" "$catalog" "$signature" "$script_directory" <<'PY'
 import base64
-import json
 import sys
 
-envelope, catalog, signature = sys.argv[1:4]
-document = json.load(open(envelope, encoding="utf-8"))
+envelope, catalog, signature, scripts = sys.argv[1:5]
+sys.path.insert(0, scripts)
+import supported_models
+
+document = supported_models.read_json(open(envelope, encoding="utf-8").read())
 if set(document) != {"schema_version", "catalog", "signature"}:
     raise SystemExit("envelope has unexpected keys")
 if document["schema_version"] != 1:
@@ -328,12 +407,14 @@ os_promote() {
     die "releases/$tag/catalog.signed.json is not published"
   decode_envelope "$work/candidate.json" "$work/catalog" "$work/signature"
   verify_catalog "$work/catalog" "$work/signature"
+  # Which Macs the destination may offer, whatever channel the envelope was
+  # staged for. An older catalog offering fewer still promotes, for a rollback.
+  python3 "$script_directory/supported_models.py" check-destination "$work/catalog" "$channel" ||
+    die "$channel may not serve releases/$tag"
 
   local sequence
   sequence=$(catalog_field "$work/catalog" sequence)
-  [[ $sequence =~ ^[0-9]+$ ]] || die "catalog sequence is not a number"
-  (( sequence > minimum_sequence )) ||
-    die "catalog sequence $sequence is not above the required floor $minimum_sequence"
+  assert_sequence_exceeds "$sequence" "$minimum_sequence" "catalog sequence" "is not above the required floor"
 
   echo "Checking every artifact the catalog names"
   assert_catalog_artifacts_published "$work/catalog" "$tag"
@@ -347,8 +428,7 @@ os_promote() {
     decode_envelope "$work/live.json" "$work/live-catalog" "$work/live-signature"
     verify_catalog "$work/live-catalog" "$work/live-signature"
     live_sequence=$(catalog_field "$work/live-catalog" sequence)
-    (( sequence > live_sequence )) ||
-      die "candidate sequence $sequence does not exceed the live $channel sequence $live_sequence"
+    assert_sequence_exceeds "$sequence" "$live_sequence" "candidate sequence" "does not exceed the live $channel sequence"
     # The live pointer names the set it serves, even an empty catalog's that
     # names no artifact; the catalog's own artifacts are the fallback.
     if fetch_public "channels/$channel/channel.json" "$work/live-channel.json"; then
@@ -838,18 +918,19 @@ channels_main() {
   shift
   case $subcommand in
     envelope)
-      local catalog="" signature="" output=""
+      local catalog="" signature="" output="" tombstone="false"
       while (( $# > 0 )); do
         case $1 in
           --catalog) catalog=${2:-}; shift 2 ;;
           --signature) signature=${2:-}; shift 2 ;;
           --output) output=${2:-}; shift 2 ;;
+          --tombstone) tombstone="true"; shift ;;
           *) channels_usage ;;
         esac
       done
       [[ -n $catalog && -n $signature && -n $output ]] || channels_usage
       verify_catalog "$catalog" "$signature"
-      build_envelope "$catalog" "$signature" "$output"
+      build_envelope "$catalog" "$signature" "$output" "$tombstone"
       echo "envelope=$output"
       ;;
     empty-catalog)

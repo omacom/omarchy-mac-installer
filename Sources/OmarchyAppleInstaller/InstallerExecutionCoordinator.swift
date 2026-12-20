@@ -30,7 +30,8 @@
       configuration: InstallerReleaseConfiguration,
       handoffDirectory: URL,
       machineOwnerAuthorization: MachineOwnerAuthorization,
-      journalProgress: (@Sendable (Data) -> Void)? = nil
+      journalProgress: (@Sendable (Data) -> Void)? = nil,
+      typedProgress: (@Sendable (TypedHelperProgressEvent) -> Void)? = nil
     ) async throws -> InstallerExecutionProgress {
       try await execute(
         prepared,
@@ -39,7 +40,8 @@
         handoffDirectory: handoffDirectory,
         machineOwnerAuthorization: machineOwnerAuthorization,
         operation: .install,
-        journalProgress: journalProgress
+        journalProgress: journalProgress,
+        typedProgress: typedProgress
       )
     }
 
@@ -49,7 +51,8 @@
       configuration: InstallerReleaseConfiguration,
       handoffDirectory: URL,
       machineOwnerAuthorization: MachineOwnerAuthorization,
-      journalProgress: (@Sendable (Data) -> Void)? = nil
+      journalProgress: (@Sendable (Data) -> Void)? = nil,
+      typedProgress: (@Sendable (TypedHelperProgressEvent) -> Void)? = nil
     ) async throws -> InstallerExecutionProgress {
       try await execute(
         prepared,
@@ -58,7 +61,8 @@
         handoffDirectory: handoffDirectory,
         machineOwnerAuthorization: machineOwnerAuthorization,
         operation: .retryRecoveryAuthorization,
-        journalProgress: journalProgress
+        journalProgress: journalProgress,
+        typedProgress: typedProgress
       )
     }
 
@@ -69,26 +73,38 @@
       handoffDirectory: URL,
       machineOwnerAuthorization: MachineOwnerAuthorization,
       operation: EngineHandoffOperation,
-      journalProgress: (@Sendable (Data) -> Void)?
+      journalProgress: (@Sendable (Data) -> Void)?,
+      typedProgress: (@Sendable (TypedHelperProgressEvent) -> Void)?
     ) async throws -> InstallerExecutionProgress {
       let submitter: AuthenticatedEngineXPCSubmitter
       do {
         submitter = try AuthenticatedEngineXPCSubmitter(
           machServiceName: configuration.helperMachServiceName,
           helperCodeSigningRequirement: configuration.helperCodeSigningRequirement,
-          journalProgress: journalProgress
+          journalProgress: journalProgress,
+          typedProgress: typedProgress
         )
         // Ping sends no execution request, handoff or credentials.
         try await ping(submitter)
       } catch {
         throw InstallerPreSubmissionFailure(error)
       }
+      let catalogEnvelope = HelperCatalogEnvelope(
+        catalogPayload: prepared.candidateRequest.catalogPayload,
+        catalogSignature: prepared.candidateRequest.catalogSignature,
+        expectedChannel: prepared.candidateRequest.expectedChannel,
+        isSealedCatalog: prepared.candidateRequest.isSealedCatalog,
+        installerVersion: InstallerVersion.current()?.description,
+        installerVersionPolicy: HelperInstallerVersionPolicy(InstallerVersionPolicy.current())
+      )
       let process = ClosedEngineHandoffProcess(
         assets: prepared.review.assets,
         handoffDirectory: handoffDirectory,
         submitter: submitter,
         authorization: machineOwnerAuthorization,
-        operation: operation
+        operation: operation,
+        catalogEnvelope: catalogEnvelope,
+        transferMode: .directFileDescriptors
       )
       return try await execute(
         prepared,

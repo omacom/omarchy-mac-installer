@@ -249,7 +249,13 @@
       } catch {
         return .credentialsRejected
       }
+      guard !Task.isCancelled else {
+        return .cancelled
+      }
       let status = await probeStatus()
+      guard !Task.isCancelled else {
+        return .cancelled
+      }
       switch status {
       case .current:
         return .alreadyCurrent
@@ -289,10 +295,21 @@
           clearance = .unaskable
         }
       default:
+        // Even when launchd has no plist registered (.missing) or the job is
+        // disabled, verify no orphaned helper process or other installer holds
+        // active work (via the durable active-job marker and process checks)
+        // before authorizing or blessing.
+        guard await probe.observeWork() == .idle else { return .busy }
         clearance = .nothingInstalled
       }
+      guard !Task.isCancelled else {
+        await probe.cancelReplacement(token: token)
+        return .cancelled
+      }
       let confirm: @Sendable () async -> Bool = {
-        await Self.stillClear(clearance, probe: probe, token: token)
+        guard !Task.isCancelled else { return false }
+        let clear = await Self.stillClear(clearance, probe: probe, token: token)
+        return clear && !Task.isCancelled
       }
       let outcome = await bless(authorization, confirm: confirm)
       if !outcome.installed {
@@ -322,12 +339,18 @@
         return await probe.prepareForReplacement(token: token) == true
       case .unaskable, .nothingInstalled:
         if clearance == .nothingInstalled, !probe.isRegistered {
-          return true
+          // Even without a LaunchDaemon plist, re-verify the durable work-state
+          // marker and process list right before blessing so an orphaned active
+          // helper cannot be interrupted.
+          return await probe.observeWork() == .idle
         }
         // Whatever is installed now is asked first: a newer helper another
-        // app put in place meanwhile can be held, and must be.
+        // app put in place meanwhile can be held, and must be. Even if a
+        // newly re-enabled or reappearing helper answers `true`, verify
+        // `observeWork() == .idle` so an orphaned active helper holding the
+        // durable marker cannot be interrupted.
         switch await probe.prepareForReplacement(token: token) {
-        case true?: return true
+        case true?: return await probe.observeWork() == .idle
         case false?: return false
         case nil: return await probe.observeWork() == .idle
         }
@@ -338,6 +361,7 @@
       _ authorization: MachineOwnerAuthorization,
       confirm: @escaping @Sendable () async -> Bool
     ) async -> InstallerHelperProvisioningOutcome {
+      guard !Task.isCancelled else { return .cancelled }
       switch await blesser.blessSilently(with: authorization, confirm: confirm) {
       case .blessed:
         return await confirmCurrent(.installedSilently)
@@ -348,10 +372,11 @@
       case .unavailable:
         return .unavailable
       case .declined:
-        return .busy
+        return Task.isCancelled ? .cancelled : .busy
       case .failed(let message):
         return .failed(message)
       }
+      guard !Task.isCancelled else { return .cancelled }
       switch await blesser.blessWithDialog(confirm: confirm) {
       case .blessed:
         return await confirmCurrent(.installedWithDialog)
@@ -360,7 +385,7 @@
       case .unavailable:
         return .unavailable
       case .declined:
-        return .busy
+        return Task.isCancelled ? .cancelled : .busy
       case .failed(let message):
         return .failed(message)
       }
@@ -377,7 +402,8 @@
         Task.detached { await housekeeping.afterInstall() }
         return outcome
       case .outdated:
-        return .failed("The helper was installed but an older build still answers.")
+        // SMJobBless reports success without replacing a higher build.
+        return .failed("SMJobBless succeeded but another build still answers.")
       case .missing, .disabled, .busy:
         return .failed("The helper was installed but does not answer.")
       }
@@ -410,14 +436,23 @@
   /// the helper's own XPC service for the rest.
   public struct SystemInstallerHelperProbe: InstallerHelperProbing {
     private let submitter: @Sendable () throws -> AuthenticatedEngineXPCSubmitter
+    private let workingDirectory: URL
+    private let expectedMarkerOwner: uid_t
 
     /// - Parameter submitter: builds a connection to the helper from the
     ///   release configuration; a failure counts as a helper that does not
     ///   answer.
     public init(
-      submitter: @escaping @Sendable () throws -> AuthenticatedEngineXPCSubmitter
+      submitter: @escaping @Sendable () throws -> AuthenticatedEngineXPCSubmitter,
+      workingDirectory: URL = URL(
+        fileURLWithPath: InstallerProductIdentity.helperWorkingDirectory,
+        isDirectory: true
+      ),
+      expectedMarkerOwner: uid_t = 0
     ) {
       self.submitter = submitter
+      self.workingDirectory = workingDirectory
+      self.expectedMarkerOwner = expectedMarkerOwner
     }
 
     public var isRegistered: Bool {
@@ -471,45 +506,107 @@
       await (try? submitter())?.cancelReplacement(token: token)
     }
 
-    /// launchd reports the helper's pid without privileges, and `ps` lists
-    /// every process's parent; an engine runs as the helper's child. Only a
-    /// helper verifiably not running, or running with no child, while no other
-    /// copy of the installer is open, counts as idle; a failed read is unknown.
+    /// launchd reports the helper's pid without privileges, `ps` lists every
+    /// process's parent (catching child engine processes), and the helper's
+    /// durable active-job marker records in-process work (which spawns no child
+    /// process). Only a helper verifiably idle across all three signals while
+    /// no other copy of the installer is open counts as idle; any unreadable
+    /// process table, launchd output, or marker fails closed as `.unknown`.
     public func observeWork() async -> InstallerHelperWorkObservation {
       let label = InstallerProductIdentity.helperIdentifier
+      let workingDirectory = workingDirectory
+      let expectedMarkerOwner = expectedMarkerOwner
       return await Task.detached {
-        switch Self.anotherInstallerIsOpen() {
-        case true?: return .working
-        case nil: return .unknown
-        case false?: break
-        }
-        let launchd = Self.runWithStatus("/bin/launchctl", ["print", "system/\(label)"])
-        switch launchd.status {
-        case 0:
-          break
-        case 113:
-          return .idle  // no such job: nothing runs
-        default:
-          return .unknown
-        }
+        Self.observeWorkSnapshot(
+          label: label,
+          workingDirectory: workingDirectory,
+          expectedMarkerOwner: expectedMarkerOwner
+        )
+      }.value
+    }
+
+    static func observeWorkSnapshot(
+      label: String = InstallerProductIdentity.helperIdentifier,
+      workingDirectory: URL = URL(
+        fileURLWithPath: InstallerProductIdentity.helperWorkingDirectory,
+        isDirectory: true
+      ),
+      expectedMarkerOwner: uid_t = 0,
+      anotherInstallerIsOpen: () -> Bool? = { Self.anotherInstallerIsOpen() },
+      runLaunchctl: (String) -> (status: Int32, output: String) = {
+        Self.runWithStatus("/bin/launchctl", ["print", "system/\($0)"])
+      },
+      runPS: () -> (status: Int32, output: String) = {
+        Self.runWithStatus("/bin/ps", ["-axo", "ppid="])
+      },
+      currentBootSessionUUID: () -> String? = {
+        try? InstallBootSessionMarker.currentBootSessionUUID()
+      },
+      isHelperProcessAlive: ((pid_t, pid_t?) -> Bool?)? = nil
+    ) -> InstallerHelperWorkObservation {
+      switch anotherInstallerIsOpen() {
+      case true?: return .working
+      case nil: return .unknown
+      case false?: break
+      }
+
+      let launchd = runLaunchctl(label)
+      let helperPID: pid_t?
+      switch launchd.status {
+      case 0:
         let pidLines = launchd.output.split(separator: "\n").filter {
           $0.trimmingCharacters(in: .whitespaces).hasPrefix("pid = ")
         }
-        guard let line = pidLines.first else {
+        if let line = pidLines.first {
+          let pidText = line.split(separator: "=").last?.trimmingCharacters(in: .whitespaces)
+          guard let pid = Int32(pidText ?? ""), pid > 0 else {
+            return .unknown
+          }
+          helperPID = pid
+        } else {
           // Loaded but not running: launchd prints a pid only for a live job.
-          return launchd.output.contains("state = not running") ? .idle : .unknown
+          guard launchd.output.contains("state = not running") else {
+            return .unknown
+          }
+          helperPID = nil
         }
-        let pidText = line.split(separator: "=").last?.trimmingCharacters(in: .whitespaces)
-        guard let pid = Int(pidText ?? ""), pid > 0 else {
-          return .unknown
-        }
-        let table = Self.runWithStatus("/bin/ps", ["-axo", "ppid="])
+      case 113:
+        // No such job: still inspect durable marker in case an orphaned helper
+        // process from this boot is still alive performing in-process work.
+        helperPID = nil
+      default:
+        return .unknown
+      }
+
+      if let pid = helperPID {
+        let table = runPS()
         guard table.status == 0 else { return .unknown }
-        let hasChild = table.output.split(separator: "\n").contains {
-          Int($0.trimmingCharacters(in: .whitespaces)) == pid
+        let lines = table.output
+          .split(whereSeparator: \.isNewline)
+          .map { $0.trimmingCharacters(in: .whitespaces) }
+          .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return .unknown }
+        var hasChild = false
+        for line in lines {
+          guard let ppid = Int32(line), ppid >= 0 else {
+            return .unknown
+          }
+          if ppid == pid {
+            hasChild = true
+          }
         }
-        return hasChild ? .working : .idle
-      }.value
+        if hasChild {
+          return .working
+        }
+      }
+
+      return HelperActiveJobMarker.observeWork(
+        in: workingDirectory,
+        helperPID: helperPID,
+        expectedOwner: expectedMarkerOwner,
+        currentBootSessionUUID: currentBootSessionUUID,
+        isHelperProcessAlive: isHelperProcessAlive
+      )
     }
 
     /// Another copy of the installer, of any build, name or user, is running:

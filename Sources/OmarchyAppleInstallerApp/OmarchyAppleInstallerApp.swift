@@ -94,7 +94,6 @@ struct OmarchyAppleInstallerApp: App {
   @State private var trial = TrialSession(environment: LiveTrialEnvironment())
   @State private var installReason: TrialInstallReason?
   @State private var deletionFailure: String?
-  @State private var bridgedNetworkFailure: String?
 
   private var isSimulation: Bool {
     #if DEBUG
@@ -203,8 +202,8 @@ struct OmarchyAppleInstallerApp: App {
       }
       .alert(
         PlainLanguage.trialBridgedNetworkChangeFailed,
-        isPresented: presented($bridgedNetworkFailure),
-        presenting: bridgedNetworkFailure
+        isPresented: presented($trial.bridgedNetworkChangeFailure),
+        presenting: trial.bridgedNetworkChangeFailure
       ) { _ in
         Button("OK", role: .cancel) {}
       } message: { failure in
@@ -218,19 +217,28 @@ struct OmarchyAppleInstallerApp: App {
       } message: { failure in
         Text(failure)
       }
+      #if DEBUG
+        .task {
+          guard isSimulation,
+            ProcessInfo.processInfo.arguments.contains("--simulate-removal")
+          else { return }
+          try? await Task.sleep(for: .milliseconds(350))
+          showsRemoval = true
+        }
+      #endif
       .preferredColorScheme(previewColorScheme)
-      .frame(minWidth: 640)
+      .frame(minWidth: 700, maxWidth: .infinity, minHeight: 450, maxHeight: .infinity)
+      .ignoresSafeArea(.container, edges: .top)
       .omarchyTypography()
       .tint(OmarchyTheme.accent)
       // The window itself takes the theme colour, title bar included, so the
       // translucent system title bar never tints from the wallpaper behind.
       .containerBackground(OmarchyTheme.window, for: .window)
     }
-    .defaultSize(width: 780, height: 600)
-    // Centred at every launch, like Try Omarchy's launcher, wherever it was left.
+    .defaultSize(width: 760, height: 500)
     .restorationBehavior(.disabled)
     .defaultWindowPlacement { _, _ in WindowPlacement(.center) }
-    .windowResizability(.contentSize)
+    .windowResizability(.contentMinSize)
     .windowStyle(.hiddenTitleBar)
     .commands {
       #if DEBUG
@@ -297,6 +305,14 @@ struct OmarchyAppleInstallerApp: App {
             confirmBridgedNetworkChange(removing: true)
           }
           .disabled(isSimulation || !trial.canChangeBridgedNetwork)
+        }
+        if liveSession?.recoveryAccountDeferred == true {
+          Button(
+            liveSession?.recoveryAccountStarted == true
+              ? PlainLanguage.finishRecoveryAccount : PlainLanguage.setUpRecoveryAccount
+          ) { liveSession?.setUpRecoveryAccount() }
+          .disabled(
+            removalNeedsReview || showsRemoval || liveSession?.canSetUpRecoveryAccount != true)
         }
       }
       if InstallerBuildProfile.current.showsReleaseChannels {
@@ -381,8 +397,11 @@ struct OmarchyAppleInstallerApp: App {
     guard alert.runModal() == .alertSecondButtonReturn else { return }
     guard removing ? trial.canChangeBridgedNetwork : trial.canRepairBridgedNetwork else { return }
     Task {
-      bridgedNetworkFailure =
-        removing ? await trial.removeBridgedNetwork() : await trial.repairBridgedNetwork()
+      if removing {
+        await trial.removeBridgedNetwork()
+      } else {
+        await trial.repairBridgedNetwork()
+      }
     }
   }
 

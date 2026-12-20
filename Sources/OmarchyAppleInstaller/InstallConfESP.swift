@@ -1,6 +1,7 @@
 #if os(macOS)
   import Darwin
   import Foundation
+  import OmarchyInstallerSystem
 
   public enum InstallConfESPError: Error, Equatable, Sendable {
     case invalidStoreIdentifier
@@ -123,8 +124,8 @@
   public enum InstallConfESPLocator {
     public static let volumeName = "EFI - OMARC"
     private static let efiTypes: Set<String> = ["EFI", "EFI System Partition"]
-    private static let storePattern = #"^disk[0-9]+$"#
-    private static let partitionPattern = #"^disk[0-9]+s[0-9]+$"#
+    private static let storePattern = #"\Adisk[0-9]+\z"#
+    private static let partitionPattern = #"\Adisk[0-9]+s[0-9]+\z"#
 
     public static func identify(
       storeIdentifier: String,
@@ -236,29 +237,38 @@
 
   protocol InstallConfESPDiskOperating: Sendable {
     func partitions(on storeIdentifier: String) throws -> [InstallConfESPPartition]
-    func mount(_ identifier: String, at mountPoint: URL) throws
+    /// Returns a verified mount-root descriptor, owned by the caller.
+    func mount(_ identifier: String, at mountPoint: URL) throws -> Int32
     func unmount(_ identifier: String) throws
   }
 
-  /// Privileged writer used by the helper: mount the identified ESP read-write
-  /// at a private mount point, write a document under `omarchy/` atomically,
-  /// read it back, unmount.
+  /// Reuse the identified ESP's verified mount, or mount it privately, then
+  /// write and read back through pinned descriptors before unmounting.
   struct InstallConfESPMountWriter: @unchecked Sendable {
     private let disks: any InstallConfESPDiskOperating
     private let workingDirectory: URL
     private let fileManager: FileManager
-    private let contentsOf: @Sendable (URL) throws -> Data
+    private let contentsOf: @Sendable (Int32) throws -> Data
+    private let synchronizeDirectory: @Sendable (Int32) -> Void
 
     init(
       disks: any InstallConfESPDiskOperating,
       workingDirectory: URL,
       fileManager: FileManager = .default,
-      contentsOf: @escaping @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }
+      contentsOf: @escaping @Sendable (Int32) throws -> Data = Self.defaultContentsOf,
+      synchronizeDirectory: @escaping @Sendable (Int32) -> Void = Self.bestEffortDirectorySync
     ) {
       self.disks = disks
       self.workingDirectory = workingDirectory
       self.fileManager = fileManager
       self.contentsOf = contentsOf
+      self.synchronizeDirectory = synchronizeDirectory
+    }
+
+    static func defaultContentsOf(_ descriptor: Int32) throws -> Data {
+      try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).read(
+        upToCount: TryExportStagingMarker.maximumBytes)
+        ?? Data()
     }
 
     func write(
@@ -268,17 +278,42 @@
       lengthBytes: UInt64
     ) throws {
       try write(
-        conf.serializedData,
-        named: InstallConf.fileName,
-        storeIdentifier: storeIdentifier,
-        offsetBytes: offsetBytes,
-        lengthBytes: lengthBytes
-      )
+        .configuration(conf), storeIdentifier: storeIdentifier, offsetBytes: offsetBytes,
+        lengthBytes: lengthBytes)
     }
 
     func write(
-      _ document: Data,
-      named fileName: String,
+      _ marker: TryExportStagingMarker,
+      storeIdentifier: String,
+      offsetBytes: UInt64,
+      lengthBytes: UInt64
+    ) throws {
+      try write(
+        .migration(try marker.serializedData()), storeIdentifier: storeIdentifier,
+        offsetBytes: offsetBytes, lengthBytes: lengthBytes)
+    }
+
+    private enum Document {
+      case configuration(InstallConf)
+      case migration(Data)
+
+      var fileName: String {
+        switch self {
+        case .configuration: InstallConf.fileName
+        case .migration: TryExportStagingMarker.fileName
+        }
+      }
+
+      var data: Data {
+        switch self {
+        case .configuration(let conf): conf.serializedData
+        case .migration(let data): data
+        }
+      }
+    }
+
+    private func write(
+      _ document: Document,
       storeIdentifier: String,
       offsetBytes: UInt64,
       lengthBytes: UInt64
@@ -298,14 +333,15 @@
         withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o700]
       )
+      // Even a failed verification can leave a filesystem attached here.
+      // Never recursively remove a mount's contents during cleanup.
+      defer { _ = Darwin.rmdir(mountPoint.path) }
+      let descriptor: Int32
       var mounted = false
       do {
-        try disks.mount(identity.partitionIdentifier, at: mountPoint)
+        descriptor = try disks.mount(identity.partitionIdentifier, at: mountPoint)
         mounted = true
       } catch {
-        // A failed mount verification may leave a filesystem attached here.
-        // Never recursively remove its contents while cleaning up the directory.
-        _ = Darwin.rmdir(mountPoint.path)
         throw InstallConfESPError.mountFailed
       }
       defer {
@@ -313,70 +349,507 @@
           try? disks.unmount(identity.partitionIdentifier)
         }
       }
-      try writeAtomically(document, named: fileName, on: mountPoint)
-      let readback =
-        mountPoint
-        .appendingPathComponent(InstallConf.directoryName, isDirectory: true)
-        .appendingPathComponent(fileName)
-      let observed: Data
-      do {
-        observed = try contentsOf(readback)
-      } catch {
-        throw InstallConfESPError.readbackMismatch
-      }
-      guard observed == document else {
-        throw InstallConfESPError.readbackMismatch
-      }
+      // This closes every descriptor before diskutil unmount, including errors.
+      try writeAndVerify(document, on: descriptor)
       do {
         try disks.unmount(identity.partitionIdentifier)
         mounted = false
       } catch {
         throw InstallConfESPError.unmountFailed
       }
-      try? fileManager.removeItem(at: mountPoint)
     }
 
-    private func writeAtomically(_ document: Data, named fileName: String, on mountPoint: URL)
-      throws
-    {
-      let directory = mountPoint.appendingPathComponent(
-        InstallConf.directoryName,
-        isDirectory: true
+    private func writeAndVerify(_ document: Document, on root: Int32) throws {
+      try Self.writeAndVerify(
+        document,
+        onVerifiedMountDescriptor: root,
+        closeDescriptor: true,
+        contentsOf: contentsOf,
+        synchronizeDirectory: synchronizeDirectory
       )
-      do {
-        try fileManager.createDirectory(
-          at: directory,
-          withIntermediateDirectories: true,
-          attributes: [.posixPermissions: 0o755]
-        )
-        let destination = directory.appendingPathComponent(fileName)
-        let temporary = directory.appendingPathComponent(".\(fileName).tmp")
-        if fileManager.fileExists(atPath: temporary.path) {
-          try fileManager.removeItem(at: temporary)
+    }
+
+    /// Descriptor-relative write, filesystem identity check (`st_dev`), atomic
+    /// rename, directory `fsync`/`F_FULLFSYNC`, and readback + parse verification
+    /// shared by both standalone handoff writes and in-session mounted-ESP writes.
+    static func writeAndVerify(
+      _ conf: InstallConf,
+      onVerifiedMountDescriptor root: Int32,
+      closeDescriptor: Bool = true,
+      contentsOf: @Sendable (Int32) throws -> Data = Self.defaultContentsOf,
+      synchronizeDirectory: @Sendable (Int32) -> Void = Self.bestEffortDirectorySync
+    ) throws {
+      try writeAndVerify(
+        .configuration(conf), onVerifiedMountDescriptor: root, closeDescriptor: closeDescriptor,
+        contentsOf: contentsOf, synchronizeDirectory: synchronizeDirectory)
+    }
+
+    private static func writeAndVerify(
+      _ document: Document,
+      onVerifiedMountDescriptor root: Int32,
+      closeDescriptor: Bool,
+      contentsOf: @Sendable (Int32) throws -> Data,
+      synchronizeDirectory: @Sendable (Int32) -> Void
+    ) throws {
+      let data = document.data
+      defer {
+        if closeDescriptor {
+          Darwin.close(root)
         }
-        try document.write(to: temporary, options: .withoutOverwriting)
-        try fileManager.setAttributes(
-          [.posixPermissions: 0o644],
-          ofItemAtPath: temporary.path
-        )
-        let handle = try FileHandle(forWritingTo: temporary)
+      }
+      var rootInfo = stat()
+      guard fstat(root, &rootInfo) == 0 else { throw InstallConfESPError.writeFailed }
+      let createdDirectory = mkdirat(root, InstallConf.directoryName, 0o755) == 0
+      guard createdDirectory || errno == EEXIST else { throw InstallConfESPError.writeFailed }
+      let directory = openat(
+        root, InstallConf.directoryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard directory >= 0 else { throw InstallConfESPError.writeFailed }
+      defer { Darwin.close(directory) }
+      var directoryInfo = stat()
+      guard fstat(directory, &directoryInfo) == 0, directoryInfo.st_dev == rootInfo.st_dev else {
+        throw InstallConfESPError.writeFailed
+      }
+      let temporary = ".\(document.fileName).\(UUID().uuidString.lowercased()).tmp"
+      let pending = openat(
+        directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+      guard pending >= 0 else { throw InstallConfESPError.writeFailed }
+      defer { _ = unlinkat(directory, temporary, 0) }
+      let handle = FileHandle(fileDescriptor: pending, closeOnDealloc: true)
+      defer { try? handle.close() }
+      do {
+        try handle.write(contentsOf: data)
         try handle.synchronize()
         try handle.close()
-        if fileManager.fileExists(atPath: destination.path) {
-          _ = try fileManager.replaceItemAt(destination, withItemAt: temporary)
-        } else {
-          try fileManager.moveItem(at: temporary, to: destination)
-        }
-      } catch let error as InstallConfESPError {
-        throw error
       } catch {
         throw InstallConfESPError.writeFailed
+      }
+      guard renameat(directory, temporary, directory, document.fileName) == 0 else {
+        throw InstallConfESPError.writeFailed
+      }
+      // A busy volume may stay mounted. Flush the rename and any new parent
+      // entry before readback, even when a later unmount cannot flush them.
+      synchronizeDirectory(directory)
+      if createdDirectory { synchronizeDirectory(root) }
+      let readback = openat(
+        directory, document.fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+      guard readback >= 0 else { throw InstallConfESPError.readbackMismatch }
+      defer { Darwin.close(readback) }
+      var observedInfo = stat()
+      guard fstat(readback, &observedInfo) == 0,
+        (observedInfo.st_mode & S_IFMT) == S_IFREG,
+        observedInfo.st_dev == rootInfo.st_dev,
+        observedInfo.st_size == data.count
+      else { throw InstallConfESPError.readbackMismatch }
+      let observed: Data
+      do {
+        observed = try contentsOf(readback)
+      } catch {
+        throw InstallConfESPError.readbackMismatch
+      }
+      guard observed == data else { throw InstallConfESPError.readbackMismatch }
+      if case .configuration(let conf) = document {
+        guard let parsed = try? InstallConf.parse(observed), parsed == conf else {
+          throw InstallConfESPError.readbackMismatch
+        }
+      }
+    }
+
+    static func bestEffortDirectorySync(_ descriptor: Int32) {
+      // Some filesystem implementations do not support directory syncs.
+      _ = fsync(descriptor)
+      _ = fcntl(descriptor, F_FULLFSYNC)
+    }
+  }
+
+  /// Errors surfaced by `InSessionInstallConfWriter`.
+  public enum InSessionInstallConfError: Error, Equatable, Sendable {
+    case notEligibleForOperation
+    case targetMismatch
+    case replayRejected
+    case retryAuthorizationRequired
+    case invalidPartitionIdentifier(String)
+    case consumptionStoreFailed(String)
+    case espError(InstallConfESPError)
+  }
+
+  /// Target binding tying an in-session `install.conf` write to the exact
+  /// completed installation extent (`ClosedEngineHelperServer.swift:867-878`).
+  public struct InSessionInstallConfTargetBinding: Codable, Equatable, Hashable, Sendable {
+    public let storeIdentifier: String
+    public let offsetBytes: UInt64
+    public let lengthBytes: UInt64
+
+    public init(storeIdentifier: String, offsetBytes: UInt64, lengthBytes: UInt64) {
+      self.storeIdentifier = storeIdentifier
+      self.offsetBytes = offsetBytes
+      self.lengthBytes = lengthBytes
+    }
+
+    public var canonicalKey: String {
+      "\(storeIdentifier):\(offsetBytes):\(lengthBytes)"
+    }
+  }
+
+  /// Explicit authorization token required to perform a single
+  /// `.retryRecoveryAuthorization` `install.conf` write transition.
+  public struct InSessionInstallConfRetryAuthorization: Equatable, Sendable {
+    public let binding: InSessionInstallConfTargetBinding
+    public let authorizationID: UUID
+
+    public init(binding: InSessionInstallConfTargetBinding, authorizationID: UUID = UUID()) {
+      self.binding = binding
+      self.authorizationID = authorizationID
+    }
+  }
+
+  /// External consumption store preventing `install.conf` replay across writer
+  /// instances, concurrent threads, and helper restarts via atomic pre-write
+  /// reservation.
+  public protocol InstallConfConsumptionStoring: Sendable {
+    func isConsumed(key: String) throws -> Bool
+    /// Atomically claims `key` BEFORE any ESP write begins. Returns `true`
+    /// only if `key` was previously unconsumed and is now durably reserved;
+    /// returns `false` if another attempt already claimed `key`.
+    func tryReserve(key: String) throws -> Bool
+    /// Releases a previously reserved `key` ONLY after a confirmed pre-rename
+    /// failure where `omarchy/install.conf` was not modified on disk.
+    func releaseReservation(key: String) throws
+  }
+
+  /// Process-wide in-memory consumption store shared across writer instances.
+  public final class InMemoryInstallConfConsumptionStore:
+    InstallConfConsumptionStoring, @unchecked Sendable
+  {
+    public static let shared = InMemoryInstallConfConsumptionStore()
+    private let lock = NSLock()
+    private var consumedKeys = Set<String>()
+
+    public init() {}
+
+    public func isConsumed(key: String) throws -> Bool {
+      lock.withLock { consumedKeys.contains(key) }
+    }
+
+    public func tryReserve(key: String) throws -> Bool {
+      lock.withLock { consumedKeys.insert(key).inserted }
+    }
+
+    public func releaseReservation(key: String) throws {
+      lock.withLock { _ = consumedKeys.remove(key) }
+    }
+  }
+
+  /// Durable file-backed consumption store serialized across threads and
+  /// processes with `omarchy_installer_flock`, persisting reservations
+  /// atomically with `fsync` and `O_NOFOLLOW` BEFORE `install.conf` is written.
+  public final class DurableInstallConfConsumptionStore:
+    InstallConfConsumptionStoring, @unchecked Sendable
+  {
+    private let lock = NSLock()
+    private let fileURL: URL
+    private let requiredOwner: uid_t?
+
+    public init(fileURL: URL, requiredOwner: uid_t? = nil) {
+      self.fileURL = fileURL
+      self.requiredOwner = requiredOwner
+    }
+
+    public func isConsumed(key: String) throws -> Bool {
+      try withCrossProcessLock {
+        try loadKeys().contains(key)
+      }
+    }
+
+    public func tryReserve(key: String) throws -> Bool {
+      try withCrossProcessLock {
+        var keys = try loadKeys()
+        guard keys.insert(key).inserted else {
+          return false
+        }
+        try saveKeys(keys)
+        return true
+      }
+    }
+
+    public func releaseReservation(key: String) throws {
+      try withCrossProcessLock {
+        var keys = try loadKeys()
+        guard keys.remove(key) != nil else { return }
+        try saveKeys(keys)
+      }
+    }
+
+    private func withCrossProcessLock<T>(_ body: () throws -> T) throws -> T {
+      try lock.withLock {
+        let parentURL = fileURL.deletingLastPathComponent()
+        let lockFileName = ".\(fileURL.lastPathComponent).lock"
+        let parentFD = Darwin.open(
+          parentURL.path,
+          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        )
+        guard parentFD >= 0 else {
+          throw InSessionInstallConfError.consumptionStoreFailed(
+            "cannot open consumption store directory"
+          )
+        }
+        defer { Darwin.close(parentFD) }
+
+        var lockFD: Int32 = -1
+        var lastErrno: Int32 = 0
+        for _ in 0..<16 {
+          let created = Darwin.openat(
+            parentFD,
+            lockFileName,
+            O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
+            mode_t(0o600)
+          )
+          if created >= 0 {
+            lockFD = created
+            break
+          }
+          lastErrno = errno
+          if lastErrno == EEXIST {
+            let opened = Darwin.openat(
+              parentFD,
+              lockFileName,
+              O_RDWR | O_NOFOLLOW | O_CLOEXEC
+            )
+            if opened >= 0 {
+              lockFD = opened
+              break
+            }
+            lastErrno = errno
+            if lastErrno == ENOENT || lastErrno == EINTR { continue }
+            break
+          }
+          if lastErrno == EINTR { continue }
+          break
+        }
+        guard lockFD >= 0 else {
+          throw InSessionInstallConfError.consumptionStoreFailed(
+            "cannot open consumption store lock (errno \(lastErrno))"
+          )
+        }
+        defer {
+          _ = omarchy_installer_flock(lockFD, LOCK_UN)
+          Darwin.close(lockFD)
+        }
+
+        var lockStat = stat()
+        guard fstat(lockFD, &lockStat) == 0,
+          (lockStat.st_mode & S_IFMT) == S_IFREG,
+          (lockStat.st_mode & 0o077) == 0,
+          requiredOwner == nil || lockStat.st_uid == requiredOwner
+        else {
+          throw InSessionInstallConfError.consumptionStoreFailed(
+            "unsafe consumption store lock file"
+          )
+        }
+
+        while omarchy_installer_flock(lockFD, LOCK_EX) != 0 {
+          if errno == EINTR { continue }
+          throw InSessionInstallConfError.consumptionStoreFailed(
+            "cannot acquire consumption store flock"
+          )
+        }
+        return try body()
+      }
+    }
+
+    private func saveKeys(_ keys: Set<String>) throws {
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys]
+      let bytes = try encoder.encode(keys.sorted())
+      try AtomicProtectedFileWriter.write(bytes, to: fileURL, mode: 0o600)
+    }
+
+    private func loadKeys() throws -> Set<String> {
+      var status = stat()
+      if lstat(fileURL.path, &status) != 0 {
+        if errno == ENOENT { return [] }
+        throw InSessionInstallConfError.consumptionStoreFailed("cannot inspect consumption store")
+      }
+      let data = try AtomicProtectedFileWriter.readRegularFile(
+        at: fileURL,
+        requiredOwner: requiredOwner,
+        rejectGroupOrWorldWritable: true,
+        maximumBytes: 1 << 20
+      )
+      guard let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+        throw InSessionInstallConfError.consumptionStoreFailed("corrupted consumption store")
+      }
+      return Set(decoded)
+    }
+  }
+
+  /// Writes `omarchy/install.conf` (27-31 bytes) directly into an already-mounted
+  /// ESP bound to an approved completed installation extent
+  /// `(storeIdentifier, offsetBytes, lengthBytes)`, resolving the unique
+  /// `EFI - OMARC` partition via `InstallConfESPLocator`, reusing
+  /// `InstallConfESPMountWriter`'s descriptor-relative write + `st_dev` check +
+  /// atomic rename + fsync + readback, enforcing shared/durable replay
+  /// prevention, and keeping `.retryRecoveryAuthorization` as an explicit
+  /// authorized transition.
+  public final class InSessionInstallConfWriter: @unchecked Sendable {
+    private let lock = NSLock()
+    public let approvedTarget: InSessionInstallConfTargetBinding
+    private let partitionsProvider: @Sendable (String) throws -> [InstallConfESPPartition]
+    private let consumptionStore: any InstallConfConsumptionStoring
+    private let openMount: @Sendable (String, URL) throws -> Int32
+    private let contentsOf: @Sendable (Int32) throws -> Data
+    private let synchronizeDirectory: @Sendable (Int32) -> Void
+
+    public init(
+      approvedTarget: InSessionInstallConfTargetBinding,
+      partitionsProvider: (@Sendable (String) throws -> [InstallConfESPPartition])? = nil,
+      consumptionStore: any InstallConfConsumptionStoring =
+        InMemoryInstallConfConsumptionStore.shared,
+      openMount: (@Sendable (String, URL) throws -> Int32)? = nil,
+      contentsOf: (@Sendable (Int32) throws -> Data)? = nil,
+      synchronizeDirectory: (@Sendable (Int32) -> Void)? = nil
+    ) {
+      self.approvedTarget = approvedTarget
+      self.partitionsProvider =
+        partitionsProvider ?? { try DiskutilInstallConfESPOperator().partitions(on: $0) }
+      self.consumptionStore = consumptionStore
+      self.openMount = openMount ?? DiskutilInstallConfESPOperator.openVerifiedMount
+      self.contentsOf = contentsOf ?? InstallConfESPMountWriter.defaultContentsOf
+      self.synchronizeDirectory =
+        synchronizeDirectory ?? InstallConfESPMountWriter.bestEffortDirectorySync
+    }
+
+    /// Writes `conf` onto the verified mounted ESP bound to `approvedTarget`
+    /// and returns `.recorded` or `.unconfirmed(encrypt:)` (when the atomic
+    /// rename landed but readback could not be confirmed).
+    public func write(
+      _ conf: InstallConf,
+      storeIdentifier: String,
+      offsetBytes: UInt64,
+      lengthBytes: UInt64,
+      mountedAt mountPoint: URL,
+      operation: EngineHandoffOperation = .install,
+      nextAction: InstallerNextAction = .enterRecovery,
+      retryAuthorization: InSessionInstallConfRetryAuthorization? = nil
+    ) throws -> InstallConfHandoff {
+      guard InstallConfRecordPolicy.shouldRecord(operation: operation, nextAction: nextAction)
+      else {
+        throw InSessionInstallConfError.notEligibleForOperation
+      }
+      let requested = InSessionInstallConfTargetBinding(
+        storeIdentifier: storeIdentifier,
+        offsetBytes: offsetBytes,
+        lengthBytes: lengthBytes
+      )
+      guard requested == approvedTarget else {
+        throw InSessionInstallConfError.targetMismatch
+      }
+
+      let consumptionKey: String
+      switch operation {
+      case .install:
+        consumptionKey = approvedTarget.canonicalKey
+      case .retryRecoveryAuthorization:
+        guard let retryAuthorization, retryAuthorization.binding == approvedTarget else {
+          throw InSessionInstallConfError.retryAuthorizationRequired
+        }
+        consumptionKey =
+          "\(approvedTarget.canonicalKey):retry:\(retryAuthorization.authorizationID.uuidString)"
+      }
+
+      return try lock.withLock {
+        // Resolve the authoritative EFI - OMARC partition inside the approved extent.
+        let identity: InstallConfESPIdentity
+        do {
+          let partitions = try partitionsProvider(approvedTarget.storeIdentifier)
+          identity = try InstallConfESPLocator.identify(
+            storeIdentifier: approvedTarget.storeIdentifier,
+            offsetBytes: approvedTarget.offsetBytes,
+            lengthBytes: approvedTarget.lengthBytes,
+            partitions: partitions
+          )
+        } catch let error as InstallConfESPError {
+          throw InSessionInstallConfError.espError(error)
+        } catch {
+          throw InSessionInstallConfError.espError(.notFound)
+        }
+
+        let descriptor: Int32
+        do {
+          descriptor = try openMount(identity.partitionIdentifier, mountPoint)
+        } catch let error as InstallConfESPError {
+          throw InSessionInstallConfError.espError(error)
+        } catch {
+          throw InSessionInstallConfError.espError(.mountFailed)
+        }
+
+        // Atomically reserve consumption cross-process BEFORE mutating the ESP,
+        // so concurrent writers cannot race and a confirmed ESP write can never
+        // be downgraded to .notRecorded or left unconsumed.
+        let reserved: Bool
+        do {
+          reserved = try consumptionStore.tryReserve(key: consumptionKey)
+        } catch {
+          Darwin.close(descriptor)
+          throw InSessionInstallConfError.consumptionStoreFailed(String(describing: error))
+        }
+        guard reserved else {
+          Darwin.close(descriptor)
+          throw InSessionInstallConfError.replayRejected
+        }
+
+        do {
+          try InstallConfESPMountWriter.writeAndVerify(
+            conf,
+            onVerifiedMountDescriptor: descriptor,
+            closeDescriptor: true,
+            contentsOf: contentsOf,
+            synchronizeDirectory: synchronizeDirectory
+          )
+          return .recorded
+        } catch let error as InstallConfESPError {
+          if error.followedConfirmedWrite {
+            return .unconfirmed(encrypt: conf.encrypt)
+          }
+          // Confirmed pre-rename failure: release the reservation cleanly.
+          try? consumptionStore.releaseReservation(key: consumptionKey)
+          throw InSessionInstallConfError.espError(error)
+        }
+      }
+    }
+
+    /// Non-throwing handoff helper matching `InstallConfESPWriter.record`:
+    /// converts pre-write failures to `.notRecorded` while preserving
+    /// `.unconfirmed(encrypt:)` and shared/durable replay protection.
+    public func record(
+      _ conf: InstallConf,
+      storeIdentifier: String,
+      offsetBytes: UInt64,
+      lengthBytes: UInt64,
+      mountedAt mountPoint: URL,
+      operation: EngineHandoffOperation = .install,
+      nextAction: InstallerNextAction = .enterRecovery,
+      retryAuthorization: InSessionInstallConfRetryAuthorization? = nil
+    ) -> InstallConfHandoff {
+      do {
+        return try write(
+          conf,
+          storeIdentifier: storeIdentifier,
+          offsetBytes: offsetBytes,
+          lengthBytes: lengthBytes,
+          mountedAt: mountPoint,
+          operation: operation,
+          nextAction: nextAction,
+          retryAuthorization: retryAuthorization
+        )
+      } catch {
+        return .notRecorded
       }
     }
   }
 
   struct DiskutilInstallConfESPOperator: InstallConfESPDiskOperating {
     var commands: @Sendable ([String]) throws -> Data = Self.systemRun
+    var openMount: @Sendable (String, URL) throws -> Int32 = Self.openVerifiedMount
 
     func partitions(on storeIdentifier: String) throws -> [InstallConfESPPartition] {
       let listing = try plist(["list", "-plist", storeIdentifier])
@@ -409,15 +882,18 @@
       }
     }
 
-    func mount(_ identifier: String, at mountPoint: URL) throws {
+    func mount(_ identifier: String, at mountPoint: URL) throws -> Int32 {
       let before = try plist(["info", "-plist", identifier])
       guard before["DeviceIdentifier"] as? String == identifier else {
         throw InstallConfESPError.mountFailed
       }
-      // The engine leaves its ESP mounted in /Volumes. diskutil mount can
-      // succeed without moving an existing mount to the requested directory.
+      // Spotlight can keep the engine's existing mount busy. Save the choice
+      // there first, after proving the opened directory belongs to this ESP.
       if let existing = before["MountPoint"] as? String, !existing.isEmpty {
-        try unmount(identifier)
+        guard before["WritableVolume"] as? Bool == true else {
+          throw InstallConfESPError.mountFailed
+        }
+        return try openMount(identifier, URL(fileURLWithPath: existing, isDirectory: true))
       }
       do {
         _ = try run(["mount", "-mountPoint", mountPoint.path, identifier])
@@ -428,10 +904,39 @@
           URL(fileURLWithPath: actual).resolvingSymlinksInPath().standardizedFileURL.path
             == mountPoint.resolvingSymlinksInPath().standardizedFileURL.path
         else { throw InstallConfESPError.mountFailed }
+        return try openMount(identifier, mountPoint)
       } catch {
         try? unmount(identifier)
         throw InstallConfESPError.mountFailed
       }
+    }
+
+    static func openVerifiedMount(_ identifier: String, at mountPoint: URL) throws -> Int32 {
+      guard let resolved = realpath(mountPoint.path, nil) else {
+        throw InstallConfESPError.mountFailed
+      }
+      let path = String(cString: resolved)
+      free(resolved)
+      let descriptor = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard descriptor >= 0 else { throw InstallConfESPError.mountFailed }
+      var filesystem = statfs()
+      var opened = stat()
+      var named = stat()
+      func text<T>(_ value: inout T) -> String {
+        withUnsafeBytes(of: &value) { bytes in
+          String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+        }
+      }
+      guard fstatfs(descriptor, &filesystem) == 0, fstat(descriptor, &opened) == 0,
+        text(&filesystem.f_mntfromname) == "/dev/\(identifier)",
+        text(&filesystem.f_mntonname) == path,
+        filesystem.f_flags & UInt32(MNT_RDONLY) == 0,
+        lstat(path, &named) == 0, named.st_dev == opened.st_dev, named.st_ino == opened.st_ino
+      else {
+        Darwin.close(descriptor)
+        throw InstallConfESPError.mountFailed
+      }
+      return descriptor
     }
 
     func unmount(_ identifier: String) throws {

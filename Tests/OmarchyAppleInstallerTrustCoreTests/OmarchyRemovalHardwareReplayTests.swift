@@ -53,6 +53,24 @@
       assertReadOnly(mac)
     }
 
+    /// The same Mac on 2026-11-20 (macOS 27.2.1), set to start up from Omarchy,
+    /// after Software Update gave the stub a permanent Update volume (disk3s5).
+    func testConvergedInstallWithTheUpdateVolumeSoftwareUpdateAdded() throws {
+      let mac = try CapturedMac("update-volume", capture: "m1-pro-2026-11-20")
+      let plan = try OmarchyRemovalPlan(disks: mac.makeOperator())
+      XCTAssertEqual(plan.kind, .installation)
+      XCTAssertEqual(plan.installation?.name, "Omarchy")
+      XCTAssertEqual(
+        plan.members.map(\.identifier), ["disk0s3", "disk0s4", "disk0s5", "disk0s6"])
+      XCTAssertEqual(plan.macOS.identifier, "disk0s2")
+      XCTAssertEqual(plan.reclaimBytes, 500_999_127_040)
+      XCTAssertEqual(plan.startup, .other("Omarchy"))
+      try assertConfirmed(plan, esp: "a18f074b-b866-4c19-85be-8efb5f991868")
+      XCTAssertEqual(mac.createdMountPoints, [])
+      XCTAssertEqual(mac.opened, [["/Volumes/Omarchy", "disk3s2"]])
+      assertReadOnly(mac)
+    }
+
     func testCapturedStartupDiskIsTheRunningMacOS() throws {
       for label in ["legacy", "converged-before"] {
         let plan = try OmarchyRemovalPlan(disks: CapturedMac(label).makeOperator())
@@ -94,6 +112,47 @@
       }
       XCTAssertEqual(mac.opened, [])
       assertReadOnly(mac)
+    }
+
+    func testTrappedSpaceAfterStallReplaysThroughHostInspectorAndRemovalPlan() throws {
+      let mac = try CapturedMac("after-stall", capture: "trapped-space-apfs-shrink")
+      let plan = try OmarchyRemovalPlan(disks: mac.makeOperator())
+      XCTAssertEqual(plan.kind, .freeSpace)
+      XCTAssertTrue(plan.isTrappedSpaceRecovery)
+      XCTAssertNil(plan.installation)
+      XCTAssertEqual(plan.members, [])
+      XCTAssertEqual(plan.macOS.identifier, "disk0s2")
+      XCTAssertEqual(plan.macOS.size, 994_662_584_320)
+      XCTAssertEqual(plan.snapshot.macOSContainerCeiling, 842_663_104_512)
+      XCTAssertEqual(plan.reclaimBytes, 151_999_479_808)
+      XCTAssertEqual(plan.targetMacOSBytes, 994_662_584_320)
+      XCTAssertEqual(
+        plan.trappedSpace,
+        TrappedSpacePlan(
+          initialCeiling: 842_663_104_512,
+          notchBytes: ((994_662_584_320 - (2 << 30)) / (1 << 20)) * (1 << 20)
+        )
+      )
+      XCTAssertEqual(mac.opened, [])
+      assertReadOnly(mac)
+
+      // Replay the same fixture through AppleSiliconHostInspector to confirm
+      // pre-engine trapped-space detection agrees byte-for-byte.
+      let hostInspector = AppleSiliconHostInspector(
+        hardware: ReplayHardwarePropertyReader(),
+        commands: ReplayHostCommandRunner(mac: mac),
+        operatingSystem: ReplayOSVersionReader()
+      )
+      let host = try hostInspector.inspect()
+      XCTAssertEqual(host.storage.physicalStoreSizeBytes, 994_662_584_320)
+      XCTAssertEqual(host.storage.containerCeilingBytes, 842_663_104_512)
+      XCTAssertEqual(host.storage.trappedContainerBytes, 151_999_479_808)
+      XCTAssertEqual(
+        hostInspector.trappedTopology(
+          physicalStoreIdentifier: host.storage.physicalStoreIdentifier
+        ),
+        .directToRecovery(trailingFreeBytes: 0)
+      )
     }
 
     private func assertConfirmed(
@@ -140,9 +199,12 @@
     private let scratch: URL
     private let lock = NSLock()
 
-    init(_ label: String, diskutilRefusesMount: Set<String> = []) throws {
+    init(
+      _ label: String, capture: String = "m1-pro-2026-09-28",
+      diskutilRefusesMount: Set<String> = []
+    ) throws {
       let fixtures = try XCTUnwrap(Bundle.module.url(forResource: "Fixtures", withExtension: nil))
-      directory = fixtures.appendingPathComponent("m1-pro-2026-09-28/\(label)")
+      directory = fixtures.appendingPathComponent("\(capture)/\(label)")
       self.diskutilRefusesMount = diskutilRefusesMount
       scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
         "removal-replay-\(UUID())")
@@ -187,7 +249,8 @@
           self.createdMountPoints.append(url.resolvingSymlinksInPath().path)
           return url
         },
-        openFAT: { try self.openFAT($0, $1, $2) })
+        openFAT: { try self.openFAT($0, $1, $2) },
+        safetyProbe: StubRemovalHostSafetyProbe())
     }
 
     static func isReadOnly(_ argv: [String]) -> Bool {
@@ -366,6 +429,48 @@
       let value = try PropertyListSerialization.propertyList(
         from: Data(contentsOf: url), format: nil)
       return try XCTUnwrap(value as? [String: Any])
+    }
+
+    func rawFile(_ relativePath: String) throws -> Data {
+      try Data(contentsOf: directory.appendingPathComponent(relativePath))
+    }
+  }
+
+  private struct ReplayHardwarePropertyReader: HardwarePropertyReading {
+    func string(named name: String) throws -> String {
+      switch name {
+      case "hw.model": "MacBookPro18,3"
+      case "machdep.cpu.brand_string": "Apple M1 Pro"
+      case "hw.targettype": "J314s"
+      default: throw AppleSiliconHostInspectionError.hardwarePropertyUnavailable(name)
+      }
+    }
+  }
+
+  private struct ReplayOSVersionReader: OperatingSystemVersionReading {
+    func versionString() -> String { "Version 27.0" }
+  }
+
+  private struct ReplayHostCommandRunner: ReadOnlyMacCommandRunning {
+    let mac: CapturedMac
+
+    func run(_ command: ReadOnlyMacCommand) throws -> Data {
+      switch command {
+      case .rootDiskInfo:
+        try mac.rawFile("info-root.plist")
+      case .physicalStoreInfo(let store):
+        try mac.rawFile("info/\(store.rawValue).plist")
+      case .internalPhysicalDisks:
+        try mac.rawFile("list.plist")
+      case .apfsResizeLimits:
+        try mac.rawFile("macos-limits.plist")
+      case .apfsVolumes:
+        try mac.rawFile("apfs-list.plist")
+      case .apfsSnapshots:
+        throw AppleSiliconHostInspectionError.commandFailed(command.auditName, 1)
+      case .powerSource:
+        Data("Now drawing from 'AC Power'\n".utf8)
+      }
     }
   }
 #endif
