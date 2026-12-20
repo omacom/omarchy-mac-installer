@@ -8,6 +8,12 @@ struct OmarchyInstallerIdentityPlugin: BuildToolPlugin {
       .appending(components: "Packaging", "identity.conf")
     let trustRoot = context.package.directoryURL
       .appending(components: "Release", "trust-root.ed25519.pub")
+    let provenance = context.package.directoryURL
+      .appending(components: "Engine", "bootloader-provenance.json")
+    let neoRecipe = context.package.directoryURL
+      .appending(
+        components: "Engine", "RestoreImage", "Tests", "RestoreImageCoreTests", "Fixtures",
+        "j700-25G83-ranges.json")
     let output = context.pluginWorkDirectoryURL
       .appending(component: "InstallerBuildConfiguration.swift")
     return [
@@ -18,8 +24,10 @@ struct OmarchyInstallerIdentityPlugin: BuildToolPlugin {
           configuration.path(percentEncoded: false),
           output.path(percentEncoded: false),
           trustRoot.path(percentEncoded: false),
+          provenance.path(percentEncoded: false),
+          neoRecipe.path(percentEncoded: false),
         ],
-        inputFiles: [configuration, trustRoot],
+        inputFiles: [configuration, trustRoot, provenance, neoRecipe],
         outputFiles: [output]
       )
     ]

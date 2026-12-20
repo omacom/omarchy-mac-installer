@@ -156,14 +156,33 @@
     case writeFlushedOnly
   }
 
+  /// Cryptographic proof that a `RawImageSource` streams directly from a
+  /// retained `O_RDONLY` file descriptor whose enclosing container archive
+  /// SHA-256 was authenticated against the signed catalog (`HardenedPayloadImporter`)
+  /// and whose `(st_dev, st_ino)` identity was re-verified before streaming.
+  ///
+  /// The compiler-synthesized memberwise initializer stays `internal` so external
+  /// callers cannot forge container authentication; plain CRC-only sources without
+  /// explicit per-member SHA-256 remain rejected with `.unauthenticatedImageSource`.
+  public struct VerifiedPayloadContainerToken: Equatable, Sendable {
+    public let containerSHA256: SHA256Digest
+    public let memberPath: String
+    public let expectedCRC32: UInt32
+  }
+
   /// Streaming source for a raw partition image (for example a ZIP archive
   /// member stream or regular file).
   public protocol RawImageSource: AnyObject {
     var declaredSizeBytes: UInt64 { get }
     var expectedCRC32: UInt32? { get }
     var expectedSHA256: SHA256Digest? { get }
+    var containerAuthentication: VerifiedPayloadContainerToken? { get }
     /// Reads up to `maxBytes` bytes, returning empty `Data` on EOF.
     func read(maxBytes: Int) throws -> Data
+  }
+
+  extension RawImageSource {
+    public var containerAuthentication: VerifiedPayloadContainerToken? { nil }
   }
 
   /// In-memory `RawImageSource` backed by `Data`, useful for unit tests and
@@ -559,7 +578,10 @@
       source: any RawImageSource,
       target: RawPartitionTarget,
       authorization: RawPartitionWriteAuthorization,
-      readbackPolicy: RawPartitionReadbackPolicy = .verifyReadback()
+      readbackPolicy: RawPartitionReadbackPolicy = .verifyReadback(),
+      phaseObserver: (
+        @Sendable (_ phase: String, _ seconds: Double, _ outcome: String, _ bytes: UInt64) -> Void
+      )? = nil
     ) throws -> RawPartitionWriteReceipt {
       guard Self.isValidPartitionIdentifier(target.partitionIdentifier) else {
         throw NativeRawPartitionWriterError.invalidPartitionIdentifier(target.partitionIdentifier)
@@ -619,9 +641,30 @@
         )
       }
 
-      // Require authenticated cryptographic SHA-256 integrity (from source or
-      // durable receipt); CRC-32 alone is not sufficient authentication.
-      guard source.expectedSHA256 != nil || approvedRecord.expectedSHA256 != nil else {
+      // Require authenticated cryptographic integrity: either an explicit
+      // per-member SHA-256 (from source or durable receipt) OR a module-minted
+      // `VerifiedPayloadContainerToken` binding this member to a retained
+      // SHA-256-authenticated payload ZIP descriptor with matching role & CRC-32.
+      let expectedRoleMemberName: String
+      switch authorization.role {
+      case .boot:
+        expectedRoleMemberName = "boot.img"
+      case .root:
+        expectedRoleMemberName = "root.img"
+      }
+      let hasExplicitMemberSHA256 =
+        source.expectedSHA256 != nil || approvedRecord.expectedSHA256 != nil
+      let hasValidContainerToken: Bool
+      if let token = source.containerAuthentication,
+        let expectedCRC = source.expectedCRC32,
+        token.expectedCRC32 == expectedCRC,
+        token.memberPath == expectedRoleMemberName
+      {
+        hasValidContainerToken = true
+      } else {
+        hasValidContainerToken = false
+      }
+      guard hasExplicitMemberSHA256 || hasValidContainerToken else {
         throw NativeRawPartitionWriterError.unauthenticatedImageSource
       }
       if let sourceSHA = source.expectedSHA256, let receiptSHA = approvedRecord.expectedSHA256,
@@ -668,54 +711,61 @@
       var stagingBuffer = [UInt8]()
       stagingBuffer.reserveCapacity(chunkBytes)
 
-      while copied < declaredSize {
-        let remaining = declaredSize - copied
-        let space = chunkBytes - stagingBuffer.count
-        let toRead = Int(min(UInt64(space), remaining))
-        let fragment = try source.read(maxBytes: toRead)
-        guard !fragment.isEmpty, UInt64(fragment.count) <= remaining else {
-          throw NativeRawPartitionWriterError.sourceStreamLengthMismatch(
-            expected: declaredSize,
-            actual: copied + UInt64(fragment.count)
-          )
-        }
-        hasher.update(data: fragment)
-        crc.update(fragment)
-        stagingBuffer.append(contentsOf: fragment)
-        copied += UInt64(fragment.count)
-
-        let flushableBytes = (stagingBuffer.count / alignment) * alignment
-        if flushableBytes == chunkBytes || copied == declaredSize {
-          guard flushableBytes == stagingBuffer.count else {
-            throw NativeRawPartitionWriterError.invalidImageSize(
-              declared: declaredSize,
-              partitionSize: target.partitionSizeBytes
+      let writeStart = Date()
+      do {
+        while copied < declaredSize {
+          let remaining = declaredSize - copied
+          let space = chunkBytes - stagingBuffer.count
+          let toRead = Int(min(UInt64(space), remaining))
+          let fragment = try source.read(maxBytes: toRead)
+          guard !fragment.isEmpty, UInt64(fragment.count) <= remaining else {
+            throw NativeRawPartitionWriterError.sourceStreamLengthMismatch(
+              expected: declaredSize,
+              actual: copied + UInt64(fragment.count)
             )
           }
-          try writeAlignedBuffer(stagingBuffer, to: handle)
-          stagingBuffer.removeAll(keepingCapacity: true)
+          hasher.update(data: fragment)
+          crc.update(fragment)
+          stagingBuffer.append(contentsOf: fragment)
+          copied += UInt64(fragment.count)
+
+          let flushableBytes = (stagingBuffer.count / alignment) * alignment
+          if flushableBytes == chunkBytes || copied == declaredSize {
+            guard flushableBytes == stagingBuffer.count else {
+              throw NativeRawPartitionWriterError.invalidImageSize(
+                declared: declaredSize,
+                partitionSize: target.partitionSizeBytes
+              )
+            }
+            try writeAlignedBuffer(stagingBuffer, to: handle)
+            stagingBuffer.removeAll(keepingCapacity: true)
+          }
         }
-      }
 
-      guard stagingBuffer.isEmpty else {
-        throw NativeRawPartitionWriterError.invalidImageSize(
-          declared: declaredSize,
-          partitionSize: target.partitionSizeBytes
-        )
-      }
+        guard stagingBuffer.isEmpty else {
+          throw NativeRawPartitionWriterError.invalidImageSize(
+            declared: declaredSize,
+            partitionSize: target.partitionSizeBytes
+          )
+        }
 
-      // Reach EOF so archive readers finish CRC/trailer validation.
-      let trailing = try source.read(maxBytes: 1)
-      guard trailing.isEmpty else {
-        throw NativeRawPartitionWriterError.sourceStreamExceedsDeclaredLength(
-          declared: declaredSize)
-      }
+        // Reach EOF so archive readers finish CRC/trailer validation.
+        let trailing = try source.read(maxBytes: 1)
+        guard trailing.isEmpty else {
+          throw NativeRawPartitionWriterError.sourceStreamExceedsDeclaredLength(
+            declared: declaredSize)
+        }
 
-      if let expectedCRC = source.expectedCRC32, crc.value != expectedCRC {
-        throw NativeRawPartitionWriterError.sourceCRCMismatch(
-          expected: expectedCRC,
-          actual: crc.value
-        )
+        if let expectedCRC = source.expectedCRC32, crc.value != expectedCRC {
+          throw NativeRawPartitionWriterError.sourceCRCMismatch(
+            expected: expectedCRC,
+            actual: crc.value
+          )
+        }
+        phaseObserver?("image_write", Date().timeIntervalSince(writeStart), "completed", copied)
+      } catch {
+        phaseObserver?("image_write", Date().timeIntervalSince(writeStart), "failed", copied)
+        throw error
       }
 
       let computedHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
@@ -735,20 +785,36 @@
         )
       }
 
-      try handle.synchronize()
-      try handle.close()
-      closed = true
+      let flushStart = Date()
+      do {
+        try handle.synchronize()
+        try handle.close()
+        closed = true
+        phaseObserver?("image_flush", Date().timeIntervalSince(flushStart), "completed", copied)
+      } catch {
+        phaseObserver?("image_flush", Date().timeIntervalSince(flushStart), "failed", copied)
+        throw error
+      }
 
       let readbackAttempts: Int
       let verification: String
       switch readbackPolicy {
       case .verifyReadback(let maxAttempts):
-        readbackAttempts = try verifyPartitionReadback(
-          partitionIdentifier: target.partitionIdentifier,
-          expectedSizeBytes: declaredSize,
-          expectedSHA256: computedDigest,
-          maxAttempts: maxAttempts
-        )
+        let readbackStart = Date()
+        do {
+          readbackAttempts = try verifyPartitionReadback(
+            partitionIdentifier: target.partitionIdentifier,
+            expectedSizeBytes: declaredSize,
+            expectedSHA256: computedDigest,
+            maxAttempts: maxAttempts
+          )
+          phaseObserver?(
+            "image_readback", Date().timeIntervalSince(readbackStart), "completed", copied)
+        } catch {
+          phaseObserver?(
+            "image_readback", Date().timeIntervalSince(readbackStart), "failed", copied)
+          throw error
+        }
         verification = Self.rawPrefixReadbackVerification
       case .writeFlushedOnly:
         readbackAttempts = 0

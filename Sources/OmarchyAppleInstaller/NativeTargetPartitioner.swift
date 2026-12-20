@@ -1607,6 +1607,41 @@
       return false
     }
 
+    /// Evaluates whether a failure thrown by `prepareTarget` qualifies for a
+    /// clean 4→3 rollback of an uncommitted `apfs_preparation_started` event
+    /// written by the current invocation (`omarchy_asahi.py:2115-2126,
+    /// 2191-2196, 2230-2245`).
+    ///
+    /// Explicitly excludes geometry conflicts (`.geometryDriftBeforeMutation`,
+    /// `.resizeContainerSizeDrift`, `.approvedSourceGeometryChanged`,
+    /// `.trappedAPFSContainer`, `.freeExtentMissingOrAmbiguous`,
+    /// `.sourcePartitionMissingOrAmbiguous`) and all post-start mutation errors.
+    public func isCleanPreMutationAbort(
+      for error: TargetPartitioningError,
+      plan: TargetPartitionPlan,
+      preflightSnapshot: TargetPartitionSnapshot,
+      prebootContext: PrebootMutationContext
+    ) -> Bool {
+      let eligibleError: Bool
+      switch error {
+      case .preMutationCheckFailed(_, _, let cleanAbort):
+        eligibleError = cleanAbort
+      case .resizeWouldCrossLiveMinimum, .resizeWouldCrossPlanMinimum, .resizeLimitsUnavailable:
+        eligibleError = true
+      default:
+        eligibleError = false
+      }
+      guard eligibleError else {
+        return false
+      }
+      return evaluateCleanAbort(
+        plan: plan,
+        preflightSnapshot: preflightSnapshot,
+        prebootContext: prebootContext,
+        mutationAttempted: false
+      )
+    }
+
     private func evaluateCleanAbort(
       plan: TargetPartitionPlan,
       preflightSnapshot: TargetPartitionSnapshot,

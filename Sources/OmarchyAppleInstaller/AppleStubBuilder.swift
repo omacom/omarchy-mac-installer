@@ -127,6 +127,7 @@
     public let assetsDirectory: URL?
     public let logoIconData: Data?
     public let receiptDirectory: URL?
+    public let fudFirmwareOutputDirectory: URL?
     public let stagingParentDirectory: URL?
 
     public init(
@@ -144,6 +145,7 @@
       assetsDirectory: URL? = nil,
       logoIconData: Data? = nil,
       receiptDirectory: URL? = nil,
+      fudFirmwareOutputDirectory: URL? = nil,
       stagingParentDirectory: URL? = nil
     ) {
       self.targetPartition = targetPartition
@@ -160,6 +162,7 @@
       self.assetsDirectory = assetsDirectory
       self.logoIconData = logoIconData
       self.receiptDirectory = receiptDirectory
+      self.fudFirmwareOutputDirectory = fudFirmwareOutputDirectory
       self.stagingParentDirectory = stagingParentDirectory
     }
   }
@@ -1702,14 +1705,14 @@
     }
   }
 
-  private struct ZIPCentralDirectoryRecord {
+  struct ZIPCentralDirectoryRecord {
     let info: StubIPSWEntryInfo
     let compressionMethod: UInt16
     let compressedSize: UInt64
     let localHeaderOffset: UInt64
   }
 
-  private enum ZIPCentralDirectoryParser {
+  enum ZIPCentralDirectoryParser {
     private static let eocdSignature: UInt32 = 0x0605_4b50
     private static let zip64LocatorSignature: UInt32 = 0x0706_4b50
     private static let zip64EOCDSignature: UInt32 = 0x0606_4b50
@@ -3616,6 +3619,14 @@
             StubInstallerDataItem(sourceURL: extractedKernelURL, archiveFileName: fileName)
           )
         }
+      }
+
+      if let fudOutputDirectory = request.fudFirmwareOutputDirectory {
+        _ = try Self.extractFUDFirmware(
+          from: archive,
+          identity: identity,
+          into: fudOutputDirectory
+        )
       }
 
       // Copy & lock AdminUserRecoveryInfo.plist into target Preboot.

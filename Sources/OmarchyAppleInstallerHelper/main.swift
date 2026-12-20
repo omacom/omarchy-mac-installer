@@ -58,12 +58,10 @@ do {
   )
   let server = ClosedEngineHelperServer(
     workingDirectory: workingDirectory,
-    // Installs hand the engine the app's decoder only when it satisfies the
-    // requirement this job pins (or its Developer ID client team implies).
-    executor: PinnedAsahiEngineExecutor(
-      restoreImageRequirement: RestoreImageHelper.requirement(
-        environment: ProcessInfo.processInfo.environment
-      )
+    // Native pure-Swift Stage 1 execution for free/resize installs and Recovery
+    // retries, retaining the pinned engine only as fallback for replace/repair.
+    executor: ClosedEngineHelperServer.productionExecutor(
+      environment: ProcessInfo.processInfo.environment
     ),
     selfUninstaller: LaunchdHelperSelfUninstaller(workingDirectory: workingDirectory),
     catalogAuthenticator: authenticator,

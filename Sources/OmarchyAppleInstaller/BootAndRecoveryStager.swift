@@ -1400,18 +1400,17 @@
       return plist
     }
 
-    private static func liveDeriveSourceBootstrap(
-      for target: RecoveryAccountTarget
-    ) throws -> RecoverySourceBootstrap? {
-      guard let username = ProcessInfo.processInfo.environment["OMARCHY_MACHINE_OWNER"],
-        !username.isEmpty
-      else {
+    public static func deriveLiveSourceBootstrap(
+      username: String,
+      targetGroupUUID: String
+    ) throws -> RecoverySourceBootstrap {
+      guard !username.isEmpty else {
         throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
           "authorized bootstrap owner is unavailable"
         )
       }
       let reader = LiveSourceOwnerBootstrapReader()
-      let context = try reader.resolveLiveSourceContext(targetGroupUUID: target.groupUUID)
+      let context = try reader.resolveLiveSourceContext(targetGroupUUID: targetGroupUUID)
       guard let sourceSystemUUID = UUID(uuidString: context.sourceSystemUUID),
         let sourceGroupUUID = UUID(uuidString: context.sourceGroupUUID)
       else {
@@ -1434,6 +1433,22 @@
         sourceSystemUUID: record.sourceSystemUUID,
         sourceGroupUUID: record.sourceGroupUUID,
         ownerUUIDs: record.ownerUUIDs
+      )
+    }
+
+    private static func liveDeriveSourceBootstrap(
+      for target: RecoveryAccountTarget
+    ) throws -> RecoverySourceBootstrap? {
+      guard let username = ProcessInfo.processInfo.environment["OMARCHY_MACHINE_OWNER"],
+        !username.isEmpty
+      else {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "authorized bootstrap owner is unavailable"
+        )
+      }
+      return try deriveLiveSourceBootstrap(
+        username: username,
+        targetGroupUUID: target.groupUUID
       )
     }
   }

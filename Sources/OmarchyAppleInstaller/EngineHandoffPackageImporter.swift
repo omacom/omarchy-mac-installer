@@ -144,6 +144,7 @@
     public let verifiedArtifactHandles: VerifiedImportedArtifactHandles?
     public let parsedRequest: HelperExecutionRequest?
     public let parsedIdentity: HelperExecutionIdentity?
+    public let resolvedHardwareProfile: ResolvedBoardHardwareProfile?
 
     public init(
       packageURL: URL,
@@ -163,7 +164,8 @@
       verifiedArtifacts: VerifiedImportedArtifacts? = nil,
       verifiedArtifactHandles: VerifiedImportedArtifactHandles? = nil,
       parsedRequest: HelperExecutionRequest? = nil,
-      parsedIdentity: HelperExecutionIdentity? = nil
+      parsedIdentity: HelperExecutionIdentity? = nil,
+      resolvedHardwareProfile: ResolvedBoardHardwareProfile? = nil
     ) {
       self.packageURL = packageURL
       self.manifestURL = manifestURL
@@ -183,6 +185,33 @@
       self.verifiedArtifactHandles = verifiedArtifactHandles
       self.parsedRequest = parsedRequest
       self.parsedIdentity = parsedIdentity
+      self.resolvedHardwareProfile = resolvedHardwareProfile
+    }
+
+    public func withResolvedHardwareProfile(
+      _ profile: ResolvedBoardHardwareProfile?
+    ) -> ImportedEngineHandoffPackage {
+      ImportedEngineHandoffPackage(
+        packageURL: packageURL,
+        manifestURL: manifestURL,
+        requestURL: requestURL,
+        identityURL: identityURL,
+        engineURL: engineURL,
+        metadataURL: metadataURL,
+        payloadURL: payloadURL,
+        repairManifestURL: repairManifestURL,
+        restoreImageURL: restoreImageURL,
+        recoveryTemplateURL: recoveryTemplateURL,
+        bindingDigest: bindingDigest,
+        planDigest: planDigest,
+        deviceIdentifier: deviceIdentifier,
+        storeIdentifier: storeIdentifier,
+        verifiedArtifacts: verifiedArtifacts,
+        verifiedArtifactHandles: verifiedArtifactHandles,
+        parsedRequest: parsedRequest,
+        parsedIdentity: parsedIdentity,
+        resolvedHardwareProfile: profile
+      )
     }
   }
 

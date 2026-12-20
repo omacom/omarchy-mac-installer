@@ -83,19 +83,22 @@
     public let systemFirmwareVersion: String
     public let macOSVersion: String
     public let sfrRestoreVersion: String?
+    public let boardID: UInt32?
 
     public init(
       deviceClass: String,
       chipID: UInt32,
       systemFirmwareVersion: String,
       macOSVersion: String,
-      sfrRestoreVersion: String?
+      sfrRestoreVersion: String?,
+      boardID: UInt32? = nil
     ) {
       self.deviceClass = deviceClass.lowercased()
       self.chipID = chipID
       self.systemFirmwareVersion = systemFirmwareVersion
       self.macOSVersion = macOSVersion
       self.sfrRestoreVersion = sfrRestoreVersion
+      self.boardID = boardID
     }
 
     /// Normalizes a device class (e.g. `"j314sap"`) to its contract device
@@ -171,13 +174,16 @@
         throw AppleSiliconHostInspectionError.hardwarePropertyUnavailable("SystemVersion.plist")
       }
 
+      let boardID = copyDataProperty(chosen, key: "board-id").flatMap(Self.parseChipID)
+
       let sfrVersion = readPlistString(at: sfrRestoreVersionPath, key: "RestoreLongVersion")
       return HostFirmwareProfile(
         deviceClass: deviceClass,
         chipID: chipID,
         systemFirmwareVersion: systemFirmware,
         macOSVersion: macOSVersion,
-        sfrRestoreVersion: sfrVersion
+        sfrRestoreVersion: sfrVersion,
+        boardID: boardID
       )
     }
 

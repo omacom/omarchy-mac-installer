@@ -66,6 +66,9 @@
     private let verifyRestoreImage: @Sendable (URL, String) throws -> Void
     private let prepareRecoveryTemplate:
       @Sendable (ImportedEngineHandoffPackage) throws -> PreparedNativeRecoveryTemplate
+    private let onExecutionAttempt: (@Sendable () -> Void)?
+    private let onArchiveExtractionAttempt: (@Sendable (URL) -> Void)?
+    private let onPythonProcessLaunchAttempt: (@Sendable (URL) -> Void)?
 
     /// `restoreImageRequirement` is the code requirement an install's decoder
     /// must satisfy; by default the one this process's launchd job implies.
@@ -80,6 +83,9 @@
       self.restoreImageRequirement = restoreImageRequirement
       verifyRestoreImage = { try RestoreImageHelper.verify($0, requirement: $1) }
       prepareRecoveryTemplate = { try NativeRecoveryTemplate.prepare(package: $0) }
+      onExecutionAttempt = nil
+      onArchiveExtractionAttempt = nil
+      onPythonProcessLaunchAttempt = nil
     }
 
     init(
@@ -94,7 +100,10 @@
         @escaping @Sendable (ImportedEngineHandoffPackage) throws -> PreparedNativeRecoveryTemplate =
         {
           try NativeRecoveryTemplate.prepare(package: $0)
-        }
+        },
+      onExecutionAttempt: (@Sendable () -> Void)? = nil,
+      onArchiveExtractionAttempt: (@Sendable (URL) -> Void)? = nil,
+      onPythonProcessLaunchAttempt: (@Sendable (URL) -> Void)? = nil
     ) {
       self.effectiveUserID = effectiveUserID
       self.expectedFileOwnerID = expectedFileOwnerID
@@ -102,6 +111,9 @@
       self.restoreImageRequirement = restoreImageRequirement
       self.verifyRestoreImage = verifyRestoreImage
       self.prepareRecoveryTemplate = prepareRecoveryTemplate
+      self.onExecutionAttempt = onExecutionAttempt
+      self.onArchiveExtractionAttempt = onArchiveExtractionAttempt
+      self.onPythonProcessLaunchAttempt = onPythonProcessLaunchAttempt
     }
 
     public func execute(
@@ -109,6 +121,7 @@
       authorization: MachineOwnerAuthorization,
       operation: EngineHandoffOperation = .install
     ) async throws -> Data {
+      onExecutionAttempt?()
       guard effectiveUserID() == 0 else {
         throw PinnedAsahiEngineExecutionError.privilegeRequired
       }
@@ -244,6 +257,7 @@
           "engine-execution-\(UUID().uuidString.lowercased())",
           isDirectory: true
         )
+      onArchiveExtractionAttempt?(archive)
       try FileManager.default.createDirectory(
         at: executionRoot,
         withIntermediateDirectories: false,
@@ -322,6 +336,9 @@
         errorCollector.cancel()
       }
       do {
+        if let executableURL = process.executableURL {
+          onPythonProcessLaunchAttempt?(executableURL)
+        }
         try process.run()
         try? outputPipe.fileHandleForWriting.close()
         try? errorPipe.fileHandleForWriting.close()

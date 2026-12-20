@@ -424,6 +424,49 @@
     private var removalPlan:
       (ticket: OmarchyRemovalTicket, plan: OmarchyRemovalPlan, expires: Date)?
 
+    /// Shared production executor composition used by `OmarchyAppleInstallerHelper`
+    /// and composition tests: routes live `free`/`resize` installs and Recovery
+    /// authorization retries through pure-Swift `NativeStage1InstallExecutor`,
+    /// keeping `PinnedAsahiEngineExecutor` only as fallback for `replace` and
+    /// `repair-installed-system` candidates.
+    public static func productionExecutor(
+      environment: [String: String] = ProcessInfo.processInfo.environment,
+      dependencies: NativeStage1ExecutorDependencies? = nil
+    ) -> NativeStage1InstallExecutor {
+      makeProductionExecutor(environment: environment, dependencies: dependencies)
+    }
+
+    static func makeProductionExecutor(
+      environment: [String: String] = ProcessInfo.processInfo.environment,
+      dependencies: NativeStage1ExecutorDependencies? = nil,
+      fallbackEffectiveUserID: @escaping @Sendable () -> uid_t = { geteuid() },
+      fallbackRestoreImageRequirement: String? = nil,
+      fallbackVerifyRestoreImage: (@Sendable (URL, String) throws -> Void)? = nil,
+      onFallbackExecutionAttempt: (@Sendable () -> Void)? = nil,
+      onFallbackArchiveExtractionAttempt: (@Sendable (URL) -> Void)? = nil,
+      onFallbackPythonProcessLaunchAttempt: (@Sendable (URL) -> Void)? = nil
+    ) -> NativeStage1InstallExecutor {
+      let requirement =
+        fallbackRestoreImageRequirement
+        ?? RestoreImageHelper.requirement(environment: environment)
+      let fallback = PinnedAsahiEngineExecutor(
+        effectiveUserID: fallbackEffectiveUserID,
+        restoreImageRequirement: requirement,
+        verifyRestoreImage: fallbackVerifyRestoreImage
+          ?? { try RestoreImageHelper.verify($0, requirement: $1) },
+        onExecutionAttempt: onFallbackExecutionAttempt,
+        onArchiveExtractionAttempt: onFallbackArchiveExtractionAttempt,
+        onPythonProcessLaunchAttempt: onFallbackPythonProcessLaunchAttempt
+      )
+      return NativeStage1InstallExecutor(
+        fallbackExecutor: fallback,
+        dependencies: dependencies
+          ?? NativeStage1ExecutorDependencies(
+            fullReadback: environment["OMARCHY_FULL_READBACK"] == "1"
+          )
+      )
+    }
+
     public init(
       workingDirectory: URL,
       executor: any ImportedEngineHandoffExecuting,
@@ -439,7 +482,8 @@
       self.catalogAuthenticator = catalogAuthenticator
       self.requireCatalogAuthentication =
         requireCatalogAuthentication
-        ?? (executor is PinnedAsahiEngineExecutor || geteuid() == 0)
+        ?? (executor is PinnedAsahiEngineExecutor || executor is NativeStage1InstallExecutor
+          || geteuid() == 0)
       let bootSession: @Sendable () -> String? = {
         try? InstallBootSessionMarker.currentBootSessionUUID()
       }
@@ -488,7 +532,8 @@
       self.catalogAuthenticator = catalogAuthenticator
       self.requireCatalogAuthentication =
         requireCatalogAuthentication
-        ?? (executor is PinnedAsahiEngineExecutor || geteuid() == 0)
+        ?? (executor is PinnedAsahiEngineExecutor || executor is NativeStage1InstallExecutor
+          || geteuid() == 0)
       self.work =
         work
         ?? HelperWorkState(
@@ -903,6 +948,7 @@
         currentBindingDigest = package.bindingDigest
         progressHub.setActiveBindingDigest(package.bindingDigest)
 
+        var resolvedHardwareProfile: ResolvedBoardHardwareProfile?
         if let catalogEnvelope, let effectiveAuthenticator {
           progressHub.emitHelperPhase(
             "authenticating_catalog", bindingDigest: package.bindingDigest)
@@ -925,6 +971,7 @@
           else {
             throw HelperCatalogAuthError.bindingDigestMismatch
           }
+          resolvedHardwareProfile = authenticated.resolvedHardwareProfile
         }
 
         guard let bootSessionUUID = currentBootSessionUUID() else {
@@ -993,10 +1040,11 @@
         }
 
         progressHub.emitHelperPhase("executing_engine", bindingDigest: package.bindingDigest)
+        let executionPackage = package.withResolvedHardwareProfile(resolvedHardwareProfile)
         let result: Data
         do {
           result = try await executor.execute(
-            package,
+            executionPackage,
             authorization: authorization,
             operation: operation
           )
