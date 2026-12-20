@@ -60,9 +60,14 @@
         lengthBytes: end - first.offsetBytes, partitions: try disks.partitions(on: disk))
       let mountPoint = work.appendingPathComponent("esp", isDirectory: true)
       try FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
-      try disks.mount(esp.partitionIdentifier, at: mountPoint)
+      let mounted = try disks.mount(esp.partitionIdentifier, at: mountPoint)
       defer { try? disks.unmount(esp.partitionIdentifier) }
-      let onDisk = try Data(contentsOf: mountPoint.appendingPathComponent("omarchy/migration.json"))
+      defer { close(mounted) }
+      let file = openat(mounted, "omarchy/migration.json", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+      try #require(file >= 0)
+      let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+      defer { try? handle.close() }
+      let onDisk = try handle.readToEnd()
       #expect(onDisk == (try marker.serializedData()))
     }
   }
