@@ -1968,11 +1968,13 @@
               fsyncFile: fsyncFile
             )
           } catch {
-            try? Self.restoreScopedReadWriteMount(
+            if (try? Self.restoreScopedReadWriteMount(
               effectiveScopedMount,
               identifier: installedEvidence.systemVolume,
               inspector: inspector
-            )
+            )) != nil {
+              try? PendingSystemMountRestorationStore.clear(at: restoreURL, fsyncFile: fsyncFile)
+            }
             throw error
           }
         }

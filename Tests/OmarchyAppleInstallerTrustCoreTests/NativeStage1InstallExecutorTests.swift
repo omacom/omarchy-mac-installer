@@ -2972,6 +2972,94 @@
       XCTAssertTrue(s.disk.systemCurrentlyMounted && s.disk.systemCurrentlyWritable)
       XCTAssertFalse(FileManager.default.fileExists(atPath: journal.systemMountRestoreURL.path))
 
+      // 1f. Replacement save failure after unmounted -> read-only transition:
+      //     speculative `.newlyMountedWritable` sidecar is written, another owner
+      //     mounts the volume read-only before acquisition, replacement save fails
+      //     on fsync before rename, rollback restores read-only AND clears the
+      //     obsolete speculative sidecar so retry preserves read-only state!
+      final class LockedInt: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        func incrementAndGet() -> Int {
+          lock.lock()
+          defer { lock.unlock() }
+          value += 1
+          return value
+        }
+        func reset() {
+          lock.lock()
+          defer { lock.unlock() }
+          value = 0
+        }
+      }
+      let sidecarTempFsyncCount = LockedInt()
+      let s1f = try buildScenario(
+        candidateKind: "free",
+        fsyncFileOverride: { fd in
+          var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+          if fcntl(fd, F_GETPATH, &pathBuf) == 0 {
+            let p = String(
+              decoding: pathBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
+              as: UTF8.self
+            )
+            if p.hasSuffix(".system-mount-restore.json.new") {
+              if sidecarTempFsyncCount.incrementAndGet() == 2 {
+                errno = EIO
+                return -1
+              }
+            }
+          }
+          return Darwin.fsync(fd)
+        }
+      )
+      defer { try? FileManager.default.removeItem(at: s1f.workDir) }
+      let full1f = try await s1f.executor.execute(
+        s1f.package, authorization: s1f.authorization, operation: .install)
+      let journal1f = try NativeStage1ExecutionJournal(
+        workingDirectory: s1f.workDir, bindingDigest: s1f.package.bindingDigest)
+      let lines1f = full1f.dropLast().split(separator: 0x0A, omittingEmptySubsequences: false)
+      var prefix7 = Data()
+      for idx in 0..<7 {
+        prefix7.append(lines1f[idx])
+        prefix7.append(0x0A)
+      }
+      try prefix7.write(to: journal1f.journalURL)
+      _ = Darwin.chmod(journal1f.journalURL.path, 0o600)
+      try? FileManager.default.removeItem(at: journal1f.systemMountRestoreURL)
+      sidecarTempFsyncCount.reset()
+      s1f.disk.systemCurrentlyMounted = false
+      s1f.disk.systemCurrentlyWritable = false
+      s1f.disk.onBeforeMountSystemReadWrite = {
+        // Simulate another owner mounting the System volume read-only right before acquisition.
+        s1f.disk.systemCurrentlyMounted = true
+        s1f.disk.systemCurrentlyWritable = false
+      }
+      do {
+        _ = try await s1f.executor.execute(
+          s1f.package, authorization: s1f.authorization, operation: .install)
+        XCTFail("expected replacement sidecar save failure on fsync")
+      } catch PinnedAsahiEngineExecutionError.engineFailed {}
+      s1f.disk.onBeforeMountSystemReadWrite = nil
+      XCTAssertTrue(
+        s1f.disk.systemCurrentlyMounted && !s1f.disk.systemCurrentlyWritable,
+        "rollback after failed replacement save must restore read-only state"
+      )
+      XCTAssertFalse(
+        FileManager.default.fileExists(atPath: journal1f.systemMountRestoreURL.path),
+        "verified rollback must clear obsolete speculative sidecar"
+      )
+      let retry1f = try await s1f.executor.execute(
+        s1f.package, authorization: s1f.authorization, operation: .install)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(retry1f).completion,
+        .awaitingRecovery
+      )
+      XCTAssertTrue(
+        s1f.disk.systemCurrentlyMounted && !s1f.disk.systemCurrentlyWritable,
+        "retry after cleared obsolete sidecar must preserve read-only mount rather than unmounting"
+      )
+      XCTAssertFalse(FileManager.default.fileExists(atPath: journal1f.systemMountRestoreURL.path))
+
       // 2. Interrupted sidecar write at record 7 (already-writable System volume):
       //    reconciler allows resume and `clearStaleTemporary` cleans up the leftover `.new`.
       try resetToRecordCount(7)
