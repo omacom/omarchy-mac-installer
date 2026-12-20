@@ -138,11 +138,23 @@ struct OnePageInstallerView: View {
   }
 
   private var pageContentAlignment: Alignment {
-    switch session.phase {
+    Self.pageContentAlignment(
+      for: session.phase,
+      hasPendingRecoveryHandoff: pendingRecoveryHandoff != nil
+    )
+  }
+
+  static func pageContentAlignment(
+    for phase: InstallerSessionPhase,
+    hasPendingRecoveryHandoff: Bool
+  ) -> Alignment {
+    switch phase {
     case .failed:
       .top
     case .existingInstallRefused:
-      pendingRecoveryHandoff == nil ? .center : .top
+      hasPendingRecoveryHandoff ? .top : .center
+    case .awaitingRecovery(let handoff):
+      handoff.steps.count > 3 || handoff.warning != nil ? .top : .center
     default:
       .center
     }
@@ -680,6 +692,7 @@ struct OnePageInstallerView: View {
   private var pendingRecoveryHandoff: HandoffDisplay? {
     guard let target = session.recoveryAccount?.target else { return nil }
     let guide = session.powerButtonGuide
+    let entryPath = session.recoveryEntryPath
     if session.recoveryAccountDeferred {
       guard session.showsRecoveryAccountSetup else { return nil }
       let resuming = session.recoveryAccountStarted
@@ -688,22 +701,18 @@ struct OnePageInstallerView: View {
           ? PlainLanguage.recoveryAccountFinishHeadline
           : PlainLanguage.recoveryAccountSetupHeadline,
         steps: PlainLanguage.recoveryAccountSteps(
-          volumeName: target.volumeName, holdInstruction: guide.holdInstruction,
-          resuming: resuming),
+          volumeName: target.volumeName,
+          holdInstruction: guide.holdInstruction,
+          resuming: resuming,
+          entryPath: entryPath),
         warning: nil)
     }
     return HandoffDisplay(
       headline: "Finish the installation in Recovery",
-      steps: [
-        RecoveryStep(
-          number: 1,
-          title: "Shut down completely and wait about 20 seconds after the screen turns off."),
-        RecoveryStep(number: 2, title: guide.holdInstruction),
-        RecoveryStep(
-          number: 3,
-          title:
-            "Choose “\(target.volumeName)”, click Continue, then sign in with your macOS account."),
-      ],
+      steps: PlainLanguage.pendingRecoverySteps(
+        volumeName: target.volumeName,
+        holdInstruction: guide.holdInstruction,
+        entryPath: entryPath),
       warning: "Don’t restart normally yet: unfinished setup can cause a boot loop.")
   }
 

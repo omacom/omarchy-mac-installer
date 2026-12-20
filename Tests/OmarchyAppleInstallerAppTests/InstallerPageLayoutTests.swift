@@ -112,6 +112,111 @@
       )
     }
 
+    func testOptionsTerminalRecoveryStepsFitWithoutClippingInDefaultWindow() throws {
+      let window = NSWindow(
+        contentRect: CGRect(x: 0, y: 0, width: 760, height: 500),
+        styleMask: [.titled, .fullSizeContentView],
+        backing: .buffered,
+        defer: false
+      )
+      window.titlebarAppearsTransparent = true
+      window.titleVisibility = .hidden
+      window.isReleasedWhenClosed = false
+      defer { window.close() }
+      var headerFrame: CGRect?
+      var contentFrame: CGRect?
+      var footerFrame: CGRect?
+      let optionsHandoff = HandoffDisplay(
+        headline: PlainLanguage.recoveryHeadline,
+        steps: PlainLanguage.recoverySteps(
+          for: ["enterOneTrueRecovery", "authenticateMachineOwner"],
+          entryPath: .optionsTerminal
+        ),
+        warning: nil
+      )
+      let warningHandoff = HandoffDisplay(
+        headline: PlainLanguage.recoveryHeadline,
+        steps: optionsHandoff.steps,
+        warning: "Test warning"
+      )
+      let alignment = OnePageInstallerView.pageContentAlignment(
+        for: .awaitingRecovery(optionsHandoff),
+        hasPendingRecoveryHandoff: false
+      )
+      XCTAssertEqual(alignment, .center)
+      XCTAssertEqual(
+        OnePageInstallerView.pageContentAlignment(
+          for: .awaitingRecovery(warningHandoff),
+          hasPendingRecoveryHandoff: false
+        ),
+        .top
+      )
+      let view = NSHostingView(
+        rootView: InstallerPageLayout(
+          contentAlignment: alignment,
+          footerAlignment: .trailing
+        ) {
+          VStack(spacing: Space.s + Space.xxs) {
+            OmarchyWordmark()
+              .frame(maxWidth: 396, maxHeight: 93)
+            HStack(spacing: Space.s + Space.xxs) {
+              Text("APPLE M4 · 464 GB FREE · 230 GB FOR OMARCHY")
+                .font(OmarchyTheme.eyebrow)
+              StatusBadge(text: "Supported", kind: .ok)
+              StatusBadge(text: "Edge", kind: .ok)
+            }
+          }
+          .onGeometryChange(for: CGRect.self) {
+            $0.frame(in: .named("page"))
+          } action: {
+            headerFrame = $0
+          }
+        } content: {
+          VStack(alignment: .leading, spacing: Space.s) {
+            Text(optionsHandoff.headline)
+              .font(OmarchyTheme.heading)
+              .padding(.bottom, Space.xs)
+            ForEach(optionsHandoff.steps) { step in
+              RecoveryStepRow(step: step)
+            }
+          }
+          .onGeometryChange(for: CGRect.self) {
+            $0.frame(in: .named("page"))
+          } action: {
+            contentFrame = $0
+          }
+        } actions: {
+          Button(PlainLanguage.recoveryShutDown) {}
+            .omarchyPrimaryButton()
+            .onGeometryChange(for: CGRect.self) {
+              $0.frame(in: .named("page"))
+            } action: {
+              footerFrame = $0
+            }
+        }
+        .frame(width: 760, height: 500)
+        .ignoresSafeArea(.container, edges: .top)
+        .coordinateSpace(.named("page"))
+      )
+      window.contentView = view
+      for _ in 0..<15 {
+        view.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        if headerFrame != nil, contentFrame != nil, footerFrame != nil { break }
+      }
+      let header = try XCTUnwrap(headerFrame)
+      let content = try XCTUnwrap(contentFrame)
+      let footer = try XCTUnwrap(footerFrame)
+      XCTAssertGreaterThanOrEqual(
+        content.minY, header.maxY,
+        "Options recovery content clipped under header: header=\(header) content=\(content)"
+      )
+      XCTAssertLessThanOrEqual(
+        content.maxY, footer.minY,
+        "Options recovery content overflowed default 760x500 window: content=\(content) footer=\(footer)"
+      )
+    }
+
     func testDiskSizePromptRendersWithValidation() {
       var input = DiskSizeInput()
       input.begin(bytes: 137_438_953_472, minimum: 80_000_000_000, maximum: 700_000_000_000)

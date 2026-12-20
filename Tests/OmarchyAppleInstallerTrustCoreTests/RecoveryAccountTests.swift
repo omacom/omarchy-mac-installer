@@ -643,5 +643,117 @@
       let entries = try FileManager.default.contentsOfDirectory(atPath: root.path)
       XCTAssertEqual(entries, [RecoveryAccountHandoff.manualSetupLauncherName])
     }
+
+    func testStageManualSetupLauncherIfNeededWritesWhenMissingAndSkipsRemountWhenVerified() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy",
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444"
+      )
+      var remountCount = 0
+      let ops = RecoveryAccountHandoff.RecoveryAppUpdateOperations(
+        diskInfo: { _ in ["VolumeUUID": target.systemUUID, "MountPoint": root.path] },
+        remountWritable: { _ in remountCount += 1 },
+        refreshMountedGroup: { _ in },
+        signatureVerifier: LiveCodesignBundleVerifier(),
+        protectedRead: { url, _ in try Data(contentsOf: url) },
+        hideForInitialRecovery: { _ in },
+        hostFirmwareIdentity: { nil },
+        walkOptions: RecoveryBundleInventory.WalkOptions(),
+        requireVolumesMountPrefix: false
+      )
+
+      // 1. Missing launcher -> remounts writable and stages verified executable launcher.
+      RecoveryAccountHandoff.stageManualSetupLauncherIfNeeded(for: target, operations: ops)
+      XCTAssertEqual(remountCount, 1)
+      XCTAssertTrue(RecoveryAccountHandoff.hasVerifiedManualSetupLauncher(in: root))
+
+      // 2. Already verified -> skips remount entirely.
+      RecoveryAccountHandoff.stageManualSetupLauncherIfNeeded(for: target, operations: ops)
+      XCTAssertEqual(remountCount, 1)
+
+      // 3. Non-executable or modified launcher -> remounts and repairs.
+      let setup = root.appendingPathComponent(RecoveryAccountHandoff.manualSetupLauncherName)
+      _ = Darwin.chmod(setup.path, 0o644)
+      XCTAssertFalse(RecoveryAccountHandoff.hasVerifiedManualSetupLauncher(in: root))
+      RecoveryAccountHandoff.stageManualSetupLauncherIfNeeded(for: target, operations: ops)
+      XCTAssertEqual(remountCount, 2)
+      XCTAssertTrue(RecoveryAccountHandoff.hasVerifiedManualSetupLauncher(in: root))
+    }
+
+    func testStageManualSetupLauncherWorkingDirectoryOverloadNormalizesPrefixedBindingDigest()
+      throws
+    {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      let workDir = root.appendingPathComponent("work", isDirectory: true)
+      let systemRoot = root.appendingPathComponent("stub", isDirectory: true)
+      try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+      try FileManager.default.createDirectory(at: systemRoot, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let hex = String(repeating: "a", count: 64)
+      let prefixed = "sha256:" + hex
+      XCTAssertEqual(RecoveryAccountHandoff.journalBindingStem(for: prefixed), hex)
+      XCTAssertEqual(RecoveryAccountHandoff.journalBindingStem(for: hex), hex)
+      XCTAssertNil(RecoveryAccountHandoff.journalBindingStem(for: "sha256:not-hex"))
+      XCTAssertNil(RecoveryAccountHandoff.journalBindingStem(for: "../../etc/passwd"))
+
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy",
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444"
+      )
+      var discoveredStems = [String]()
+      let ops = RecoveryAccountHandoff.RecoveryAppUpdateOperations(
+        diskInfo: { _ in ["VolumeUUID": target.systemUUID, "MountPoint": systemRoot.path] },
+        remountWritable: { _ in },
+        refreshMountedGroup: { _ in },
+        signatureVerifier: LiveCodesignBundleVerifier(),
+        protectedRead: { url, _ in try Data(contentsOf: url) },
+        hideForInitialRecovery: { _ in },
+        hostFirmwareIdentity: { nil },
+        walkOptions: RecoveryBundleInventory.WalkOptions(),
+        requireVolumesMountPrefix: false
+      )
+
+      // Passing the `sha256:<64hex>` bindingDigest from `ImportedEngineHandoffPackage`
+      // must normalize to the 64-hex journal filename stem before discovery.
+      RecoveryAccountHandoff.stageManualSetupLauncherIfNeeded(
+        in: workDir,
+        binding: prefixed,
+        discoverTarget: { dir, stem in
+          XCTAssertEqual(dir, workDir)
+          discoveredStems.append(stem)
+          return CompletedRecoveryInstallation(
+            binding: stem,
+            target: target,
+            espUUID: "55555555-5555-4555-8555-555555555555",
+            accountDeferred: false
+          )
+        },
+        operations: ops
+      )
+      XCTAssertEqual(discoveredStems, [hex])
+      XCTAssertTrue(RecoveryAccountHandoff.hasVerifiedManualSetupLauncher(in: systemRoot))
+
+      // Malformed binding digests fail closed without invoking discovery.
+      RecoveryAccountHandoff.stageManualSetupLauncherIfNeeded(
+        in: workDir,
+        binding: "sha256:bad",
+        discoverTarget: { _, _ in
+          XCTFail("discovery must not run for malformed binding digest")
+          return nil
+        },
+        operations: ops
+      )
+    }
   }
 #endif

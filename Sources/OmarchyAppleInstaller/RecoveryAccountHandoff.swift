@@ -102,6 +102,18 @@
       } + [system.appendingPathComponent(".IAPhysicalMedia")]
     }
 
+    private static func finishAppUpdateTransaction(
+      pending: URL,
+      snapshot: URL,
+      state: URL
+    ) throws {
+      let fm = FileManager.default
+      try fm.removeItem(at: pending)
+      try RecoveryFileTransaction.flushDirectory(state)
+      try? fm.removeItem(at: snapshot)
+      try? RecoveryFileTransaction.flushDirectory(state)
+    }
+
     private static func resumeAppUpdate(
       system: URL,
       target: RecoveryAccountTarget,
@@ -147,8 +159,7 @@
           if fm.fileExists(atPath: identity.path) { try fm.removeItem(at: identity) }
         }
       }
-      try fm.removeItem(at: pending)
-      try RecoveryFileTransaction.flushDirectory(state)
+      try finishAppUpdateTransaction(pending: pending, snapshot: snapshot, state: state)
     }
 
     /// Where to take the Recovery app from, best first: the template inside
@@ -257,6 +268,93 @@
         throw AccountSetupFailure("Cannot publish the Recovery Terminal launcher.")
       }
       try RecoveryFileTransaction.flushDirectory(system)
+    }
+
+    /// Returns true only when `<system>/setup` is an executable, non-group/world-
+    /// writable regular file owned by root or the current user containing the
+    /// exact convenience launcher script.
+    static func hasVerifiedManualSetupLauncher(in system: URL) -> Bool {
+      let path = system.appendingPathComponent(manualSetupLauncherName).path
+      let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+      guard fd >= 0 else { return false }
+      defer { close(fd) }
+      let expected = Data(manualSetupLauncherScript.utf8)
+      var fdInfo = stat()
+      guard fstat(fd, &fdInfo) == 0,
+        (fdInfo.st_mode & S_IFMT) == S_IFREG,
+        (fdInfo.st_mode & 0o111) != 0,
+        (fdInfo.st_mode & 0o022) == 0,
+        fdInfo.st_uid == 0 || fdInfo.st_uid == geteuid(),
+        fdInfo.st_size == off_t(expected.count)
+      else {
+        return false
+      }
+      var data = Data()
+      var buffer = [UInt8](repeating: 0, count: expected.count + 1)
+      while data.count <= expected.count {
+        let count = Darwin.read(fd, &buffer, buffer.count - data.count)
+        if count < 0 {
+          if errno == EINTR { continue }
+          return false
+        }
+        if count == 0 { break }
+        data.append(buffer, count: count)
+      }
+      return data == expected
+    }
+
+    /// Normalizes either a `"sha256:<64hex>"` binding digest or a bare 64-char
+    /// lowercase hex journal stem to the bare hex filename stem used under
+    /// `execution-journals/<hex>.jsonl`.
+    static func journalBindingStem(for binding: String) -> String? {
+      if let digest = SHA256Digest(rawValue: binding) {
+        return digest.hexadecimal
+      }
+      if let digest = SHA256Digest(hexadecimal: binding) {
+        return digest.hexadecimal
+      }
+      return nil
+    }
+
+    /// Best-effort staging of `/Volumes/<stub>/setup` immediately after Stage 1
+    /// finishes so users who shut down via Apple menu instead of the installer's
+    /// Shut Down button still have the convenience Terminal launcher ready.
+    static func stageManualSetupLauncherIfNeeded(
+      in workingDirectory: URL,
+      binding: String,
+      discoverTarget: (URL, String) throws -> CompletedRecoveryInstallation? = { dir, stem in
+        try discover(in: dir, binding: stem)
+      },
+      operations: RecoveryAppUpdateOperations = .live
+    ) {
+      guard let stem = journalBindingStem(for: binding),
+        let observed = try? discoverTarget(workingDirectory, stem)
+      else {
+        return
+      }
+      stageManualSetupLauncherIfNeeded(for: observed.target, operations: operations)
+    }
+
+    static func stageManualSetupLauncherIfNeeded(
+      for target: RecoveryAccountTarget,
+      operations: RecoveryAppUpdateOperations = .live
+    ) {
+      guard let info = try? operations.diskInfo(target.systemUUID),
+        (info["VolumeUUID"] as? String)?.uppercased() == target.systemUUID,
+        let mount = info["MountPoint"] as? String,
+        !mount.isEmpty,
+        !operations.requireVolumesMountPrefix || mount.hasPrefix("/Volumes/")
+      else {
+        return
+      }
+      let system = URL(fileURLWithPath: mount, isDirectory: true)
+      if hasVerifiedManualSetupLauncher(in: system) {
+        return
+      }
+      guard (try? operations.remountWritable(mount)) != nil else {
+        return
+      }
+      try? writeManualSetupLauncher(in: system)
     }
 
     enum RecoveryAppUpdateOutcome: Equatable, Sendable {
@@ -469,8 +567,7 @@
             transaction: transaction,
             operations: operations
           )
-          try fm.removeItem(at: pending)
-          try RecoveryFileTransaction.flushDirectory(state)
+          try finishAppUpdateTransaction(pending: pending, snapshot: snapshot, state: state)
         } catch {
           let original = error
           try resumeAppUpdate(
@@ -556,8 +653,7 @@
           transaction: transaction,
           operations: operations
         )
-        try fm.removeItem(at: pending)
-        try RecoveryFileTransaction.flushDirectory(state)
+        try finishAppUpdateTransaction(pending: pending, snapshot: snapshot, state: state)
       } catch {
         let original = error
         try resumeAppUpdate(system: system, target: target, protectedRead: operations.protectedRead)
@@ -697,16 +793,25 @@
       let directory = workingDirectory.appendingPathComponent(
         "execution-journals", isDirectory: true)
       guard FileManager.default.fileExists(atPath: directory.path) else { return nil }
+      let normalizedBinding: String?
+      if let binding {
+        guard let stem = journalBindingStem(for: binding) else { return nil }
+        normalizedBinding = stem
+      } else {
+        normalizedBinding = nil
+      }
       let files = try FileManager.default.contentsOfDirectory(
         at: directory, includingPropertiesForKeys: nil
       ).filter {
         $0.lastPathComponent.range(of: "\\A[a-f0-9]{64}\\.jsonl\\z", options: .regularExpression)
           != nil
-          && (binding == nil || $0.deletingPathExtension().lastPathComponent == binding)
+          && (normalizedBinding == nil
+            || $0.deletingPathExtension().lastPathComponent == normalizedBinding)
       }
       guard files.count <= 128 else {
         throw AccountSetupFailure("Too many installation records need review.")
       }
+      guard !files.isEmpty else { return nil }
       let diskBytes = try AccountNativeCommand.checked("/usr/sbin/diskutil", ["list", "-plist"])
       guard
         let diskList = try PropertyListSerialization.propertyList(

@@ -1044,6 +1044,12 @@
           }
           completedInstallPlan = completed
         }
+        if transcript.completion == .awaitingRecovery {
+          RecoveryAccountHandoff.stageManualSetupLauncherIfNeeded(
+            in: workingDirectory,
+            binding: package.bindingDigest
+          )
+        }
         progressHub.emitHelperPhase("completed", bindingDigest: package.bindingDigest)
         return result
       } catch {

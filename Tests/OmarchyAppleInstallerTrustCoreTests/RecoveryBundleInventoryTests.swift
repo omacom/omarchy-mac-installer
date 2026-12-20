@@ -244,6 +244,10 @@
       XCTAssertTrue(
         FileManager.default.fileExists(atPath: system.appendingPathComponent("setup").path)
       )
+      let stateDir = system.appendingPathComponent("Aurora/Recovery/State", isDirectory: true)
+      let skipLeftovers = try FileManager.default.contentsOfDirectory(atPath: stateDir.path)
+        .filter { $0.hasPrefix("app-update-") }
+      XCTAssertEqual(skipLeftovers, [], "exact-match skip must remove its app-update snapshot")
 
       // 2. Mode drift ONLY (Info.plist 0o600 vs template 0o644) -> FORCED UPDATE (.modeMismatch)!
       let stagedInfo = system.appendingPathComponent(
@@ -259,6 +263,9 @@
         operations: operations
       )
       XCTAssertEqual(modeOutcome, .replaced(reason: .modeMismatch))
+      let replaceLeftovers = try FileManager.default.contentsOfDirectory(atPath: stateDir.path)
+        .filter { $0.hasPrefix("app-update-") }
+      XCTAssertEqual(replaceLeftovers, [], "replacement must remove its app-update snapshot")
 
       // 3. Modified file inside staged app (same CFBundleShortVersionString = "0.1"!) -> FORCED UPDATE!
       let stagedExec = system.appendingPathComponent(
@@ -691,6 +698,14 @@
       )
       XCTAssertEqual(outcome, .skippedExactMatch)
       XCTAssertFalse(fm.fileExists(atPath: pendingURL.path))
+      XCTAssertFalse(
+        fm.fileExists(atPath: snapshotDir.path),
+        "resumeAppUpdate must remove the resumed replacement snapshot directory"
+      )
+      XCTAssertEqual(
+        try fm.contentsOfDirectory(atPath: stateDir.path).filter { $0.hasPrefix("app-update-") },
+        []
+      )
       XCTAssertEqual(
         try Data(contentsOf: destination.appendingPathComponent("Contents/MacOS/OmarchyRecovery")),
         Data("approved-recovery".utf8)
@@ -726,6 +741,14 @@
       )
       XCTAssertEqual(skipResumeOutcome, .skippedExactMatch)
       XCTAssertFalse(fm.fileExists(atPath: pendingURL.path))
+      XCTAssertFalse(
+        fm.fileExists(atPath: skipSnapshotDir.path),
+        "resumeAppUpdate must remove the resumed skip snapshot directory"
+      )
+      XCTAssertEqual(
+        try fm.contentsOfDirectory(atPath: stateDir.path).filter { $0.hasPrefix("app-update-") },
+        []
+      )
       XCTAssertEqual(try Data(contentsOf: markerURL), originalMarker)
     }
 

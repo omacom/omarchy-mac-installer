@@ -2349,7 +2349,7 @@
       let resultFileURL = resultDirURL.appendingPathComponent("result.json", isDirectory: false)
 
       // 5. Build strictly scrubbed environment (zero inherited env or secrets).
-      let scrubbedEnv: [String: String] = [
+      var scrubbedEnv: [String: String] = [
         "PATH": "/usr/bin:/bin",
         "LC_ALL": "C",
         "LANG": "C",
@@ -2360,6 +2360,9 @@
         "PYTHONHASHSEED": "0",
         "PYTHONPATH": canonicalSearchPaths.joined(separator: ":"),
       ]
+      for (key, value) in Self.bundledPythonDynamicLibraryEnvironment(for: pythonExecutableURL) {
+        scrubbedEnv[key] = value
+      }
 
       let arguments = [
         "-B",
@@ -2484,6 +2487,56 @@
     private struct ProcessOutcome {
       let exitStatus: Int32
       let stderrLastLine: String?
+    }
+
+    /// Derives `DYLD_FRAMEWORK_PATH` (and `DYLD_LIBRARY_PATH` when present)
+    /// for a bundled relocatable `Python.framework` binary while returning an
+    /// empty dictionary for system or non-framework Python binaries.
+    static func bundledPythonDynamicLibraryEnvironment(
+      for executableURL: URL,
+      fileManager: FileManager = .default
+    ) -> [String: String] {
+      let resolved = executableURL.resolvingSymlinksInPath().standardizedFileURL
+      // Expected layout:
+      //   <Frameworks>/Python.framework/Versions/<ver>/bin/<executable>
+      let binDir = resolved.deletingLastPathComponent()
+      let versionDir = binDir.deletingLastPathComponent()
+      let versionsDir = versionDir.deletingLastPathComponent()
+      let frameworkDir = versionsDir.deletingLastPathComponent()
+      let frameworksDir = frameworkDir.deletingLastPathComponent()
+
+      guard binDir.lastPathComponent == "bin",
+        versionsDir.lastPathComponent == "Versions",
+        frameworkDir.lastPathComponent == "Python.framework",
+        frameworksDir.lastPathComponent == "Frameworks",
+        !versionDir.lastPathComponent.isEmpty
+      else {
+        return [:]
+      }
+
+      var isDir: ObjCBool = false
+      guard fileManager.fileExists(atPath: frameworksDir.path, isDirectory: &isDir),
+        isDir.boolValue,
+        !frameworksDir.path.contains(":")
+      else {
+        return [:]
+      }
+
+      var env: [String: String] = [
+        "DYLD_FRAMEWORK_PATH": frameworksDir.path
+      ]
+
+      let libDir = versionDir.appendingPathComponent("lib", isDirectory: true)
+      var libIsDir: ObjCBool = false
+      if fileManager.fileExists(atPath: libDir.path, isDirectory: &libIsDir), libIsDir.boolValue {
+        let resolvedLib = libDir.resolvingSymlinksInPath().standardizedFileURL
+        let versionPrefix =
+          versionDir.path.hasSuffix("/") ? versionDir.path : versionDir.path + "/"
+        if resolvedLib.path.hasPrefix(versionPrefix), !resolvedLib.path.contains(":") {
+          env["DYLD_LIBRARY_PATH"] = resolvedLib.path
+        }
+      }
+      return env
     }
 
     private func runBoundedWorkerProcess(

@@ -960,6 +960,36 @@
         )
       }
     }
+
+    func testCompletionDisplayHonorsRecoveryEntryPath() throws {
+      let steps = ["enterOneTrueRecovery", "authenticateMachineOwner"]
+      let direct = LiveInstallerEnvironment.completionDisplay(
+        nextAction: .enterRecovery,
+        requiredHumanSteps: steps,
+        installConf: .recorded,
+        entryPath: .startupDisk
+      )
+      let options = LiveInstallerEnvironment.completionDisplay(
+        nextAction: .enterRecovery,
+        requiredHumanSteps: steps,
+        installConf: .recorded,
+        entryPath: .optionsTerminal,
+        volumeName: "Omarchy Disk"
+      )
+
+      XCTAssertEqual(
+        try XCTUnwrap(direct.handoff?.steps.last?.detail),
+        "Choose Omarchy, click Continue, then sign in with your macOS account."
+      )
+      XCTAssertTrue(
+        try XCTUnwrap(options.handoff?.steps.last?.detail).contains(
+          "'/Volumes/Omarchy Disk/setup'")
+      )
+      XCTAssertTrue(
+        try XCTUnwrap(options.handoff?.steps.last?.detail).contains(
+          "Choose Options (not Omarchy Disk)")
+      )
+    }
   }
 
   private struct AppStubCredentialValidator: MachineOwnerCredentialValidating {

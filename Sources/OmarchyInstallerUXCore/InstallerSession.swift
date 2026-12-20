@@ -839,6 +839,10 @@
 
     public var powerButtonGuide: MacPowerButtonGuide { lastHost?.powerButtonGuide ?? .generic }
 
+    public var recoveryEntryPath: RecoveryEntryPath {
+      lastHost?.recoveryEntryPath ?? .startupDisk
+    }
+
     public func prepareRecoveryHandoffAndShutdown() async throws -> Bool {
       guard !isBusy else { return false }
       isBusy = true

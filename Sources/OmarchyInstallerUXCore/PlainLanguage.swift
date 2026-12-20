@@ -35,17 +35,16 @@
     /// Account… on its completion screen, or, once the account was started,
     /// "Resume recovery setup" and then its authorization steps.
     public static func recoveryAccountSteps(
-      volumeName: String, holdInstruction: String, resuming: Bool
+      volumeName: String,
+      holdInstruction: String,
+      resuming: Bool,
+      entryPath: RecoveryEntryPath = .startupDisk
     ) -> [RecoveryStep] {
-      var steps = [
-        RecoveryStep(
-          number: 1,
-          title: "Shut down completely and wait about 20 seconds after the screen turns off."),
-        RecoveryStep(number: 2, title: holdInstruction),
-        RecoveryStep(
-          number: 3,
-          title: "Choose “\(volumeName)”, click Continue, then sign in with your macOS account."),
-      ]
+      var steps = pendingRecoverySteps(
+        volumeName: volumeName,
+        holdInstruction: holdInstruction,
+        entryPath: entryPath
+      )
       if resuming {
         steps.append(
           RecoveryStep(
@@ -63,6 +62,38 @@
               "Choose Utilities → Create Recovery Account…, then choose a username and password."))
       }
       return steps
+    }
+
+    /// Steps shown when reopening the installer with an installation that has
+    /// finished Stage 1 on macOS and is still waiting for Recovery.
+    public static func pendingRecoverySteps(
+      volumeName: String,
+      holdInstruction: String,
+      entryPath: RecoveryEntryPath = .startupDisk
+    ) -> [RecoveryStep] {
+      let step3: RecoveryStep
+      switch entryPath {
+      case .startupDisk:
+        step3 = RecoveryStep(
+          number: 3,
+          title: "Choose “\(volumeName)”, click Continue, then sign in with your macOS account.")
+      case .optionsTerminal:
+        let commands = optionsTerminalCommands(volumeName: volumeName)
+        step3 = RecoveryStep(
+          number: 3,
+          title:
+            "Choose Options (not \(volumeName)), click Continue, and sign in if asked.",
+          detail:
+            "Open Utilities → Terminal and run \(commands.setupCommand)\(commands.mountHint)."
+        )
+      }
+      return [
+        RecoveryStep(
+          number: 1,
+          title: "Shut down completely and wait about 20 seconds after the screen turns off."),
+        RecoveryStep(number: 2, title: holdInstruction),
+        step3,
+      ]
     }
 
     public static let closeInstaller = "Close"
@@ -324,7 +355,9 @@
     /// Numbered plain-language steps for the signed `requiredHumanSteps`
     /// tokens. Unknown tokens are surfaced rather than dropped.
     public static func recoverySteps(
-      for requiredHumanSteps: [String]
+      for requiredHumanSteps: [String],
+      entryPath: RecoveryEntryPath = .startupDisk,
+      volumeName: String = "Omarchy"
     ) -> [RecoveryStep] {
       var steps = [RecoveryStep]()
       var number = 1
@@ -341,9 +374,18 @@
           "Press and hold once continuously until “Loading startup options” appears.")
       }
       func authenticate() {
-        append(
-          "Finish installation",
-          "Choose Omarchy, click Continue, then sign in with your macOS account.")
+        switch entryPath {
+        case .startupDisk:
+          append(
+            "Finish installation",
+            "Choose \(volumeName), click Continue, then sign in with your macOS account.")
+        case .optionsTerminal:
+          let commands = optionsTerminalCommands(volumeName: volumeName)
+          append(
+            "Open Options and finish installation",
+            "Choose Options (not \(volumeName)), click Continue, and sign in if asked.\nOpen Utilities → Terminal and run \(commands.setupCommand)\(commands.mountHint)."
+          )
+        }
       }
       for token in requiredHumanSteps {
         switch token {
@@ -362,6 +404,81 @@
         authenticate()
       }
       return steps
+    }
+
+    private static func optionsTerminalCommands(volumeName: String) -> (
+      setupCommand: String, mountHint: String
+    ) {
+      let validPathComponent =
+        !volumeName.isEmpty
+        && volumeName != "."
+        && volumeName != ".."
+        && !volumeName.contains("/")
+        && volumeName.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
+      let pathName = validPathComponent ? volumeName : "Omarchy"
+      let setupCommand = shellQuote("/Volumes/\(pathName)/setup")
+      if isSafeSimpleVolumeName(volumeName) {
+        let mountTarget = shellQuote(volumeName)
+        return (
+          setupCommand: setupCommand,
+          mountHint: " (if not mounted yet, run diskutil mount \(mountTarget) first)"
+        )
+      }
+      return (
+        setupCommand: setupCommand,
+        mountHint: " (if not mounted yet, mount the Omarchy volume first)"
+      )
+    }
+
+    private static func isSafeSimpleVolumeName(_ name: String) -> Bool {
+      let bytes = name.utf8.map { byte -> UInt8 in
+        byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z") ? byte + 32 : byte
+      }
+      guard !bytes.isEmpty,
+        name != ".",
+        name != "..",
+        bytes[0] != UInt8(ascii: "-"),
+        !bytes.contains(UInt8(ascii: "/")),
+        name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
+      else { return false }
+      if bytes == Array("readonly".utf8) || bytes == Array("nobrowse".utf8) { return false }
+      if UUID(uuidString: name) != nil { return false }
+      let diskPrefix = Array("disk".utf8)
+      let rdiskPrefix = Array("rdisk".utf8)
+      let digitIndex: Int?
+      if bytes.starts(with: rdiskPrefix) {
+        digitIndex = rdiskPrefix.count
+      } else if bytes.starts(with: diskPrefix) {
+        digitIndex = diskPrefix.count
+      } else {
+        digitIndex = nil
+      }
+      if let index = digitIndex, index < bytes.count,
+        bytes[index] >= UInt8(ascii: "0") && bytes[index] <= UInt8(ascii: "9")
+      {
+        return false
+      }
+      return true
+    }
+
+    private static func shellQuote(_ value: String) -> String {
+      let safe =
+        !value.isEmpty
+        && value.unicodeScalars.allSatisfy {
+          ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0)
+            || $0 == "/" || $0 == "_" || $0 == "." || $0 == "-"
+        }
+      if safe { return value }
+      var quoted = "'"
+      for scalar in value.unicodeScalars {
+        if scalar == "'" {
+          quoted += "'\\''"
+        } else {
+          quoted.unicodeScalars.append(scalar)
+        }
+      }
+      quoted += "'"
+      return quoted
     }
 
     // MARK: Screen F — Boot / completion

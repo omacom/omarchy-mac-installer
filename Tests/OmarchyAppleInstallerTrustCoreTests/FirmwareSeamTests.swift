@@ -2668,5 +2668,88 @@
         )
       )
     }
+
+    func testBundledPythonDynamicLibraryEnvironmentCoversFrameworkSymlinksAndRejectsEscapes() throws
+    {
+      let root = try makePrivateDir("bundled-py-env")
+      let fm = FileManager.default
+
+      // 1. System / non-framework Python returns empty env.
+      XCTAssertEqual(
+        PythonOfflineFirmwareParserAdapter.bundledPythonDynamicLibraryEnvironment(
+          for: URL(fileURLWithPath: "/usr/bin/python3")
+        ),
+        [:]
+      )
+
+      // 2. Relocatable bundle layout:
+      //    <root>/Frameworks/Python.framework/Versions/3.13/{bin/python3.13,lib}
+      //    <root>/Frameworks/Python.framework/Versions/Current -> 3.13
+      //    <root>/bin/python3 -> ../Frameworks/Python.framework/Versions/Current/bin/python3.13
+      let frameworks = root.appendingPathComponent("Frameworks", isDirectory: true)
+      let versionDir = frameworks.appendingPathComponent(
+        "Python.framework/Versions/3.13", isDirectory: true)
+      let binDir = versionDir.appendingPathComponent("bin", isDirectory: true)
+      let libDir = versionDir.appendingPathComponent("lib", isDirectory: true)
+      try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+      try fm.createDirectory(at: libDir, withIntermediateDirectories: true)
+      let pythonBin = binDir.appendingPathComponent("python3.13", isDirectory: false)
+      try Data("#!/bin/sh\n".utf8).write(to: pythonBin)
+      let currentLink = frameworks.appendingPathComponent(
+        "Python.framework/Versions/Current", isDirectory: true)
+      try fm.createSymbolicLink(atPath: currentLink.path, withDestinationPath: "3.13")
+      let wrapperBinDir = root.appendingPathComponent("bin", isDirectory: true)
+      try fm.createDirectory(at: wrapperBinDir, withIntermediateDirectories: true)
+      let wrapperPy = wrapperBinDir.appendingPathComponent("python3", isDirectory: false)
+      try fm.createSymbolicLink(
+        atPath: wrapperPy.path,
+        withDestinationPath: "../Frameworks/Python.framework/Versions/Current/bin/python3.13"
+      )
+
+      let expectedFrameworks = frameworks.resolvingSymlinksInPath().standardizedFileURL.path
+      let expectedLib = libDir.resolvingSymlinksInPath().standardizedFileURL.path
+      XCTAssertEqual(
+        PythonOfflineFirmwareParserAdapter.bundledPythonDynamicLibraryEnvironment(for: pythonBin),
+        [
+          "DYLD_FRAMEWORK_PATH": expectedFrameworks,
+          "DYLD_LIBRARY_PATH": expectedLib,
+        ]
+      )
+      XCTAssertEqual(
+        PythonOfflineFirmwareParserAdapter.bundledPythonDynamicLibraryEnvironment(for: wrapperPy),
+        [
+          "DYLD_FRAMEWORK_PATH": expectedFrameworks,
+          "DYLD_LIBRARY_PATH": expectedLib,
+        ]
+      )
+
+      // 3. Symlink-escaping `lib` is ignored while DYLD_FRAMEWORK_PATH stays set.
+      let outsideLib = try makePrivateDir("outside-lib")
+      try fm.removeItem(at: libDir)
+      try fm.createSymbolicLink(at: libDir, withDestinationURL: outsideLib)
+      XCTAssertEqual(
+        PythonOfflineFirmwareParserAdapter.bundledPythonDynamicLibraryEnvironment(for: pythonBin),
+        ["DYLD_FRAMEWORK_PATH": expectedFrameworks]
+      )
+
+      // 4. Missing `lib` sets DYLD_FRAMEWORK_PATH only.
+      try fm.removeItem(at: libDir)
+      XCTAssertEqual(
+        PythonOfflineFirmwareParserAdapter.bundledPythonDynamicLibraryEnvironment(for: pythonBin),
+        ["DYLD_FRAMEWORK_PATH": expectedFrameworks]
+      )
+
+      // 5. Colon-containing directory paths are rejected because dyld splits on ':'.
+      let colonRoot = root.appendingPathComponent("a:b", isDirectory: true)
+      let colonBinDir = colonRoot.appendingPathComponent(
+        "Frameworks/Python.framework/Versions/3.13/bin", isDirectory: true)
+      try fm.createDirectory(at: colonBinDir, withIntermediateDirectories: true)
+      let colonPy = colonBinDir.appendingPathComponent("python3.13", isDirectory: false)
+      try Data("#!/bin/sh\n".utf8).write(to: colonPy)
+      XCTAssertEqual(
+        PythonOfflineFirmwareParserAdapter.bundledPythonDynamicLibraryEnvironment(for: colonPy),
+        [:]
+      )
+    }
   }
 #endif

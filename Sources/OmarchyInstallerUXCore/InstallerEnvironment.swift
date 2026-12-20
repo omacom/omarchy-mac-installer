@@ -3,6 +3,52 @@
   import OmarchyAppleInstallerTrustCore
   import RecoveryAccountCore
 
+  /// How the user enters Omarchy's paired 1TR Recovery from Startup Options.
+  ///
+  /// On `mBoot-20457` and newer (macOS 26.7.3 and 27.2+), selecting the Omarchy
+  /// stub volume directly in Startup Options lands in Fallback System Recovery
+  /// (`ordinary recoveryOS`, unpaired) rather than Omarchy's paired 1TR.
+  /// Choosing `Options → Continue` reaches Omarchy's paired 1TR on the first
+  /// cold boot, where `/Volumes/<name>/setup` launches the Recovery app.
+  public enum RecoveryEntryPath: Equatable, Sendable {
+    /// Select Omarchy directly in Startup Options (`iBoot` / `mBoot` < 20457).
+    case startupDisk
+    /// Choose Options → Continue, then open Utilities → Terminal and run
+    /// `/Volumes/<name>/setup` (`mBoot` >= 20457).
+    case optionsTerminal
+
+    /// Major `iBoot`/`mBoot` version where selecting the stub volume in Startup
+    /// Options stopped landing in paired 1TR (`mBoot-20457.41.3`, shipped in
+    /// macOS 26.7.3 and 27.2+).
+    public static let optionsTerminalMinimumMajorVersion: UInt64 = 20457
+
+    public static func forSystemFirmwareVersion(_ raw: String?) -> RecoveryEntryPath {
+      guard let major = parseBootloaderMajorVersion(raw) else {
+        return .startupDisk
+      }
+      return major >= optionsTerminalMinimumMajorVersion ? .optionsTerminal : .startupDisk
+    }
+
+    static func parseBootloaderMajorVersion(_ raw: String?) -> UInt64? {
+      guard let raw else { return nil }
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      let versionPart: Substring
+      if trimmed.hasPrefix("mBoot-") {
+        versionPart = trimmed.dropFirst("mBoot-".count)
+      } else if trimmed.hasPrefix("iBoot-") {
+        versionPart = trimmed.dropFirst("iBoot-".count)
+      } else {
+        return nil
+      }
+      let digits = versionPart.prefix { $0.isASCII && $0.isNumber }
+      guard !digits.isEmpty else { return nil }
+      if let next = versionPart.dropFirst(digits.count).first, next != "." && next != "~" {
+        return nil
+      }
+      return UInt64(digits)
+    }
+  }
+
   /// Everything a screen renders, derived once by the environment from the
   /// retained trust objects. Display models are render-only: no approval,
   /// confirmation, or execution value is ever rebuilt from them.
@@ -14,6 +60,8 @@
     public let chipAndFreeSpace: String
     public let supported: Bool
     public let powerButtonGuide: MacPowerButtonGuide
+    /// Which Startup Options entry path reaches Omarchy's paired 1TR on this Mac.
+    public let recoveryEntryPath: RecoveryEntryPath
     /// Why this Mac cannot install right now, when `supported` is false.
     public let blockingReason: String?
     /// Omarchy installs the inspection found on the disk. Known before any
@@ -52,12 +100,14 @@
       workStateUnknown: Bool = false,
       workStateUnknownReason: HostWorkUnknownReason? = nil,
       trappedContainer: TrappedContainerDisplay? = nil,
-      powerButtonGuide: MacPowerButtonGuide = .generic
+      powerButtonGuide: MacPowerButtonGuide = .generic,
+      recoveryEntryPath: RecoveryEntryPath = .startupDisk
     ) {
       self.chipAndSpace = chipAndSpace
       self.chipAndFreeSpace = chipAndFreeSpace ?? chipAndSpace
       self.supported = supported
       self.powerButtonGuide = powerButtonGuide
+      self.recoveryEntryPath = recoveryEntryPath
       self.blockingReason = blockingReason
       self.existingInstalls = existingInstalls
       self.spaceShortfall = spaceShortfall
