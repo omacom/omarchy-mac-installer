@@ -971,8 +971,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let space =
       existing.isEmpty && incompleteReason == nil
       ? Self.spaceCheck(engine: engine, host: host, topology: topology) : nil
-    let chipAndFreeSpace =
-      "\(host.identity.chip) · \(PlainLanguage.bytes(host.storage.containerFreeBytes)) free"
+    let chipAndFreeSpace = PlainLanguage.chipAndFreeSpace(
+      chip: host.identity.chip,
+      freeBytes: VolumeFreeSpace.macOS() ?? host.storage.containerFreeBytes)
     var chipAndSpace = chipAndFreeSpace
     if case .fits(let maximumBytes) = space {
       chipAndSpace += " · up to \(PlainLanguage.bytes(maximumBytes)) for Omarchy"

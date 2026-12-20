@@ -233,6 +233,7 @@ The Application Support line also frees any image the old app downloaded. A Mac 
 | Directory | Responsibility |
 | --- | --- |
 | `Sources/`, `Tests/`, `Package.swift` | Swift macOS app, trust core, helper, simulation and tests |
+| [Try Omarchy](docs/try.md) | Try mode, its pinned VM kit and signing |
 | `Engine/` | Pinned Asahi source lock, Python overlay, build tooling and tests |
 | `Packaging/` | App and macOS package assembly |
 | [`Recovery/`](Recovery/README.md) | Omarchy Step 2 GUI, standalone macOS 13 target and app packaging |

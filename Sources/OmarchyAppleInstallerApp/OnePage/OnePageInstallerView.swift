@@ -26,12 +26,15 @@ struct OnePageInstallerView: View {
   /// names the channel the next preparation will actually fetch; `nil` when
   /// the bundle has no release descriptor to fetch from.
   let channel: ReleaseChannel?
+  /// Try, when this build embeds the Try Omarchy kit.
+  let trial: TrialSession?
   let onChannelAvailability: (Bool) -> Void
   let onSessionAvailable: (InstallerSession) -> Void
 
   init(
     environment: any InstallerEnvironment,
     channel: ReleaseChannel?,
+    trial: TrialSession? = nil,
     onChannelAvailability: @escaping (Bool) -> Void = { _ in },
     onSessionAvailable: @escaping (InstallerSession) -> Void = { _ in }
   ) {
@@ -41,6 +44,7 @@ struct OnePageInstallerView: View {
         allowsEncryption: InstallerBuildProfile.current.allowsEncryption
       ))
     self.channel = channel
+    self.trial = trial
     self.onChannelAvailability = onChannelAvailability
     self.onSessionAvailable = onSessionAvailable
   }
@@ -52,15 +56,33 @@ struct OnePageInstallerView: View {
     ) {
       masthead
     } content: {
-      VStack(alignment: .leading, spacing: Space.m) { stage }
-        .id(phaseTransitionID)
-        .transition(.opacity)
-        .animation(phaseAnimation, value: phaseTransitionID)
+      VStack(alignment: .leading, spacing: Space.m) {
+        if let trial, trial.phase != .hidden {
+          TrialStage(trial: trial)
+        } else if let trial, trial.showsLanding {
+          TrialLandingMessage(
+            trial: trial, canCheckAgain: session.canInspect,
+            onCheckAgain: { Task { await recheck() } })
+        } else {
+          stage
+        }
+      }
+      .id(phaseTransitionID)
+      .transition(.opacity)
+      .animation(phaseAnimation, value: phaseTransitionID)
     } actions: {
-      HStack(spacing: Space.s + Space.xxs) { actions }
-        .id(phaseTransitionID)
-        .transition(.opacity)
-        .animation(phaseAnimation, value: phaseTransitionID)
+      HStack(spacing: Space.s + Space.xxs) {
+        if let trial, trial.phase != .hidden {
+          TrialActions(trial: trial, onInstall: continueToPlan)
+        } else if let trial, trial.showsLanding {
+          TrialLandingButtons(trial: trial, onInstall: continueToPlan)
+        } else {
+          actions
+        }
+      }
+      .id(phaseTransitionID)
+      .transition(.opacity)
+      .animation(phaseAnimation, value: phaseTransitionID)
     }
     .foregroundStyle(OmarchyTheme.text)
     .background(OmarchyTheme.window)
@@ -69,12 +91,17 @@ struct OnePageInstallerView: View {
     }
     .task(id: channel) {
       onSessionAvailable(session)
+      trial?.openAtLaunch()
       // Switching channel cancels any in-flight download and starts fresh.
       await recheck()
+    }
+    .onChange(of: session.trialInstallStatus, initial: true) { _, status in
+      trial?.follow(status)
     }
     .onChange(of: scenePhase) { _, phase in
       if phase == .active {
         session.refreshHelperStatus()
+        trial?.refresh()
       }
     }
     .onChange(of: session.phase, initial: true) { _, phase in
@@ -95,6 +122,18 @@ struct OnePageInstallerView: View {
             Task { await session.submit(authorization) }
           },
           onCheckHelper: { await session.checkWhetherHelperIsSwitchedOff() }
+        )
+      }
+    }
+    .sheet(isPresented: migrationNoticeBinding) {
+      if let trial {
+        ConfirmationSheet(
+          title: PlainLanguage.trialMigrationNoticeTitle,
+          message: PlainLanguage.trialMigrationNoticeMessage,
+          action: PlainLanguage.trialInstallWithoutMigrating,
+          cancelIsDefault: true,
+          onConfirm: { trial.installWithoutMigrating() },
+          onCancel: { trial.dismissMigrationNotice() }
         )
       }
     }
@@ -151,11 +190,11 @@ struct OnePageInstallerView: View {
   // MARK: Header — this Mac in one line
 
   /// Inspects the Mac, refreshes channel availability in parallel, and goes
-  /// straight into planning + background payload download when ready.
+  /// straight into planning when there is no Try choice to make.
   private func recheck() async {
     await session.inspect()
     let channelRefresh = Task { await session.refreshChannelAvailability() }
-    if case .welcome = session.phase {
+    if case .welcome = session.phase, trial?.isAvailable != true {
       await session.continueToPlan()
     }
     await channelRefresh.value
@@ -193,6 +232,7 @@ struct OnePageInstallerView: View {
         .font(OmarchyTheme.eyebrow)
         .textCase(.uppercase)
         .foregroundStyle(OmarchyTheme.accent)
+        .padding(.vertical, 4)
     }
   }
 
@@ -205,9 +245,7 @@ struct OnePageInstallerView: View {
       statusPanel(title: PlainLanguage.inspectingSubheadline)
 
     case .unsupported(let failure):
-      let relaunchWork =
-        !session.isSimulation && failure.device?.activeWork?.activeResizeStoreIdentifier != nil
-        ? failure.device?.activeWork : nil
+      let relaunchWork = session.relaunchResizeWork
       let displayedHeadline: String = {
         guard let store = relaunchWork?.activeResizeStoreIdentifier else { return failure.headline }
         switch relaunchResizeState {
@@ -292,8 +330,15 @@ struct OnePageInstallerView: View {
           plainInstallCaution
         }
       }
+      .task { await trial?.refreshVMBytes() }
       if let notice = session.allocationNotice {
         CautionCallout(text: notice)
+      }
+      if let trial, let notice = trial.diskNotice {
+        Text(notice)
+          .font(OmarchyTheme.body)
+          .foregroundStyle(OmarchyTheme.secondaryText)
+          .fixedSize(horizontal: false, vertical: true)
       }
       acknowledgement(acknowledged, resizesMacOS: plan.fixedMacOSBytes == nil)
         .padding(.top, Space.xs)
@@ -356,7 +401,7 @@ struct OnePageInstallerView: View {
       Button {
         Task { await session.continueToPlan() }
       } label: {
-        footerLabel(PlainLanguage.checkContinue)
+        footerLabel(PlainLanguage.trialInstall)
       }
       .omarchyPrimaryButton()
       .disabled(session.isBusy)
@@ -475,6 +520,21 @@ struct OnePageInstallerView: View {
   }
 
   // MARK: Pieces
+
+  /// Install on this Mac, or Migrate to Native, from the landing page and
+  /// the running page: Omarchy shuts down first, then the plan follows.
+  private func continueToPlan() {
+    Task { await session.continueToPlan() }
+  }
+
+  private var migrationNoticeBinding: Binding<Bool> {
+    Binding(
+      get: { trial?.showsMigrationNotice == true },
+      set: { presented in
+        if !presented { trial?.dismissMigrationNotice() }
+      }
+    )
+  }
 
   private func statusPanel(title: String) -> some View {
     VStack(spacing: Space.l) {
