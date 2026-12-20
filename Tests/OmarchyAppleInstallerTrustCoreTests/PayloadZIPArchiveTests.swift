@@ -1155,10 +1155,22 @@
       // both macOS 26 (where regular files reject DKIOCGETBASE) and macOS 27+.
       // Follow `docs/validation.md`: retry normal detach a bounded number of
       // times, never force unmount, and remove tempDir only after detach succeeds.
+      var attached = false
       var attachedDevice: String?
+      var remainingDetachAttempts = 3
       func detachAttachedImage() throws {
-        guard let dev = attachedDevice else { return }
-        for attempt in 0..<3 {
+        guard attached else { return }
+        guard let dev = attachedDevice else {
+          throw NSError(
+            domain: "PayloadZIPArchiveTests", code: 3,
+            userInfo: [
+              NSLocalizedDescriptionKey:
+                "cannot detach attached image because device path was not parsed"
+            ])
+        }
+        var lastError: Error?
+        while remainingDetachAttempts > 0 {
+          remainingDetachAttempts -= 1
           do {
             _ = try BoundedProcessRunner.run(
               executable: "/usr/bin/hdiutil",
@@ -1166,16 +1178,25 @@
               timeout: 30,
               outputLimit: 65_536
             )
+            attached = false
             attachedDevice = nil
             return
           } catch {
-            if attempt == 2 { throw error }
-            Thread.sleep(forTimeInterval: 0.2)
+            lastError = error
+            if remainingDetachAttempts > 0 {
+              Thread.sleep(forTimeInterval: 0.2)
+            }
           }
         }
+        throw lastError
+          ?? NSError(
+            domain: "PayloadZIPArchiveTests", code: 4,
+            userInfo: [
+              NSLocalizedDescriptionKey: "hdiutil detach attempts already exhausted for \(dev)"
+            ])
       }
       defer {
-        if attachedDevice == nil || (try? detachAttachedImage()) != nil {
+        if !attached || (try? detachAttachedImage()) != nil {
           try? FileManager.default.removeItem(at: tempDir)
         }
       }
@@ -1188,6 +1209,7 @@
         timeout: 30,
         outputLimit: 65_536
       )
+      attached = true
       guard
         let rawDevicePath = String(decoding: attachOut, as: UTF8.self)
           .split(whereSeparator: { $0.isWhitespace })
