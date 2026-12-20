@@ -287,7 +287,7 @@
 
     public var canStart: Bool {
       guard case .ready(let space, _) = phase else { return false }
-      return space.isEnough
+      return space.isEnough && !bridgedNetworkChanging
     }
 
     public var startTitle: String {

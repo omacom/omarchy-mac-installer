@@ -912,7 +912,13 @@
       await trial.setUpBridgedNetwork()
       XCTAssertEqual(environment.shutdowns, 1)
       send(.exited(status: 0))
+      // The VM is ready again before the suspended repair can resume.
+      guard case .ready = trial.phase else { return XCTFail("Expected the Try screen") }
+      XCTAssertFalse(trial.canStart)
+      trial.start()
+      XCTAssertFalse(trial.isActive)
       await repair.value
+      XCTAssertTrue(trial.canStart)
       XCTAssertFalse(trial.bridgedNetworkChanging)
       XCTAssertEqual(environment.networkChanges, ["unregister", "register", "open login items"])
 
