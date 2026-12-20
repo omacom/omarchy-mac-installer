@@ -8,6 +8,7 @@ confirmation. The passphrase reaches `plan` and `apply` through a pipe.
 
 import argparse
 import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -308,12 +309,22 @@ def run(ui, home, *, handoff=HANDOFF, migration=None, defaults=SKEL, reboot=rebo
     ui.heading("Bring your files from Try Omarchy")
     try:
         work = Path(_handoff(handoff)["work"])
-        exports = waiting_exports(home)
-        if not exports:
-            ui.say("No export from Try Omarchy is waiting.")
-            return 0
-        outcomes = [import_export(ui, home, work, export_id, migration=migration, defaults=defaults)
-                    for export_id in exports]
+        # The review, dismissal and cleanup share files across all exports.
+        lock = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                ui.say("An import is already open. Finish it in the other terminal.")
+                return 1
+            exports = waiting_exports(home)
+            if not exports:
+                ui.say("No export from Try Omarchy is waiting.")
+                return 0
+            outcomes = [import_export(ui, home, work, export_id, migration=migration, defaults=defaults)
+                        for export_id in exports]
+        finally:
+            os.close(lock)
     except ImportStopped as error:
         ui.say(f"The import stopped: {MESSAGES.get(error.code, error.code)}")
         ui.say("Your export is still here; the offer comes back at your next login.")

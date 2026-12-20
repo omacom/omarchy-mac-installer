@@ -279,6 +279,10 @@ def _remove_claimed(state, export_id):
         os.fsync(directory)
     finally:
         os.close(directory)
+    _clear_pending(state, export_id)
+
+
+def _clear_pending(state, export_id):
     pending = os.open(Path(state) / "pending", DIRECTORY)
     try:
         with contextlib.suppress(FileNotFoundError):
@@ -301,6 +305,12 @@ def handoff(account, state=STATE, *, trusted=0):
             try:
                 bundle, receipt = _open_claimed(state, export_id)
             except FileNotFoundError:
+                # A crash can separate removal of the delivered directory from
+                # clearing the offer. Keep incomplete sources for inspection.
+                try:
+                    os.lstat(Path(state) / "incoming" / export_id)
+                except FileNotFoundError:
+                    _clear_pending(state, export_id)
                 continue
             try:
                 _as_user(account, lambda: deliver(account.pw_dir, export_id, bundle, receipt))

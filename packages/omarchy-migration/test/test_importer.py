@@ -48,6 +48,24 @@ class ScriptedTerminal(importer.Terminal):
         return "\n".join(self.lines)
 
 
+class ConcurrentImportTests(unittest.TestCase):
+    def test_only_one_terminal_can_review_or_dismiss_an_export(self):
+        first = ScriptedTerminal([], "Not now")
+        second = ScriptedTerminal([], "Don't offer again")
+        with tempfile.TemporaryDirectory() as work:
+            def review(*args, **kwargs):
+                self.assertEqual(importer.run(second, work), 1)
+                self.assertIn("already open", second.text())
+                return "later"
+
+            with patch.object(importer, "_handoff", return_value={"work": work}), \
+                    patch.object(importer, "waiting_exports", side_effect=[["export"], []]) as waiting, \
+                    patch.object(importer, "import_export", side_effect=review):
+                self.assertEqual(importer.run(first, work), 0)
+                waiting.assert_called_once()
+                self.assertEqual(importer.run(second, work), 0)
+
+
 class SummaryTests(unittest.TestCase):
     def test_summary_names_every_category_of_outcome(self):
         summary = {"categories": [{"id": "configuration", "create": 3, "replace": 2, "present": 1, "conflict": 1, "inert": 0},

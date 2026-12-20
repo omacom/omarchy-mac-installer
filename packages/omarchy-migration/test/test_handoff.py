@@ -170,6 +170,19 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(work.parent.stat().st_mode), 0o711)
         self.assertEqual(self.handoff()["exports"], [])
 
+    def test_an_interrupted_cleanup_does_not_leave_an_empty_offer(self):
+        with patch.object(handoff, "_clear_pending", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                self.handoff()
+        self.assertTrue((self.state / "pending" / EXPORT_ID).exists())
+        self.assertEqual(self.handoff()["exports"], [])
+        self.assertFalse((self.state / "pending" / EXPORT_ID).exists())
+
+    def test_a_missing_bundle_does_not_clear_a_partial_source(self):
+        (self.state / "incoming" / EXPORT_ID / "bundle.age").unlink()
+        self.assertEqual(self.handoff()["exports"], [])
+        self.assertTrue((self.state / "pending" / EXPORT_ID).exists())
+
     def test_a_claimed_export_that_does_not_match_its_receipt_stays(self):
         (self.state / "incoming" / EXPORT_ID / "bundle.age").write_bytes(b"short")
         with self.assertRaises(handoff.HandoffError) as caught:
