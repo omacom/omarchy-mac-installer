@@ -435,13 +435,38 @@
       return result
     }
 
+    private static func installDataStage1Path(installConfig: Data?) -> [String]? {
+      guard let installConfig,
+        let object = try? JSONSerialization.jsonObject(with: installConfig) as? [String: Any]
+      else {
+        return nil
+      }
+      let mode: RecoveryBootMode
+      if let value = object["bootMode"] {
+        guard let raw = value as? String, let parsed = RecoveryBootMode(rawValue: raw) else {
+          return nil
+        }
+        mode = parsed
+      } else {
+        mode = .raw
+      }
+      return ["Aurora", "Recovery", "InstallData", "AuraPayloads"]
+        + mode.stage1PayloadRelativePath.split(separator: "/").map(String.init)
+    }
+
     func evidence(for installation: RemovalInstallation, disk: String) throws -> RemovalEvidence {
       let esp = try withEFIPartition(installation.esp.identifier, uuid: installation.esp.uuid) {
         info in
         try string(info, "ParentWholeDisk") == disk && info["Content"] as? String == "EFI"
       } read: { tree in
-        (
-          try tree.read(["m1n1", "boot.bin"], limit: 64 << 20),
+        let espBootObject: Data?
+        if let standard = try tree.read(["m1n1", "boot.bin"], limit: 64 << 20) {
+          espBootObject = standard
+        } else {
+          espBootObject = try tree.read(["m1n1", "boot-ctxr.bin"], limit: 64 << 20)
+        }
+        return (
+          espBootObject,
           try tree.read(["asahi", "stub_info.json"], limit: 1 << 20),
           try tree.read(["asahi", "installer.log"], limit: 32 << 20),
           // Optional provenance marker: an unreadable, oversized, or wrong-type
@@ -481,10 +506,23 @@
           (try? tree.read(
             [InstallerProductIdentity.recoveryAppBundleName, "Contents", "Info.plist"],
             limit: 64 << 10)) ?? nil
+        let stubBootObject: Data?
+        if let legacyBootObject = try tree.read(
+          ["Finish Installation.app", "Contents", "Resources", "boot.bin"],
+          limit: RecoveryBootMode.maxStage1PayloadBytes)
+        {
+          stubBootObject = legacyBootObject
+        } else if externalDataExists,
+          let stage1Path = Self.installDataStage1Path(installConfig: installConfig)
+        {
+          stubBootObject = try tree.read(
+            stage1Path, limit: RecoveryBootMode.maxStage1PayloadBytes)
+        } else {
+          stubBootObject = nil
+        }
         return (
           try tree.exists("Library"),
-          try tree.read(
-            ["Finish Installation.app", "Contents", "Resources", "boot.bin"], limit: 64 << 20),
+          stubBootObject,
           installConfig,
           recoveryPlist
         )

@@ -364,13 +364,19 @@
     }
 
     /// An EFI partition holding the files removal reads from it.
-    static func esp(_ files: RemovalInstallFiles, dirty: Bool = false) -> Image {
+    static func esp(
+      _ files: RemovalInstallFiles,
+      dirty: Bool = false,
+      espBootFilename: String = "boot.bin",
+      extraM1n1Entries: [(String, Node)] = []
+    ) -> Image {
       var builder = FATImageBuilder(sectorBytes: 4096, sectorsPerCluster: 1)
       builder.dirty = dirty
       builder.clusters = 2048
       var m1n1 = [(String, Node)]()
       var asahi = [(String, Node)]()
-      if let boot = files.espBootObject { m1n1.append(("boot.bin", .file(boot))) }
+      if let boot = files.espBootObject { m1n1.append((espBootFilename, .file(boot))) }
+      m1n1.append(contentsOf: extraM1n1Entries)
       if let info = files.stubInfo { asahi.append(("stub_info.json", .file(info))) }
       if let log = files.installerLog { asahi.append(("installer.log", .file(log))) }
       var root: [(String, Node)] = [
