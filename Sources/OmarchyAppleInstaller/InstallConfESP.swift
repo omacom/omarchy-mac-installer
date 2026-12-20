@@ -266,12 +266,54 @@
     }
 
     static func defaultContentsOf(_ descriptor: Int32) throws -> Data {
-      try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).read(upToCount: 1024)
+      try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).read(
+        upToCount: TryExportStagingMarker.maximumBytes)
         ?? Data()
     }
 
     func write(
       _ conf: InstallConf,
+      storeIdentifier: String,
+      offsetBytes: UInt64,
+      lengthBytes: UInt64
+    ) throws {
+      try write(
+        .configuration(conf), storeIdentifier: storeIdentifier, offsetBytes: offsetBytes,
+        lengthBytes: lengthBytes)
+    }
+
+    func write(
+      _ marker: TryExportStagingMarker,
+      storeIdentifier: String,
+      offsetBytes: UInt64,
+      lengthBytes: UInt64
+    ) throws {
+      try write(
+        .migration(try marker.serializedData()), storeIdentifier: storeIdentifier,
+        offsetBytes: offsetBytes, lengthBytes: lengthBytes)
+    }
+
+    private enum Document {
+      case configuration(InstallConf)
+      case migration(Data)
+
+      var fileName: String {
+        switch self {
+        case .configuration: InstallConf.fileName
+        case .migration: TryExportStagingMarker.fileName
+        }
+      }
+
+      var data: Data {
+        switch self {
+        case .configuration(let conf): conf.serializedData
+        case .migration(let data): data
+        }
+      }
+    }
+
+    private func write(
+      _ document: Document,
       storeIdentifier: String,
       offsetBytes: UInt64,
       lengthBytes: UInt64
@@ -308,7 +350,7 @@
         }
       }
       // This closes every descriptor before diskutil unmount, including errors.
-      try writeAndVerify(conf, on: descriptor)
+      try writeAndVerify(document, on: descriptor)
       do {
         try disks.unmount(identity.partitionIdentifier)
         mounted = false
@@ -317,9 +359,9 @@
       }
     }
 
-    private func writeAndVerify(_ conf: InstallConf, on root: Int32) throws {
+    private func writeAndVerify(_ document: Document, on root: Int32) throws {
       try Self.writeAndVerify(
-        conf,
+        document,
         onVerifiedMountDescriptor: root,
         closeDescriptor: true,
         contentsOf: contentsOf,
@@ -337,6 +379,19 @@
       contentsOf: @Sendable (Int32) throws -> Data = Self.defaultContentsOf,
       synchronizeDirectory: @Sendable (Int32) -> Void = Self.bestEffortDirectorySync
     ) throws {
+      try writeAndVerify(
+        .configuration(conf), onVerifiedMountDescriptor: root, closeDescriptor: closeDescriptor,
+        contentsOf: contentsOf, synchronizeDirectory: synchronizeDirectory)
+    }
+
+    private static func writeAndVerify(
+      _ document: Document,
+      onVerifiedMountDescriptor root: Int32,
+      closeDescriptor: Bool,
+      contentsOf: @Sendable (Int32) throws -> Data,
+      synchronizeDirectory: @Sendable (Int32) -> Void
+    ) throws {
+      let data = document.data
       defer {
         if closeDescriptor {
           Darwin.close(root)
@@ -354,7 +409,7 @@
       guard fstat(directory, &directoryInfo) == 0, directoryInfo.st_dev == rootInfo.st_dev else {
         throw InstallConfESPError.writeFailed
       }
-      let temporary = ".\(InstallConf.fileName).\(UUID().uuidString.lowercased()).tmp"
+      let temporary = ".\(document.fileName).\(UUID().uuidString.lowercased()).tmp"
       let pending = openat(
         directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
       guard pending >= 0 else { throw InstallConfESPError.writeFailed }
@@ -362,13 +417,13 @@
       let handle = FileHandle(fileDescriptor: pending, closeOnDealloc: true)
       defer { try? handle.close() }
       do {
-        try handle.write(contentsOf: conf.serializedData)
+        try handle.write(contentsOf: data)
         try handle.synchronize()
         try handle.close()
       } catch {
         throw InstallConfESPError.writeFailed
       }
-      guard renameat(directory, temporary, directory, InstallConf.fileName) == 0 else {
+      guard renameat(directory, temporary, directory, document.fileName) == 0 else {
         throw InstallConfESPError.writeFailed
       }
       // A busy volume may stay mounted. Flush the rename and any new parent
@@ -376,14 +431,14 @@
       synchronizeDirectory(directory)
       if createdDirectory { synchronizeDirectory(root) }
       let readback = openat(
-        directory, InstallConf.fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        directory, document.fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
       guard readback >= 0 else { throw InstallConfESPError.readbackMismatch }
       defer { Darwin.close(readback) }
       var observedInfo = stat()
       guard fstat(readback, &observedInfo) == 0,
         (observedInfo.st_mode & S_IFMT) == S_IFREG,
         observedInfo.st_dev == rootInfo.st_dev,
-        observedInfo.st_size == conf.serializedData.count
+        observedInfo.st_size == data.count
       else { throw InstallConfESPError.readbackMismatch }
       let observed: Data
       do {
@@ -391,9 +446,12 @@
       } catch {
         throw InstallConfESPError.readbackMismatch
       }
-      guard observed == conf.serializedData,
-        let parsed = try? InstallConf.parse(observed), parsed == conf
-      else { throw InstallConfESPError.readbackMismatch }
+      guard observed == data else { throw InstallConfESPError.readbackMismatch }
+      if case .configuration(let conf) = document {
+        guard let parsed = try? InstallConf.parse(observed), parsed == conf else {
+          throw InstallConfESPError.readbackMismatch
+        }
+      }
     }
 
     static func bestEffortDirectorySync(_ descriptor: Int32) {

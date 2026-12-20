@@ -1472,6 +1472,20 @@
       reply(nil, nil)
     }
 
+    func stageTryExport(
+      bundle: FileHandle,
+      receipt: Data,
+      storeIdentifier: String,
+      offsetBytes: UInt64,
+      lengthBytes: UInt64,
+      machineOwner: String,
+      password: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      XCTFail("Removal must not stage a Try export")
+      reply(nil, nil)
+    }
+
     func writeInstallConf(
       document: Data,
       storeIdentifier: String,
