@@ -321,6 +321,29 @@ class UploadTests(unittest.TestCase):
             with self.subTest(message):
                 self.assertRefused(message, upload.check_inputs, **{**good, **change})
 
+    def test_an_rc_image_named_from_its_tag_is_taken(self):
+        # Its name carries no image id: the destination's immutability keeps a respin on a new revision.
+        good = dict(image="omarchy-mac-4.5.0-rc2-r1-2026.10.28-0123456789ab", sha256=self.sha256, dry_run=False,
+                    run_ids=["123"], part_bytes="")
+        upload.check_inputs(**good)
+        for image in ("omarchy-mac-4.5.0-rc2-r0-2026.10.28-0123456789ab", "omarchy-mac-v4.5.0-rc2-r1-2026.10.28-0123456789ab",
+                      "omarchy-mac-4.5.0-rc2-r1-2026.10.28-0123456789ab-0123456789ab"):
+            with self.subTest(image):
+                self.assertRefused("not an image name", upload.check_inputs, **{**good, "image": image})
+
+    def test_a_final_tag_built_on_rc_is_taken_under_its_own_name(self):
+        upload.check_inputs(image="omarchy-mac-4.5.0-rc-r1-2026.10.28-0123456789ab", sha256=self.sha256, dry_run=False,
+                            run_ids=["123"], part_bytes="")
+
+    def test_a_stable_image_named_from_its_final_tag_is_taken(self):
+        good = dict(image="omarchy-mac-4.5.0-r1-2026.10.28-0123456789ab", sha256=self.sha256, dry_run=False,
+                    run_ids=["123"], part_bytes="")
+        upload.check_inputs(**good)
+        for image in ("omarchy-mac-4.5.0-r0-2026.10.28-0123456789ab", "omarchy-mac-v4.5.0-r1-2026.10.28-0123456789ab",
+                      "omarchy-mac-4.5-r1-2026.10.28-0123456789ab"):
+            with self.subTest(image):
+                self.assertRefused("not an image name", upload.check_inputs, **{**good, "image": image})
+
     def test_only_this_repositorys_main_branch_runs_are_trusted(self):
         repository = "omacom/omarchy-mac-installer"
         run = {"id": 7, "repository": {"full_name": repository}, "head_repository": {"full_name": repository},
@@ -392,7 +415,9 @@ class CatalogInputTests(unittest.TestCase):
         self.assertEqual(inputs["installer_data"]["url"], base + "installer_data.json")
         catalog = load("catalog_release", SCRIPTS / "catalog_release.py")
         engine = catalog.pipeline_engine(json.loads((SCRIPTS.parent / ".github" / "mac-release-pipeline.json").read_text())["engine"])
-        installer = {"minimumVersion": "2.3.0", "latestVersion": "2.3.0", "downloadURL": self.BASE.format("v2.3.0") + "app.dmg"}
+        # 2.3.17 or newer: edge offers the M4 Macs, whose app_minimum is that.
+        installer = {"minimumVersion": "2.3.17", "latestVersion": "2.3.17",
+                     "downloadURL": self.BASE.format("v2.3.17") + "app.dmg"}
         document = catalog.build_catalog("edge", self.image, payload, engine, inputs["installer_data"],
                                          fixture.evidence(self.sha256, RUN_URL), installer,
                                          catalog.datetime.datetime(2026, 10, 14, tzinfo=catalog.datetime.timezone.utc))

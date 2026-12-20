@@ -36,6 +36,7 @@ public struct InstallerAllocationRecommendation:
     inventory: ValidatedEngineInventory,
     targetBytes: UInt64 = Self.balancedTargetBytes,
     reservedBytes: UInt64 = 0,
+    additionalMinimumContainerBytesBySource: [String: UInt64] = [:],
     snapshotConstraint: () -> APFSSnapshotConstraint? = { nil }
   ) throws {
     let unit = PinnedAsahiPlanRequest.allocationUnitBytes
@@ -49,10 +50,16 @@ public struct InstallerAllocationRecommendation:
         // A free extent is fixed on the partition map: nothing recomputes it
         // between planning and execution, so it needs no reserve or margin.
         maximum = candidate.lengthBytes
-      } else if candidate.kind == "resize",
-        candidate.lengthBytes > candidate.minimumContainerBytes
-      {
-        let available = candidate.lengthBytes - candidate.minimumContainerBytes
+      } else if candidate.kind == "resize" {
+        let extraFloor = additionalMinimumContainerBytesBySource[candidate.sourceIdentifier] ?? 0
+        let effectiveMinimumContainer = Self.saturatingAdd(
+          candidate.minimumContainerBytes,
+          extraFloor
+        )
+        guard candidate.lengthBytes > effectiveMinimumContainer else {
+          return nil
+        }
+        let available = candidate.lengthBytes - effectiveMinimumContainer
         guard available > reservedBytes else {
           return nil
         }
@@ -110,7 +117,9 @@ public struct InstallerAllocationRecommendation:
         throw InstallerAllocationRecommendationError.snapshotConstrained(constraint)
       }
       if let shortfall = Self.largestShortfall(
-        in: inventory, reservedBytes: reservedBytes
+        in: inventory,
+        reservedBytes: reservedBytes,
+        additionalMinimumContainerBytesBySource: additionalMinimumContainerBytesBySource
       ) {
         throw InstallerAllocationRecommendationError.insufficientSpace(
           requiredBytes: shortfall.required,
@@ -134,7 +143,8 @@ public struct InstallerAllocationRecommendation:
   /// inventory offers no such candidate at all.
   private static func largestShortfall(
     in inventory: ValidatedEngineInventory,
-    reservedBytes: UInt64
+    reservedBytes: UInt64,
+    additionalMinimumContainerBytesBySource: [String: UInt64]
   ) -> (required: UInt64, available: UInt64)? {
     let unit = PinnedAsahiPlanRequest.allocationUnitBytes
     return inventory.candidates.compactMap { candidate -> (UInt64, UInt64)? in
@@ -144,12 +154,17 @@ public struct InstallerAllocationRecommendation:
       case "free":
         usable = candidate.lengthBytes
       case "resize":
+        let extraFloor = additionalMinimumContainerBytesBySource[candidate.sourceIdentifier] ?? 0
+        let effectiveMinimumContainer = Self.saturatingAdd(
+          candidate.minimumContainerBytes,
+          extraFloor
+        )
         let shrinkable =
-          candidate.lengthBytes - min(candidate.lengthBytes, candidate.minimumContainerBytes)
+          candidate.lengthBytes - min(candidate.lengthBytes, effectiveMinimumContainer)
         usable = shrinkable - min(shrinkable, reservedBytes)
         deficit = Self.saturatingAdd(
-          candidate.minimumContainerBytes
-            - min(candidate.minimumContainerBytes, candidate.lengthBytes),
+          effectiveMinimumContainer
+            - min(effectiveMinimumContainer, candidate.lengthBytes),
           reservedBytes - min(reservedBytes, shrinkable))
       default:
         return nil

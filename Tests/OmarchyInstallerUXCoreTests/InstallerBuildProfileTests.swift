@@ -67,5 +67,57 @@
       XCTAssertFalse(profile.allowsEncryption)
     }
 
+    func testBuildProfileVersionPolicyUsesInstallerVersionPolicyForStandard() {
+      let appURL = URL(fileURLWithPath: "/Applications/Fixture Installer.app")
+      let cliURL = URL(fileURLWithPath: "/usr/local/bin/omarchy-tool")
+
+      XCTAssertEqual(
+        InstallerBuildProfile.standard.installerVersionPolicy(
+          bundle: ProfileFixtureBundle(version: "2.5.0-rc.1", url: appURL)
+        ),
+        .failClosed
+      )
+      XCTAssertEqual(
+        InstallerBuildProfile.standard.installerVersionPolicy(
+          bundle: ProfileFixtureBundle(version: nil, url: appURL)
+        ),
+        .failClosed
+      )
+      XCTAssertEqual(
+        InstallerBuildProfile.standard.installerVersionPolicy(
+          bundle: ProfileFixtureBundle(version: nil, url: cliURL)
+        ),
+        .skipWhenUnknown
+      )
+      for profile: InstallerBuildProfile in [.developer, .privatePlain, .privateLimine] {
+        XCTAssertEqual(
+          profile.installerVersionPolicy(
+            bundle: ProfileFixtureBundle(version: "2.5.0-dev.1", url: appURL)
+          ),
+          .skipWhenUnknown
+        )
+      }
+    }
+  }
+
+  private final class ProfileFixtureBundle: Bundle, @unchecked Sendable {
+    private let version: String?
+    private let customURL: URL
+
+    init(version: String?, url: URL) {
+      self.version = version
+      self.customURL = url
+      super.init()
+    }
+
+    override var bundleURL: URL { customURL }
+
+    override var infoDictionary: [String: Any]? {
+      version.map { ["CFBundleShortVersionString": $0] } ?? [:]
+    }
+
+    override func object(forInfoDictionaryKey key: String) -> Any? {
+      infoDictionary?[key]
+    }
   }
 #endif

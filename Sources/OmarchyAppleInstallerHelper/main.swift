@@ -52,6 +52,10 @@ do {
     throw HelperBootstrapError.missingClientRequirement
   }
   let workingDirectory = try prepareWorkingDirectory()
+  let authenticator = try HelperCatalogAuthenticator.productionDefault(
+    workingDirectory: workingDirectory,
+    clientRequirement: clientRequirement
+  )
   let server = ClosedEngineHelperServer(
     workingDirectory: workingDirectory,
     // Installs hand the engine the app's decoder only when it satisfies the
@@ -61,7 +65,9 @@ do {
         environment: ProcessInfo.processInfo.environment
       )
     ),
-    selfUninstaller: LaunchdHelperSelfUninstaller(workingDirectory: workingDirectory)
+    selfUninstaller: LaunchdHelperSelfUninstaller(workingDirectory: workingDirectory),
+    catalogAuthenticator: authenticator,
+    requireCatalogAuthentication: true
   )
   let delegate = try AuthenticatedEngineXPCListenerDelegate(
     clientCodeSigningRequirement: clientRequirement,

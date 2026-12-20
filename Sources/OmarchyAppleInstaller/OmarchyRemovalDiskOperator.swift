@@ -36,12 +36,303 @@
     var openFAT:
       @Sendable (_ device: String, _ blockSize: Int, _ size: UInt64) throws ->
         any RemovalFileReading = { try RemovalFATVolume.rawDevice($0, blockSize: $1, size: $2) }
+    /// The helper's root-owned `execution-journals`; nil reads no install journal.
+    var installJournals: URL?
+    var readInterruptedInstalls: @Sendable (URL) -> [RemovalInterruptedInstall] =
+      Self.interruptedInstalls(in:)
+    var readInterruptedStubInstalls: @Sendable (URL) -> RemovalInterruptedStubScan =
+      Self.interruptedStubInstalls(in:)
+    var safetyProbe: (any RemovalHostSafetyProbing)?
+
+    private var effectiveSafetyProbe: any RemovalHostSafetyProbing {
+      safetyProbe
+        ?? SystemRemovalHostSafetyProbe(
+          workingDirectory: installJournals?.deletingLastPathComponent()
+        )
+    }
+
+    func hasActiveResizeProcess() -> Bool {
+      effectiveSafetyProbe.hasActiveResizeProcess()
+    }
+
+    func hasActiveAPFSPreparationProcess() -> Bool {
+      effectiveSafetyProbe.hasActiveAPFSPreparationProcess()
+    }
+
+    func requireRebootBeforeTrappedSpaceRecovery(
+      for geometry: TrappedSpaceGeometry,
+      allowRecordingObservation: Bool
+    ) throws {
+      try effectiveSafetyProbe.requireRebootBeforeTrappedSpaceRecovery(
+        for: geometry,
+        allowRecordingObservation: allowRecordingObservation
+      )
+    }
+
+    func clearTrappedObservation() throws {
+      try effectiveSafetyProbe.clearTrappedObservation()
+    }
+
+    func recordInterruptedTightNotch(_ checkpoint: InterruptedTightNotchCheckpoint) throws {
+      try effectiveSafetyProbe.recordInterruptedTightNotch(checkpoint)
+    }
+
+    func clearInterruptedTightNotch() throws {
+      try effectiveSafetyProbe.clearInterruptedTightNotch()
+    }
+
+    func interruptedTightNotchState(
+      macOS: RemovalPartition,
+      target: UInt64,
+      in snapshot: RemovalSnapshot
+    ) -> InterruptedTightNotchMatchState {
+      effectiveSafetyProbe.interruptedTightNotchState(
+        macOS: macOS,
+        target: target,
+        in: snapshot
+      )
+    }
+
+    /// Every journal there of an install that stopped before writing asahi/ on
+    /// its ESP. Unreadable or unsuitable records prove nothing and are skipped.
+    /// The directory and every file are opened without following links, and
+    /// files are named only relative to the directory that was checked.
+    static func interruptedInstalls(in directory: URL) -> [RemovalInterruptedInstall] {
+      interruptedInstalls(in: directory, owner: 0)
+    }
+
+    private enum JournalDirectoryOpen {
+      case absent
+      case unsuitable
+      case opened(folder: Int32, journals: [String], allEntries: [String])
+    }
+
+    private static func openJournalDirectory(
+      _ directory: URL,
+      owner: uid_t
+    ) -> JournalDirectoryOpen {
+      let folder = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard folder >= 0 else { return errno == ENOENT ? .absent : .unsuitable }
+      var status = stat()
+      guard fstat(folder, &status) == 0, status.st_mode & S_IFMT == S_IFDIR,
+        status.st_uid == owner, status.st_mode & 0o022 == 0
+      else {
+        close(folder)
+        return .unsuitable
+      }
+      let listing = openat(folder, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard listing >= 0, let stream = fdopendir(listing) else {
+        if listing >= 0 { close(listing) }
+        close(folder)
+        return .unsuitable
+      }
+      defer { closedir(stream) }
+      var journals = [String]()
+      var allEntries = [String]()
+      while true {
+        errno = 0
+        guard let entry = readdir(stream) else {
+          if errno != 0 {
+            close(folder)
+            return .unsuitable
+          }
+          break
+        }
+        let name = withUnsafeBytes(of: entry.pointee.d_name) {
+          String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+        }
+        if name == "." || name == ".." { continue }
+        allEntries.append(name)
+        if name.range(of: #"\A[a-f0-9]{64}\.jsonl\z"#, options: .regularExpression) != nil {
+          journals.append(name)
+        }
+        guard journals.count <= 128, allEntries.count <= 512 else {
+          close(folder)
+          return .unsuitable
+        }
+      }
+      return .opened(folder: folder, journals: journals.sorted(), allEntries: allEntries.sorted())
+    }
+
+    static func interruptedInstalls(in directory: URL, owner: uid_t)
+      -> [RemovalInterruptedInstall]
+    {
+      guard case .opened(let folder, let names, _) = openJournalDirectory(directory, owner: owner)
+      else { return [] }
+      defer { close(folder) }
+      return names.compactMap { name in
+        guard case .read(let transcript) = read(name, in: folder, owner: owner, limit: 4 << 20),
+          case .read(let target) = read(
+            name + ".apfs-target-prepared.evidence", in: folder, owner: owner, limit: 65536)
+        else { return nil }
+        let receipt: Data?
+        switch read(name + ".partitions.receipt", in: folder, owner: owner, limit: 65536) {
+        case .read(let bytes): receipt = bytes
+        case .absent: receipt = nil
+        case .unsuitable: return nil
+        }
+        return RemovalInterruptedInstall.parse(
+          transcript: transcript, target: target, receipt: receipt)
+      }
+    }
+
+    static func interruptedStubInstalls(in directory: URL) -> RemovalInterruptedStubScan {
+      interruptedStubInstalls(in: directory, owner: 0)
+    }
+
+    private static func isSafeRegularFile(_ name: String, in folder: Int32, owner: uid_t) -> Bool {
+      let fd = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+      guard fd >= 0 else { return false }
+      defer { close(fd) }
+      var status = stat()
+      guard fstat(fd, &status) == 0,
+        status.st_mode & S_IFMT == S_IFREG,
+        status.st_uid == owner,
+        status.st_mode & 0o022 == 0
+      else {
+        return false
+      }
+      return true
+    }
+
+    /// Scans the helper's execution-journals directory for interrupted bare-stub
+    /// corroboration using a strict allowlist. Only canonical `<64-hex>.jsonl`
+    /// journals and their exact pre-stub companions (`<journal>.performance.jsonl`,
+    /// `<journal>.apfs-target-prepared.evidence`, and for `replace` journals
+    /// `<journal>.existing-install-removed.evidence`) are permitted. Any
+    /// unsuitable directory, unreadable/non-regular/corrupt journal, unsafe or
+    /// orphan companion, later-stage evidence (`*.stub-and-esp-installed.evidence`,
+    /// `*.recovery-handoff-prepared.evidence`), or `.partitions.receipt` sets
+    /// `hasConflictingJournal = true` so bare-stub removal fails closed.
+    ///
+    /// Note: any `.partitions.receipt` (paired or orphan, including historical
+    /// receipts from prior completed installs) conservatively vetoes bare-stub
+    /// removal rather than inferring cross-plan supersession.
+    static func interruptedStubInstalls(in directory: URL, owner: uid_t)
+      -> RemovalInterruptedStubScan
+    {
+      let opened = openJournalDirectory(directory, owner: owner)
+      switch opened {
+      case .absent:
+        return RemovalInterruptedStubScan(records: [], hasConflictingJournal: false)
+      case .unsuitable:
+        return RemovalInterruptedStubScan(records: [], hasConflictingJournal: true)
+      case .opened(let folder, let names, let allEntries):
+        defer { close(folder) }
+        let journalSet = Set(names)
+        var records = [RemovalInterruptedStub]()
+        var hasConflict = false
+        let allowedPerformanceSuffix = ".performance.jsonl"
+        let allowedTargetEvidenceSuffix = ".apfs-target-prepared.evidence"
+        let allowedRemovedEvidenceSuffix = ".existing-install-removed.evidence"
+        for entry in allEntries {
+          if journalSet.contains(entry) {
+            continue
+          }
+          if entry.hasSuffix(allowedPerformanceSuffix) {
+            let base = String(entry.dropLast(allowedPerformanceSuffix.count))
+            if !journalSet.contains(base) || !isSafeRegularFile(entry, in: folder, owner: owner) {
+              hasConflict = true
+            }
+          } else if entry.hasSuffix(allowedTargetEvidenceSuffix) {
+            let base = String(entry.dropLast(allowedTargetEvidenceSuffix.count))
+            if !journalSet.contains(base) {
+              hasConflict = true
+            }
+          } else if entry.hasSuffix(allowedRemovedEvidenceSuffix) {
+            let base = String(entry.dropLast(allowedRemovedEvidenceSuffix.count))
+            if !journalSet.contains(base) {
+              hasConflict = true
+            }
+          } else {
+            // Any later-stage evidence (*.stub-and-esp-installed.evidence,
+            // *.recovery-handoff-prepared.evidence), *.partitions.receipt,
+            // non-canonical *.jsonl, or unknown file fails closed.
+            hasConflict = true
+          }
+        }
+        for name in names {
+          switch read(name + ".partitions.receipt", in: folder, owner: owner, limit: 65536) {
+          case .absent:
+            break
+          case .read, .unsuitable:
+            hasConflict = true
+            continue
+          }
+          guard case .read(let transcript) = read(name, in: folder, owner: owner, limit: 4 << 20)
+          else {
+            // A symlink, FIFO, wrong-owner, oversized, or unreadable journal in
+            // execution-journals must fail closed for bare-stub removal.
+            hasConflict = true
+            continue
+          }
+          let target: Data?
+          switch read(
+            name + allowedTargetEvidenceSuffix, in: folder, owner: owner, limit: 65536)
+          {
+          case .read(let bytes): target = bytes
+          case .absent: target = nil
+          case .unsuitable:
+            hasConflict = true
+            continue
+          }
+          let removedEvidence: Data?
+          switch read(
+            name + allowedRemovedEvidenceSuffix, in: folder, owner: owner, limit: 65536)
+          {
+          case .read(let bytes): removedEvidence = bytes
+          case .absent: removedEvidence = nil
+          case .unsuitable:
+            hasConflict = true
+            continue
+          }
+          if let parsed = RemovalInterruptedStub.parse(
+            transcript: transcript, target: target, removedEvidence: removedEvidence)
+          {
+            records.append(parsed)
+          } else if target != nil || removedEvidence != nil {
+            // Mutation evidence exists beside a journal that did not parse as a
+            // clean interrupted bare stub -> fail closed.
+            hasConflict = true
+          } else if transcript.last != 10 {
+            hasConflict = true
+          } else if let envelopes = try? EngineTranscriptDecoder().decode(transcript) {
+            // A pre-mutation-only journal (capabilities/inventory/plan, <= 3
+            // records) never mutated the disk; anything past plan that isn't a
+            // clean interrupted bare stub fails closed.
+            if envelopes.count > 3 {
+              hasConflict = true
+            }
+          } else {
+            // Corrupt or unparseable journal fails closed.
+            hasConflict = true
+          }
+        }
+        return RemovalInterruptedStubScan(records: records, hasConflictingJournal: hasConflict)
+      }
+    }
+
+    enum ProtectedFile {
+      case read(Data)
+      case absent, unsuitable
+    }
+
+    private static func read(_ name: String, in folder: Int32, owner: uid_t, limit: Int)
+      -> ProtectedFile
+    {
+      let fd = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+      guard fd >= 0 else { return errno == ENOENT ? .absent : .unsuitable }
+      let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+      var status = stat()
+      guard fstat(fd, &status) == 0, status.st_mode & S_IFMT == S_IFREG,
+        status.st_uid == owner, status.st_mode & 0o022 == 0,
+        status.st_size > 0, status.st_size <= limit,
+        let bytes = try? handle.read(upToCount: limit + 1), bytes.count == Int(status.st_size)
+      else { return .unsuitable }
+      return .read(bytes)
+    }
 
     func snapshot() throws -> RemovalSnapshot {
-      let target = try targetType().lowercased()
-      guard target != "j614s", target != "apple,j614s" else {
-        throw RemovalFailure(message: "Removal is not supported on this Mac model.")
-      }
       let root = try plist(["info", "-plist", "/"])
       guard root["Internal"] as? Bool == true,
         let stores = root["APFSPhysicalStores"] as? [[String: Any]], stores.count == 1,
@@ -82,6 +373,8 @@
       guard let rawContainers = apfs["Containers"] as? [[String: Any]] else { throw invalid() }
       var containers = [RemovalContainer]()
       var rootUUID: String?
+      var macOSContainerCeiling: UInt64?
+      var macOSContainerFree: UInt64?
       for raw in rawContainers {
         guard let physicalStores = raw["PhysicalStores"] as? [[String: Any]] else {
           throw invalid()
@@ -101,7 +394,14 @@
             group: groups[volumeUUID], identifier: try string(item, "DeviceIdentifier"))
         }.sorted { $0.uuid < $1.uuid }
         let containerUUID = try uuid(raw, "APFSContainerUUID")
-        if raw["ContainerReference"] as? String == rootReference { rootUUID = containerUUID }
+        if raw["ContainerReference"] as? String == rootReference {
+          rootUUID = containerUUID
+          let ceiling = try number(raw, "CapacityCeiling")
+          let free = try number(raw, "CapacityFree")
+          guard ceiling > 0, free <= ceiling else { throw invalid() }
+          macOSContainerCeiling = ceiling
+          macOSContainerFree = free
+        }
         containers.append(
           RemovalContainer(uuid: containerUUID, storeUUID: matching[0].uuid, volumes: parsed))
       }
@@ -110,7 +410,9 @@
         disk: disk, devicePath: try string(diskInfo, "DeviceTreePath"),
         diskSize: try number(diskInfo, "Size"), macOSStoreUUID: try uuid(physical, "DiskUUID"),
         macOSContainerUUID: rootUUID, partitions: parts,
-        containers: containers.sorted { $0.uuid < $1.uuid })
+        containers: containers.sorted { $0.uuid < $1.uuid },
+        macOSContainerCeiling: macOSContainerCeiling,
+        macOSContainerFree: macOSContainerFree)
     }
 
     /// Volume UUID → volume-group UUID. A volume listed in two groups is invalid.
@@ -141,7 +443,10 @@
         (
           try tree.read(["m1n1", "boot.bin"], limit: 64 << 20),
           try tree.read(["asahi", "stub_info.json"], limit: 1 << 20),
-          try tree.read(["asahi", "installer.log"], limit: 32 << 20)
+          try tree.read(["asahi", "installer.log"], limit: 32 << 20),
+          // Optional provenance marker: an unreadable, oversized, or wrong-type
+          // file degrades one-step eligibility without blocking manual removal.
+          (try? tree.read(["omarchy", "install.conf"], limit: 64 << 10)) ?? nil
         )
       }
       let stub = try withVolume(installation.system.identifier, uuid: installation.system.uuid) {
@@ -151,16 +456,124 @@
         }
         return stores == [installation.stub.identifier]
       } read: { tree in
-        (
+        let externalDataExists: Bool
+        do {
+          externalDataExists = try tree.exists(["Aurora", "Recovery", "InstallData"])
+        } catch {
+          // Match RecoveryInstallData.configuration: never fall back to legacy
+          // embedded config if the external data path cannot be verified absent.
+          externalDataExists = true
+        }
+        let installConfig: Data?
+        if externalDataExists {
+          installConfig =
+            (try? tree.read(
+              ["Aurora", "Recovery", "InstallData", "install-config.json"], limit: 64 << 10)) ?? nil
+        } else {
+          installConfig =
+            (try? tree.read(
+              [
+                InstallerProductIdentity.recoveryAppBundleName, "Contents", "Resources",
+                "install-config.json",
+              ], limit: 64 << 10)) ?? nil
+        }
+        let recoveryPlist =
+          (try? tree.read(
+            [InstallerProductIdentity.recoveryAppBundleName, "Contents", "Info.plist"],
+            limit: 64 << 10)) ?? nil
+        return (
           try tree.exists("Library"),
           try tree.read(
-            ["Finish Installation.app", "Contents", "Resources", "boot.bin"], limit: 64 << 20)
+            ["Finish Installation.app", "Contents", "Resources", "boot.bin"], limit: 64 << 20),
+          installConfig,
+          recoveryPlist
         )
       }
       return RemovalEvidence(
         files: RemovalInstallFiles(
           espBootObject: esp.0, stubInfo: esp.1, installerLog: esp.2, stubHasLibrary: stub.0,
-          stubBootObject: stub.1))
+          stubBootObject: stub.1,
+          interruptedInstalls: installJournals.map(readInterruptedInstalls) ?? [],
+          espOmarchyInstallConf: esp.3, stubInstallConfig: stub.2,
+          stubRecoveryAppInfoPlist: stub.3))
+    }
+
+    private static func singleRawPhysicalStore(
+      _ info: [String: Any], key: String, identifierKey: String
+    ) -> String? {
+      guard let rawStores = info[key] as? [[String: Any]], rawStores.count == 1,
+        let identifier = rawStores[0][identifierKey] as? String, !identifier.isEmpty
+      else {
+        return nil
+      }
+      return identifier
+    }
+
+    private static func isConfirmedUnmounted(_ info: [String: Any]) -> Bool {
+      guard let mountPoint = info["MountPoint"] as? String, mountPoint.isEmpty else {
+        return false
+      }
+      return info["WritableVolume"] as? Bool != true
+    }
+
+    func bareStubEvidence(for bareStub: RemovalBareStub, disk: String) throws
+      -> RemovalBareStubEvidence
+    {
+      try bareStubEvidence(for: bareStub, disk: disk, requireUnmounted: false)
+    }
+
+    private func requireNoAPFSSnapshots(_ volume: RemovalVolume) throws {
+      let listing: [String: Any]
+      do {
+        listing = try plist(["apfs", "listSnapshots", volume.identifier, "-plist"])
+      } catch {
+        throw RemovalFailure(
+          message:
+            "macOS couldn’t check whether the unfinished startup partition has APFS snapshots. Close this window and try again."
+        )
+      }
+      guard let snapshots = listing["Snapshots"] as? [[String: Any]] else {
+        throw RemovalFailure(
+          message:
+            "macOS reported unreadable APFS snapshot data for the unfinished startup partition. Close this window and try again."
+        )
+      }
+      guard snapshots.isEmpty else {
+        throw RemovalFailure(
+          message:
+            "The unfinished startup partition still has \(snapshots.count) APFS snapshot\(snapshots.count == 1 ? "" : "s"), so it can’t be confirmed as empty."
+        )
+      }
+    }
+
+    func bareStubEvidence(
+      for bareStub: RemovalBareStub, disk: String, requireUnmounted: Bool
+    ) throws -> RemovalBareStubEvidence {
+      try requireNoAPFSSnapshots(bareStub.volume)
+      let inspection = try withVolume(
+        bareStub.volume.identifier,
+        uuid: bareStub.volume.uuid,
+        requireUnmounted: requireUnmounted
+      ) { info in
+        let store = Self.singleRawPhysicalStore(
+          info, key: "APFSPhysicalStores", identifierKey: "APFSPhysicalStore")
+        let mountPoint = info["MountPoint"] as? String
+        let volumeName = info["VolumeName"] as? String
+        return store == bareStub.stub.identifier
+          && mountPoint != "/"
+          && volumeName == bareStub.name
+      } read: { tree in
+        try tree.inspectBareStubRoot(limit: 64)
+      }
+      let scan =
+        installJournals.map(readInterruptedStubInstalls)
+        ?? RemovalInterruptedStubScan(records: [], hasConflictingJournal: false)
+      return RemovalBareStubEvidence(
+        unexpectedEntries: inspection.unexpectedEntries,
+        contentDigest: inspection.contentDigest,
+        interruptedStubs: scan.records,
+        hasConflictingJournal: scan.hasConflictingJournal
+      )
     }
 
     /// Reads an EFI partition in place when macOS already mounted it, otherwise
@@ -196,15 +609,25 @@
       return info
     }
 
-    /// Reads a volume in place when macOS already mounted it, otherwise mounts it
-    /// read-only at a private directory and unmounts it again. The volume must be
-    /// the one the approved snapshot names, by BSD identifier and UUID.
+    /// Reads a volume in place when macOS already mounted it (unless
+    /// `requireUnmounted` is true, in which case an unexpected mount refuses),
+    /// otherwise mounts it read-only at a private directory and unmounts it
+    /// again. The volume must be the one the approved snapshot names, by BSD
+    /// identifier and UUID.
     private func withVolume<T>(
       _ identifier: String, uuid expected: String,
+      requireUnmounted: Bool = false,
       belongs: ([String: Any]) throws -> Bool, read body: (RemovalFileTree) throws -> T
     ) throws -> T {
       let info = try reviewed(identifier, uuid: expected, belongs: belongs)
-      if let mounted = info["MountPoint"] as? String, !mounted.isEmpty {
+      if requireUnmounted {
+        guard Self.isConfirmedUnmounted(info) else {
+          throw RemovalFailure(
+            message:
+              "The unfinished startup partition was remounted before removal. Close this window and review removal again."
+          )
+        }
+      } else if let mounted = info["MountPoint"] as? String, !mounted.isEmpty {
         return try body(openTree(mounted, identifier))
       }
       let directory = try makeMountPoint()
@@ -298,7 +721,11 @@
     func setMacOSStartup(
       _ snapshot: RemovalSnapshot, nextOnly: Bool, authorization: MachineOwnerAuthorization
     ) throws {
-      _ = try bootedGroup(snapshot)
+      try preCommand {
+        try requireNoActiveResize()
+        _ = try bootedGroup(snapshot)
+        try requireNoActiveResize()
+      }
       let arguments =
         ["--mount", "/", "--setBoot"] + (nextOnly ? ["--nextonly"] : [])
         + ["--user", authorization.username, "--stdinpass"]
@@ -349,22 +776,254 @@
     }
 
     func growLimit(_ macOS: RemovalPartition, disk: String) throws -> UInt64 {
+      try requireNoActiveResize()
       try requireIdentity(macOS, disk: disk)
+      try requireNoActiveResize()
       let limits = try plist(["apfs", "resizeContainer", macOS.identifier, "limits", "-plist"])
       return try number(limits, "MaximumSize")
     }
 
+    func unmountBareStubVolume(_ bareStub: RemovalBareStub, disk: String) throws {
+      let info = try preCommand { () throws -> [String: Any] in
+        try requireNoActiveAPFSPreparation()
+        try requireIdentity(bareStub.stub, disk: disk)
+        return try reviewed(bareStub.volume.identifier, uuid: bareStub.volume.uuid) { info in
+          let store = Self.singleRawPhysicalStore(
+            info, key: "APFSPhysicalStores", identifierKey: "APFSPhysicalStore")
+          let mountPoint = info["MountPoint"] as? String
+          let volumeName = info["VolumeName"] as? String
+          return store == bareStub.stub.identifier
+            && mountPoint != "/"
+            && volumeName == bareStub.name
+        }
+      }
+      if !Self.isConfirmedUnmounted(info) {
+        do {
+          // Non-force unmount: if anything has a file open on the volume, fail
+          // closed before deletion rather than force-unmounting.
+          _ = try run(["unmount", bareStub.volume.identifier])
+        } catch {
+          throw RemovalFailure(
+            message:
+              "The unfinished startup partition couldn’t be unmounted cleanly before removal. Close anything using it and try again.",
+            nothingDeleted: true,
+            refusedBeforeCommand: true
+          )
+        }
+        let after = try reviewed(bareStub.volume.identifier, uuid: bareStub.volume.uuid) { info in
+          let store = Self.singleRawPhysicalStore(
+            info, key: "APFSPhysicalStores", identifierKey: "APFSPhysicalStore")
+          let volumeName = info["VolumeName"] as? String
+          return store == bareStub.stub.identifier
+            && Self.isConfirmedUnmounted(info)
+            && volumeName == bareStub.name
+        }
+        guard Self.isConfirmedUnmounted(after) else {
+          throw RemovalFailure(
+            message:
+              "The unfinished startup partition remained mounted before removal. Close anything using it and try again.",
+            nothingDeleted: true,
+            refusedBeforeCommand: true
+          )
+        }
+      }
+    }
+
+    func deleteBareStubContainer(_ bareStub: RemovalBareStub, disk: String) throws {
+      try preCommand {
+        try requireNoActiveAPFSPreparation()
+        try requireIdentity(bareStub.stub, disk: disk)
+        // Confirm the container still has a single raw physical store and only
+        // the reviewed bare-stub volume with empty roles.
+        let apfs = try plist(["apfs", "list", "-plist"])
+        guard let containers = apfs["Containers"] as? [[String: Any]] else {
+          throw RemovalFailure(message: "macOS couldn’t report the unfinished APFS container.")
+        }
+        var matching = [[String: Any]]()
+        for raw in containers {
+          guard let rawStores = raw["PhysicalStores"] as? [[String: Any]] else {
+            throw RemovalFailure(message: "macOS reported malformed APFS physical stores.")
+          }
+          let referencesStub = rawStores.contains {
+            $0["DeviceIdentifier"] as? String == bareStub.stub.identifier
+          }
+          if referencesStub {
+            guard rawStores.count == 1,
+              rawStores[0]["DeviceIdentifier"] as? String == bareStub.stub.identifier
+            else {
+              throw RemovalFailure(
+                message:
+                  "The unfinished startup partition’s APFS container changed since you reviewed it. Close this window and review removal again."
+              )
+            }
+            matching.append(raw)
+          }
+        }
+        guard matching.count == 1,
+          let volumes = matching[0]["Volumes"] as? [[String: Any]],
+          volumes.count == 1,
+          let vol = volumes.first,
+          (try? uuid(vol, "APFSVolumeUUID")) == bareStub.volume.uuid,
+          (try? string(vol, "DeviceIdentifier")) == bareStub.volume.identifier,
+          (try? string(vol, "Name")) == bareStub.name,
+          let roles = vol["Roles"] as? [String],
+          roles.isEmpty
+        else {
+          throw RemovalFailure(
+            message:
+              "The unfinished startup partition changed since you reviewed it. Close this window and review removal again."
+          )
+        }
+        // Enumerate APFS snapshots BEFORE the final identity-bound unmounted
+        // check so a writable remount during listSnapshots cannot slip past.
+        try requireNoAPFSSnapshots(bareStub.volume)
+        // `diskutil apfs list -plist` can omit MountPoint even for mounted
+        // volumes; always perform a fresh identity-bound `diskutil info -plist`
+        // check on the volume immediately before deletion.
+        let volInfo = try reviewed(bareStub.volume.identifier, uuid: bareStub.volume.uuid) { info in
+          let store = Self.singleRawPhysicalStore(
+            info, key: "APFSPhysicalStores", identifierKey: "APFSPhysicalStore")
+          let volumeName = info["VolumeName"] as? String
+          return store == bareStub.stub.identifier && volumeName == bareStub.name
+        }
+        guard Self.isConfirmedUnmounted(volInfo) else {
+          throw RemovalFailure(
+            message:
+              "The unfinished startup partition was remounted before removal. Close this window and review removal again."
+          )
+        }
+        try requireNoActiveAPFSPreparation()
+      }
+      try mutate(["apfs", "deleteContainer", bareStub.stub.identifier])
+    }
+
     func deleteContainer(_ stub: RemovalPartition, disk: String) throws {
-      try requireIdentity(stub, disk: disk)
+      try preCommand {
+        try requireNoActiveAPFSPreparation()
+        try requireIdentity(stub, disk: disk)
+        try requireNoActiveAPFSPreparation()
+      }
       try mutate(["apfs", "deleteContainer", stub.identifier])
     }
     func erasePartition(_ partition: RemovalPartition, disk: String) throws {
-      try requireIdentity(partition, disk: disk)
+      try preCommand {
+        try requireNoActiveResize()
+        try requireIdentity(partition, disk: disk)
+        try requireNoActiveResize()
+      }
       try mutate(["eraseVolume", "free", "none", partition.identifier])
     }
-    func growContainer(_ macOS: RemovalPartition, disk: String) throws {
-      try requireIdentity(macOS, disk: disk)
+    func resizeContainer(
+      _ macOS: RemovalPartition,
+      expectedContainerUUID: String,
+      expectedCeiling: UInt64,
+      to bytes: UInt64,
+      disk: String
+    ) throws {
+      try preCommand {
+        try requireNoActiveResize()
+        try requireIdentity(macOS, disk: disk)
+        try requireNoActiveResize()
+        let live = try liveContainerState(for: macOS)
+        guard !expectedContainerUUID.isEmpty,
+          live.uuid.uppercased() == expectedContainerUUID.uppercased(),
+          live.ceiling == expectedCeiling,
+          live.ceiling > 0,
+          live.ceiling < bytes,
+          bytes < macOS.size
+        else {
+          throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
+        }
+        let actualDelta = macOS.size - bytes
+        guard
+          RemovalLayout.hasFreeSpaceMargin(
+            forNotchDelta: actualDelta,
+            containerFreeBytes: live.free
+          )
+        else {
+          throw RemovalFailure(
+            message:
+              "macOS free space dropped below the required safety margin before resizing. Close this window and review removal again."
+          )
+        }
+        try requireNoActiveResize()
+      }
+      try mutate(["apfs", "resizeContainer", macOS.identifier, String(bytes)])
+    }
+    func growContainer(
+      _ macOS: RemovalPartition,
+      expectedContainerUUID: String,
+      expectedCeiling: UInt64?,
+      disk: String
+    ) throws {
+      try preCommand {
+        try requireNoActiveResize()
+        try requireIdentity(macOS, disk: disk)
+        try requireNoActiveResize()
+        let live = try liveContainerState(for: macOS)
+        guard !expectedContainerUUID.isEmpty,
+          live.uuid.uppercased() == expectedContainerUUID.uppercased()
+        else {
+          throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
+        }
+        if let expectedCeiling, live.ceiling != expectedCeiling {
+          throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
+        }
+        try requireNoActiveResize()
+      }
       try mutate(["apfs", "resizeContainer", macOS.identifier, "0"])
+    }
+
+    private func requireNoActiveResize() throws {
+      guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
+        throw RemovalFailure(message: RemovalText.activeResizeRunning)
+      }
+    }
+
+    private func requireNoActiveAPFSPreparation() throws {
+      guard !effectiveSafetyProbe.hasActiveAPFSPreparationProcess() else {
+        throw RemovalFailure(message: RemovalText.activeResizeRunning)
+      }
+    }
+
+    /// Wraps read-only mutation-boundary checks that run strictly before
+    /// spawning `diskutil`, tagging any refusal with `refusedBeforeCommand`.
+    private func preCommand<T>(_ work: () throws -> T) throws -> T {
+      do {
+        return try work()
+      } catch var failure as RemovalFailure {
+        failure.refusedBeforeCommand = true
+        throw failure
+      } catch {
+        throw RemovalFailure(message: error.localizedDescription, refusedBeforeCommand: true)
+      }
+    }
+
+    private func liveContainerState(
+      for macOS: RemovalPartition
+    ) throws -> (uuid: String, ceiling: UInt64, free: UInt64) {
+      let apfs = try plist(["apfs", "list", "-plist"])
+      guard let rawContainers = apfs["Containers"] as? [[String: Any]] else {
+        throw RemovalFailure(message: "macOS storage state could not be verified. Removal stopped.")
+      }
+      let matching = rawContainers.filter { container in
+        guard let stores = container["PhysicalStores"] as? [[String: Any]],
+          stores.count == 1,
+          let store = stores.first
+        else { return false }
+        let dev = store["DeviceIdentifier"] as? String
+        let storeUUID = (store["DiskUUID"] as? String)?.uppercased()
+        return dev == macOS.identifier && storeUUID == macOS.uuid.uppercased()
+      }
+      guard matching.count == 1,
+        let containerUUID = try? uuid(matching[0], "APFSContainerUUID"),
+        let ceiling = try? number(matching[0], "CapacityCeiling"),
+        let free = try? number(matching[0], "CapacityFree"),
+        free <= ceiling
+      else {
+        throw RemovalFailure(message: "macOS storage state could not be verified. Removal stopped.")
+      }
+      return (containerUUID, ceiling, free)
     }
 
     /// Commands take the BSD identifier from the snapshot just validated, after
@@ -395,7 +1054,8 @@
       switch arguments.first {
       case "info", "list", "mount", "unmount": return true
       case "apfs":
-        return ["list", "listVolumeGroups"].contains(arguments.dropFirst().first ?? "")
+        return ["list", "listVolumeGroups", "listSnapshots"].contains(
+          arguments.dropFirst().first ?? "")
           || (arguments.count == 5 && arguments[1] == "resizeContainer"
             && arguments[3] == "limits")
       default: return false
@@ -409,54 +1069,24 @@
     static func systemRun(_ executable: String, _ arguments: [String], timeout: Int? = nil)
       throws -> Data
     {
-      let limit = 8 * 1_024 * 1_024
-      let process = Process()
-      process.executableURL = URL(fileURLWithPath: executable)
-      process.arguments = arguments
-      process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"]
-      let outputPipe = Pipe()
-      let errorPipe = Pipe()
-      process.standardOutput = outputPipe
-      process.standardError = errorPipe
-      process.standardInput = FileHandle.nullDevice
-      let output = BoundedStandardErrorCollector(limit: limit)
-      let errors = BoundedStandardErrorCollector(limit: 16_384)
       do {
-        try output.start(reading: outputPipe.fileHandleForReading)
-        try errors.start(reading: errorPipe.fileHandleForReading)
-      } catch {
+        return try BoundedProcessRunner.run(
+          executable: executable,
+          arguments: arguments,
+          timeout: timeout.map(TimeInterval.init)
+        )
+      } catch BoundedProcessError.setupFailed {
         throw RemovalFailure(message: "macOS could not start the disk operation.")
-      }
-      defer {
-        output.cancel()
-        errors.cancel()
-      }
-      let exited = DispatchSemaphore(value: 0)
-      process.terminationHandler = { _ in exited.signal() }
-      try process.run()
-      if let timeout {
-        if exited.wait(timeout: .now() + .seconds(timeout)) == .timedOut {
-          process.terminate()
-          _ = exited.wait(timeout: .now() + 5)
-          throw RemovalFailure(
-            message: "macOS didn’t finish the disk operation within \(timeout) seconds.")
-        }
-      } else {
-        exited.wait()
-      }
-      let result = output.finish()
-      guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-        let said = String(decoding: errors.finish().data, as: UTF8.self)
-          .split(whereSeparator: \.isNewline)
-          .map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty }
+      } catch BoundedProcessError.timedOut {
         throw RemovalFailure(
-          message: "macOS could not complete the disk operation (code \(process.terminationStatus))"
+          message: "macOS didn’t finish the disk operation within \(timeout ?? 0) seconds.")
+      } catch BoundedProcessError.nonZeroExit(let status, let said) {
+        throw RemovalFailure(
+          message: "macOS could not complete the disk operation (code \(status))"
             + (said.map { ": \($0.prefix(300))" } ?? "."))
-      }
-      guard !result.truncated else {
+      } catch BoundedProcessError.outputTruncated {
         throw RemovalFailure(message: "The disk response was too large.")
       }
-      return result.data
     }
     static func privateMountPoint() throws -> URL {
       var template = Array(
@@ -477,7 +1107,10 @@
       return result.uuidString
     }
     private func number(_ value: [String: Any], _ key: String) throws -> UInt64 {
-      guard let result = value[key] as? NSNumber, result.int64Value >= 0 else { throw invalid() }
+      guard let result = value[key] as? NSNumber,
+        CFGetTypeID(result as CFTypeRef) != CFBooleanGetTypeID(),
+        result.int64Value >= 0
+      else { throw invalid() }
       return result.uint64Value
     }
     private func invalid() -> RemovalFailure {
@@ -534,6 +1167,226 @@
       return false
     }
 
+    struct BareStubRootInspection: Equatable, Sendable {
+      let unexpectedEntries: [String]
+      let contentDigest: SHA256Digest
+    }
+
+    /// Inspects the mount root of a candidate bare stub volume without ever
+    /// following symlinks or crossing devices. Only strictly empty directories
+    /// from `emptyOnlyMetadataDirectories` and a bounded `.fseventsd` directory
+    /// containing solely regular `fseventsd-uuid` / 16-hex event logs (<= 64 KiB
+    /// total, <= 16 files, zero subdirectories) are permitted. Any other entry
+    /// or non-empty metadata directory is recorded in `unexpectedEntries`, and
+    /// `contentDigest` hashes every observed entry and metadata attribute so
+    /// mid-review changes are detected at execution time.
+    func inspectBareStubRoot(limit: Int = 64) throws -> BareStubRootInspection {
+      let names = try listDirectoryEntries(at: root, limit: limit)
+      var unexpected = [String]()
+      var fingerprintLines = [String]()
+
+      for name in names {
+        var entryStat = stat()
+        guard fstatat(root, name, &entryStat, AT_SYMLINK_NOFOLLOW) == 0 else {
+          throw RemovalFailure(message: "A checked volume entry couldn’t be inspected.")
+        }
+        let kind = entryStat.st_mode & S_IFMT
+        if name == ".fseventsd" {
+          guard kind == S_IFDIR else {
+            unexpected.append(name)
+            fingerprintLines.append("unexpected:\(name):mode=\(kind)")
+            continue
+          }
+          let subFD = openat(root, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+          guard subFD >= 0 else {
+            throw RemovalFailure(
+              message: "A checked volume’s .fseventsd directory couldn’t be opened.")
+          }
+          defer { close(subFD) }
+          var subStat = stat()
+          guard fstat(subFD, &subStat) == 0, subStat.st_dev == device else {
+            throw RemovalFailure(
+              message: "A checked volume’s .fseventsd directory left the volume.")
+          }
+          let children = try listDirectoryEntries(at: subFD, limit: 17)
+          if children.count > 16 {
+            unexpected.append(".fseventsd/*")
+            fingerprintLines.append("fseventsd:too-many:\(children.count)")
+            continue
+          }
+          var totalBytes: Int64 = 0
+          var childSummary = [String]()
+          for child in children {
+            var childStat = stat()
+            guard fstatat(subFD, child, &childStat, AT_SYMLINK_NOFOLLOW) == 0 else {
+              throw RemovalFailure(
+                message: "A checked volume’s .fseventsd entry couldn’t be inspected.")
+            }
+            let isAllowedName =
+              child == "fseventsd-uuid"
+              || child.range(of: #"\A[0-9a-fA-F]{16}\z"#, options: .regularExpression) != nil
+            guard (childStat.st_mode & S_IFMT) == S_IFREG,
+              isAllowedName,
+              childStat.st_size >= 0
+            else {
+              unexpected.append(".fseventsd/\(child)")
+              childSummary.append("bad:\(child)")
+              continue
+            }
+            let fileFD = openat(subFD, child, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fileFD >= 0 else {
+              throw RemovalFailure(
+                message: "A checked volume’s .fseventsd entry couldn’t be read.")
+            }
+            defer { close(fileFD) }
+            var openedStat = stat()
+            guard fstat(fileFD, &openedStat) == 0,
+              (openedStat.st_mode & S_IFMT) == S_IFREG,
+              openedStat.st_dev == device,
+              openedStat.st_ino == childStat.st_ino,
+              openedStat.st_size >= 0
+            else {
+              unexpected.append(".fseventsd/\(child)")
+              childSummary.append("bad:\(child)")
+              continue
+            }
+            let remaining = Int64(64 * 1024) - totalBytes
+            if openedStat.st_size > remaining {
+              unexpected.append(".fseventsd/\(child)")
+              childSummary.append("oversize:\(child):\(openedStat.st_size)")
+              continue
+            }
+            var fileBytes = Data()
+            var buffer = [UInt8](repeating: 0, count: 8192)
+            var overflowed = false
+            while true {
+              let count = Darwin.read(fileFD, &buffer, buffer.count)
+              if count > 0 {
+                if Int64(fileBytes.count) + Int64(count) > remaining {
+                  overflowed = true
+                  break
+                }
+                fileBytes.append(contentsOf: buffer.prefix(count))
+              } else if count == 0 {
+                break
+              } else if errno == EINTR {
+                continue
+              } else {
+                throw RemovalFailure(
+                  message: "A checked volume’s .fseventsd entry couldn’t be read.")
+              }
+            }
+            guard !overflowed else {
+              unexpected.append(".fseventsd/\(child)")
+              childSummary.append("oversize:\(child)")
+              continue
+            }
+            totalBytes += Int64(fileBytes.count)
+            let fileDigest = SHA256Digest(hashing: fileBytes)
+            childSummary.append("\(child):sz=\(fileBytes.count):sha256=\(fileDigest.rawValue)")
+          }
+          fingerprintLines.append("fseventsd:[\(childSummary.joined(separator: ","))]")
+        } else if RemovalBareStubEvidence.emptyOnlyMetadataDirectories.contains(name) {
+          guard kind == S_IFDIR else {
+            unexpected.append(name)
+            fingerprintLines.append("unexpected:\(name):mode=\(kind)")
+            continue
+          }
+          let subFD = openat(root, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+          guard subFD >= 0 else {
+            throw RemovalFailure(message: "A checked volume directory couldn’t be opened.")
+          }
+          defer { close(subFD) }
+          var subStat = stat()
+          guard fstat(subFD, &subStat) == 0, subStat.st_dev == device else {
+            throw RemovalFailure(message: "A checked volume directory left the volume.")
+          }
+          let children = try listDirectoryEntries(at: subFD, limit: 1)
+          if let first = children.first {
+            unexpected.append("\(name)/\(first)")
+            fingerprintLines.append("nonempty-meta:\(name):\(first)")
+          } else {
+            fingerprintLines.append("empty-meta:\(name)")
+          }
+        } else {
+          unexpected.append(name)
+          fingerprintLines.append("unexpected:\(name):mode=\(kind):sz=\(entryStat.st_size)")
+        }
+      }
+
+      let canonical = Data(fingerprintLines.sorted().joined(separator: "\n").utf8)
+      return BareStubRootInspection(
+        unexpectedEntries: unexpected.sorted(),
+        contentDigest: SHA256Digest(hashing: canonical)
+      )
+    }
+
+    private func listDirectoryEntries(at directoryFD: Int32, limit: Int) throws -> [String] {
+      let listing = openat(directoryFD, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard listing >= 0 else {
+        throw RemovalFailure(message: "A checked volume couldn’t be listed.")
+      }
+      var info = stat()
+      guard fstat(listing, &info) == 0, info.st_dev == device,
+        let stream = fdopendir(listing)
+      else {
+        close(listing)
+        throw RemovalFailure(message: "A checked volume couldn’t be listed.")
+      }
+      defer { closedir(stream) }
+      var entries = [String]()
+      while true {
+        errno = 0
+        guard let entry = readdir(stream) else {
+          if errno != 0 {
+            throw RemovalFailure(message: "A checked volume couldn’t be listed.")
+          }
+          break
+        }
+        let name = withUnsafeBytes(of: entry.pointee.d_name) {
+          String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+        }
+        if name == "." || name == ".." { continue }
+        entries.append(name)
+        if entries.count > limit {
+          return entries.sorted()
+        }
+      }
+      return entries.sorted()
+    }
+
+    func exists(_ components: [String]) throws -> Bool {
+      guard !components.isEmpty else { return false }
+      let path = components.joined(separator: "/")
+      var directory = dup(root)
+      guard directory >= 0 else { throw Self.failure(path) }
+      defer { close(directory) }
+      for (index, component) in components.enumerated() {
+        let last = index == components.count - 1
+        if last {
+          var info = stat()
+          if fstatat(directory, component, &info, AT_SYMLINK_NOFOLLOW) == 0 { return true }
+          if errno == ENOENT { return false }
+          throw Self.failure(path)
+        }
+        let next = openat(directory, component, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_DIRECTORY)
+        if next < 0 {
+          if errno == ENOENT { return false }
+          throw Self.failure(path)
+        }
+        var info = stat()
+        guard fstat(next, &info) == 0, info.st_dev == device,
+          (info.st_mode & S_IFMT) == S_IFDIR
+        else {
+          close(next)
+          throw Self.failure(path)
+        }
+        close(directory)
+        directory = next
+      }
+      return false
+    }
+
     func read(_ components: [String], limit: Int) throws -> Data? {
       let path = components.joined(separator: "/")
       var directory = dup(root)
@@ -541,7 +1394,7 @@
       defer { close(directory) }
       for (index, component) in components.enumerated() {
         let last = index == components.count - 1
-        let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (last ? 0 : O_DIRECTORY)
+        let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (last ? O_NONBLOCK : O_DIRECTORY)
         let next = openat(directory, component, flags)
         if next < 0 {
           if errno == ENOENT { return nil }

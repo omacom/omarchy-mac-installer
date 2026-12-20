@@ -97,6 +97,161 @@
       )
     }
 
+    func testChannelLessSealedSchemaFiveCatalogSucceedsEndToEndThroughPlanReviewAndExecution()
+      async throws
+    {
+      let privateKey = Curve25519.Signing.PrivateKey()
+      let publicKey = privateKey.publicKey.rawRepresentation
+      let trustRoot = try AppOwnedTrustRoot(
+        rawRepresentation: publicKey,
+        expectedFingerprint: digest(publicKey)
+      )
+      let engine = Data("sealed-engine".utf8)
+      let metadata = Data("sealed-metadata".utf8)
+      let payload = Data("sealed-payload".utf8)
+      let engineDigest = digest(engine)
+      let metadataDigest = digest(metadata)
+      let payloadDigest = digest(payload)
+      let issued = ISO8601DateFormatter().string(
+        from: validationTime.addingTimeInterval(-3_600)
+      )
+      // Deliberately omits `channel` (as sealed developer/offline catalogs do)
+      // while using Schema 5.
+      let sealedCatalog = Data(
+        """
+        {"schemaVersion":5,"sequence":51,"issuedAt":"\(issued)","models":[{"deviceIdentifier":"apple,j314s","status":"enabled","asahiInstallerTag":"v0.9.2","asahiInstallerRevision":"\(String(repeating: "a", count: 40))","asahiInstallerDataRevision":"\(String(repeating: "b", count: 40))","downstreamRevision":"\(String(repeating: "c", count: 40))","engineVersion":"v0.9.2-omarchy.28","engineDigest":"\(engineDigest)","metadataDigest":"\(metadataDigest)","payloadDigest":"\(payloadDigest)","evidenceRevision":"evidence-s5-sealed","engineArtifact":{"sourceURL":"https://downloads.example.com/engine.tar.gz","fileName":"engine.tar.gz","sizeBytes":\(engine.count)},"metadataArtifact":{"sourceURL":"https://downloads.example.com/metadata.json","fileName":"metadata.json","sizeBytes":\(metadata.count)},"payloadArtifact":{"sourceURL":"https://downloads.example.com/payload.img.zst","fileName":"payload.img.zst","sizeBytes":\(payload.count)}}]}
+        """.utf8
+      )
+      let signature = try privateKey.signature(for: sealedCatalog)
+      let sealedDocs = InstallerReleaseCatalogDocuments(
+        payload: sealedCatalog,
+        signature: signature
+      )
+      let configuration = InstallerReleaseConfiguration(
+        channels: ReleaseChannelEndpoints(endpoints: [
+          .stable: URL(
+            string: "https://releases.example.com/channels/stable/catalog.signed.json"
+          )!,
+          .rc: URL(
+            string: "https://releases.example.com/channels/rc/catalog.signed.json"
+          )!,
+          .edge: URL(
+            string: "https://releases.example.com/channels/edge/catalog.signed.json"
+          )!,
+        ])!,
+        defaultChannel: .stable,
+        trustRoot: trustRoot,
+        helperMachServiceName: "com.omarchy.apple-installer.helper",
+        helperCodeSigningRequirement: #"identifier "com.omarchy.apple-installer.helper""#,
+        sealedCatalogDocuments: sealedDocs
+      )
+      let host = AppleSiliconHostInspection(
+        identity: AppleMacIdentity(
+          model: "MacBookPro18,3",
+          chip: "Apple M1 Pro",
+          deviceIdentifier: "apple,j314s"
+        ),
+        eligibility: .requiresSignedCatalog,
+        macOSVersion: "Version 15.6",
+        powerSource: .ac,
+        fileVaultEnabled: true,
+        storage: APFSStorageInspection(
+          containerIdentifier: "disk3",
+          physicalStoreIdentifier: "disk0s2",
+          isInternal: true,
+          containerSizeBytes: 1_000,
+          containerFreeBytes: 500,
+          minimumPreferredSizeBytes: 600
+        )
+      )
+      let stagingDirectory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("omarchy-sealed-s5-\(UUID().uuidString.lowercased())")
+      defer { try? FileManager.default.removeItem(at: stagingDirectory) }
+      let coordinator = InstallerReleaseAssetCoordinator(
+        catalogFetcher: InstallerReleaseCatalogFetcher(),
+        assetPreparer: InstallerAssetPreparer(
+          stager: VerifiedArtifactStager(
+            downloader: SealedFixtureArtifactDownloader(artifacts: [
+              URL(string: "https://downloads.example.com/engine.tar.gz")!: engine,
+              URL(string: "https://downloads.example.com/metadata.json")!: metadata,
+              URL(string: "https://downloads.example.com/payload.img.zst")!: payload,
+            ])
+          )
+        )
+      )
+      let release = try await coordinator.prepareRelease(
+        InstallerReleasePreparationRequest(
+          host: host,
+          configuration: configuration,
+          channel: .stable,
+          validationTime: validationTime,
+          installerVersion: InstallerVersion("2.5.0"),
+          stagingDirectory: stagingDirectory
+        )
+      )
+      let transcript = planningTranscript(
+        engineVersion: "v0.9.2-omarchy.28",
+        engineDigest: engineDigest,
+        metadataDigest: metadataDigest,
+        payloadDigest: payloadDigest
+      )
+      let inspection = try AppleInstallerTrustCore().validateEngineTranscript(transcript)
+      let candidate = try XCTUnwrap(inspection.inventory?.candidates.first)
+      let planner = RecordingPlanExecutor(transcript: transcript)
+
+      let prepared = try await InstallerPlanPreparationCoordinator(
+        planner: planner
+      ).prepareExecution(
+        InstallerPlanPreparationRequest(
+          host: host,
+          release: release,
+          configuration: configuration,
+          inspectionTranscript: transcript,
+          candidate: candidate,
+          requestedLengthBytes: candidate.lengthBytes,
+          validationTime: validationTime,
+          scratchDirectory: stagingDirectory
+        )
+      )
+      XCTAssertTrue(prepared.candidateRequest.isSealedCatalog)
+
+      let approval = try prepared.review.approve(
+        confirming: confirmation(for: prepared.review)
+      )
+      let process = RecordingEngineProcess(response: transcript)
+      let executed = try await ClosedEngineProcessAdapter().execute(
+        prepared.candidateRequest,
+        approval: approval,
+        authorization: GrantedPlanAuthorization(),
+        process: process
+      )
+      XCTAssertEqual(executed.completion, .awaitingRecovery)
+
+      // A non-sealed configuration with the exact same channel-less Schema-5
+      // catalog still fails closed during plan review.
+      let unsealedConfiguration = InstallerReleaseConfiguration(
+        channels: configuration.channels,
+        defaultChannel: configuration.defaultChannel,
+        trustRoot: configuration.trustRoot,
+        helperMachServiceName: configuration.helperMachServiceName,
+        helperCodeSigningRequirement: configuration.helperCodeSigningRequirement,
+        sealedCatalogDocuments: nil
+      )
+      XCTAssertThrowsError(
+        try InstallerPlanReviewCoordinator().prepare(
+          InstallerPlanReviewRequest(
+            host: host,
+            release: release,
+            configuration: unsealedConfiguration,
+            planningTranscript: transcript,
+            validationTime: validationTime
+          )
+        )
+      ) { error in
+        XCTAssertEqual(error as? SupportCatalogError, .invalidField("channel"))
+      }
+    }
+
     func testPreparationUsesExactInventoryCandidateAndPinnedIdentity()
       async throws
     {
@@ -216,7 +371,8 @@
         payload: catalog,
         signature: signature,
         trustRoot: trustRoot,
-        now: validationTime
+        now: validationTime,
+        expectedChannel: nil
       )
       guard
         case .admitted(let installer) = accepted.admission(
@@ -261,7 +417,8 @@
       )
       let release = PreparedInstallerRelease(
         assets: assets,
-        catalogDocuments: documents
+        catalogDocuments: documents,
+        channel: .stable
       )
       let configuration = InstallerReleaseConfiguration(
         channels: ReleaseChannelEndpoints(endpoints: [
@@ -332,7 +489,12 @@
       )
     }
 
-    private func planningTranscript() -> Data {
+    private func planningTranscript(
+      engineVersion: String = "v0.9.0-omarchy.2",
+      engineDigest: String = "sha256:" + String(repeating: "d", count: 64),
+      metadataDigest: String = "sha256:" + String(repeating: "e", count: 64),
+      payloadDigest: String = "sha256:" + String(repeating: "f", count: 64)
+    ) -> Data {
       let lengthBytes: UInt64 = 107_374_182_400
       let layoutDigest = lengthPrefixedDigest(
         [
@@ -348,10 +510,10 @@
       let planDigest = lengthPrefixedDigest(
         [
           "apple,j314s", "disk0", layoutDigest, "free", "disk0s3",
-          "447750000000", String(lengthBytes), "v0.9.0-omarchy.2",
-          "sha256:" + String(repeating: "d", count: 64),
-          "sha256:" + String(repeating: "e", count: 64),
-          "sha256:" + String(repeating: "f", count: 64),
+          "447750000000", String(lengthBytes), engineVersion,
+          engineDigest,
+          metadataDigest,
+          payloadDigest,
           humanSteps.joined(separator: ","),
         ],
         prefix: ""
@@ -360,7 +522,7 @@
       let records = [
         #"{"schema_version":1,"sequence":1,"type":"inspection","payload":{"device_identifier":"apple,j314s","support":"supported"}}"#,
         #"{"schema_version":1,"sequence":2,"type":"inventory","payload":{"layout_digest":"\#(layoutDigest)","system_store_identifier":"disk0","candidates":[{"kind":"free","source_identifier":"disk0s3","offset_bytes":447750000000,"length_bytes":\#(lengthBytes),"minimum_install_bytes":67501226240,"minimum_container_bytes":0}]}}"#,
-        #"{"schema_version":1,"sequence":3,"type":"plan","payload":{"plan_digest":"\#(planDigest)","device_identifier":"apple,j314s","store_identifier":"disk0","layout_digest":"\#(layoutDigest)","candidate_kind":"free","source_identifier":"disk0s3","offset_bytes":447750000000,"length_bytes":\#(lengthBytes),"engine_version":"v0.9.0-omarchy.2","engine_digest":"sha256:\#(String(repeating: "d", count: 64))","metadata_digest":"sha256:\#(String(repeating: "e", count: 64))","payload_digest":"sha256:\#(String(repeating: "f", count: 64))","required_human_steps":["enterOneTrueRecovery","authenticateMachineOwner"]}}"#,
+        #"{"schema_version":1,"sequence":3,"type":"plan","payload":{"plan_digest":"\#(planDigest)","device_identifier":"apple,j314s","store_identifier":"disk0","layout_digest":"\#(layoutDigest)","candidate_kind":"free","source_identifier":"disk0s3","offset_bytes":447750000000,"length_bytes":\#(lengthBytes),"engine_version":"\#(engineVersion)","engine_digest":"\#(engineDigest)","metadata_digest":"\#(metadataDigest)","payload_digest":"\#(payloadDigest)","required_human_steps":["enterOneTrueRecovery","authenticateMachineOwner"]}}"#,
         #"{"schema_version":1,"sequence":4,"type":"checkpoint","payload":{"plan_digest":"\#(planDigest)","identifier":"cp-1","phase":"apfs_preparation","evidence_digest":"\#(evidence)"}}"#,
         #"{"schema_version":1,"sequence":5,"type":"completion","payload":{"plan_digest":"\#(planDigest)","outcome":"awaiting_recovery"}}"#,
       ]
@@ -445,6 +607,27 @@
 
     func capturedInvocation() -> ClosedEngineInvocation? {
       invocation
+    }
+  }
+
+  private struct GrantedPlanAuthorization: EngineExecutionAuthorizing {
+    func decision(for invocation: ClosedEngineInvocation) async -> EngineAuthorizationDecision {
+      .granted
+    }
+  }
+
+  private struct SealedFixtureArtifactDownloader: ArtifactDownloading {
+    let artifacts: [URL: Data]
+
+    func download(from sourceURL: URL) async throws -> URL {
+      guard let data = artifacts[sourceURL] else {
+        throw URLError(.fileDoesNotExist)
+      }
+      let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "omarchy-sealed-download-\(UUID().uuidString.lowercased())"
+      )
+      try data.write(to: fileURL, options: .withoutOverwriting)
+      return fileURL
     }
   }
 #endif

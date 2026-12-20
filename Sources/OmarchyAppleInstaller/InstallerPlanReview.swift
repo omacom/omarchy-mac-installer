@@ -64,7 +64,9 @@
         catalogSignature: request.release.catalogDocuments.signature,
         trustRoot: request.configuration.trustRoot,
         validationTime: request.validationTime,
-        previouslyAcceptedCatalog: request.previouslyAcceptedCatalog
+        expectedChannel: request.release.channel.rawValue,
+        previouslyAcceptedCatalog: request.previouslyAcceptedCatalog,
+        isSealedCatalog: request.configuration.sealedCatalogDocuments != nil
       )
       let identity = try processAdapter.candidateIdentity(
         for: candidateRequest

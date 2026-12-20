@@ -470,6 +470,187 @@
       XCTAssertLessThan(Date().timeIntervalSince(started), 4)
     }
 
+    func testStdoutErrorIsCapturedRedactedAndSummarizedWhenStderrIsEmpty() async throws {
+      let stdout = """
+        Using OS 'Macintosh HD' (disk3s1s1) for machine authentication.
+        \u{1B}[31mYour login user bob is not a machine admin.\u{1B}[m
+        debug token=secret-value owner-password
+        {"token":"json-secret"}
+        {"token":
+
+          "blank-line-json-secret"
+        }
+        {"token":"first-secret","secret":
+          "multiline-json-secret"
+        }
+        "api_key": "part1\u{2028}u2028-secret"
+        token=
+        \u{1B}[34mYou have to be a machine admin to install Omarchy.\u{1B}[m
+
+        """
+      let fixture = try makeFixture(
+        exitCode: 1,
+        transcript: readOnlyJournal(),
+        standardOutput: Data(stdout.utf8)
+      )
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let executor = rootExecutor()
+
+      await assertThrowsErrorAsync(
+        try await executor.execute(
+          fixture.package,
+          authorization: try machineOwnerAuthorization()
+        )
+      ) {
+        guard
+          case .engineFailed(let report) = $0 as? PinnedAsahiEngineExecutionError
+        else {
+          return XCTFail("Expected engineFailed, got \($0)")
+        }
+        XCTAssertEqual(report.notice.reason, .unclassified)
+        XCTAssertEqual(report.notice.exitStatus, 1)
+        XCTAssertTrue(report.notice.diskUnchanged)
+        XCTAssertEqual(report.notice.summary, "Login user is not a machine admin.")
+        XCTAssertFalse(report.notice.summary.contains("bob"))
+        XCTAssertEqual(report.redactedStandardErrorTail, "")
+        let outTail = report.redactedStandardOutputTail
+        XCTAssertTrue(outTail.contains("Your login user bob is not a machine admin."))
+        XCTAssertTrue(outTail.contains("You have to be a machine admin to install Omarchy."))
+        XCTAssertFalse(outTail.contains("owner-password"))
+        XCTAssertFalse(outTail.contains("secret-value"))
+        XCTAssertFalse(outTail.contains("json-secret"))
+        XCTAssertFalse(outTail.contains("first-secret"))
+        XCTAssertFalse(outTail.contains("blank-line-json-secret"))
+        XCTAssertFalse(outTail.contains("multiline-json-secret"))
+        XCTAssertFalse(outTail.contains("u2028-secret"))
+        XCTAssertFalse(outTail.contains("\u{1B}"))
+      }
+    }
+
+    func testMixedStreamWarningOnStderrPreservesAllowlistedStdoutSummary() async throws {
+      let stdout = "Your login user bob is not a machine admin.\n"
+      let warningStderr =
+        "omarchy_wifi.py:276: DeprecationWarning: 'maxsplit' is passed as positional argument\n"
+      let warningFixture = try makeFixture(
+        exitCode: 1,
+        transcript: readOnlyJournal(),
+        standardOutput: Data(stdout.utf8),
+        standardError: Data(warningStderr.utf8)
+      )
+      defer { try? FileManager.default.removeItem(at: warningFixture.root) }
+
+      await assertThrowsErrorAsync(
+        try await rootExecutor().execute(
+          warningFixture.package,
+          authorization: try machineOwnerAuthorization()
+        )
+      ) {
+        guard
+          case .engineFailed(let report) = $0 as? PinnedAsahiEngineExecutionError
+        else {
+          return XCTFail("Expected engineFailed, got \($0)")
+        }
+        XCTAssertEqual(report.notice.summary, "Login user is not a machine admin.")
+        XCTAssertTrue(report.redactedStandardErrorTail.contains("DeprecationWarning"))
+      }
+
+      let exceptionStderr =
+        "Traceback (most recent call last):\nRuntimeError: disk layout changed\n"
+      let exceptionFixture = try makeFixture(
+        exitCode: 1,
+        transcript: readOnlyJournal(),
+        standardOutput: Data(stdout.utf8),
+        standardError: Data(exceptionStderr.utf8)
+      )
+      defer { try? FileManager.default.removeItem(at: exceptionFixture.root) }
+
+      await assertThrowsErrorAsync(
+        try await rootExecutor().execute(
+          exceptionFixture.package,
+          authorization: try machineOwnerAuthorization()
+        )
+      ) {
+        guard
+          case .engineFailed(let report) = $0 as? PinnedAsahiEngineExecutionError
+        else {
+          return XCTFail("Expected engineFailed, got \($0)")
+        }
+        XCTAssertEqual(report.notice.summary, "RuntimeError: disk layout changed")
+      }
+    }
+
+    func testLargeEngineStandardOutputIsDrainedBoundedAndUnlistedStdoutDoesNotCrossXPC()
+      async throws
+    {
+      var stdout = Data(repeating: UInt8(ascii: "y"), count: 300_000)
+      stdout.append(Data("\nowner-password\nFinal arbitrary stdout detail\n".utf8))
+      let fixture = try makeFixture(
+        exitCode: 1,
+        transcript: readOnlyJournal(),
+        standardOutput: stdout
+      )
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let executor = rootExecutor()
+      let started = Date()
+
+      await assertThrowsErrorAsync(
+        try await executor.execute(
+          fixture.package,
+          authorization: try machineOwnerAuthorization()
+        )
+      ) {
+        guard
+          case .engineFailed(let report) = $0 as? PinnedAsahiEngineExecutionError
+        else {
+          return XCTFail("Expected engineFailed, got \($0)")
+        }
+        XCTAssertEqual(report.notice.reason, .unclassified)
+        // Unrecognized stdout stays in the root-only diagnostics tail and never crosses XPC.
+        XCTAssertEqual(report.notice.summary, "")
+        XCTAssertLessThanOrEqual(
+          report.redactedStandardOutputTail.count,
+          EngineStandardErrorRedactor.maximumTailCharacters
+        )
+        XCTAssertTrue(report.redactedStandardOutputTail.contains("Final arbitrary stdout detail"))
+        XCTAssertFalse(report.redactedStandardOutputTail.contains("owner-password"))
+      }
+      XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+    }
+
+    func testStderrExceptionTakesPrecedenceOverStdoutWhileRetainingBothTails() async throws {
+      let stdout = "Using OS 'Macintosh HD'\nowner-password leaked-on-stdout\n"
+      let stderr = "omarchy_execution.ExecutionAdmissionError: approved extent changed\n"
+      let fixture = try makeFixture(
+        exitCode: 1,
+        transcript: readOnlyJournal(),
+        standardOutput: Data(stdout.utf8),
+        standardError: Data(stderr.utf8)
+      )
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let executor = rootExecutor()
+
+      await assertThrowsErrorAsync(
+        try await executor.execute(
+          fixture.package,
+          authorization: try machineOwnerAuthorization()
+        )
+      ) {
+        guard
+          case .engineFailed(let report) = $0 as? PinnedAsahiEngineExecutionError
+        else {
+          return XCTFail("Expected engineFailed, got \($0)")
+        }
+        XCTAssertEqual(report.notice.reason, .approvedSpaceChanged)
+        XCTAssertEqual(
+          report.notice.summary,
+          "omarchy_execution.ExecutionAdmissionError: approved extent changed"
+        )
+        XCTAssertTrue(report.redactedStandardErrorTail.contains("approved extent changed"))
+        XCTAssertTrue(report.redactedStandardOutputTail.contains("Using OS 'Macintosh HD'"))
+        XCTAssertFalse(report.redactedStandardOutputTail.contains("owner-password"))
+      }
+    }
+
     func testRecoveryAuthorizationFailureRequiresExactRetryCheckpoint()
       async throws
     {
@@ -536,6 +717,151 @@
           deviceIdentifier: "apple,j314s",
           storeIdentifier: "disk0",
           checkpointEvidence: evidence
+        )
+      )
+    }
+
+    func testPythonCleanAbortRollbackPreservesSwiftNoMutationAndRecoveryRetryContracts() throws {
+      let repositoryRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+      let overlaySource = repositoryRoot.appendingPathComponent(
+        "Engine/overlay/src",
+        isDirectory: true
+      )
+      let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "omarchy-pr2-cross-contract-\(UUID().uuidString)",
+        isDirectory: true
+      )
+      try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: scratch) }
+
+      let journalPath = scratch.appendingPathComponent("engine.jsonl")
+      let script = """
+        import sys
+        from types import SimpleNamespace
+        sys.path.insert(0, sys.argv[1])
+        from omarchy_contract import Journal
+        from omarchy_stage1 import run_stage1
+
+        journal_path = sys.argv[2]
+        mode = sys.argv[3]
+        journal = Journal(journal_path)
+        if mode == "abort":
+            journal.inspection("apple,j314s", "supported")
+            candidate = {
+                "kind": "resize",
+                "source_identifier": "disk0s2",
+                "offset_bytes": 1073741824,
+                "length_bytes": 536870912000,
+                "minimum_install_bytes": 68719476736,
+                "minimum_container_bytes": 343597383680,
+            }
+            layout = journal.inventory("disk0", [candidate])
+            digest = journal.plan(
+                device_identifier="apple,j314s",
+                layout_digest=layout,
+                candidate_kind="resize",
+                source_identifier="disk0s2",
+                requested_length_bytes=85899345920,
+                engine_version="v0.9.2-omarchy.test",
+                engine_digest="sha256:" + "d" * 64,
+                metadata_digest="sha256:" + "e" * 64,
+                payload_digest="sha256:" + "f" * 64,
+                required_human_steps=["enterOneTrueRecovery", "authenticateMachineOwner"],
+            )
+            plan = SimpleNamespace(plan_digest=digest, candidate_kind="resize")
+
+            class CleanAbortAdapter:
+                def preflight_stage(self, stage_name, admitted):
+                    pass
+                def prepare_target(self, admitted):
+                    raise RuntimeError("diskutil-refused")
+                def consume_clean_abort(self, stage_name, admitted):
+                    return stage_name == "prepare_target"
+
+            try:
+                run_stage1(plan, journal, CleanAbortAdapter())
+            except RuntimeError as error:
+                if str(error) != "diskutil-refused":
+                    raise
+            print(digest)
+        else:
+            digest = journal.plan_digest
+            plan = SimpleNamespace(plan_digest=digest, candidate_kind="resize")
+
+            class PausingAdapter:
+                def preflight_stage(self, stage_name, admitted):
+                    pass
+                def prepare_target(self, admitted):
+                    return b"target-evidence"
+                def install_stub_and_esp(self, admitted):
+                    return b"installed-evidence"
+                def prepare_recovery_handoff(self, admitted):
+                    raise RuntimeError("pause-at-recovery-handoff")
+
+            try:
+                run_stage1(plan, journal, PausingAdapter())
+            except RuntimeError as error:
+                if str(error) != "pause-at-recovery-handoff":
+                    raise
+            print(digest)
+        """
+
+      let pythonURL =
+        ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+        .first { FileManager.default.isExecutableFile(atPath: $0) }
+        .map { URL(fileURLWithPath: $0) } ?? URL(fileURLWithPath: "/usr/bin/python3")
+
+      func runPython(_ mode: String) throws -> String {
+        let process = Process()
+        process.executableURL = pythonURL
+        process.arguments = ["-c", script, overlaySource.path, journalPath.path, mode]
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
+        let outputData = stdout.fileHandleForReading.readDataToEndOfFile()
+        let errorData = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(
+          process.terminationStatus,
+          0,
+          "Python helper (\(mode)) failed: \(String(decoding: errorData, as: UTF8.self))"
+        )
+        return String(decoding: outputData, as: UTF8.self)
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+
+      let planDigest = try runPython("abort")
+      let executor = PinnedAsahiEngineExecutor(effectiveUserID: { geteuid() })
+      XCTAssertTrue(
+        executor.journalProvesNoMutation(journalPath),
+        "Clean-aborted journal must satisfy Swift journalProvesNoMutation with 0600 permissions"
+      )
+
+      let retriedDigest = try runPython("retry")
+      XCTAssertEqual(retriedDigest, planDigest)
+      let transcript = try Data(contentsOf: journalPath)
+      let targetEvidence = try Data(
+        contentsOf: URL(fileURLWithPath: journalPath.path + ".apfs-target-prepared.evidence")
+      )
+      let installedEvidence = try Data(
+        contentsOf: URL(fileURLWithPath: journalPath.path + ".stub-and-esp-installed.evidence")
+      )
+
+      XCTAssertTrue(
+        RecoveryAuthorizationRetryCheckpoint.isEligible(
+          transcript: transcript,
+          planDigest: planDigest,
+          deviceIdentifier: "apple,j314s",
+          storeIdentifier: "disk0",
+          checkpointEvidence: [
+            "apfs-target-prepared": targetEvidence,
+            "stub-and-esp-installed": installedEvidence,
+          ]
         )
       )
     }
@@ -631,6 +957,7 @@
       expectedInstallMode: String = "install",
       checkpointEvidence: [String: Data] = [:],
       repairManifest: Data? = nil,
+      standardOutput: Data? = nil,
       standardError: Data? = nil,
       includeRestoreImage: Bool = true,
       includeRecoveryCapability: Bool = true,
@@ -742,6 +1069,7 @@
         esac
         /bin/cp "$PWD/transcript.jsonl" "$OMARCHY_ENGINE_JOURNAL"
         \(checkpointCommands.joined(separator: "\n"))
+        \(standardOutput == nil ? "" : #"/bin/cat "$PWD/stdout.txt""#)
         \(standardError == nil ? "" : #"/bin/cat "$PWD/stderr.txt" >&2"#)
         exit \(exitCode)
         """
@@ -757,6 +1085,12 @@
         transcript,
         to: bundleSource.appendingPathComponent("transcript.jsonl")
       )
+      if let standardOutput {
+        try writePrivate(
+          standardOutput,
+          to: bundleSource.appendingPathComponent("stdout.txt")
+        )
+      }
       if let standardError {
         try writePrivate(
           standardError,

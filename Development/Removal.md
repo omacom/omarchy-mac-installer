@@ -1,9 +1,6 @@
 # Removing an existing Omarchy installation
 
-Use **Installation → Remove Omarchy…** while no installation or download is
-running. The app displays the capacity returned to macOS and requires the exact
-phrase `delete omarchy installation and data`, plus a macOS administrator account
-and password. There is no Return-key shortcut for the destructive button.
+Use **Installation → Remove Omarchy…** while no installation or download is running. The app says what removal will do and asks for a macOS administrator account and password; that password and the **Remove Omarchy** button are the confirmation. There is no Return-key shortcut for the destructive button. The helper still requires the ticket's phrase (`delete omarchy installation and data`, or `return free space to macos`), which the app sends with the ticket, so older helpers keep working.
 
 Removal uses the signed privileged helper directly. It does not download an OS,
 engine, IPSW or catalog. The helper owns a five-minute, single-use plan; the client
@@ -14,13 +11,41 @@ no disk mutation. Credentials are not written to the removal journal.
 
 The booted internal macOS physical store must precede one complete Omarchy group:
 Apple APFS startup container (at most 4 GiB, exactly Omarchy System/Data and
-Preboot/Recovery volumes), Omarchy EFI, Linux boot, Linux root. The four removal
+Preboot/Recovery volumes, plus at most one ungrouped Update volume that Software
+Update adds), Omarchy EFI, Linux boot, Linux root. The four removal
 partitions must be contiguous. Apple ISC must precede macOS and Apple Recovery
 must follow Omarchy. Gaps immediately before and after Omarchy are reclaimed too.
 
 Unknown partitions, multiple or partial installations, external boot, multiple
-APFS physical stores, mismatched names/types/UUIDs and explicitly unsupported
-`apple,j614s` are refused. This deliberately does not attempt general disk repair.
+APFS physical stores and mismatched names/types/UUIDs are refused. No Mac model
+is refused by name: removal recognises an installation by its own records. This deliberately does not attempt general disk repair.
+
+The group is confirmed as one installation by the ESP's `m1n1/boot.bin`,
+`asahi/stub_info.json` (naming the startup container's volume group) and
+`asahi/installer.log` (listing every partition it created), and by the startup
+container's m1n1 boot object chainloading that ESP. The engine writes the two
+`asahi/` records, each replaced whole, as soon as the ESP is laid out and before
+Recovery staging, and deletes macOS's AppleDouble (`._*`) files from the ESP.
+
+An install can stop before those records exist. Right after creating its
+partitions, engines from `20261106` write a receipt beside their root-owned
+journal (`<journal>.partitions.receipt`) naming the startup container, EFI, boot
+and root by UUID, offset and size. When either `asahi/` record is missing and
+exactly one unfinished journal (`stub_and_esp_started`, no `stub-and-esp-installed`
+checkpoint, no completion) names this startup container in its
+`apfs-target-prepared` evidence, the four partitions must be exactly the ones its
+receipt names. That holds even when the payload download or write failed, before
+the ESP or the startup container's m1n1 existed.
+
+Journals of earlier engines (`20261022`, failing at Recovery staging,
+#176/#177/#180) have no receipt. Only when both `asahi/` records are missing,
+their startup container must sit at the start of the plan's approved extent with
+the recorded size, all four partitions must lie inside that extent, and every
+startup container check applies. That proves the startup container and, through
+its m1n1, the ESP exactly; the Linux boot and root partitions only by their place
+inside the extent this helper carved out. A receipt that is present but unreadable
+disqualifies its journal. The helper reads journals through its root-owned
+directory with `openat` and `O_NOFOLLOW`.
 
 The helper validates disk/partition/container/volume identities before the first
 write and after each operation. It deletes the startup container without a
@@ -50,19 +75,13 @@ Install journals are named by the plan's binding digest, and removal restores th
 
 ## Verification and simulator
 
-In a debug `--simulate` run, choose the same menu action and use **Removal test**
-inside the popup. Cases: complete removal, no installation, unfamiliar/partial
-layout, helper unavailable, incorrect password, changed disk, deletion
-interrupted, macOS resize failed and connection lost. The exact phrase is still
-required. Simulation uses no helper, disks, passwords or downloads. A simulation
-blocked by an uncertain outcome has a separate **Reset simulation** action.
+In a debug `--simulate` run, choose the same menu action and use **Removal test** inside the popup. Cases: complete removal, no installation, unfamiliar/partial layout, helper unavailable, incorrect password, changed disk, deletion interrupted, macOS resize failed and connection lost. Simulation uses no helper, disks, passwords or downloads. A simulation blocked by an uncertain outcome has a separate **Reset simulation** action.
 
 `OmarchyRemovalTests` exercises the real planner/executor with in-memory disk
 operations, native plist parsing, every failed command position, journal failure,
 protected identity drift, no-op growth, administrator rejection, exact phrase,
 foreign/replayed tickets, interrupted-helper restart and concurrent install/removal
-rejection. The running UI was checked for disabled near-match confirmation,
-enabled exact confirmation, success and light/dark appearance.
+rejection. The running UI was checked for success and light/dark appearance. The typed confirmation phrase it was also checked for has since been removed from the app.
 
 Physical removal has not been executed for this feature. The M1 Thunderbolt route
 was unavailable during development. Before a physical test, deploy both the new

@@ -20,6 +20,7 @@ export PYTHONPYCACHEPREFIX=$tests_temp/pycache
 for script in bin/build-mac-image bin/mac-image-inputs builder/finalize-root test/all test/*.sh; do
   bash -n "$script"
 done
+sh -n builder/omarchy-esp-generator
 for script in bin/mac-image-check bin/mac-release-guard bin/edge-dispatch-filter builder/*.py test/*.py; do
   python3 -m py_compile "$script"
 done
@@ -35,6 +36,7 @@ python3 test/test_release_guard.py
 python3 test/test_engine_contract.py
 python3 test/test_edge_dispatch_filter.py
 python3 test/test_verify_installed_system.py
+python3 test/test_package_record.py
 for test_file in test/*-test.sh; do
   "$BASH" "$test_file"
 done

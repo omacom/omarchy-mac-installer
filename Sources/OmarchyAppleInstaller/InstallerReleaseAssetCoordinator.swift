@@ -8,6 +8,7 @@
     public let validationTime: Date
     public let previouslyAcceptedCatalog: AcceptedCatalogIdentity?
     public let installerVersion: InstallerVersion?
+    public let installerVersionPolicy: InstallerVersionPolicy
     public let stagingDirectory: URL
 
     public init(
@@ -17,6 +18,7 @@
       validationTime: Date,
       previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil,
       installerVersion: InstallerVersion? = nil,
+      installerVersionPolicy: InstallerVersionPolicy = .failClosed,
       stagingDirectory: URL
     ) {
       self.host = host
@@ -25,6 +27,7 @@
       self.validationTime = validationTime
       self.previouslyAcceptedCatalog = previouslyAcceptedCatalog
       self.installerVersion = installerVersion
+      self.installerVersionPolicy = installerVersionPolicy
       self.stagingDirectory = stagingDirectory
     }
   }
@@ -32,6 +35,9 @@
   public struct PreparedInstallerRelease: Sendable {
     public let assets: PreparedInstallerAssets
     public let catalogDocuments: InstallerReleaseCatalogDocuments
+    /// The channel these documents were fetched from. Later phases verify the
+    /// same bytes again, and must check them against the same destination.
+    public let channel: ReleaseChannel
   }
 
   public struct InstallerReleaseAssetCoordinator: Sendable {
@@ -53,9 +59,14 @@
 
     public func prepare(
       _ request: InstallerReleasePreparationRequest,
-      progress: ArtifactStagingProgressHandler? = nil
+      progress: ArtifactStagingProgressHandler? = nil,
+      onCatalogValidated: (@Sendable (AcceptedCatalogIdentity) throws -> Void)? = nil
     ) async throws -> PreparedInstallerAssets {
-      try await prepareRelease(request, progress: progress).assets
+      try await prepareRelease(
+        request,
+        progress: progress,
+        onCatalogValidated: onCatalogValidated
+      ).assets
     }
 
     /// The device identifiers the channel's signed catalog admits, for
@@ -67,6 +78,22 @@
       validationTime: Date,
       previouslyAcceptedCatalog: AcceptedCatalogIdentity?
     ) async throws -> [String] {
+      try await validatedCatalog(
+        configuration: configuration,
+        channel: channel,
+        validationTime: validationTime,
+        previouslyAcceptedCatalog: previouslyAcceptedCatalog
+      ).deviceIdentifiers
+    }
+
+    func validatedCatalog(
+      configuration: InstallerReleaseConfiguration,
+      channel: ReleaseChannel,
+      validationTime: Date,
+      previouslyAcceptedCatalog: AcceptedCatalogIdentity?,
+      installerVersion: InstallerVersion? = nil,
+      installerVersionPolicy: InstallerVersionPolicy = .skipWhenUnknown
+    ) async throws -> ValidatedSupportCatalog {
       let documents = try await catalogFetcher.fetch(
         configuration: configuration,
         channel: channel
@@ -76,15 +103,20 @@
         signature: documents.signature,
         trustRoot: configuration.trustRoot,
         now: validationTime,
-        previouslyAccepted: previouslyAcceptedCatalog
-      ).deviceIdentifiers
+        expectedChannel: channel.rawValue,
+        previouslyAccepted: previouslyAcceptedCatalog,
+        isSealedCatalog: configuration.sealedCatalogDocuments != nil,
+        currentInstallerVersion: installerVersion,
+        installerVersionPolicy: installerVersionPolicy
+      )
     }
 
     public func prepareRelease(
       _ request: InstallerReleasePreparationRequest,
       progress: ArtifactStagingProgressHandler? = nil,
       previouslyPrepared: PreparedInstallerAssets? = nil,
-      includePayload: Bool = true
+      includePayload: Bool = true,
+      onCatalogValidated: (@Sendable (AcceptedCatalogIdentity) throws -> Void)? = nil
     ) async throws -> PreparedInstallerRelease {
       _ = try assetPreparer.validateHost(request.host)
       let catalog = try await catalogFetcher.fetch(
@@ -98,17 +130,22 @@
           catalogSignature: catalog.signature,
           trustRoot: request.configuration.trustRoot,
           validationTime: request.validationTime,
+          expectedChannel: request.channel.rawValue,
           previouslyAcceptedCatalog: request.previouslyAcceptedCatalog,
           installerVersion: request.installerVersion,
+          installerVersionPolicy: request.installerVersionPolicy,
+          isSealedCatalog: request.configuration.sealedCatalogDocuments != nil,
           stagingDirectory: request.stagingDirectory
         ),
         progress: progress,
         previouslyPrepared: previouslyPrepared,
-        includePayload: includePayload
+        includePayload: includePayload,
+        onCatalogValidated: onCatalogValidated
       )
       return PreparedInstallerRelease(
         assets: assets,
-        catalogDocuments: catalog
+        catalogDocuments: catalog,
+        channel: request.channel
       )
     }
   }

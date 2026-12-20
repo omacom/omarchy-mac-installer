@@ -98,6 +98,71 @@
           system: system, appName: appName, target: target, read: fixtureRead))
     }
 
+    /// Install data as omarchy_recovery.stage writes it for BOOT_MODE, holding NAMES.
+    private func writeInstallData(
+      system: URL, bootMode: String?, names: [String]
+    ) throws {
+      let fm = FileManager.default
+      let data = try RecoveryInstallData.directory(system: system)
+      let payloads = data.appendingPathComponent("AuraPayloads")
+      try fm.createDirectory(at: payloads, withIntermediateDirectories: true)
+      var config: [String: Any] = [
+        "schema": 2, "systemUUID": target.systemUUID, "groupUUID": target.groupUUID,
+        "prebootUUID": target.prebootUUID,
+      ]
+      if let bootMode { config["bootMode"] = bootMode }
+      try JSONSerialization.data(withJSONObject: config).write(
+        to: data.appendingPathComponent("install-config.json"))
+      var entries: [String: [String: Any]] = [:]
+      for name in names {
+        let path = payloads.appendingPathComponent(name)
+        let bytes = Data(name.utf8)
+        try fm.createDirectory(
+          at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.write(to: path)
+        entries[name] = [
+          "bytes": bytes.count,
+          "sha256": SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
+        ]
+      }
+      try JSONSerialization.data(withJSONObject: ["schema": 2, "files": entries]).write(
+        to: payloads.appendingPathComponent("manifest.json"))
+    }
+
+    func testAnExecuteWindowInstallationsBaselineKeepsItsMachOStage1() throws {
+      // An M4 install stages macho/aura-boot.macho (omarchy_recovery.py BOOT_MODES), never raw.
+      let fm = FileManager.default
+      let appName = InstallerProductIdentity.recoveryAppBundleName
+      let firmware = [
+        "raw/boot.bin", "vendorfw/firmware.tar", "vendorfw/firmware.cpio", "vendorfw/manifest.txt",
+      ]
+      let cases: [(String?, [String], Bool)] = [
+        ("macho", ["macho/aura-boot.macho"] + firmware, true),
+        ("raw", ["raw/aura-raw.bin"] + firmware, true),
+        (nil, ["raw/aura-raw.bin"] + firmware, true),
+        ("macho", ["raw/aura-raw.bin"] + firmware, false),
+        ("raw", ["macho/aura-boot.macho"] + firmware, false),
+        ("macho", ["macho/aura-boot.macho", "raw/aura-raw.bin"] + firmware, false),
+        ("vm", ["raw/aura-raw.bin"] + firmware, false),
+      ]
+      for (bootMode, names, accepted) in cases {
+        let system = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: system) }
+        try writeInstallData(system: system, bootMode: bootMode, names: names)
+        let attempt = {
+          try RecoveryInstallData.migrateLegacy(
+            system: system, appName: appName, target: self.target, read: self.fixtureRead)
+        }
+        if accepted {
+          XCTAssertEqual(
+            try attempt(), try RecoveryInstallData.directory(system: system),
+            "\(bootMode ?? "unrecorded") with \(names[0])")
+        } else {
+          XCTAssertThrowsError(try attempt(), "\(bootMode ?? "unrecorded") with \(names)")
+        }
+      }
+    }
+
     func testTokenAuthorityWaitsForNativePersistence() throws {
       let id = UUID().uuidString
       let hashes = [Data("fixture-hash".utf8)]
@@ -448,6 +513,135 @@
         RecoveryAccountHandoff.isFinishedRecoveryReceipt(
           Data(#"{"schema":1,"status":"installed","mode":"raw"}"#.utf8),
           hasPendingOperation: true))
+    }
+
+    func testOnlyAnInstalledReceiptThatSkippedTheAccountIsDeferred() {
+      XCTAssertTrue(
+        RecoveryAccountHandoff.isAccountDeferredReceipt(
+          Data(#"{"status":"installed","recoveryAccountDeferred":true}"#.utf8)))
+      XCTAssertFalse(
+        RecoveryAccountHandoff.isAccountDeferredReceipt(
+          Data(#"{"schema":1,"status":"installed","mode":"raw"}"#.utf8)))
+      XCTAssertFalse(
+        RecoveryAccountHandoff.isAccountDeferredReceipt(
+          Data(#"{"status":"installed","recoveryAccountDeferred":false}"#.utf8)))
+      XCTAssertFalse(
+        RecoveryAccountHandoff.isAccountDeferredReceipt(
+          Data(#"{"status":"prepared","recoveryAccountDeferred":true}"#.utf8)))
+      XCTAssertFalse(RecoveryAccountHandoff.isAccountDeferredReceipt(Data("not json".utf8)))
+      XCTAssertFalse(
+        RecoveryAccountHandoff.isAccountDeferredReceipt(
+          Data(#"{"status":"installed","recoveryAccountDeferred":true}"#.utf8),
+          hasPendingOperation: true))
+    }
+
+    func testOnlyAFinishedReceiptEndsTheHandoffAndOnlyASkippedAccountIsDeferred() {
+      func state(_ json: String?, pending: Bool = false) -> Bool? {
+        RecoveryAccountHandoff.handoffAccountDeferred(
+          receipt: json.map { (Data($0.utf8), pending) })
+      }
+      XCTAssertNil(state(#"{"schema":1,"status":"installed","mode":"raw"}"#))
+      XCTAssertEqual(state(#"{"status":"installed","recoveryAccountDeferred":true}"#), true)
+      XCTAssertEqual(state(nil), false)
+      XCTAssertEqual(state(#"{"status":"prepared"}"#), false)
+      XCTAssertEqual(state("not json"), false)
+      XCTAssertEqual(state(#"{"status":"installed"}"#, pending: true), false)
+      XCTAssertEqual(
+        state(#"{"status":"installed","recoveryAccountDeferred":true}"#, pending: true), false)
+    }
+
+    func testAHandoffMatchesItsInstallationWhateverTheReceiptSaid() {
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy", systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444")
+      let esp = "55555555-5555-4555-8555-555555555555"
+      let approved = CompletedRecoveryInstallation(
+        binding: "binding", target: target, espUUID: esp, accountDeferred: false)
+      XCTAssertTrue(
+        CompletedRecoveryInstallation(
+          binding: "binding", target: target, espUUID: esp, accountDeferred: true
+        ).isSameInstallation(as: approved))
+      let other = RecoveryAccountTarget(
+        volumeName: "Omarchy", systemUUID: "66666666-6666-4666-8666-666666666666",
+        dataUUID: target.dataUUID, groupUUID: target.groupUUID, prebootUUID: target.prebootUUID)
+      XCTAssertFalse(
+        CompletedRecoveryInstallation(binding: "binding", target: other, espUUID: esp)
+          .isSameInstallation(as: approved))
+      XCTAssertFalse(
+        CompletedRecoveryInstallation(
+          binding: "binding", target: target, espUUID: "77777777-7777-4777-8777-777777777777"
+        ).isSameInstallation(as: approved))
+      XCTAssertFalse(
+        CompletedRecoveryInstallation(binding: "other", target: target, espUUID: esp)
+          .isSameInstallation(as: approved))
+    }
+
+    func testDeferredFlagSurvivesTheHelperReply() throws {
+      let reply = RecoveryAccountReply(ticket: "t", accountDeferred: true)
+      let decoded = try JSONDecoder().decode(
+        RecoveryAccountReply.self, from: JSONEncoder().encode(reply))
+      XCTAssertEqual(decoded.accountDeferred, true)
+      // A reply without the field is an unfinished installation, as before.
+      let older = try JSONDecoder().decode(
+        RecoveryAccountReply.self, from: Data(#"{"ticket":"t"}"#.utf8))
+      XCTAssertNil(older.accountDeferred)
+    }
+
+    func testManualSetupLauncherIsExecutableAndReplacesSymlinksSafely() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let decoy = root.appendingPathComponent("decoy")
+      try Data("untouched".utf8).write(to: decoy)
+      let setup = root.appendingPathComponent(RecoveryAccountHandoff.manualSetupLauncherName)
+      try FileManager.default.createSymbolicLink(at: setup, withDestinationURL: decoy)
+
+      try RecoveryAccountHandoff.writeManualSetupLauncher(in: root)
+
+      var info = stat()
+      XCTAssertEqual(lstat(setup.path, &info), 0)
+      XCTAssertEqual(info.st_mode & S_IFMT, S_IFREG)
+      XCTAssertEqual(info.st_mode & 0o777, 0o755)
+      XCTAssertEqual(try Data(contentsOf: decoy), Data("untouched".utf8))
+      let writtenBytes = try Data(contentsOf: setup)
+      // Enforce true cross-package byte-for-byte parity between the helper's
+      // launcher writer and Recovery's `EnrollmentGate.expectedSetupLauncherScript`.
+      let enrollmentGateSource = try String(
+        contentsOf: URL(fileURLWithPath: #filePath)
+          .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+          .appendingPathComponent("Recovery/Sources/EnrollmentGate.swift"),
+        encoding: .utf8)
+      let marker = "static let expectedSetupLauncherScript ="
+      let markerRange = try XCTUnwrap(enrollmentGateSource.range(of: marker))
+      let afterMarker = enrollmentGateSource[markerRange.upperBound...]
+      let openTriple = try XCTUnwrap(afterMarker.range(of: "\"\"\"\n"))
+      let afterOpen = afterMarker[openTriple.upperBound...]
+      let closeTriple = try XCTUnwrap(afterOpen.range(of: "\"\"\" + \"\\n\""))
+      let rawBlock = String(afterOpen[..<closeTriple.lowerBound])
+      let blockLines = rawBlock.split(separator: "\n", omittingEmptySubsequences: false)
+      let closingIndent = String(blockLines.last ?? "")
+      let verifiedLines = blockLines.dropLast().map { line -> String in
+        XCTAssertTrue(line.hasPrefix(closingIndent), "Unexpected indentation in EnrollmentGate")
+        return String(line.dropFirst(closingIndent.count))
+      }
+      let verifierExpectedBytes = Data((verifiedLines.joined(separator: "\n") + "\n").utf8)
+      XCTAssertEqual(writtenBytes, verifierExpectedBytes)
+      XCTAssertEqual(
+        Data(RecoveryAccountHandoff.manualSetupLauncherScript.utf8), verifierExpectedBytes)
+    }
+
+    func testManualSetupLauncherObstacleThrowsAndCleansUpTempFile() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let obstacle = root.appendingPathComponent(RecoveryAccountHandoff.manualSetupLauncherName)
+      try FileManager.default.createDirectory(at: obstacle, withIntermediateDirectories: false)
+
+      XCTAssertThrowsError(try RecoveryAccountHandoff.writeManualSetupLauncher(in: root))
+      let entries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+      XCTAssertEqual(entries, [RecoveryAccountHandoff.manualSetupLauncherName])
     }
   }
 #endif

@@ -61,6 +61,13 @@
 
     func testOnlyChannelsWithNothingForThisMacAreUnselectable() {
       XCTAssertTrue(ReleaseChannelAvailability.available.isSelectable)
+      XCTAssertTrue(
+        ReleaseChannelAvailability.installerOutdated(
+          minimumVersion: InstallerVersion("2.6.0")!,
+          downloadURL: URL(
+            string: "https://downloads.example.invalid/v1/installer/Omarchy-2.6.0.dmg")!
+        ).isSelectable
+      )
       XCTAssertTrue(ReleaseChannelAvailability.checkFailed(.network).isSelectable)
       XCTAssertTrue(ReleaseChannelAvailability.checkFailed(.verification).isSelectable)
       XCTAssertFalse(ReleaseChannelAvailability.noRelease.isSelectable)
@@ -124,6 +131,112 @@
       XCTAssertEqual(stable, .checkFailed(.verification))
     }
 
+    func testChannelAvailabilitySurfacesOutdatedStateForTopLevelPerBoardAndFutureSchema()
+      async throws
+    {
+      let configuration = try configuration()
+      let downloadURL = URL(
+        string: "https://downloads.example.invalid/v1/installer/Omarchy-2.6.0.dmg")!
+      let futureURL = URL(
+        string: "https://downloads.example.invalid/v1/installer/Omarchy-3.0.0.dmg")!
+
+      // Stable: Schema 5 with top-level 2.5.0 and per-board 2.6.0 on thisMac (apple,j314s).
+      let perBoardPayload = schemaFiveCatalog(
+        channel: "stable",
+        installerMinimum: "2.5.0",
+        installerLatest: "2.6.0",
+        downloadURL: downloadURL.absoluteString,
+        models: [
+          (device: "apple,j274", minimum: nil),
+          (device: thisMac, minimum: "2.6.0"),
+        ]
+      )
+      // RC: Schema 6 future catalog whose frozen preamble requires 3.0.0.
+      let futureSchemaPayload = Data(
+        """
+        {"schemaVersion":6,"channel":"rc","installer":{"minimumVersion":"3.0.0","latestVersion":"3.0.0","downloadURL":"\(futureURL.absoluteString)"},"v6Body":{}}
+        """.utf8
+      )
+      // Edge: Schema 6 catalog signed for "stable" served on "edge" — must fail verification, NOT trigger outdated!
+      let wrongChannelFuturePayload = Data(
+        """
+        {"schemaVersion":6,"channel":"stable","installer":{"minimumVersion":"3.0.0","latestVersion":"3.0.0","downloadURL":"\(futureURL.absoluteString)"},"v6Body":{}}
+        """.utf8
+      )
+
+      let coordinator = coordinator(serving: [
+        configuration.catalogURL(for: .stable): try envelope(perBoardPayload),
+        configuration.catalogURL(for: .rc): try envelope(futureSchemaPayload),
+        configuration.catalogURL(for: .edge): try envelope(wrongChannelFuturePayload),
+      ])
+
+      // On thisMac running 2.5.0: stable hits per-board 2.6.0 floor; rc hits schema 6 preamble 3.0.0 floor;
+      // edge fails verification because of channel mismatch.
+      let stableForThisMac = await coordinator.availability(
+        configuration: configuration, channel: .stable, deviceIdentifier: thisMac,
+        validationTime: now, previouslyAcceptedCatalog: nil,
+        installerVersion: InstallerVersion("2.5.0"),
+        installerVersionPolicy: .failClosed
+      )
+      XCTAssertEqual(
+        stableForThisMac,
+        .installerOutdated(minimumVersion: InstallerVersion("2.6.0")!, downloadURL: downloadURL)
+      )
+
+      // On apple,j274 running 2.5.0: stable is .available (per-board floor on j314s doesn't affect j274).
+      let stableForM1Mini = await coordinator.availability(
+        configuration: configuration, channel: .stable, deviceIdentifier: "apple,j274",
+        validationTime: now, previouslyAcceptedCatalog: nil,
+        installerVersion: InstallerVersion("2.5.0"),
+        installerVersionPolicy: .failClosed
+      )
+      XCTAssertEqual(stableForM1Mini, .available)
+
+      let rcForThisMac = await coordinator.availability(
+        configuration: configuration, channel: .rc, deviceIdentifier: thisMac,
+        validationTime: now, previouslyAcceptedCatalog: nil,
+        installerVersion: InstallerVersion("2.5.0"),
+        installerVersionPolicy: .failClosed
+      )
+      XCTAssertEqual(
+        rcForThisMac,
+        .installerOutdated(minimumVersion: InstallerVersion("3.0.0")!, downloadURL: futureURL)
+      )
+
+      let edgeForThisMac = await coordinator.availability(
+        configuration: configuration, channel: .edge, deviceIdentifier: thisMac,
+        validationTime: now, previouslyAcceptedCatalog: nil,
+        installerVersion: InstallerVersion("2.5.0"),
+        installerVersionPolicy: .failClosed
+      )
+      XCTAssertEqual(edgeForThisMac, .checkFailed(.verification))
+
+      // Nil version under .failClosed also flags outdated in channel menu instead of bypassing.
+      let unknownVersionOnStable = await coordinator.availability(
+        configuration: configuration, channel: .stable, deviceIdentifier: "apple,j274",
+        validationTime: now, previouslyAcceptedCatalog: nil,
+        installerVersion: nil,
+        installerVersionPolicy: .failClosed
+      )
+      XCTAssertEqual(
+        unknownVersionOnStable,
+        .installerOutdated(minimumVersion: InstallerVersion("2.5.0")!, downloadURL: downloadURL)
+      )
+
+      // Nil version under .failClosed against a catalog omitting `installer`
+      // fails closed as verification failure rather than reporting `.available`.
+      let noInstallerCoordinator = self.coordinator(serving: [
+        configuration.catalogURL(for: .stable): try envelope(modelCatalog(devices: [thisMac]))
+      ])
+      let unknownWithoutBlock = await noInstallerCoordinator.availability(
+        configuration: configuration, channel: .stable, deviceIdentifier: thisMac,
+        validationTime: now, previouslyAcceptedCatalog: nil,
+        installerVersion: nil,
+        installerVersionPolicy: .failClosed
+      )
+      XCTAssertEqual(unknownWithoutBlock, .checkFailed(.verification))
+    }
+
     // MARK: Preparation on a channel with no Mac release
 
     func testPreparingFromAnEmptyCatalogSaysTheChannelHasNoMacRelease() async throws {
@@ -134,6 +247,8 @@
         catalogSignature: try key.signature(for: payload),
         trustRoot: try trustRoot(),
         validationTime: now,
+        expectedChannel: nil,
+        installerVersion: InstallerVersion("2.5.0"),
         stagingDirectory: FileManager.default.temporaryDirectory
           .appendingPathComponent("omarchy-no-release-\(UUID().uuidString.lowercased())")
       )
@@ -154,6 +269,8 @@
         catalogSignature: try key.signature(for: payload),
         trustRoot: try trustRoot(),
         validationTime: now,
+        expectedChannel: nil,
+        installerVersion: InstallerVersion("2.5.0"),
         stagingDirectory: FileManager.default.temporaryDirectory
           .appendingPathComponent("omarchy-not-listed-\(UUID().uuidString.lowercased())")
       )
@@ -207,6 +324,26 @@
         """
         {"schemaVersion":1,"sequence":7,"issuedAt":"2026-09-01T00:00:00Z","expiresAt":"2027-09-01T00:00:00Z","models":[\(models.joined(separator: ","))]}
         """.utf8)
+    }
+
+    private func schemaFiveCatalog(
+      channel: String,
+      installerMinimum: String,
+      installerLatest: String,
+      downloadURL: String,
+      models: [(device: String, minimum: String?)]
+    ) -> Data {
+      let encodedModels = models.map { entry -> String in
+        let minField = entry.minimum.map { ",\"minimumInstallerVersion\":\"\($0)\"" } ?? ""
+        return """
+          {"deviceIdentifier":"\(entry.device)","status":"enabled","asahiInstallerTag":"v0.9.2","asahiInstallerRevision":"\(String(repeating: "a", count: 40))","asahiInstallerDataRevision":"\(String(repeating: "b", count: 40))","downstreamRevision":"\(String(repeating: "c", count: 40))","engineVersion":"v0.9.2-omarchy.28","engineDigest":"sha256:\(String(repeating: "1", count: 64))","metadataDigest":"sha256:\(String(repeating: "2", count: 64))","payloadDigest":"sha256:\(String(repeating: "3", count: 64))","evidenceRevision":"evidence-s5","engineArtifact":{"sourceURL":"https://downloads.example.com/engine.tar.gz","fileName":"engine.tar.gz","sizeBytes":10},"metadataArtifact":{"sourceURL":"https://downloads.example.com/metadata.json","fileName":"metadata.json","sizeBytes":10},"payloadArtifact":{"sourceURL":"https://downloads.example.com/payload.zip","fileName":"payload.zip","sizeBytes":10}\(minField)}
+          """
+      }
+      return Data(
+        """
+        {"schemaVersion":5,"channel":"\(channel)","sequence":80,"issuedAt":"2026-09-01T00:00:00Z","installer":{"minimumVersion":"\(installerMinimum)","latestVersion":"\(installerLatest)","downloadURL":"\(downloadURL)"},"models":[\(encodedModels.joined(separator: ","))]}
+        """.utf8
+      )
     }
 
     private func envelope(_ payload: Data) throws -> Data {

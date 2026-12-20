@@ -24,7 +24,25 @@
         secret:'s'
         Authorization: Bearer TOPSECRET1
         token="prefix\\"TOPSECRET2"
+        {"token":"JSONSECRET1","ok":1}
+        {"token":
+
+          "MULTILINESECRET1"
+        }
+        {"token":"JSONFIRST","secret":
+          "MULTILINESECRET2"
+        }
+        {"auth.token": "DOTSECRET", "access token": "SPACESECRET"}
+        {"tokens":
+          ["ARRAYSECRET1", "ARRAY]SECRET2"]
+        }
+        "secret": "before\u{2028}U2028SECRET1\u{2029}U2029SECRET2"
+        'password': 'JSONSECRET2'
+        "api_key" : "JSONSECRET3"
+        "Authorization": "Bearer JSONSECRET4"
         curl -H 'Bearer abcdefgh12345678'
+        token=
+        Could not detect logged in user.
         ok=1
         value b'\\x00secret-bytes' and b"other"
         AsahiAdapterError: machine owner password is invalid
@@ -33,11 +51,18 @@
       let redacted = EngineStandardErrorRedactor.redact(raw, truncated: false, secrets: [])
       for leaked in [
         "abc123", "xyz", "k e y", "and more", "'s'", "secret-bytes", "other", "TOPSECRET",
-        "abcdefgh12345678",
+        "JSONSECRET1", "JSONFIRST", "MULTILINESECRET1", "MULTILINESECRET2", "DOTSECRET",
+        "SPACESECRET", "ARRAYSECRET1", "ARRAY]SECRET2", "U2028SECRET1", "U2029SECRET2",
+        "JSONSECRET2", "JSONSECRET3", "JSONSECRET4", "abcdefgh12345678",
       ] {
         XCTAssertFalse(redacted.contains(leaked), leaked)
       }
       XCTAssertTrue(redacted.contains("ok=1"))
+      XCTAssertTrue(redacted.contains("Could not detect logged in user."))
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(in: redacted),
+        "Could not detect logged in user."
+      )
       // Plain messages that only mention a credential stay readable.
       XCTAssertTrue(redacted.contains("machine owner password is invalid"))
     }
@@ -146,6 +171,57 @@
       XCTAssertEqual(final.message, "approved extent changed")
       XCTAssertNil(EngineStandardErrorRedactor.finalException(in: "just output\n"))
       XCTAssertNil(EngineStandardErrorRedactor.finalException(in: "Note: not an exception\n"))
+    }
+
+    func testUpstreamStandardOutputSummaryMapsOnlyAllowlistedFailures() {
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: """
+            Using OS 'Macintosh HD' (disk3s1s1) for machine authentication.
+            Your login user bob is not a machine admin.
+
+            These users are machine admins: alice
+
+            You have to be a machine admin to install Omarchy.
+            """),
+        "Login user is not a machine admin."
+      )
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "Your login user bob is not a machine admin.\n"),
+        "Login user is not a machine admin."
+      )
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "Unable to determine primary OS.\n"),
+        "Unable to determine primary OS."
+      )
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "No admin users found in the primary OS. Cannot continue.\n"),
+        "No admin users found in the primary OS."
+      )
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "Could not detect logged in user.\n"),
+        "Could not detect logged in user."
+      )
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "Your macOS version is too old.\nPlease upgrade to macOS 12.3 or newer.\n"),
+        "macOS version is too old for the installer engine."
+      )
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "This device is not supported yet!\n"),
+        "Device is not supported by the installer engine."
+      )
+      // Arbitrary unstructured stdout must never cross XPC as a summary.
+      XCTAssertNil(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "diskutil debug output /Users/private/info\n"))
+      XCTAssertNil(EngineStandardErrorRedactor.upstreamStandardOutputSummary(in: ""))
+      XCTAssertNil(EngineStandardErrorRedactor.upstreamStandardOutputSummary(in: "   \n\t\n"))
     }
 
     func testClassificationNeedsAKnownExceptionAndAnExactMessage() {
@@ -262,9 +338,30 @@
       XCTAssertTrue(body.contains("reason: approvedSpaceChanged"))
       XCTAssertTrue(body.contains("disk unchanged (journal has no mutation record): true"))
       XCTAssertTrue(body.contains("tail line"))
+      XCTAssertFalse(body.contains("--- engine stdout (redacted tail) ---"))
       XCTAssertEqual(
         try FileManager.default.contentsOfDirectory(atPath: directory.path).count,
         EngineFailureDiagnosticsStore.maximumRetainedReports)
+    }
+
+    func testDiagnosticsStoreWritesRedactedStandardOutputTailWhenPresent() throws {
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let report = EngineFailureReport(
+        notice: EngineFailureNotice(
+          reason: .unclassified, exitStatus: 1, diskUnchanged: false,
+          summary: "You have to be a machine admin to install Omarchy."),
+        redactedStandardErrorTail: "",
+        redactedStandardOutputTail:
+          "Your login user bob is not a machine admin.\nYou have to be a machine admin to install Omarchy.\n"
+      )
+      let url = try XCTUnwrap(
+        EngineFailureDiagnosticsStore.write(report, operation: "install", in: root))
+      XCTAssertEqual(try mode(of: url), 0o600)
+      let body = try String(contentsOf: url, encoding: .utf8)
+      XCTAssertTrue(body.contains("--- engine stderr (redacted tail) ---"))
+      XCTAssertTrue(body.contains("--- engine stdout (redacted tail) ---"))
+      XCTAssertTrue(body.contains("Your login user bob is not a machine admin."))
     }
 
     func testDiagnosticsStoreRefusesAnOpenDirectory() throws {
@@ -295,6 +392,39 @@
       let body = try String(contentsOf: url, encoding: .utf8)
       XCTAssertTrue(body.contains("approved extent changed"))
       XCTAssertTrue(body.contains("/var/db/\(InstallerProductIdentity.appIdentifier)/diagnostics"))
+    }
+
+    func testPlanningErrorInconsistentMacOSResizeMetricsClassifiesAsReason7WithoutBroadMatch() {
+      XCTAssertEqual(EngineFailureReason.inconsistentMacOSResizeMetrics.rawValue, 7)
+      XCTAssertEqual(EngineFailureReason.approvedSpaceChanged.rawValue, 1)
+      XCTAssertEqual(EngineFailureReason.diskLayoutChanged.rawValue, 2)
+      XCTAssertEqual(EngineFailureReason.deviceUnsupported.rawValue, 3)
+      XCTAssertEqual(EngineFailureReason.planIntegrity.rawValue, 4)
+      XCTAssertEqual(EngineFailureReason.preparedResumeMismatch.rawValue, 5)
+      XCTAssertEqual(EngineFailureReason.macOSUpdateRequired.rawValue, 6)
+
+      let matched = EngineStandardErrorRedactor.finalException(
+        in: "Traceback\nomarchy_planner.PlanningError: inconsistent macOS resize metrics\n"
+      )
+      XCTAssertEqual(matched?.exception, "PlanningError")
+      XCTAssertEqual(
+        EngineFailureReason.classify(
+          exception: matched?.exception ?? "",
+          message: matched?.message ?? ""
+        ),
+        .inconsistentMacOSResizeMetrics
+      )
+
+      let unrelated = EngineStandardErrorRedactor.finalException(
+        in: "Traceback\nomarchy_planner.PlanningError: insufficient free space\n"
+      )
+      XCTAssertEqual(
+        EngineFailureReason.classify(
+          exception: unrelated?.exception ?? "",
+          message: unrelated?.message ?? ""
+        ),
+        .unclassified
+      )
     }
 
     private func temporaryDirectory() throws -> URL {

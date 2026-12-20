@@ -19,6 +19,8 @@
 
     func testRemovesJobFileBinaryAndAllStateThenUnloadsAndExits() throws {
       let paths = try makeInstalledHelper()
+      let mirror = try XCTUnwrap(HelperActiveJobMarker.readableMirrorURL(for: paths.state))
+      try Data("{}".utf8).write(to: mirror)
       let recorder = Recorder()
 
       uninstaller(paths, recorder).uninstallNow()
@@ -26,6 +28,7 @@
       XCTAssertFalse(FileManager.default.fileExists(atPath: paths.jobFile.path))
       XCTAssertFalse(FileManager.default.fileExists(atPath: paths.binary.path))
       XCTAssertFalse(FileManager.default.fileExists(atPath: paths.state.path))
+      XCTAssertFalse(FileManager.default.fileExists(atPath: mirror.path))
       XCTAssertEqual(recorder.events, ["unload:probe.helper", "exit"])
     }
 
