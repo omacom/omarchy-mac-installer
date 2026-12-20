@@ -245,9 +245,7 @@ struct OnePageInstallerView: View {
       statusPanel(title: PlainLanguage.inspectingSubheadline)
 
     case .unsupported(let failure):
-      let relaunchWork =
-        !session.isSimulation && failure.device?.activeWork?.activeResizeStoreIdentifier != nil
-        ? failure.device?.activeWork : nil
+      let relaunchWork = session.relaunchResizeWork
       let displayedHeadline: String = {
         guard let store = relaunchWork?.activeResizeStoreIdentifier else { return failure.headline }
         switch relaunchResizeState {

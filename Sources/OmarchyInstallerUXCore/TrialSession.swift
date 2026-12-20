@@ -161,7 +161,8 @@
 
   extension InstallerSession {
     public var trialInstallStatus: TrialInstallStatus {
-      TrialInstallStatus(
+      if relaunchResizeWork != nil { return .installerPage }
+      return TrialInstallStatus(
         phase, isBusy: isBusy,
         pendingRecovery: recoveryAccount?.target != nil
           && (!recoveryAccountDeferred || showsRecoveryAccountSetup))

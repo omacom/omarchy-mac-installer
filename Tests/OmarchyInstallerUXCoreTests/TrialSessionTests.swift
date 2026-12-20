@@ -536,6 +536,26 @@
       XCTAssertEqual(trial.phase, .hidden)
     }
 
+    func testActiveResizeKeepsTheInstallerMonitorOnScreenUntilRecheck() async {
+      let environment = MockInstallerEnvironment()
+      let resize = ActiveWorkDisplay(helperWorking: false, activeResizeStoreIdentifier: "disk0s2")
+      environment.host = HostDisplay(chipAndSpace: "", supported: false, activeWork: resize)
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      XCTAssertEqual(session.relaunchResizeWork, resize)
+      XCTAssertEqual(session.trialInstallStatus, .installerPage)
+      let trial = ready(FakeTrialEnvironment())
+      trial.follow(session.trialInstallStatus)
+      XCTAssertEqual(trial.phase, .hidden)
+      XCTAssertFalse(trial.showsLanding)
+
+      environment.host = HostDisplay(chipAndSpace: "", supported: true)
+      await session.inspect()
+      XCTAssertNil(session.relaunchResizeWork)
+      trial.follow(session.trialInstallStatus)
+      XCTAssertTrue(trial.showsLanding)
+    }
+
     func testTheInstallerPhaseDecidesWhereTrySits() {
       let host = HostDisplay(chipAndSpace: "", supported: true)
       XCTAssertEqual(
