@@ -582,7 +582,10 @@
             payloadZIP: payloadZIP,
             deviceClass: hostFirmware.deviceClass,
             osFirmware: selectedIPSW.version,
-            strategy: strategy
+            strategy: strategy,
+            pendingSystemMountRestoreURL: journal.systemMountRestoreURL,
+            expectedOwner: dependencies.expectedOwner,
+            fsyncFile: dependencies.fsyncFile
           ) { target in
             if state == .stubAndESPInstalled {
               try journal.appendEvent(

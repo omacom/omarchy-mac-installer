@@ -1321,10 +1321,141 @@
   /// the exact pre-existing mount state (`alreadyWritable` untouched,
   /// `newlyMountedWritable` unmounted, `remountedWritableFromReadOnly`
   /// unmounted and restored read-only).
-  public enum ReadWriteMountDisposition: Equatable, Sendable {
-    case alreadyWritable
-    case newlyMountedWritable
-    case remountedWritableFromReadOnly
+  public enum ReadWriteMountDisposition: String, Equatable, Sendable {
+    case alreadyWritable = "already_writable"
+    case newlyMountedWritable = "newly_mounted_writable"
+    case remountedWritableFromReadOnly = "remounted_writable_from_read_only"
+  }
+
+  /// Durable root-owned sidecar recording an elevated System volume mount
+  /// restoration obligation so a failed unmount/read-only-remount preserves
+  /// the original mount state across retries and process restarts.
+  enum PendingSystemMountRestorationStore {
+    static func load(
+      at url: URL,
+      expectedOwner: uid_t,
+      expectedSystemVolume: String
+    ) throws -> ReadWriteMountDisposition? {
+      let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      if fd < 0 {
+        if errno == ENOENT { return nil }
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "cannot open pending mount-restoration sidecar (errno=\(errno))")
+      }
+      defer { Darwin.close(fd) }
+      var st = stat()
+      guard fstat(fd, &st) == 0,
+        (st.st_mode & S_IFMT) == S_IFREG,
+        st.st_uid == expectedOwner,
+        (st.st_mode & 0o022) == 0,
+        st.st_size > 0,
+        st.st_size <= 4_096
+      else {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "unsafe pending mount-restoration sidecar at \(url.path)")
+      }
+      let data = try LiveHostFirmwareInputReader.readBoundedRegularFD(fd: fd, maxBytes: 4_096)
+      guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        Set(obj.keys) == ["disposition", "system_volume"],
+        let recordedVolume = obj["system_volume"] as? String,
+        let rawDisposition = obj["disposition"] as? String,
+        let disposition = ReadWriteMountDisposition(rawValue: rawDisposition),
+        disposition != .alreadyWritable
+      else {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "malformed pending mount-restoration sidecar at \(url.path)")
+      }
+      guard recordedVolume == expectedSystemVolume else {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "pending mount-restoration sidecar volume \(recordedVolume) disagrees with \(expectedSystemVolume)"
+        )
+      }
+      return disposition
+    }
+
+    static func save(
+      disposition: ReadWriteMountDisposition,
+      systemVolume: String,
+      to url: URL,
+      fsyncFile: (Int32) -> Int32
+    ) throws {
+      let parentDir = url.deletingLastPathComponent()
+      let payload = try JSONSerialization.data(
+        withJSONObject: [
+          "system_volume": systemVolume,
+          "disposition": disposition.rawValue,
+        ],
+        options: [.sortedKeys]
+      )
+      let tmpURL = parentDir.appendingPathComponent(
+        ".\(url.lastPathComponent).tmp.\(UUID().uuidString.lowercased())",
+        isDirectory: false
+      )
+      let fd = Darwin.open(
+        tmpURL.path,
+        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+        0o600
+      )
+      guard fd >= 0 else {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "unable to create pending mount-restoration sidecar (errno=\(errno))")
+      }
+      var committed = false
+      defer {
+        if !committed { _ = Darwin.unlink(tmpURL.path) }
+      }
+      do {
+        guard fchmod(fd, 0o600) == 0 else {
+          throw NativeStage1LiveAdapterError.mountFailed(
+            "fchmod pending mount-restoration sidecar failed (errno=\(errno))")
+        }
+        try PayloadZIPArchive.writeAll(fd: fd, data: payload)
+        guard fsyncFile(fd) == 0 else {
+          throw NativeStage1LiveAdapterError.mountFailed(
+            "fsync pending mount-restoration sidecar failed (errno=\(errno))")
+        }
+        Darwin.close(fd)
+      } catch {
+        Darwin.close(fd)
+        throw error
+      }
+      guard Darwin.rename(tmpURL.path, url.path) == 0 else {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "rename pending mount-restoration sidecar failed (errno=\(errno))")
+      }
+      committed = true
+      let dirFD = Darwin.open(parentDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard dirFD >= 0 else {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "open parent dir for pending mount-restoration sidecar failed (errno=\(errno))")
+      }
+      defer { Darwin.close(dirFD) }
+      guard fsyncFile(dirFD) == 0 else {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "fsync parent dir for pending mount-restoration sidecar failed (errno=\(errno))")
+      }
+    }
+
+    static func clear(
+      at url: URL,
+      fsyncFile: (Int32) -> Int32
+    ) throws {
+      if Darwin.unlink(url.path) != 0 && errno != ENOENT {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "unlink pending mount-restoration sidecar failed (errno=\(errno))")
+      }
+      let parentDir = url.deletingLastPathComponent()
+      let dirFD = Darwin.open(parentDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard dirFD >= 0 else {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "open parent dir clearing pending mount-restoration sidecar failed (errno=\(errno))")
+      }
+      defer { Darwin.close(dirFD) }
+      guard fsyncFile(dirFD) == 0 else {
+        throw NativeStage1LiveAdapterError.mountFailed(
+          "fsync parent dir clearing pending mount-restoration sidecar failed (errno=\(errno))")
+      }
+    }
   }
 
   public struct ScopedReadWriteMount: Equatable, Sendable {
@@ -1557,6 +1688,9 @@
       deviceClass: String,
       osFirmware: String?,
       strategy: Stage1BootStrategy,
+      pendingSystemMountRestoreURL: URL? = nil,
+      expectedOwner: uid_t = geteuid(),
+      fsyncFile: @escaping @Sendable (Int32) -> Int32 = { Darwin.fsync($0) },
       body: (ReconstructedStage3Target) throws -> T
     ) throws -> T {
       let (extentEnd, overflow) = planOffsetBytes.addingReportingOverflow(planLengthBytes)
@@ -1717,10 +1851,46 @@
       )
       try recoveryTarget.validate()
 
-      // 3. Acquire scoped read-write mount on System volume (held alive through Stage 3)
-      //    and restore + verify its exact original mount state before returning.
+      // 3. Acquire scoped read-write mount on System volume (held alive through Stage 3),
+      //    preserving any prior unfulfilled restoration obligation across retries, and
+      //    restore + verify the exact original mount state before returning.
+      let priorDisposition: ReadWriteMountDisposition?
+      if let restoreURL = pendingSystemMountRestoreURL {
+        priorDisposition = try PendingSystemMountRestorationStore.load(
+          at: restoreURL,
+          expectedOwner: expectedOwner,
+          expectedSystemVolume: installedEvidence.systemVolume
+        )
+      } else {
+        priorDisposition = nil
+      }
       let scopedSystemMount = try inspector.mountVolumeReadWrite(
         identifier: installedEvidence.systemVolume)
+      let effectiveDisposition = priorDisposition ?? scopedSystemMount.disposition
+      let effectiveScopedMount = ScopedReadWriteMount(
+        mountURL: scopedSystemMount.mountURL,
+        disposition: effectiveDisposition
+      )
+      if let restoreURL = pendingSystemMountRestoreURL,
+        priorDisposition == nil,
+        effectiveDisposition != .alreadyWritable
+      {
+        do {
+          try PendingSystemMountRestorationStore.save(
+            disposition: effectiveDisposition,
+            systemVolume: installedEvidence.systemVolume,
+            to: restoreURL,
+            fsyncFile: fsyncFile
+          )
+        } catch {
+          try? Self.restoreScopedReadWriteMount(
+            effectiveScopedMount,
+            identifier: installedEvidence.systemVolume,
+            inspector: inspector
+          )
+          throw error
+        }
+      }
       let systemMountURL = scopedSystemMount.mountURL
 
       let bodyOutcome: Result<T, Error>
@@ -1860,17 +2030,27 @@
       switch bodyOutcome {
       case .success(let value):
         try Self.restoreScopedReadWriteMount(
-          scopedSystemMount,
+          effectiveScopedMount,
           identifier: installedEvidence.systemVolume,
           inspector: inspector
         )
+        if let restoreURL = pendingSystemMountRestoreURL,
+          effectiveDisposition != .alreadyWritable
+        {
+          try PendingSystemMountRestorationStore.clear(at: restoreURL, fsyncFile: fsyncFile)
+        }
         return value
       case .failure(let primaryError):
-        try? Self.restoreScopedReadWriteMount(
-          scopedSystemMount,
+        if (try? Self.restoreScopedReadWriteMount(
+          effectiveScopedMount,
           identifier: installedEvidence.systemVolume,
           inspector: inspector
-        )
+        )) != nil,
+          let restoreURL = pendingSystemMountRestoreURL,
+          effectiveDisposition != .alreadyWritable
+        {
+          try? PendingSystemMountRestorationStore.clear(at: restoreURL, fsyncFile: fsyncFile)
+        }
         throw primaryError
       }
     }

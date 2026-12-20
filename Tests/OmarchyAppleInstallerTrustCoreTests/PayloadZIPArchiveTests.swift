@@ -1141,9 +1141,10 @@
         partitionName: "EFI", osName: "Omarchy")
       XCTAssertEqual(cleaned, "EFI - Omarc")
 
-      let tempImg = FileManager.default.temporaryDirectory
-        .appendingPathComponent("omarchy-fat32-\(UUID().uuidString).img")
-      defer { try? FileManager.default.removeItem(at: tempImg) }
+      let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("omarchy-fat32-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+      let tempImg = tempDir.appendingPathComponent("esp.img", isDirectory: false)
       FileManager.default.createFile(atPath: tempImg.path, contents: nil)
       let fh = try FileHandle(forWritingTo: tempImg)
       try fh.truncate(atOffset: 64 * 1_024 * 1_024)
@@ -1152,6 +1153,33 @@
       // Attach the raw image as a virtual block device so `/sbin/newfs_msdos`
       // runs with the exact production flags (`-F 32 -v "EFI - Omarc"`) across
       // both macOS 26 (where regular files reject DKIOCGETBASE) and macOS 27+.
+      // Follow `docs/validation.md`: retry normal detach a bounded number of
+      // times, never force unmount, and remove tempDir only after detach succeeds.
+      var attachedDevice: String?
+      func detachAttachedImage() throws {
+        guard let dev = attachedDevice else { return }
+        for attempt in 0..<3 {
+          do {
+            _ = try BoundedProcessRunner.run(
+              executable: "/usr/bin/hdiutil",
+              arguments: ["detach", dev],
+              timeout: 30,
+              outputLimit: 65_536
+            )
+            attachedDevice = nil
+            return
+          } catch {
+            if attempt == 2 { throw error }
+            Thread.sleep(forTimeInterval: 0.2)
+          }
+        }
+      }
+      defer {
+        if attachedDevice == nil || (try? detachAttachedImage()) != nil {
+          try? FileManager.default.removeItem(at: tempDir)
+        }
+      }
+
       let attachOut = try BoundedProcessRunner.run(
         executable: "/usr/bin/hdiutil",
         arguments: [
@@ -1160,25 +1188,22 @@
         timeout: 30,
         outputLimit: 65_536
       )
-      let rawDevicePath = try XCTUnwrap(
-        String(decoding: attachOut, as: UTF8.self)
+      guard
+        let rawDevicePath = String(decoding: attachOut, as: UTF8.self)
           .split(whereSeparator: { $0.isWhitespace })
           .first
-          .map(String.init)
-      )
-      XCTAssertTrue(
-        rawDevicePath.hasPrefix("/dev/disk"), "unexpected hdiutil dev: \(rawDevicePath)")
-      var detached = false
-      defer {
-        if !detached {
-          _ = try? BoundedProcessRunner.run(
-            executable: "/usr/bin/hdiutil",
-            arguments: ["detach", "-force", rawDevicePath],
-            timeout: 30,
-            outputLimit: 65_536
-          )
-        }
+          .map(String.init),
+        rawDevicePath.range(of: #"^/dev/disk[0-9]+$"#, options: .regularExpression) != nil
+      else {
+        throw NSError(
+          domain: "PayloadZIPArchiveTests", code: 2,
+          userInfo: [
+            NSLocalizedDescriptionKey:
+              "unexpected hdiutil attach output (\(attachOut.count) bytes)"
+          ])
       }
+      attachedDevice = rawDevicePath
+
       XCTAssertEqual(
         try TargetPartitionCommandBuilder.formatFAT32Arguments(
           partitionIdentifier: "disk0s5",
@@ -1193,13 +1218,7 @@
         timeout: 30,
         outputLimit: 1_048_576
       )
-      _ = try BoundedProcessRunner.run(
-        executable: "/usr/bin/hdiutil",
-        arguments: ["detach", rawDevicePath],
-        timeout: 30,
-        outputLimit: 65_536
-      )
-      detached = true
+      try detachAttachedImage()
 
       let bootSector = try Data(contentsOf: tempImg).prefix(512)
       let bpbLabel = String(decoding: bootSector[71..<82], as: UTF8.self)

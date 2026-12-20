@@ -298,6 +298,7 @@
     public let journalURL: URL
     public let performanceLogURL: URL
     public let partitionsReceiptURL: URL
+    public let systemMountRestoreURL: URL
     public let expectedOwner: uid_t
 
     public private(set) var records: [RawJournalRecord] = []
@@ -328,6 +329,10 @@
       )
       self.partitionsReceiptURL = URL(
         fileURLWithPath: "\(resolvedURL.path).partitions.receipt",
+        isDirectory: false
+      )
+      self.systemMountRestoreURL = URL(
+        fileURLWithPath: "\(resolvedURL.path).system-mount-restore.json",
         isDirectory: false
       )
       self.expectedOwner = expectedOwner

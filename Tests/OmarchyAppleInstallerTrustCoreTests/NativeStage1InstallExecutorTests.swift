@@ -1974,6 +1974,10 @@
         XCTFail("expected tampered payload Recovery app signature rejection")
       } catch let PinnedAsahiEngineExecutionError.engineFailed(report) {
         XCTAssertTrue(report.notice.diskUnchanged)
+        XCTAssertTrue(
+          report.redactedStandardErrorTail.contains("signatureRejected"),
+          "expected signatureRejected, got: \(report.redactedStandardErrorTail)"
+        )
       }
 
       // Ad-hoc-signed payload Recovery app with wrong CFBundleIdentifier MUST fail closed!
@@ -1991,6 +1995,10 @@
         XCTFail("expected wrong CFBundleIdentifier payload Recovery app rejection")
       } catch let PinnedAsahiEngineExecutionError.engineFailed(report) {
         XCTAssertTrue(report.notice.diskUnchanged)
+        XCTAssertTrue(
+          report.redactedStandardErrorTail.contains("signatureRejected"),
+          "expected signatureRejected, got: \(report.redactedStandardErrorTail)"
+        )
       }
     }
 
@@ -2646,8 +2654,10 @@
 
       // Case D: Mount cleanup/restoration failures MUST propagate as retryable
       // `.recoveryAuthorizationFailed`, leave the journal at 8 records (NOT 9!),
-      // and allow a subsequent `.retryRecoveryAuthorization` to succeed once cleared!
-      // D1: Busy unmount failure on previously read-only System volume.
+      // preserve the original mount-restoration obligation across retry, and
+      // restore the exact original mount state on the subsequent retry!
+      // D1: Busy unmount failure on originally READ-ONLY System volume -> stays writable
+      //     until retry, then retry restores READ-ONLY state and clears sidecar!
       try resetToRecord8()
       s.disk.systemCurrentlyMounted = true
       s.disk.systemCurrentlyWritable = false
@@ -2666,16 +2676,34 @@
         jAfterD1.records.count, 8,
         "busy unmount failure must NOT advance journal to checkpoint 9"
       )
+      XCTAssertTrue(
+        s.disk.systemCurrentlyMounted && s.disk.systemCurrentlyWritable,
+        "volume remained writable after failed busy unmount"
+      )
+      XCTAssertTrue(
+        FileManager.default.fileExists(atPath: jAfterD1.systemMountRestoreURL.path),
+        "pending mount restoration obligation must be durably persisted across retry"
+      )
       s.disk.failSystemUnmount = false
-      // Recovery retry MUST succeed cleanly once the volume is released!
+      // Recovery retry MUST succeed cleanly AND restore the original READ-ONLY state!
       let retryAfterD1 = try await s.executor.execute(
         s.package, authorization: s.authorization, operation: .retryRecoveryAuthorization)
       XCTAssertEqual(
         try AppleInstallerTrustCore().validateEngineTranscript(retryAfterD1).completion,
         .awaitingRecovery
       )
+      XCTAssertTrue(s.disk.systemCurrentlyMounted)
+      XCTAssertFalse(
+        s.disk.systemCurrentlyWritable,
+        "D1 retry must restore the original read-only mount state preserved across retry"
+      )
+      XCTAssertFalse(
+        FileManager.default.fileExists(atPath: jAfterD1.systemMountRestoreURL.path),
+        "pending mount restoration sidecar must be cleared after verified restoration"
+      )
 
-      // D2: Read-only remount failure leaves volume unmounted -> MUST propagate & stay at 8 records!
+      // D2: Read-only remount failure on originally READ-ONLY System volume leaves volume
+      //     unmounted -> retry preserves READ-ONLY obligation and restores READ-ONLY state!
       try resetToRecord8()
       s.disk.systemCurrentlyMounted = true
       s.disk.systemCurrentlyWritable = false
@@ -2691,9 +2719,25 @@
       let jAfterD2 = try NativeStage1ExecutionJournal(
         workingDirectory: s.workDir, bindingDigest: s.package.bindingDigest)
       XCTAssertEqual(jAfterD2.records.count, 8)
+      XCTAssertFalse(
+        s.disk.systemCurrentlyMounted, "unmount succeeded before read-only remount failed")
+      XCTAssertTrue(FileManager.default.fileExists(atPath: jAfterD2.systemMountRestoreURL.path))
       s.disk.failSystemMountReadOnly = false
+      let retryAfterD2 = try await s.executor.execute(
+        s.package, authorization: s.authorization, operation: .retryRecoveryAuthorization)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(retryAfterD2).completion,
+        .awaitingRecovery
+      )
+      XCTAssertTrue(s.disk.systemCurrentlyMounted)
+      XCTAssertFalse(
+        s.disk.systemCurrentlyWritable,
+        "D2 retry must restore original read-only state even though volume was unmounted at retry entry"
+      )
+      XCTAssertFalse(FileManager.default.fileExists(atPath: jAfterD2.systemMountRestoreURL.path))
 
-      // D3: Unmount returns 0 without clearing MountPoint -> post-restoration state check fails & stays at 8 records!
+      // D3: Unmount returns 0 without clearing MountPoint on originally UNMOUNTED System volume
+      //     -> retry preserves UNMOUNTED obligation and unmounts cleanly!
       try resetToRecord8()
       s.disk.systemCurrentlyMounted = false
       s.disk.systemCurrentlyWritable = false
@@ -2709,7 +2753,19 @@
       let jAfterD3 = try NativeStage1ExecutionJournal(
         workingDirectory: s.workDir, bindingDigest: s.package.bindingDigest)
       XCTAssertEqual(jAfterD3.records.count, 8)
+      XCTAssertTrue(FileManager.default.fileExists(atPath: jAfterD3.systemMountRestoreURL.path))
       s.disk.leaveSystemMountedAfterUnmount = false
+      let retryAfterD3 = try await s.executor.execute(
+        s.package, authorization: s.authorization, operation: .retryRecoveryAuthorization)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(retryAfterD3).completion,
+        .awaitingRecovery
+      )
+      XCTAssertFalse(
+        s.disk.systemCurrentlyMounted,
+        "D3 retry must restore original unmounted state preserved across retry"
+      )
+      XCTAssertFalse(FileManager.default.fileExists(atPath: jAfterD3.systemMountRestoreURL.path))
     }
 
     func testUnflushedRollbackDirectoryForcesDiskUnchangedFalseAndFsyncFailureBlocksCheckpoint7()
