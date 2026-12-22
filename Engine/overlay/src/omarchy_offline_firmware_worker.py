@@ -1586,34 +1586,52 @@ def _build_deterministic_fallback_tar_gz(members: dict[str, bytes]) -> bytes:
         normalized_items.append((normalized, payload, target))
 
     tar_format = tarfile.PAX_FORMAT if needs_pax else tarfile.USTAR_FORMAT
-    tar_buf = io.BytesIO()
-    with tarfile.open(fileobj=tar_buf, mode="w", format=tar_format) as archive:
-        for normalized, payload, target in normalized_items:
-            info = tarfile.TarInfo(name=normalized)
-            info.mode = 0o644
-            info.uid = 0
-            info.gid = 0
-            info.uname = ""
-            info.gname = ""
-            info.mtime = 0
-            if target is not None:
-                info.type = tarfile.LNKTYPE
-                info.linkname = target
-                info.size = 0
-                archive.addfile(info)
-            else:
-                info.type = tarfile.REGTYPE
-                info.size = len(payload)
-                archive.addfile(info, io.BytesIO(payload))
-    tar_bytes = tar_buf.getvalue()
-    if len(tar_bytes) > MAX_FALLBACK_ARCHIVE_BYTES:
-        raise OfflineWorkerError(
-            "invalid_firmware_output",
-            f"{FALLBACK_ARCHIVE_OUTPUT} uncompressed tar exceeds {MAX_FALLBACK_ARCHIVE_BYTES} bytes",
-        )
+
+    class _BoundedTarWriteProxy:
+        """Stream TAR bytes directly into gzip while enforcing the uncompressed limit."""
+
+        def __init__(self, wrapped: gzip.GzipFile, limit: int) -> None:
+            self._wrapped = wrapped
+            self._limit = limit
+            self.bytes_written = 0
+
+        def write(self, data: bytes | bytearray | memoryview) -> int:
+            chunk_len = len(data)
+            if self.bytes_written + chunk_len > self._limit:
+                raise OfflineWorkerError(
+                    "invalid_firmware_output",
+                    f"{FALLBACK_ARCHIVE_OUTPUT} uncompressed tar exceeds {self._limit} bytes",
+                )
+            self.bytes_written += chunk_len
+            return self._wrapped.write(data)
+
+        def flush(self) -> None:
+            self._wrapped.flush()
+
+        def tell(self) -> int:
+            return self.bytes_written
+
     gz_buf = io.BytesIO()
     with gzip.GzipFile(filename="", mode="wb", fileobj=gz_buf, mtime=0) as gz:
-        gz.write(tar_bytes)
+        bounded_stream = _BoundedTarWriteProxy(gz, MAX_FALLBACK_ARCHIVE_BYTES)
+        with tarfile.open(fileobj=bounded_stream, mode="w", format=tar_format) as archive:
+            for normalized, payload, target in normalized_items:
+                info = tarfile.TarInfo(name=normalized)
+                info.mode = 0o644
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                info.mtime = 0
+                if target is not None:
+                    info.type = tarfile.LNKTYPE
+                    info.linkname = target
+                    info.size = 0
+                    archive.addfile(info)
+                else:
+                    info.type = tarfile.REGTYPE
+                    info.size = len(payload)
+                    archive.addfile(info, io.BytesIO(payload))
     return gz_buf.getvalue()
 
 

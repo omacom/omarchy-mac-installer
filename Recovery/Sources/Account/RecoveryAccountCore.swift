@@ -711,7 +711,8 @@ public enum RecoveryAccountInstaller {
     target: RecoveryAccountTarget,
     read: (URL, Int) throws -> Data = protectedRead,
     reconcileBootable: (URL) throws -> Void = {
-      try RecoveryVersionMetadata.reconcileVolumeBootable(system: $0)
+      try RecoveryVersionMetadata.reconcileVolumeBootable(
+        system: $0, allowStartupDiskHandoff: true)
     }
   ) throws {
     let pending = ctx.state.deletingLastPathComponent().appendingPathComponent(
@@ -897,7 +898,8 @@ public enum RecoveryAccountInstaller {
       if committed { throw original }
       do {
         try transaction.restore()
-        try RecoveryVersionMetadata.reconcileVolumeBootable(system: ctx.system)
+        try RecoveryVersionMetadata.reconcileVolumeBootable(
+          system: ctx.system, allowStartupDiskHandoff: true)
         try FileManager.default.removeItem(at: pending)
       } catch {
         throw AccountSetupFailure(

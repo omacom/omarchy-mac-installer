@@ -32,12 +32,19 @@ public enum RecoveryVersionMetadata {
       "Cannot inspect stub metadata file \(url.lastPathComponent) (errno \(errno)).")
   }
 
-  public static func reconcileVolumeBootable(system: URL) throws {
-    try reconcileVolumeBootable(system: system, setBootable: setVolumeBootable)
+  public static func reconcileVolumeBootable(
+    system: URL,
+    allowStartupDiskHandoff: Bool = false
+  ) throws {
+    try reconcileVolumeBootable(
+      system: system,
+      allowStartupDiskHandoff: allowStartupDiskHandoff,
+      setBootable: setVolumeBootable)
   }
 
   static func reconcileVolumeBootable(
     system: URL,
+    allowStartupDiskHandoff: Bool = false,
     setBootable: (URL, Bool) throws -> Void = setVolumeBootable
   ) throws {
     let markerPresent = try regularFilePresence(
@@ -54,6 +61,12 @@ public enum RecoveryVersionMetadata {
     if markerPresent && hiddenVersion {
       try setBootable(system, false)
     } else if !markerPresent && visibleVersion {
+      try setBootable(system, true)
+    } else if allowStartupDiskHandoff && markerPresent && visibleVersion {
+      // Deferred account setup calls `prepareStartupDiskHandoff` (SystemVersion.plist
+      // visible + VolBootable = true while `.IAPhysicalMedia` stays armed). Restore that
+      // exact state so retries are never blocked; RecoveryShutdownGuard still hides
+      // SystemVersion.plist and clears VolBootable before any shutdown.
       try setBootable(system, true)
     } else {
       throw AccountSetupFailure(

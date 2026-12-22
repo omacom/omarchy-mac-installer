@@ -808,28 +808,34 @@
       try RecoveryVersionMetadata.reconcileVolumeBootable(system: root, setBootable: record)
       XCTAssertEqual(calls, [false])
 
-      // Armed + visible -> throws without calling setBootable.
+      // Armed + visible -> throws when Startup Disk handoff is disallowed; restores true when allowed.
       try fm.moveItem(at: hidden, to: visible)
       XCTAssertThrowsError(
         try RecoveryVersionMetadata.reconcileVolumeBootable(system: root, setBootable: record))
       XCTAssertEqual(calls, [false])
+      try RecoveryVersionMetadata.reconcileVolumeBootable(
+        system: root, allowStartupDiskHandoff: true, setBootable: record)
+      XCTAssertEqual(calls, [false, true])
 
       // Disarmed + visible -> true.
       try fm.removeItem(at: marker)
       try RecoveryVersionMetadata.reconcileVolumeBootable(system: root, setBootable: record)
-      XCTAssertEqual(calls, [false, true])
+      XCTAssertEqual(calls, [false, true, true])
 
-      // Disarmed + hidden -> throws without calling setBootable.
+      // Disarmed + hidden -> throws even when allowStartupDiskHandoff is true.
       try fm.moveItem(at: visible, to: hidden)
       XCTAssertThrowsError(
         try RecoveryVersionMetadata.reconcileVolumeBootable(system: root, setBootable: record))
-      XCTAssertEqual(calls, [false, true])
+      XCTAssertThrowsError(
+        try RecoveryVersionMetadata.reconcileVolumeBootable(
+          system: root, allowStartupDiskHandoff: true, setBootable: record))
+      XCTAssertEqual(calls, [false, true, true])
 
       // Both plists present -> throws without calling setBootable.
       try Data("v".utf8).write(to: visible)
       XCTAssertThrowsError(
         try RecoveryVersionMetadata.reconcileVolumeBootable(system: root, setBootable: record))
-      XCTAssertEqual(calls, [false, true])
+      XCTAssertEqual(calls, [false, true, true])
 
       // Symlink marker -> throws without calling setBootable.
       try fm.removeItem(at: hidden)
@@ -838,7 +844,7 @@
       try fm.createSymbolicLink(at: marker, withDestinationURL: symTarget)
       XCTAssertThrowsError(
         try RecoveryVersionMetadata.reconcileVolumeBootable(system: root, setBootable: record))
-      XCTAssertEqual(calls, [false, true])
+      XCTAssertEqual(calls, [false, true, true])
 
       // Setter failure propagates.
       try fm.removeItem(at: marker)
@@ -1025,6 +1031,91 @@
             system: sys, setBootable: { _, b in bootableCalls.append(b) })
         })
       XCTAssertEqual(bootableCalls, [false])
+      XCTAssertFalse(fm.fileExists(atPath: pending.path))
+    }
+
+    func testResumeFinalizationAllowsStartupDiskHandoffRollbackAndClearsPendingJournal() throws {
+      let fm = FileManager.default
+      let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      defer { try? fm.removeItem(at: root) }
+      let system = root.appendingPathComponent("system", isDirectory: true)
+      let data = root.appendingPathComponent("data", isDirectory: true)
+      let preboot = root.appendingPathComponent("preboot", isDirectory: true)
+      let core = system.appendingPathComponent("System/Library/CoreServices", isDirectory: true)
+      let installState = system.appendingPathComponent("Aurora/Recovery/State", isDirectory: true)
+      let pointerDir = system.appendingPathComponent("Aurora/Recovery", isDirectory: true)
+      let stateDir = data.appendingPathComponent(RecoveryAccountInstaller.stateRelativePath)
+        .deletingLastPathComponent()
+      let dbUsers = data.appendingPathComponent(
+        "private/var/db/dslocal/nodes/Default/users", isDirectory: true)
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy",
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444"
+      )
+      let metadata = preboot.appendingPathComponent(
+        "\(target.groupUUID)/var/db", isDirectory: true)
+      for dir in [core, installState, pointerDir, stateDir, dbUsers, metadata] {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+      }
+      let ctx = RecoveryAccountInstaller.Context(
+        target: target, system: system, data: data, preboot: preboot)
+      let username = "owner"
+      let files: [URL] =
+        [
+          "AdminUserRecoveryInfo.plist", "AllUsersInfo.plist", "CryptoUserInfo.plist",
+          "secureaccesstoken.plist",
+        ].map { metadata.appendingPathComponent($0) }
+        + [
+          dbUsers.appendingPathComponent("\(username).plist"),
+          ctx.state,
+          system.appendingPathComponent(RecoveryAccountInstaller.pointerRelativePath),
+          core.appendingPathComponent("SystemVersion.plist"),
+          core.appendingPathComponent("SystemVersion-disabled.plist"),
+          system.appendingPathComponent(".IAPhysicalMedia"),
+          system.appendingPathComponent("IAPhysicalMedia-disabled.plist"),
+          installState.appendingPathComponent("installation.json"),
+        ]
+      // Deferred account setup after `prepareStartupDiskHandoff`: SystemVersion.plist
+      // visible AND `.IAPhysicalMedia` still present.
+      try Data("visible".utf8).write(to: core.appendingPathComponent("SystemVersion.plist"))
+      try Data("marker".utf8).write(to: system.appendingPathComponent(".IAPhysicalMedia"))
+      let backupDirName = "finalize-\(UUID().uuidString)"
+      let backupDir = stateDir.appendingPathComponent(backupDirName)
+      _ = try RecoveryFileTransaction(directory: backupDir, files: files)
+      let pending = stateDir.appendingPathComponent("finalize.pending.json")
+      let journal: [String: Any] = [
+        "target": [
+          "volumeName": target.volumeName,
+          "systemUUID": target.systemUUID,
+          "dataUUID": target.dataUUID,
+          "groupUUID": target.groupUUID,
+          "prebootUUID": target.prebootUUID,
+        ],
+        "username": username,
+        "directory": backupDirName,
+        "files": files.map(\.path),
+      ]
+      try RecoveryFileTransaction.write(
+        JSONSerialization.data(withJSONObject: journal), to: pending)
+
+      // Simulate interruption after removing `.IAPhysicalMedia` before commit.
+      try fm.removeItem(at: system.appendingPathComponent(".IAPhysicalMedia"))
+
+      var bootableCalls = [Bool]()
+      try RecoveryAccountInstaller.resumeFinalization(
+        ctx, target: target, read: fixtureRead,
+        reconcileBootable: { sys in
+          try RecoveryVersionMetadata.reconcileVolumeBootable(
+            system: sys, allowStartupDiskHandoff: true,
+            setBootable: { _, b in bootableCalls.append(b) })
+        })
+      XCTAssertEqual(bootableCalls, [true])
+      XCTAssertTrue(fm.fileExists(atPath: system.appendingPathComponent(".IAPhysicalMedia").path))
+      XCTAssertTrue(
+        fm.fileExists(atPath: core.appendingPathComponent("SystemVersion.plist").path))
       XCTAssertFalse(fm.fileExists(atPath: pending.path))
     }
   }
