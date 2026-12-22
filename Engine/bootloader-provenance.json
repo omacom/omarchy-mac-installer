@@ -121,6 +121,16 @@
         "path": "Recovery/Native/account-command.h",
         "size_bytes": 454,
         "sha256": "456b72663e289fbf17dddbe7a77dce74fe3b80d07f8bf1146f2a1494b89b23ad"
+      },
+      {
+        "path": "Recovery/Native/volume-bootable.c",
+        "size_bytes": 2483,
+        "sha256": "f9eca95df067849710d9c057363a0feb6c90805ece5ac450a19cc07112f9a6da"
+      },
+      {
+        "path": "Recovery/Native/volume-bootable.h",
+        "size_bytes": 463,
+        "sha256": "dcc672ac52e6d0c038e5fe5818dc04f00f52a3f6ed60b15a4cddf30ae5da63ef"
       }
     ],
     "forbidden_account_core_imports": [

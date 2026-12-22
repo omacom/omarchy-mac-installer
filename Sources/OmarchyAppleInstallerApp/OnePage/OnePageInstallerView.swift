@@ -167,7 +167,8 @@ struct OnePageInstallerView: View {
   private func recheck() async {
     await session.inspect()
     let channelRefresh = Task { await session.refreshChannelAvailability() }
-    if case .welcome = session.phase {
+    if case .welcome(let seen) = session.phase {
+      host = seen
       await session.continueToPlan()
     }
     await channelRefresh.value
@@ -183,7 +184,7 @@ struct OnePageInstallerView: View {
 
   @ViewBuilder
   private var header: some View {
-    if let host {
+    if let host = host ?? session.lastHost {
       HStack(spacing: Space.s + Space.xxs) {
         Text(host.header(chosenOmarchyBytes: chosenOmarchyBytes))
           .font(OmarchyTheme.eyebrow)
@@ -692,7 +693,6 @@ struct OnePageInstallerView: View {
   private var pendingRecoveryHandoff: HandoffDisplay? {
     guard let target = session.recoveryAccount?.target else { return nil }
     let guide = session.powerButtonGuide
-    let entryPath = session.recoveryEntryPath
     if session.recoveryAccountDeferred {
       guard session.showsRecoveryAccountSetup else { return nil }
       let resuming = session.recoveryAccountStarted
@@ -703,16 +703,14 @@ struct OnePageInstallerView: View {
         steps: PlainLanguage.recoveryAccountSteps(
           volumeName: target.volumeName,
           holdInstruction: guide.holdInstruction,
-          resuming: resuming,
-          entryPath: entryPath),
+          resuming: resuming),
         warning: nil)
     }
     return HandoffDisplay(
       headline: "Finish the installation in Recovery",
       steps: PlainLanguage.pendingRecoverySteps(
         volumeName: target.volumeName,
-        holdInstruction: guide.holdInstruction,
-        entryPath: entryPath),
+        holdInstruction: guide.holdInstruction),
       warning: "Don’t restart normally yet: unfinished setup can cause a boot loop.")
   }
 

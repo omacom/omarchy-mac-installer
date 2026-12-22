@@ -1552,8 +1552,10 @@ def _build_deterministic_fallback_tar_gz(members: dict[str, bytes]) -> bytes:
     """
     if not members:
         raise OfflineWorkerError("invalid_firmware_output", "fallback archive has no members")
-    normalized_items: list[tuple[str, bytes]] = []
+    normalized_items: list[tuple[str, bytes, str | None]] = []
     seen_names: set[str] = set()
+    canonical_path_by_sha256: dict[str, str] = {}
+    unique_payload_bytes = 0
     needs_pax = False
     for name in sorted(members):
         normalized = _normalize_archive_member_path(name, FALLBACK_ARCHIVE_OUTPUT)
@@ -1568,25 +1570,50 @@ def _build_deterministic_fallback_tar_gz(members: dict[str, bytes]) -> bytes:
                 f"duplicate normalized member in fallback archive: {normalized}",
             )
         seen_names.add(normalized)
-        if len(normalized.encode("utf-8")) > 100:
+        payload = members[name]
+        digest = hashlib.sha256(payload).hexdigest()
+        target = canonical_path_by_sha256.get(digest)
+        if target is None:
+            unique_payload_bytes += len(payload)
+            if unique_payload_bytes > MAX_FALLBACK_ARCHIVE_BYTES:
+                raise OfflineWorkerError(
+                    "invalid_firmware_output",
+                    f"{FALLBACK_ARCHIVE_OUTPUT} uncompressed tar exceeds {MAX_FALLBACK_ARCHIVE_BYTES} bytes",
+                )
+            canonical_path_by_sha256[digest] = normalized
+        if len(normalized.encode("utf-8")) > 100 or (target is not None and len(target.encode("utf-8")) > 100):
             needs_pax = True
-        normalized_items.append((normalized, members[name]))
+        normalized_items.append((normalized, payload, target))
 
     tar_format = tarfile.PAX_FORMAT if needs_pax else tarfile.USTAR_FORMAT
-    gz_buf = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=gz_buf, mtime=0) as gz:
-        with tarfile.open(fileobj=gz, mode="w", format=tar_format) as archive:
-            for normalized, payload in normalized_items:
-                info = tarfile.TarInfo(name=normalized)
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w", format=tar_format) as archive:
+        for normalized, payload, target in normalized_items:
+            info = tarfile.TarInfo(name=normalized)
+            info.mode = 0o644
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            info.mtime = 0
+            if target is not None:
+                info.type = tarfile.LNKTYPE
+                info.linkname = target
+                info.size = 0
+                archive.addfile(info)
+            else:
                 info.type = tarfile.REGTYPE
                 info.size = len(payload)
-                info.mode = 0o644
-                info.uid = 0
-                info.gid = 0
-                info.uname = ""
-                info.gname = ""
-                info.mtime = 0
                 archive.addfile(info, io.BytesIO(payload))
+    tar_bytes = tar_buf.getvalue()
+    if len(tar_bytes) > MAX_FALLBACK_ARCHIVE_BYTES:
+        raise OfflineWorkerError(
+            "invalid_firmware_output",
+            f"{FALLBACK_ARCHIVE_OUTPUT} uncompressed tar exceeds {MAX_FALLBACK_ARCHIVE_BYTES} bytes",
+        )
+    gz_buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=gz_buf, mtime=0) as gz:
+        gz.write(tar_bytes)
     return gz_buf.getvalue()
 
 

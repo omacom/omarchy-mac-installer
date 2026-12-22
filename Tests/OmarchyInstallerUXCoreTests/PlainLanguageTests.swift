@@ -416,90 +416,43 @@
       XCTAssertEqual(PlainLanguage.recoverySteps(for: []), steps)
     }
 
-    func testRecoveryEntryPathSwitchesToOptionsTerminalAtMBoot20457() {
-      XCTAssertEqual(RecoveryEntryPath.forSystemFirmwareVersion(nil), .startupDisk)
-      XCTAssertEqual(RecoveryEntryPath.forSystemFirmwareVersion(""), .startupDisk)
-      XCTAssertEqual(RecoveryEntryPath.forSystemFirmwareVersion("20457.41.3"), .startupDisk)
-      XCTAssertEqual(RecoveryEntryPath.forSystemFirmwareVersion("mBoot-20457abc"), .startupDisk)
-      XCTAssertEqual(
-        RecoveryEntryPath.forSystemFirmwareVersion("iBoot-11881.140.96"), .startupDisk)
-      XCTAssertEqual(
-        RecoveryEntryPath.forSystemFirmwareVersion("mBoot-18000.161.10"), .startupDisk)
-      XCTAssertEqual(
-        RecoveryEntryPath.forSystemFirmwareVersion("mBoot-20456.99.9"), .startupDisk)
-      XCTAssertEqual(
-        RecoveryEntryPath.forSystemFirmwareVersion("mBoot-20457.0.0"), .optionsTerminal)
-      XCTAssertEqual(
-        RecoveryEntryPath.forSystemFirmwareVersion("mBoot-20457.41.3"), .optionsTerminal)
-      XCTAssertEqual(
-        RecoveryEntryPath.forSystemFirmwareVersion("mBoot-20457.41.3~1"), .optionsTerminal)
-      XCTAssertEqual(
-        RecoveryEntryPath.forSystemFirmwareVersion("mBoot-21000.1.0"), .optionsTerminal)
-      XCTAssertEqual(
-        RecoveryEntryPath.forSystemFirmwareVersion("  iBoot-20457.1.0\n"), .optionsTerminal)
-    }
-
-    func testOptionsTerminalRecoveryStepsGuideDirectlyToOptionsAndSetupLauncher() throws {
+    func testRecoveryStepsAlwaysUseDirectStartupDiskGuidance() throws {
       let steps = PlainLanguage.recoverySteps(
-        for: ["enterOneTrueRecovery", "authenticateMachineOwner"],
-        entryPath: .optionsTerminal
+        for: ["enterOneTrueRecovery", "authenticateMachineOwner"]
       )
       XCTAssertEqual(steps.count, 3)
       XCTAssertEqual(steps.map(\.number), [1, 2, 3])
-      XCTAssertEqual(steps[2].title, "Open Options and finish installation")
+      XCTAssertEqual(steps[2].title, "Finish installation")
       let detail = try XCTUnwrap(steps[2].detail)
-      XCTAssertTrue(detail.contains("Choose Options (not Omarchy)"))
-      XCTAssertTrue(detail.contains("Utilities → Terminal"))
-      XCTAssertTrue(detail.contains("/Volumes/Omarchy/setup"))
-      XCTAssertTrue(detail.contains("diskutil mount Omarchy"))
+      XCTAssertEqual(
+        detail,
+        "Choose Omarchy, click Continue, then sign in with your macOS account."
+      )
+      XCTAssertFalse(detail.contains("Options (not"))
+      XCTAssertFalse(detail.contains("Utilities → Terminal"))
 
       let spaced = PlainLanguage.pendingRecoverySteps(
         volumeName: "Omarchy Disk",
-        holdInstruction: "Hold the power button.",
-        entryPath: .optionsTerminal
+        holdInstruction: "Hold the power button."
       )
       XCTAssertEqual(spaced.count, 3)
       XCTAssertEqual(
         spaced[2].title,
-        "Choose Options (not Omarchy Disk), click Continue, and sign in if asked."
+        "Choose “Omarchy Disk”, click Continue, then sign in with your macOS account."
       )
-      XCTAssertEqual(
-        spaced[2].detail,
-        "Open Utilities → Terminal and run '/Volumes/Omarchy Disk/setup' (if not mounted yet, run diskutil mount 'Omarchy Disk' first)."
-      )
-
-      let reserved = PlainLanguage.pendingRecoverySteps(
-        volumeName: "readOnly",
-        holdInstruction: "Hold the power button.",
-        entryPath: .optionsTerminal
-      )
-      XCTAssertEqual(
-        reserved[2].detail,
-        "Open Utilities → Terminal and run /Volumes/readOnly/setup (if not mounted yet, mount the Omarchy volume first)."
-      )
-
-      for invalidName in ["../bad", ".", ".."] {
-        let invalid = PlainLanguage.pendingRecoverySteps(
-          volumeName: invalidName,
-          holdInstruction: "Hold the power button.",
-          entryPath: .optionsTerminal
-        )
-        XCTAssertEqual(
-          invalid[2].detail,
-          "Open Utilities → Terminal and run /Volumes/Omarchy/setup (if not mounted yet, mount the Omarchy volume first).",
-          "invalid volume name \(invalidName) must never emit diskutil mount \(invalidName)"
-        )
-      }
+      XCTAssertNil(spaced[2].detail)
 
       let accountSteps = PlainLanguage.recoveryAccountSteps(
         volumeName: "Omarchy",
         holdInstruction: "Hold the power button.",
-        resuming: false,
-        entryPath: .optionsTerminal
+        resuming: false
       )
       XCTAssertEqual(accountSteps.count, 4)
-      XCTAssertTrue(accountSteps[2].title.contains("Options (not Omarchy)"))
-      XCTAssertTrue(try XCTUnwrap(accountSteps[2].detail).contains("/Volumes/Omarchy/setup"))
+      XCTAssertEqual(
+        accountSteps[2].title,
+        "Choose “Omarchy”, click Continue, then sign in with your macOS account."
+      )
+      XCTAssertNil(accountSteps[2].detail)
       XCTAssertTrue(accountSteps[3].title.contains("Create Recovery Account"))
     }
 

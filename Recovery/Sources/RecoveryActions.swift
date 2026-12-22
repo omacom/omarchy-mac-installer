@@ -533,8 +533,9 @@ enum RecoveryActions {
         },
         finalize: {
           progress(0.85, "Finishing installation")
-          // Keep autolaunch until both version metadata and receipt are durable.
-          try RecoveryVersionMetadata.showForStartupDisk(system: volume)
+          // Keep autolaunch and VolBootable cleared until both version metadata
+          // and the installation receipt are durable and `.IAPhysicalMedia` is gone.
+          try RecoveryVersionMetadata.showForStartupDisk(system: volume, updateBootable: false)
           try RecoveryFileTransaction.flushDirectory(core)
           try RecoveryFileTransaction.write(
             try JSONSerialization.data(
@@ -544,11 +545,12 @@ enum RecoveryActions {
                 "nestedVirtualization": selection.nestedVirtualization, "status": "installed",
                 "recoveryAccountRequired": true, "operation": operation.path,
               ], options: [.prettyPrinted, .sortedKeys]), to: receipt)
-          if fm.fileExists(atPath: marker.path) {
+          if try RecoveryVersionMetadata.regularFilePresence(at: marker) {
             try RecoveryFileTransaction.write(Data(contentsOf: marker), to: disabledMarker)
             try fm.removeItem(at: marker)
             try RecoveryFileTransaction.flushDirectory(volume)
           }
+          try RecoveryVersionMetadata.setVolumeBootable(system: volume, bootable: true)
         },
         commit: {
           try transaction.commit(relocated: [
@@ -650,6 +652,21 @@ enum RecoveryActions {
             owner: owner, password: password)
         },
         shutDown: {
+          try RecoveryShutdownGuard.prepareInitialRecoveryBeforeShutdown(
+            volume: volume,
+            getBootable: { target in
+              var isBootable: Int32 = 0
+              guard omarchy_recovery_get_apfs_volume_bootable(target.path, &isBootable) == 0 else {
+                return nil
+              }
+              return isBootable != 0
+            },
+            remountWritable: { target in
+              try run("/sbin/mount", ["-u", "-w", target.path])
+            },
+            hideForInitialRecovery: { target in
+              try RecoveryVersionMetadata.hideForInitialRecovery(system: target)
+            })
           try run("/sbin/shutdown", ["-h", "now"])
         })
     } catch RecoveryBootRepair.Failure.selectionNotVerified {

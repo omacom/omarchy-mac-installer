@@ -117,7 +117,10 @@
     private static func resumeAppUpdate(
       system: URL,
       target: RecoveryAccountTarget,
-      protectedRead: (URL, Int) throws -> Data = RecoveryAccountInstaller.protectedRead
+      protectedRead: (URL, Int) throws -> Data = RecoveryAccountInstaller.protectedRead,
+      reconcileVolumeBootable: (URL) throws -> Void = {
+        try RecoveryVersionMetadata.reconcileVolumeBootable(system: $0)
+      }
     ) throws {
       let fm = FileManager.default
       let state = system.appendingPathComponent("Aurora/Recovery/State")
@@ -145,6 +148,7 @@
       let status = try? Data(contentsOf: snapshot.appendingPathComponent("status"))
       if status != Data("committed\n".utf8) {
         try transaction.restore()
+        try reconcileVolumeBootable(system)
         if let backupName = journal.backup {
           let backup = system.appendingPathComponent("Aurora/Recovery/AppBackups/" + backupName)
           let destination = system.appendingPathComponent(
@@ -369,6 +373,7 @@
       var signatureVerifier: any BundleCodeSigningVerifying
       var protectedRead: (URL, Int) throws -> Data
       var hideForInitialRecovery: (URL) throws -> Void
+      var reconcileVolumeBootable: (URL) throws -> Void
       var hostFirmwareIdentity: () -> (deviceIdentifier: String, chipID: UInt64)?
       var walkOptions: RecoveryBundleInventory.WalkOptions
       var requireVolumesMountPrefix: Bool
@@ -380,6 +385,9 @@
         signatureVerifier: LiveCodesignBundleVerifier(),
         protectedRead: { try RecoveryAccountInstaller.protectedRead($0, limit: $1) },
         hideForInitialRecovery: { try RecoveryVersionMetadata.hideForInitialRecovery(system: $0) },
+        reconcileVolumeBootable: {
+          try RecoveryVersionMetadata.reconcileVolumeBootable(system: $0)
+        },
         hostFirmwareIdentity: {
           guard let profile = try? IOKitHostFirmwareReader().read(),
             let deviceID = try? profile.normalizedDeviceIdentifier()
@@ -482,7 +490,9 @@
       let system = URL(fileURLWithPath: mount, isDirectory: true)
       let destination = system.appendingPathComponent(
         InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
-      try resumeAppUpdate(system: system, target: target, protectedRead: operations.protectedRead)
+      try resumeAppUpdate(
+        system: system, target: target, protectedRead: operations.protectedRead,
+        reconcileVolumeBootable: operations.reconcileVolumeBootable)
       let configuration = try operations.protectedRead(
         RecoveryInstallData.configuration(
           system: system, appName: InstallerProductIdentity.recoveryAppBundleName), 65536)
@@ -573,7 +583,8 @@
           try resumeAppUpdate(
             system: system,
             target: target,
-            protectedRead: operations.protectedRead
+            protectedRead: operations.protectedRead,
+            reconcileVolumeBootable: operations.reconcileVolumeBootable
           )
           throw original
         }
@@ -656,7 +667,9 @@
         try finishAppUpdateTransaction(pending: pending, snapshot: snapshot, state: state)
       } catch {
         let original = error
-        try resumeAppUpdate(system: system, target: target, protectedRead: operations.protectedRead)
+        try resumeAppUpdate(
+          system: system, target: target, protectedRead: operations.protectedRead,
+          reconcileVolumeBootable: operations.reconcileVolumeBootable)
         throw original
       }
       // Publish the convenience Terminal launcher only after the app update
@@ -711,6 +724,7 @@
     ) throws {
       let fm = FileManager.default
       let receipt = system.appendingPathComponent(recoveryReceiptPath)
+      let markerURL = system.appendingPathComponent(".IAPhysicalMedia")
       if let bytes = try? operations.protectedRead(receipt, 65536),
         let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
         value["recoveryAccountDeferred"] as? Bool == true
@@ -722,8 +736,24 @@
             as? [String: Any],
           launch["AppName"] as? String == InstallerProductIdentity.recoveryAppBundleName
         else { throw AccountSetupFailure("The deferred Recovery launcher is unavailable.") }
-        try RecoveryFileTransaction.write(
-          saved, to: system.appendingPathComponent(".IAPhysicalMedia"))
+        try RecoveryFileTransaction.write(saved, to: markerURL)
+      }
+      // Always normalize an active `.IAPhysicalMedia` (deferred or pre-existing) to 0644.
+      let markerFD = Darwin.open(markerURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      if markerFD >= 0 {
+        defer { _ = Darwin.close(markerFD) }
+        var markerStat = stat()
+        guard fstat(markerFD, &markerStat) == 0,
+          (markerStat.st_mode & S_IFMT) == S_IFREG
+        else {
+          throw AccountSetupFailure("The Recovery launcher is not a regular file.")
+        }
+        guard fchmod(markerFD, 0o644) == 0 else {
+          throw AccountSetupFailure("Cannot set permissions on the Recovery launcher.")
+        }
+      } else if errno != ENOENT {
+        throw AccountSetupFailure(
+          "Cannot inspect the Recovery launcher (errno \(errno)).")
       }
       let movesVersion =
         fm.fileExists(atPath: files[0].path)

@@ -1009,8 +1009,11 @@
   /// 4. `AppleStubBuilder.prepareForStep2(systemMount:)`
   public struct LiveStartupDiskBlesser: StartupDiskBlessing, Sendable {
     public static let blessTimeout: TimeInterval = 120
+    private let mountController: any StubMountControlling
 
-    public init() {}
+    public init(mountController: any StubMountControlling = LiveStubMountController()) {
+      self.mountController = mountController
+    }
 
     public func blessAndPrepareForStep2(
       systemVolumeIdentifier: String,
@@ -1018,7 +1021,8 @@
       recoveryTarget: RecoveryAccountTarget,
       authorization: MachineOwnerAuthorization
     ) throws {
-      try AppleStubBuilder.prepareForBless(systemMount: systemMountURL)
+      try AppleStubBuilder.prepareForBless(
+        systemMount: systemMountURL, mountController: mountController)
       try runBlessWithStdinPassword(
         systemVolumeIdentifier: systemVolumeIdentifier,
         username: authorization.username,
@@ -1029,7 +1033,8 @@
       } catch {
         throw NativeStage1LiveAdapterError.startupSelectionUnverified(error.localizedDescription)
       }
-      try AppleStubBuilder.prepareForStep2(systemMount: systemMountURL)
+      try AppleStubBuilder.prepareForStep2(
+        systemMount: systemMountURL, mountController: mountController)
     }
 
     private func runBlessWithStdinPassword(

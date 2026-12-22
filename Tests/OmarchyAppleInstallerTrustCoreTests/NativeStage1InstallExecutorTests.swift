@@ -776,8 +776,34 @@
       }
     }
 
+    private final class MockBlessMountController: StubMountControlling, @unchecked Sendable {
+      var bootableCalls: [(path: String, bootable: Bool)] = []
+
+      func setAPFSVolumeBootable(mountPath: URL, bootable: Bool) throws {
+        bootableCalls.append((mountPath.path, bootable))
+      }
+
+      func isAPFSVolumeBootable(mountPath: URL) throws -> Bool {
+        bootableCalls.last { $0.path == mountPath.path }?.bootable ?? false
+      }
+
+      func setImmutableFlag(at url: URL, immutable: Bool) throws {}
+      func setFinderCustomIconFlag(at directoryURL: URL) throws {}
+      func attachDiskImage(
+        imageURL: URL, mountPoint: URL, readOnly: Bool
+      ) throws -> StubAttachedDiskImage { fatalError("unused") }
+      func detachDiskImage(mountPoint: URL, force: Bool) throws {}
+      func statDeviceIdentity(at url: URL) throws -> StubPathDeviceIdentity? {
+        fatalError("unused")
+      }
+      func statMountedVolumeIdentity(atFD fd: Int32) throws -> StubMountedVolumeIdentity {
+        fatalError("unused")
+      }
+    }
+
     private final class MockStartupDiskBlesser: StartupDiskBlessing, @unchecked Sendable {
       let disk: StatefulDiskMock
+      let mountController = MockBlessMountController()
       var callCount = 0
       var shouldFail = false
       var observedMountedWritableDuringBless = false
@@ -796,8 +822,10 @@
         if shouldFail {
           throw NativeStage1LiveAdapterError.blessFailed(status: 77)
         }
-        try AppleStubBuilder.prepareForBless(systemMount: systemMountURL)
-        try AppleStubBuilder.prepareForStep2(systemMount: systemMountURL)
+        try AppleStubBuilder.prepareForBless(
+          systemMount: systemMountURL, mountController: mountController)
+        try AppleStubBuilder.prepareForStep2(
+          systemMount: systemMountURL, mountController: mountController)
       }
     }
 
@@ -1484,6 +1512,7 @@
 
       XCTAssertEqual(s.fallback.callCount, 0)
       XCTAssertEqual(s.blesser.callCount, 1)
+      XCTAssertEqual(s.blesser.mountController.bootableCalls.map(\.bootable), [true, false])
 
       let validated = try AppleInstallerTrustCore().validateEngineTranscript(transcript)
       XCTAssertEqual(validated.completion, .awaitingRecovery)

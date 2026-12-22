@@ -155,7 +155,7 @@
     private var installStartedAt = Date()
     /// The last successfully inspected host, kept so a re-plan that surfaces
     /// an existing install can still name the Mac it refused.
-    private var lastHost: HostDisplay?
+    public private(set) var lastHost: HostDisplay?
     private var lastOmarchyBytes: UInt64?
     private var lastPrepared: (plan: PlanDisplay, update: AssetProgressUpdate)?
     /// The approved plan the engine refused before changing the disk, kept so
@@ -838,10 +838,6 @@
     public func openStartupDisk() -> Bool { environment.openStartupDisk() }
 
     public var powerButtonGuide: MacPowerButtonGuide { lastHost?.powerButtonGuide ?? .generic }
-
-    public var recoveryEntryPath: RecoveryEntryPath {
-      lastHost?.recoveryEntryPath ?? .startupDisk
-    }
 
     public func prepareRecoveryHandoffAndShutdown() async throws -> Bool {
       guard !isBusy else { return false }

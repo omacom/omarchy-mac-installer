@@ -2221,6 +2221,19 @@ class TestCloseFailureAndCeilingAlignment(unittest.TestCase):
             self.assertEqual(rc_bad, 2)
             self.assertEqual(os.listdir(output_bad), [])
 
+    def test_fallback_archive_rejects_oversized_uncompressed_tar_even_when_gzip_small(self):
+        # Payload bytes fit inside MAX_FALLBACK_ARCHIVE_BYTES, but tar headers +
+        # end-of-archive blocks push the finalized uncompressed tar over the limit
+        # even though the gzipped archive is tiny.
+        limit = 4096
+        with unittest.mock.patch.object(worker, "MAX_FALLBACK_ARCHIVE_BYTES", limit):
+            with self.assertRaises(worker.OfflineWorkerError) as ctx:
+                worker._build_deterministic_fallback_tar_gz(
+                    {"firmware/wifi/zeros.bin": b"\x00" * (limit - 256)}
+                )
+        self.assertEqual(ctx.exception.code, "invalid_firmware_output")
+        self.assertIn("uncompressed tar exceeds", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,6 @@ import OmarchyInstallerUXCore
 final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable {
   private let lock = NSLock()
   private var hostInspection: AppleSiliconHostInspection?
-  private var hostFirmware: HostFirmwareProfile?
   private var plannedVolumeName: String?
   private var storageTopology: StorageTopology?
   private var storageInstallRecognition: StorageInstallRecognition?
@@ -104,14 +103,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       private let lock = NSLock()
       private var topology: StorageTopology?
       private var recognition: StorageInstallRecognition?
-      private var firmware: HostFirmwareProfile?
       func store(topology: StorageTopology) { lock.withLock { self.topology = topology } }
       func store(recognition: StorageInstallRecognition) {
         lock.withLock { self.recognition = recognition }
       }
-      func store(firmware: HostFirmwareProfile) { lock.withLock { self.firmware = firmware } }
-      func load() -> (StorageTopology?, StorageInstallRecognition?, HostFirmwareProfile?) {
-        lock.withLock { (topology, recognition, firmware) }
+      func load() -> (StorageTopology?, StorageInstallRecognition?) {
+        lock.withLock { (topology, recognition) }
       }
     }
     let capturedState = CapturedInspectionState()
@@ -129,9 +126,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       },
       onRecognitionCaptured: { recognition in
         capturedState.store(recognition: recognition)
-      },
-      onFirmwareCaptured: { firmware in
-        capturedState.store(firmware: firmware)
       },
       fallbackInspectEngine: { _ in
         let result = try await EngineInspectionRunner().inspect()
@@ -188,11 +182,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
 
     case .trappedContainer(let host, let topology, _, let canRecoverViaRemoval):
-      let (probedTopology, capturedRecognition, capturedFirmware) = capturedState.load()
-      let firmware = await resolveHostFirmware(cached: capturedFirmware)
+      let (probedTopology, capturedRecognition) = capturedState.load()
       resetInspectionState(
         host: host,
-        firmware: firmware,
         topology: probedTopology,
         recognition: capturedRecognition
       )
@@ -231,18 +223,14 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           topology: displayTopology
         ),
         powerButtonGuide: MacPowerButtonGuide(
-          deviceIdentifier: host.identity.deviceIdentifier, modelIdentifier: host.identity.model),
-        recoveryEntryPath: RecoveryEntryPath.forSystemFirmwareVersion(
-          firmware?.systemFirmwareVersion)
+          deviceIdentifier: host.identity.deviceIdentifier, modelIdentifier: host.identity.model)
       )
 
     case .inspected(let host, let engine, let transcript, let engineFailure):
-      let (probedTopology, capturedRecognition, capturedFirmware) = capturedState.load()
-      let firmware = await resolveHostFirmware(cached: capturedFirmware)
+      let (probedTopology, capturedRecognition) = capturedState.load()
       let effectiveRecognition = capturedRecognition ?? probedTopology?.recognizeForInstall()
       resetInspectionState(
         host: host,
-        firmware: firmware,
         topology: probedTopology,
         recognition: effectiveRecognition,
         engine: engine,
@@ -261,15 +249,14 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       }
 
       return display(
-        host: host, firmware: firmware, topology: probedTopology,
-        recognition: effectiveRecognition, engine: engine, engineFailure: engineFailure,
+        host: host, topology: probedTopology, recognition: effectiveRecognition,
+        engine: engine, engineFailure: engineFailure,
         unsupportedModel: unsupportedModel)
     }
   }
 
   private func resetInspectionState(
     host: AppleSiliconHostInspection? = nil,
-    firmware: HostFirmwareProfile? = nil,
     topology: StorageTopology? = nil,
     recognition: StorageInstallRecognition? = nil,
     engine: ValidatedEngineTranscript? = nil,
@@ -278,7 +265,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   ) {
     lock.withLock {
       hostInspection = host
-      hostFirmware = firmware
       plannedVolumeName = nil
       storageTopology = topology
       storageInstallRecognition = recognition
@@ -504,7 +490,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       let firmware = try await Task.detached(priority: .userInitiated) {
         try IOKitHostFirmwareReader().read()
       }.value
-      lock.withLock { hostFirmware = firmware }
       let metadata = try InstallerPayloadMetadata.load(from: release.assets.metadata.fileURL)
       lock.withLock { plannedVolumeName = metadata.defaultOSName }
       let signedHardwareProfile = release.assets.resolvedHardwareProfile
@@ -938,23 +923,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         InstallationTimingHistory.recordCompleted(seconds: nonShrinkSeconds)
       }
     }
-    let (cachedFirmware, volumeName) = lock.withLock {
-      (hostFirmware, plannedVolumeName ?? "Omarchy")
-    }
-    let firmware = await resolveHostFirmware(cached: cachedFirmware)
+    let volumeName = lock.withLock { plannedVolumeName ?? "Omarchy" }
     return Self.completionDisplay(
       progress,
       installConf: installConf,
-      entryPath: RecoveryEntryPath.forSystemFirmwareVersion(firmware?.systemFirmwareVersion),
       volumeName: volumeName
     )
-  }
-
-  private func resolveHostFirmware(cached: HostFirmwareProfile?) async -> HostFirmwareProfile? {
-    if let cached { return cached }
-    return await Task.detached(priority: .userInitiated) {
-      try? IOKitHostFirmwareReader().read()
-    }.value
   }
 
   static func authorizeMachineOwner(
@@ -985,7 +959,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   private func display(
     host: AppleSiliconHostInspection,
-    firmware: HostFirmwareProfile?,
     topology: StorageTopology?,
     recognition: StorageInstallRecognition?,
     engine: ValidatedEngineTranscript?,
@@ -1032,8 +1005,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       spaceShortfall: space?.shortfall,
       unsupportedModel: unsupportedModel,
       powerButtonGuide: MacPowerButtonGuide(
-        deviceIdentifier: host.identity.deviceIdentifier, modelIdentifier: host.identity.model),
-      recoveryEntryPath: RecoveryEntryPath.forSystemFirmwareVersion(firmware?.systemFirmwareVersion)
+        deviceIdentifier: host.identity.deviceIdentifier, modelIdentifier: host.identity.model)
     )
   }
 
@@ -1301,14 +1273,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   static func completionDisplay(
     _ progress: InstallerExecutionProgress,
     installConf: InstallConfHandoff = .recorded,
-    entryPath: RecoveryEntryPath = .startupDisk,
     volumeName: String = "Omarchy"
   ) -> CompletionDisplay {
     completionDisplay(
       nextAction: progress.nextAction,
       requiredHumanSteps: progress.requiredHumanSteps,
       installConf: installConf,
-      entryPath: entryPath,
       volumeName: volumeName
     )
   }
@@ -1317,7 +1287,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     nextAction: InstallerNextAction,
     requiredHumanSteps: [String],
     installConf: InstallConfHandoff = .recorded,
-    entryPath: RecoveryEntryPath = .startupDisk,
     volumeName: String = "Omarchy"
   ) -> CompletionDisplay {
     let handoff: HandoffDisplay?
@@ -1328,7 +1297,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         headline: PlainLanguage.recoveryHeadline,
         steps: PlainLanguage.recoverySteps(
           for: requiredHumanSteps,
-          entryPath: entryPath,
           volumeName: volumeName
         ),
         warning: warning
@@ -1338,7 +1306,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         headline: PlainLanguage.mediaHeadline,
         steps: PlainLanguage.recoverySteps(
           for: requiredHumanSteps,
-          entryPath: entryPath,
           volumeName: volumeName
         ),
         warning: warning
