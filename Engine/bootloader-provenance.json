@@ -92,8 +92,8 @@
     },
     "build_script": {
       "path": "Recovery/build-app.sh",
-      "size_bytes": 6867,
-      "sha256": "defbd58eedcbfcfb02add1a91d9a95698e0e3fb27804814a503894615a058fb4"
+      "size_bytes": 6991,
+      "sha256": "0a8e5521c2fa5a8de04738959131f38c6755443c252ec03e66ac7f50ec5aed0e"
     },
     "install_data_inventory": {
       "path": "Recovery/Sources/Account/RecoveryInstallData.swift",

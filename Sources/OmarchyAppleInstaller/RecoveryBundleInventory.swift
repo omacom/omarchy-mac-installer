@@ -35,15 +35,19 @@
     public let inventory: RecoveryBundleInventory
     public let fileModes: [String: UInt16]
     public let directoryModes: [String: UInt16]
+    public let supportedBootModes: Set<RecoveryBootMode>
 
     public init(
       inventory: RecoveryBundleInventory,
       fileModes: [String: UInt16],
-      directoryModes: [String: UInt16]
+      directoryModes: [String: UInt16],
+      supportedBootModes: Set<RecoveryBootMode> =
+        RecoveryBundleInventory.legacyDefaultSupportedBootModes
     ) {
       self.inventory = inventory
       self.fileModes = fileModes
       self.directoryModes = directoryModes
+      self.supportedBootModes = supportedBootModes
     }
   }
 
@@ -60,6 +64,10 @@
     public static let expectedSchema = 1
     public static let expectedBuildMode = "recovery"
     public static let expectedDataLayout = "external-install-data-v1"
+    public static let bootModesInfoPlistKey = "OmarchyRecoveryBootModes"
+    /// Boot modes assumed for pre-Wave-1C Recovery bundles that predate
+    /// `OmarchyRecoveryBootModes` (never includes `"macho-standard"`).
+    public static let legacyDefaultSupportedBootModes: Set<RecoveryBootMode> = [.raw, .macho]
     public static let expectedExecutableName = "OmarchyRecovery"
     public static let executableRelativePath = "Contents/MacOS/OmarchyRecovery"
     public static let infoPlistRelativePath = "Contents/Info.plist"
@@ -190,6 +198,7 @@
           "Recovery bundle metadata does not match an enrollment build"
         )
       }
+      let supportedBootModes = try parseSupportedBootModes(from: info)
 
       if options.requireLocalizedLaunchName {
         guard let stringsBytes = state.localizedStringsData,
@@ -215,8 +224,39 @@
       return RecoveryBundleAudit(
         inventory: inventory,
         fileModes: state.fileModes,
-        directoryModes: state.directoryModes
+        directoryModes: state.directoryModes,
+        supportedBootModes: supportedBootModes
       )
+    }
+
+    /// Reads the boot modes declared by a Recovery bundle's `Info.plist`.
+    /// Bundles omitting `OmarchyRecoveryBootModes` default to `[.raw, .macho]`.
+    public static func supportedBootModes(
+      fromInfoPlistData data: Data
+    ) throws -> Set<RecoveryBootMode> {
+      guard
+        let info = try? PropertyListSerialization.propertyList(
+          from: data,
+          format: nil
+        ) as? [String: Any]
+      else {
+        throw RecoveryBundleInventoryError.invalidBundleMetadata("missing or invalid Info.plist")
+      }
+      return try parseSupportedBootModes(from: info)
+    }
+
+    private static func parseSupportedBootModes(
+      from info: [String: Any]
+    ) throws -> Set<RecoveryBootMode> {
+      guard let rawValue = info[bootModesInfoPlistKey] else {
+        return legacyDefaultSupportedBootModes
+      }
+      guard let rawModes = rawValue as? [String] else {
+        throw RecoveryBundleInventoryError.invalidBundleMetadata(
+          "invalid \(bootModesInfoPlistKey)"
+        )
+      }
+      return Set(rawModes.compactMap(RecoveryBootMode.init(rawValue:)))
     }
 
     /// Parses and validates a serialized `omarchy-recovery-app.json` manifest.
@@ -676,6 +716,7 @@
     case legacyInstallDataLayout
     case targetConfigMismatch
     case bootModeMismatch
+    case templateUnsupportedBootMode
     case customBootArgumentsCeilingMismatch
   }
 
@@ -721,6 +762,7 @@
       guard let configBytes = try? protectedRead(configURL, 65_536) else {
         return .requiresUpdate(.targetConfigMismatch)
       }
+      let configuredBootMode: RecoveryBootMode
       switch validateTargetConfig(
         configBytes,
         target: target,
@@ -728,14 +770,17 @@
         expectedChipID: expectedChipID,
         expectedBootMode: expectedBootMode
       ) {
-      case .valid:
-        break
+      case .valid(let mode):
+        configuredBootMode = mode
       case .mismatch:
         return .requiresUpdate(.targetConfigMismatch)
       case .bootModeMismatch:
         return .requiresUpdate(.bootModeMismatch)
       case .customBootArgumentsCeilingMismatch:
         return .requiresUpdate(.customBootArgumentsCeilingMismatch)
+      }
+      guard approvedSourceAudit.supportedBootModes.contains(configuredBootMode) else {
+        return .requiresUpdate(.templateUnsupportedBootMode)
       }
 
       // 3. Staged bundle must exist as a non-symlink directory.
@@ -777,7 +822,7 @@
     }
 
     private enum TargetConfigCheckResult {
-      case valid
+      case valid(RecoveryBootMode)
       case mismatch
       case bootModeMismatch
       case customBootArgumentsCeilingMismatch
@@ -886,7 +931,7 @@
         return .customBootArgumentsCeilingMismatch
       }
 
-      return .valid
+      return .valid(bootMode)
     }
   }
 

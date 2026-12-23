@@ -18,6 +18,7 @@
       let externalMode: UInt32
       let forceZIP64: Bool
       let overrideCRC32: UInt32?
+      let overrideUncompressedSize: UInt64?
 
       init(
         path: String,
@@ -25,7 +26,8 @@
         method: UInt16 = 0,
         externalMode: UInt32 = 0o100644,
         forceZIP64: Bool = false,
-        overrideCRC32: UInt32? = nil
+        overrideCRC32: UInt32? = nil,
+        overrideUncompressedSize: UInt64? = nil
       ) {
         self.path = path
         self.data = data
@@ -33,6 +35,7 @@
         self.externalMode = externalMode
         self.forceZIP64 = forceZIP64
         self.overrideCRC32 = overrideCRC32
+        self.overrideUncompressedSize = overrideUncompressedSize
       }
     }
 
@@ -82,6 +85,7 @@
         let compressed = entry.method == 8 ? try deflateRaw(entry.data) : entry.data
         let crc = entry.overrideCRC32 ?? StreamingCRC32.checksum(entry.data)
 
+        let uncompressedSize = entry.overrideUncompressedSize ?? UInt64(entry.data.count)
         var localExtra = Data()
         let localCompField: UInt32
         let localUncompField: UInt32
@@ -91,11 +95,11 @@
           localUncompField = 0xFFFF_FFFF
           appendUInt16(&localExtra, 0x0001)
           appendUInt16(&localExtra, 16)
-          appendUInt64(&localExtra, UInt64(entry.data.count))
+          appendUInt64(&localExtra, uncompressedSize)
           appendUInt64(&localExtra, UInt64(compressed.count))
         } else {
           localCompField = UInt32(compressed.count)
-          localUncompField = UInt32(entry.data.count)
+          localUncompField = UInt32(uncompressedSize)
         }
 
         // Local file header
@@ -125,12 +129,12 @@
           cdOffsetField = 0xFFFF_FFFF
           appendUInt16(&cdExtra, 0x0001)
           appendUInt16(&cdExtra, 24)
-          appendUInt64(&cdExtra, UInt64(entry.data.count))
+          appendUInt64(&cdExtra, uncompressedSize)
           appendUInt64(&cdExtra, UInt64(compressed.count))
           appendUInt64(&cdExtra, localOffset)
         } else {
           cdCompField = UInt32(compressed.count)
-          cdUncompField = UInt32(entry.data.count)
+          cdUncompField = UInt32(uncompressedSize)
           cdOffsetField = UInt32(localOffset)
         }
 

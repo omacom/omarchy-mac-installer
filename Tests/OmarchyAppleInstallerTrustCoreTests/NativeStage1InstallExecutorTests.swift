@@ -927,9 +927,9 @@
       return image
     }
 
-    private static func buildRecoveryBundleZIPEntries() throws
-      -> [PayloadZIPArchiveTests.SyntheticZIPEntry]
-    {
+    private static func buildRecoveryBundleZIPEntries(
+      supportedBootModes: [String]? = nil
+    ) throws -> [PayloadZIPArchiveTests.SyntheticZIPEntry] {
       let tmp = FileManager.default.temporaryDirectory
         .appendingPathComponent("rec-tpl-build-\(UUID().uuidString)", isDirectory: true)
       guard Darwin.mkdir(tmp.path, 0o700) == 0 else {
@@ -946,15 +946,19 @@
       else {
         throw POSIXError(.EIO)
       }
+      var infoDict: [String: Any] = [
+        "CFBundleExecutable": "OmarchyRecovery",
+        "CFBundleIdentifier": RecoveryTemplateIdentity.identifier,
+        "CFBundleShortVersionString": "1.0",
+        "CFBundleDisplayName": InstallerProductIdentity.appName,
+        "OmarchyRecoveryBuildMode": "recovery",
+        "OmarchyRecoveryDataLayout": "external-install-data-v1",
+      ]
+      if let supportedBootModes {
+        infoDict[RecoveryBundleInventory.bootModesInfoPlistKey] = supportedBootModes
+      }
       let infoPlistData = try PropertyListSerialization.data(
-        fromPropertyList: [
-          "CFBundleExecutable": "OmarchyRecovery",
-          "CFBundleIdentifier": RecoveryTemplateIdentity.identifier,
-          "CFBundleShortVersionString": "1.0",
-          "CFBundleDisplayName": InstallerProductIdentity.appName,
-          "OmarchyRecoveryBuildMode": "recovery",
-          "OmarchyRecoveryDataLayout": "external-install-data-v1",
-        ],
+        fromPropertyList: infoDict,
         format: .xml,
         options: 0
       )
@@ -1151,6 +1155,7 @@
       customPayloadRecoveryEntries: [PayloadZIPArchiveTests.SyntheticZIPEntry]? = nil,
       useLiveCodesignForPayloadRecovery: Bool = false,
       supplyHelperRecoveryTemplate: Bool = false,
+      helperTemplateSupportedBootModes: [String]? = nil,
       extraESPEntries: [PayloadZIPArchiveTests.SyntheticZIPEntry] = [],
       auroraStage1JSON: [String: Any]? = nil,
       requiredNeoPeripherals: [String]? = nil,
@@ -1474,7 +1479,9 @@
           let staging = workDir.appendingPathComponent(
             "helper-staged-\(UUID().uuidString)", isDirectory: true)
           guard Darwin.mkdir(staging.path, 0o700) == 0 else { throw POSIXError(.EIO) }
-          let entries = try Self.buildRecoveryBundleZIPEntries()
+          let entries = try Self.buildRecoveryBundleZIPEntries(
+            supportedBootModes: helperTemplateSupportedBootModes
+          )
           let appURL = staging.appendingPathComponent(
             InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
           let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
@@ -3679,6 +3686,352 @@
           .reconstructionFailed("stub-and-esp-installed evidence failed contract validation")
         )
       }
+    }
+
+    func testStandardMachOGatedOnRecoveryTemplateBootModesCapability() async throws {
+      let dualFormatESP: [PayloadZIPArchiveTests.SyntheticZIPEntry] = [
+        .init(path: "esp/aurora/stage1.bin", data: makeBlankAuroraRawStage1(), method: 0),
+        .init(path: "esp/aurora/stage1.macho", data: makeValidMachOStage1(), method: 0),
+      ]
+      let policy: [String: Any] = [
+        "kind": "common-raw-v1",
+        "qualified_machines": ["j314sap": ["13.5"]],
+      ]
+
+      // 1. Pre-Wave-1C Recovery template (no OmarchyRecoveryBootModes) stays on raw.
+      let legacy = try buildScenario(
+        candidateKind: "free",
+        customPayloadRecoveryEntries: Self.buildRecoveryBundleZIPEntries(),
+        extraESPEntries: dualFormatESP,
+        auroraStage1JSON: policy
+      )
+      defer { try? FileManager.default.removeItem(at: legacy.workDir) }
+      _ = try await legacy.executor.execute(
+        legacy.package, authorization: legacy.authorization, operation: .install)
+      let legacyConfigURL = legacy.disk.stubSystemMountURL.appendingPathComponent(
+        "Aurora/Recovery/InstallData/install-config.json")
+      let legacyConfig = try XCTUnwrap(
+        try JSONSerialization.jsonObject(with: Data(contentsOf: legacyConfigURL)) as? [String: Any]
+      )
+      XCTAssertEqual(legacyConfig["bootMode"] as? String, "raw")
+      XCTAssertEqual(legacyConfig["stage2Path"] as? String, "m1n1/boot.bin")
+      XCTAssertTrue(
+        FileManager.default.fileExists(
+          atPath: legacy.disk.espMountURL.appendingPathComponent("aurora/stage1.bin").path)
+      )
+      XCTAssertTrue(
+        FileManager.default.fileExists(
+          atPath: legacy.disk.stubSystemMountURL.appendingPathComponent(
+            "Aurora/Recovery/InstallData/AuraPayloads/raw/aura-raw.bin"
+          ).path)
+      )
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: legacy.disk.stubSystemMountURL.appendingPathComponent(
+            "Aurora/Recovery/InstallData/AuraPayloads/macho/aura-boot.macho"
+          ).path)
+      )
+
+      // 2. Wave 1C Recovery template declaring macho-standard selects .standardMachO.
+      let modern = try buildScenario(
+        candidateKind: "free",
+        customPayloadRecoveryEntries: Self.buildRecoveryBundleZIPEntries(
+          supportedBootModes: ["raw", "macho-standard", "macho"]),
+        extraESPEntries: dualFormatESP,
+        auroraStage1JSON: policy
+      )
+      defer { try? FileManager.default.removeItem(at: modern.workDir) }
+      _ = try await modern.executor.execute(
+        modern.package, authorization: modern.authorization, operation: .install)
+      let modernConfigURL = modern.disk.stubSystemMountURL.appendingPathComponent(
+        "Aurora/Recovery/InstallData/install-config.json")
+      let modernConfig = try XCTUnwrap(
+        try JSONSerialization.jsonObject(with: Data(contentsOf: modernConfigURL)) as? [String: Any]
+      )
+      XCTAssertEqual(modernConfig["bootMode"] as? String, "macho-standard")
+      XCTAssertEqual(modernConfig["stage2Path"] as? String, "m1n1/boot.bin")
+      XCTAssertTrue(
+        FileManager.default.fileExists(
+          atPath: modern.disk.stubSystemMountURL.appendingPathComponent(
+            "Aurora/Recovery/InstallData/AuraPayloads/macho/aura-boot.macho"
+          ).path)
+      )
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: modern.disk.espMountURL.appendingPathComponent("aurora/stage1.bin").path)
+      )
+    }
+
+    func testExecutorPreflightRejectsOversizedSelectedBoardSpecificStage2() async throws {
+      let oversizedBytes = UInt64(Stage1BootObjectBuilder.maxStandardStage2Bytes) + 1
+      let neoHost = HostFirmwareProfile(
+        deviceClass: "j700ap",
+        chipID: 0x8140,
+        systemFirmwareVersion: "mBoot-18000.161.10",
+        macOSVersion: "26.6.2",
+        sfrRestoreVersion: "25.7.83.0.0,0",
+        boardID: 0x06
+      )
+      let s = try buildScenario(
+        candidateKind: "free",
+        hostFirmware: neoHost,
+        extraESPEntries: [
+          .init(path: "esp/aurora/stage1-j700.bin", data: makeBlankAuroraRawStage1(), method: 0),
+          .init(
+            path: "esp/m1n1/boot-j700.bin",
+            data: Data("STAGE2_J700".utf8),
+            method: 8,
+            forceZIP64: true,
+            overrideUncompressedSize: oversizedBytes
+          ),
+        ]
+      )
+      defer { try? FileManager.default.removeItem(at: s.workDir) }
+
+      do {
+        _ = try await s.executor.execute(
+          s.package, authorization: s.authorization, operation: .install)
+        XCTFail("expected preflight refusal for oversized esp/m1n1/boot-j700.bin")
+      } catch let PinnedAsahiEngineExecutionError.engineFailed(report) {
+        XCTAssertTrue(report.notice.diskUnchanged)
+        XCTAssertTrue(
+          report.notice.summary.localizedCaseInsensitiveContains("boot-j700.bin")
+            && report.notice.summary.localizedCaseInsensitiveContains("256 MiB"),
+          "unexpected summary: \(report.notice.summary) / stderr: \(report.redactedStandardErrorTail)"
+        )
+      }
+      XCTAssertEqual(s.blesser.callCount, 0)
+    }
+
+    func testExecutorEnforcesExplicitTemplateBootModesForAllStrategies() async throws {
+      let machoStage1 = makeValidMachOStage1()
+      let rawAurora = makeBlankAuroraRawStage1()
+
+      // 1. Execute-window M4 host with explicit ["raw"] template must fail in preflight.
+      let m4Host = HostFirmwareProfile(
+        deviceClass: "j713ap",
+        chipID: 0x8132,
+        systemFirmwareVersion: "mBoot-18000.161.10",
+        macOSVersion: "26.6.2",
+        sfrRestoreVersion: "25.7.83.0.0,0",
+        boardID: 0x20
+      )
+      let rawOnlyOnM4 = try buildScenario(
+        candidateKind: "free",
+        hostFirmware: m4Host,
+        customPayloadRecoveryEntries: Self.buildRecoveryBundleZIPEntries(
+          supportedBootModes: ["raw"]),
+        extraESPEntries: [
+          .init(path: "esp/aurora/stage1.macho", data: machoStage1, method: 0),
+          .init(path: "esp/m1n1/boot-ctxr.bin", data: Data("STAGE2_CTXR".utf8), method: 0),
+        ]
+      )
+      defer { try? FileManager.default.removeItem(at: rawOnlyOnM4.workDir) }
+      do {
+        _ = try await rawOnlyOnM4.executor.execute(
+          rawOnlyOnM4.package, authorization: rawOnlyOnM4.authorization, operation: .install)
+        XCTFail("expected preflight refusal for explicit ['raw'] template on M4 execute-window")
+      } catch let PinnedAsahiEngineExecutionError.engineFailed(report) {
+        XCTAssertTrue(report.notice.diskUnchanged)
+        XCTAssertTrue(
+          report.notice.summary.contains("macho"),
+          "unexpected summary: \(report.notice.summary)"
+        )
+      }
+      XCTAssertEqual(rawOnlyOnM4.blesser.callCount, 0)
+
+      // 2. M1 host with explicit [] template must fail in preflight even for raw.
+      let emptyModes = try buildScenario(
+        candidateKind: "free",
+        customPayloadRecoveryEntries: Self.buildRecoveryBundleZIPEntries(supportedBootModes: []),
+        extraESPEntries: [
+          .init(path: "esp/aurora/stage1.bin", data: rawAurora, method: 0)
+        ],
+        auroraStage1JSON: [
+          "kind": "common-raw-v1",
+          "qualified_machines": ["j314sap": ["13.5"]],
+        ]
+      )
+      defer { try? FileManager.default.removeItem(at: emptyModes.workDir) }
+      do {
+        _ = try await emptyModes.executor.execute(
+          emptyModes.package, authorization: emptyModes.authorization, operation: .install)
+        XCTFail("expected preflight refusal for explicit [] template")
+      } catch let PinnedAsahiEngineExecutionError.engineFailed(report) {
+        XCTAssertTrue(report.notice.diskUnchanged)
+        XCTAssertTrue(
+          report.notice.summary.contains("raw"),
+          "unexpected summary: \(report.notice.summary)"
+        )
+      }
+      XCTAssertEqual(emptyModes.blesser.callCount, 0)
+    }
+
+    func testRecords7And8ResumeMatchesPreflightForPayloadAndHelperTemplates() async throws {
+      let dualFormatESP: [PayloadZIPArchiveTests.SyntheticZIPEntry] = [
+        .init(path: "esp/aurora/stage1.bin", data: makeBlankAuroraRawStage1(), method: 0),
+        .init(path: "esp/aurora/stage1.macho", data: makeValidMachOStage1(), method: 0),
+      ]
+      let policy: [String: Any] = [
+        "kind": "common-raw-v1",
+        "qualified_machines": ["j314sap": ["13.5"]],
+      ]
+
+      // 1. Payload-backed macho-standard install resumes cleanly at Records 7 and 8.
+      let payloadScenario = try buildScenario(
+        candidateKind: "free",
+        customPayloadRecoveryEntries: Self.buildRecoveryBundleZIPEntries(
+          supportedBootModes: ["raw", "macho-standard", "macho"]),
+        extraESPEntries: dualFormatESP,
+        auroraStage1JSON: policy
+      )
+      defer { try? FileManager.default.removeItem(at: payloadScenario.workDir) }
+      let payloadTranscript = try await payloadScenario.executor.execute(
+        payloadScenario.package, authorization: payloadScenario.authorization, operation: .install)
+      let payloadJournal = try NativeStage1ExecutionJournal(
+        workingDirectory: payloadScenario.workDir,
+        bindingDigest: payloadScenario.package.bindingDigest
+      )
+      let payloadLines = payloadTranscript.dropLast().split(
+        separator: 0x0A, omittingEmptySubsequences: false)
+      XCTAssertEqual(payloadLines.count, 10)
+      for recordCount in [7, 8] {
+        var prefix = Data()
+        for idx in 0..<recordCount {
+          prefix.append(payloadLines[idx])
+          prefix.append(0x0A)
+        }
+        try prefix.write(to: payloadJournal.journalURL)
+        _ = Darwin.chmod(payloadJournal.journalURL.path, 0o600)
+        _ = try await payloadScenario.executor.execute(
+          payloadScenario.package,
+          authorization: payloadScenario.authorization,
+          operation: recordCount == 8 ? .retryRecoveryAuthorization : .install
+        )
+      }
+      XCTAssertEqual(payloadScenario.blesser.callCount, 3)
+
+      // 2. Helper-backed dual-format install with legacy template (no OmarchyRecoveryBootModes)
+      // installs raw and resumes cleanly at Records 7 and 8.
+      let helperScenario = try buildScenario(
+        candidateKind: "free",
+        includeNativeRecoveryInPayload: false,
+        supplyHelperRecoveryTemplate: true,
+        helperTemplateSupportedBootModes: nil,
+        extraESPEntries: dualFormatESP,
+        auroraStage1JSON: policy
+      )
+      defer { try? FileManager.default.removeItem(at: helperScenario.workDir) }
+      let helperTranscript = try await helperScenario.executor.execute(
+        helperScenario.package, authorization: helperScenario.authorization, operation: .install)
+      let helperConfigURL = helperScenario.disk.stubSystemMountURL.appendingPathComponent(
+        "Aurora/Recovery/InstallData/install-config.json")
+      let helperConfig = try XCTUnwrap(
+        try JSONSerialization.jsonObject(with: Data(contentsOf: helperConfigURL)) as? [String: Any]
+      )
+      XCTAssertEqual(helperConfig["bootMode"] as? String, "raw")
+      let helperJournal = try NativeStage1ExecutionJournal(
+        workingDirectory: helperScenario.workDir,
+        bindingDigest: helperScenario.package.bindingDigest
+      )
+      let helperLines = helperTranscript.dropLast().split(
+        separator: 0x0A, omittingEmptySubsequences: false)
+      XCTAssertEqual(helperLines.count, 10)
+      for recordCount in [7, 8] {
+        var prefix = Data()
+        for idx in 0..<recordCount {
+          prefix.append(helperLines[idx])
+          prefix.append(0x0A)
+        }
+        try prefix.write(to: helperJournal.journalURL)
+        _ = Darwin.chmod(helperJournal.journalURL.path, 0o600)
+        _ = try await helperScenario.executor.execute(
+          helperScenario.package,
+          authorization: helperScenario.authorization,
+          operation: recordCount == 8 ? .retryRecoveryAuthorization : .install
+        )
+      }
+      XCTAssertEqual(helperScenario.blesser.callCount, 3)
+
+      // 3. Raw checkpoint resumed with a ["macho-standard"]-only helper must fail before bless.
+      let stdOnlyDeps = NativeStage1ExecutorDependencies(
+        firmwareReader: helperScenario.dependencies.firmwareReader,
+        topologyProbe: helperScenario.dependencies.topologyProbe,
+        authorizeOwner: helperScenario.dependencies.authorizeOwner,
+        readPrebootAdminUsers: helperScenario.dependencies.readPrebootAdminUsers,
+        deriveRecoveryBootstrap: helperScenario.dependencies.deriveRecoveryBootstrap,
+        partitionCommandRunner: helperScenario.dependencies.partitionCommandRunner,
+        livePartitionVerifier: helperScenario.dependencies.livePartitionVerifier,
+        stubBuilderFactory: helperScenario.dependencies.stubBuilderFactory,
+        prepareNeo25G83Radio: helperScenario.dependencies.prepareNeo25G83Radio,
+        prepareNeo26B123Radio: helperScenario.dependencies.prepareNeo26B123Radio,
+        prepareStubWiFi: helperScenario.dependencies.prepareStubWiFi,
+        firmwareInputReaderFactory: helperScenario.dependencies.firmwareInputReaderFactory,
+        offlineFirmwareParser: helperScenario.dependencies.offlineFirmwareParser,
+        rawDeviceOpener: helperScenario.dependencies.rawDeviceOpener,
+        stage3DiskInspector: helperScenario.dependencies.stage3DiskInspector,
+        rawPrefixReader: helperScenario.dependencies.rawPrefixReader,
+        payloadRecoverySigningRequirementResolver:
+          helperScenario.dependencies.payloadRecoverySigningRequirementResolver,
+        recoverySignatureVerifier: helperScenario.dependencies.recoverySignatureVerifier,
+        recoveryStagingVerifierFactory: helperScenario.dependencies.recoveryStagingVerifierFactory,
+        prepareHelperRecoveryTemplate: { _ in
+          let staging = helperScenario.workDir.appendingPathComponent(
+            "helper-std-only-\(UUID().uuidString)", isDirectory: true)
+          guard Darwin.mkdir(staging.path, 0o700) == 0 else { throw POSIXError(.EIO) }
+          let entries = try Self.buildRecoveryBundleZIPEntries(
+            supportedBootModes: ["macho-standard"]
+          )
+          let appURL = staging.appendingPathComponent(
+            InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
+          let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
+          let macOSURL = contentsURL.appendingPathComponent("MacOS", isDirectory: true)
+          _ = Darwin.mkdir(appURL.path, 0o700)
+          _ = Darwin.mkdir(contentsURL.path, 0o700)
+          _ = Darwin.mkdir(macOSURL.path, 0o700)
+          let infoURL = contentsURL.appendingPathComponent("Info.plist")
+          let execURL = macOSURL.appendingPathComponent("OmarchyRecovery")
+          let manifestURL = staging.appendingPathComponent("omarchy-recovery-app.json")
+          try entries[0].data.write(to: infoURL)
+          _ = Darwin.chmod(infoURL.path, 0o400)
+          try entries[1].data.write(to: execURL)
+          _ = Darwin.chmod(execURL.path, 0o700)
+          try entries[2].data.write(to: manifestURL)
+          _ = Darwin.chmod(manifestURL.path, 0o600)
+          return PreparedNativeRecoveryTemplate(
+            directory: staging, app: appURL, manifest: manifestURL,
+            requirement: "identifier \"\(RecoveryTemplateIdentity.identifier)\"")
+        },
+        startupDiskBlesser: helperScenario.blesser,
+        expectedOwner: geteuid(),
+        fullReadback: false
+      )
+      let stdOnlyExecutor = NativeStage1InstallExecutor(
+        fallbackExecutor: helperScenario.fallback,
+        dependencies: stdOnlyDeps
+      )
+      for recordCount in [7, 8] {
+        var prefix = Data()
+        for idx in 0..<recordCount {
+          prefix.append(helperLines[idx])
+          prefix.append(0x0A)
+        }
+        try prefix.write(to: helperJournal.journalURL)
+        _ = Darwin.chmod(helperJournal.journalURL.path, 0o600)
+        do {
+          _ = try await stdOnlyExecutor.execute(
+            helperScenario.package,
+            authorization: helperScenario.authorization,
+            operation: recordCount == 8 ? .retryRecoveryAuthorization : .install
+          )
+          XCTFail(
+            "expected Record \(recordCount) refusal for standard-only helper on raw checkpoint"
+          )
+        } catch {
+          // Expected failure before bless.
+        }
+      }
+      XCTAssertEqual(helperScenario.blesser.callCount, 3)
     }
   }
 #endif

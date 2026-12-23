@@ -386,34 +386,52 @@
     @unchecked Sendable
   {
     private enum PreflightRecoveryTemplate {
-      case payload(ExtractedPayloadRecoveryTemplate, requirement: String)
-      case helper(PreparedNativeRecoveryTemplate)
+      case payload(
+        ExtractedPayloadRecoveryTemplate,
+        requirement: String,
+        supportedBootModes: Set<RecoveryBootMode>
+      )
+      case helper(
+        PreparedNativeRecoveryTemplate,
+        supportedBootModes: Set<RecoveryBootMode>
+      )
 
       var appURL: URL {
         switch self {
-        case .payload(let extracted, _): return extracted.appURL
-        case .helper(let prepared): return prepared.app
+        case .payload(let extracted, _, _): return extracted.appURL
+        case .helper(let prepared, _): return prepared.app
         }
       }
 
       var manifestURL: URL {
         switch self {
-        case .payload(let extracted, _): return extracted.manifestURL
-        case .helper(let prepared): return prepared.manifest
+        case .payload(let extracted, _, _): return extracted.manifestURL
+        case .helper(let prepared, _): return prepared.manifest
         }
       }
 
       var requirement: String {
         switch self {
-        case .payload(_, let req): return req
-        case .helper(let prepared): return prepared.requirement
+        case .payload(_, let req, _): return req
+        case .helper(let prepared, _): return prepared.requirement
         }
+      }
+
+      var supportedBootModes: Set<RecoveryBootMode> {
+        switch self {
+        case .payload(_, _, let modes): return modes
+        case .helper(_, let modes): return modes
+        }
+      }
+
+      var supportsStandardMachO: Bool {
+        supportedBootModes.contains(.standard)
       }
 
       func remove() {
         switch self {
-        case .payload(let extracted, _): extracted.remove()
-        case .helper(let prepared): prepared.remove()
+        case .payload(let extracted, _, _): extracted.remove()
+        case .helper(let prepared, _): prepared.remove()
         }
       }
     }
@@ -633,27 +651,41 @@
           host: hostFirmware,
           supportedFirmware: fullMetadata.supportedFirmware
         )
+        let hasNativeRecovery =
+          fullMetadata.usesNativeRecoveryPayload || package.recoveryTemplateURL != nil
+        let resumeSupportedBootModes = try resolveResumeTemplateSupportedBootModes(
+          package: package,
+          fullMetadata: fullMetadata,
+          payloadZIP: payloadZIP
+        )
         let strategy = try Stage1BootObjectBuilder.resolveStrategy(
           deviceClass: hostFirmware.deviceClass,
           chipID: UInt64(hostFirmware.chipID),
           osFirmware: selectedIPSW.version,
           espMembers: payloadZIP.nonDirectoryESPMembers,
           commonStage1Policy: fullMetadata.auroraStage1,
-          nativeRecoveryGUI: fullMetadata.usesNativeRecoveryPayload
-            || package.recoveryTemplateURL != nil
+          nativeRecoveryGUI: hasNativeRecovery,
+          allowStandardMachO: resumeSupportedBootModes.contains(.standard)
         )
+        if hasNativeRecovery && !resumeSupportedBootModes.contains(strategy.bootMode) {
+          throw BootAndRecoveryStagingError.unsupportedBootStrategy(
+            "Recovery template does not declare support for boot mode \(strategy.bootMode.rawValue)"
+          )
+        }
         let legacyFallbackStrategy: Stage1BootStrategy?
-        if case .standardMachO = strategy {
-          legacyFallbackStrategy = try? Stage1BootObjectBuilder.resolveStrategy(
+        if case .standardMachO = strategy,
+          let candidate = try? Stage1BootObjectBuilder.resolveStrategy(
             deviceClass: hostFirmware.deviceClass,
             chipID: UInt64(hostFirmware.chipID),
             osFirmware: selectedIPSW.version,
             espMembers: payloadZIP.nonDirectoryESPMembers,
             commonStage1Policy: fullMetadata.auroraStage1,
-            nativeRecoveryGUI: fullMetadata.usesNativeRecoveryPayload
-              || package.recoveryTemplateURL != nil,
+            nativeRecoveryGUI: hasNativeRecovery,
             allowStandardMachO: false
-          )
+          ),
+          !hasNativeRecovery || resumeSupportedBootModes.contains(candidate.bootMode)
+        {
+          legacyFallbackStrategy = candidate
         } else {
           legacyFallbackStrategy = nil
         }
@@ -697,6 +729,27 @@
             expectedOwner: dependencies.expectedOwner,
             fsyncFile: dependencies.fsyncFile
           ) { target in
+            if hasNativeRecovery {
+              let configURL = try RecoveryInstallData.configuration(
+                system: target.systemMountURL,
+                appName: InstallerProductIdentity.recoveryAppBundleName
+              )
+              let configData = try AtomicProtectedFileWriter.readRegularFile(
+                at: configURL,
+                maximumBytes: 65_536
+              )
+              guard
+                let configObject = try JSONSerialization.jsonObject(with: configData)
+                  as? [String: Any],
+                let rawMode = configObject["bootMode"] as? String,
+                let stagedBootMode = RecoveryBootMode(rawValue: rawMode),
+                resumeSupportedBootModes.contains(stagedBootMode)
+              else {
+                throw BootAndRecoveryStagingError.unsupportedBootStrategy(
+                  "staged Recovery configuration boot mode is not supported by the Recovery template"
+                )
+              }
+            }
             if state == .stubAndESPInstalled {
               try journal.appendEvent(
                 planDigest: request.planDigest, name: "recovery_handoff_started")
@@ -1042,6 +1095,22 @@
           fullMetadata: fullMetadata
         )
 
+        // Complete Recovery payload / template validation BEFORE resolving the
+        // boot strategy so `.standardMachO` is gated on the actual staged
+        // Recovery app's declared `OmarchyRecoveryBootModes`.
+        let recoveryTemplate = try prepareAndAuditRecoveryTemplateInPreflight(
+          package: package,
+          fullMetadata: fullMetadata,
+          payloadZIP: payloadZIP,
+          scratchDirectory: scratchDirectory
+        )
+        var returnedTemplate = false
+        defer {
+          if !returnedTemplate {
+            recoveryTemplate.remove()
+          }
+        }
+
         let hasNativeRecovery =
           fullMetadata.usesNativeRecoveryPayload || package.recoveryTemplateURL != nil
         let strategy = try Stage1BootObjectBuilder.resolveStrategy(
@@ -1050,8 +1119,14 @@
           osFirmware: selectedIPSW.version,
           espMembers: payloadZIP.nonDirectoryESPMembers,
           commonStage1Policy: fullMetadata.auroraStage1,
-          nativeRecoveryGUI: hasNativeRecovery
+          nativeRecoveryGUI: hasNativeRecovery,
+          allowStandardMachO: recoveryTemplate.supportsStandardMachO
         )
+        guard recoveryTemplate.supportedBootModes.contains(strategy.bootMode) else {
+          throw BootAndRecoveryStagingError.unsupportedBootStrategy(
+            "Recovery template does not declare support for boot mode \(strategy.bootMode.rawValue)"
+          )
+        }
 
         // Full-OS payload validation (including strategy-selected Stage 1/2 members).
         try payloadZIP.validateFullOSPackage(metadata: fullMetadata, strategy: strategy)
@@ -1126,19 +1201,12 @@
           throw PayloadZIPArchiveError.emptyRequiredMember(fullMetadata.icon)
         }
 
-        // Complete Recovery payload / template validation IN PREFLIGHT (before mutation!).
-        let recoveryTemplate = try prepareAndAuditRecoveryTemplateInPreflight(
-          package: package,
-          fullMetadata: fullMetadata,
-          payloadZIP: payloadZIP,
-          scratchDirectory: scratchDirectory
-        )
-
         journal.recordPerformance(
           phase: "preflight",
           seconds: Date().timeIntervalSince(start),
           outcome: "completed"
         )
+        returnedTemplate = true
         return PreflightResult(
           selectedIPSW: selectedIPSW,
           selectedIPSWURL: selectedIPSWURL,
@@ -1169,14 +1237,7 @@
         do {
           let audit = try RecoveryBundleInventory.computeAudit(
             for: extracted.appURL,
-            options: .init(
-              requiredOwner: dependencies.expectedOwner,
-              rejectGroupOrWorldWritable: true,
-              requireExecutableBit: true,
-              ignoreAppleDoubleSidecars: false,
-              requireLocalizedLaunchName: false,
-              allowMacOSQuarantineXattr: false
-            )
+            options: strictRecoveryWalkOptions
           )
           let manifestData = try Data(contentsOf: extracted.manifestURL)
           let expectedManifest = try RecoveryBundleInventory.decodeManifest(manifestData)
@@ -1198,7 +1259,11 @@
             at: extracted.appURL,
             requirement: requirement
           )
-          return .payload(extracted, requirement: requirement)
+          return .payload(
+            extracted,
+            requirement: requirement,
+            supportedBootModes: audit.supportedBootModes
+          )
         } catch {
           extracted.remove()
           throw error
@@ -1211,7 +1276,53 @@
         throw NativeRecoveryTemplateError.unavailable
       }
       let prepared = try dependencies.prepareHelperRecoveryTemplate(package)
-      return .helper(prepared)
+      do {
+        let audit = try RecoveryBundleInventory.computeAudit(
+          for: prepared.app,
+          options: strictRecoveryWalkOptions
+        )
+        return .helper(prepared, supportedBootModes: audit.supportedBootModes)
+      } catch {
+        prepared.remove()
+        throw error
+      }
+    }
+
+    private var strictRecoveryWalkOptions: RecoveryBundleInventory.WalkOptions {
+      .init(
+        requiredOwner: dependencies.expectedOwner,
+        rejectGroupOrWorldWritable: true,
+        requireExecutableBit: true,
+        ignoreAppleDoubleSidecars: false,
+        requireLocalizedLaunchName: false,
+        allowMacOSQuarantineXattr: false
+      )
+    }
+
+    private func resolveResumeTemplateSupportedBootModes(
+      package: ImportedEngineHandoffPackage,
+      fullMetadata: NativeFullOSPackageMetadata,
+      payloadZIP: PayloadZIPArchive
+    ) throws -> Set<RecoveryBootMode> {
+      if fullMetadata.usesNativeRecoveryPayload {
+        let infoPath =
+          PayloadZIPArchive.recoveryAppPrefix + RecoveryBundleInventory.infoPlistRelativePath
+        let infoData = try payloadZIP.readMemberData(
+          at: infoPath,
+          maximumBytes: RecoveryBundleInventory.maxFileBytes
+        )
+        return try RecoveryBundleInventory.supportedBootModes(fromInfoPlistData: infoData)
+      }
+      if package.recoveryTemplateURL != nil {
+        let prepared = try dependencies.prepareHelperRecoveryTemplate(package)
+        defer { prepared.remove() }
+        let audit = try RecoveryBundleInventory.computeAudit(
+          for: prepared.app,
+          options: strictRecoveryWalkOptions
+        )
+        return audit.supportedBootModes
+      }
+      return RecoveryBundleInventory.legacyDefaultSupportedBootModes
     }
 
     // MARK: - Stage 1: APFS Target Preparation + Clean 4→3 Rollback

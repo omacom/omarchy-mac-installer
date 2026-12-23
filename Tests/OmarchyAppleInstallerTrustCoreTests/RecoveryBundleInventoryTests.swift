@@ -350,7 +350,11 @@
       )
       let system = root.appendingPathComponent("StubVolume", isDirectory: true)
       let esp = root.appendingPathComponent("ESP", isDirectory: true)
-      try buildTemplateApp(at: template, executablePayload: "approved-recovery-v2")
+      try buildTemplateApp(
+        at: template,
+        executablePayload: "approved-recovery-v2",
+        supportedBootModes: ["raw", "macho-standard", "macho"]
+      )
       try seedFreshInstall(
         system: system,
         esp: esp,
@@ -384,6 +388,51 @@
           expectedChipID: 0x8140,
           environment: devIDEnvironment,
           operations: neoOps
+        )
+      )
+
+      // Legacy replacement template (omitting OmarchyRecoveryBootModes) must NOT skip
+      // or overwrite the compatible staged macho-standard Recovery app.
+      let legacyClientBundle = root.appendingPathComponent("LegacyClient.app", isDirectory: true)
+      let legacyTemplate = legacyClientBundle.appendingPathComponent(
+        "Contents/Resources/RecoveryTemplate/\(InstallerProductIdentity.recoveryAppBundleName)",
+        isDirectory: true
+      )
+      try buildTemplateApp(at: legacyTemplate, executablePayload: "legacy-recovery-v1")
+      let legacyAudit = try RecoveryBundleInventory.computeAudit(
+        for: legacyTemplate,
+        options: .init(requiredOwner: geteuid())
+      )
+      let stagedAppURL = system.appendingPathComponent(
+        InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
+      let eval = RecoveryStagedBundleEvaluator.evaluate(
+        stagedAppURL: stagedAppURL,
+        approvedSourceAudit: legacyAudit,
+        systemURL: system,
+        target: target,
+        signingRequirement: validDevIDRequirement,
+        expectedDeviceIdentifier: "apple,j274",
+        expectedChipID: 0x8103,
+        walkOptions: .init(requiredOwner: geteuid()),
+        signatureVerifier: verifier,
+        protectedRead: m1Ops.protectedRead
+      )
+      XCTAssertEqual(eval, .requiresUpdate(.templateUnsupportedBootMode))
+      XCTAssertThrowsError(
+        try RecoveryAccountHandoff.updateRecoveryApp(
+          for: target,
+          clientBundle: legacyClientBundle,
+          expectedDeviceIdentifier: "apple,j274",
+          expectedChipID: 0x8103,
+          environment: devIDEnvironment,
+          operations: m1Ops
+        )
+      )
+      let stagedExec = stagedAppURL.appendingPathComponent("Contents/MacOS/OmarchyRecovery")
+      XCTAssertEqual(try Data(contentsOf: stagedExec), Data("approved-recovery-v2".utf8))
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: system.appendingPathComponent("Aurora/Recovery/AppBackups").path
         )
       )
     }
@@ -990,14 +1039,18 @@
 
     // MARK: - Helpers
 
-    private func buildTemplateApp(at appURL: URL, executablePayload: String) throws {
+    private func buildTemplateApp(
+      at appURL: URL,
+      executablePayload: String,
+      supportedBootModes: [String]? = nil
+    ) throws {
       let fm = FileManager.default
       try fm.createDirectory(
         at: appURL.appendingPathComponent("Contents/MacOS"),
         withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o755]
       )
-      let info: [String: Any] = [
+      var info: [String: Any] = [
         "CFBundleExecutable": "OmarchyRecovery",
         "CFBundleIdentifier": RecoveryTemplateIdentity.identifier,
         "CFBundleShortVersionString": "0.1",
@@ -1005,6 +1058,9 @@
         "OmarchyRecoveryBuildMode": "recovery",
         "OmarchyRecoveryDataLayout": "external-install-data-v1",
       ]
+      if let supportedBootModes {
+        info[RecoveryBundleInventory.bootModesInfoPlistKey] = supportedBootModes
+      }
       let infoURL = appURL.appendingPathComponent("Contents/Info.plist")
       try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         .write(to: infoURL)

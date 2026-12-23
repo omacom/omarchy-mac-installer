@@ -373,6 +373,171 @@
       )
     }
 
+    func testValidateFullOSPackageStandardStage2Boundaries() throws {
+      let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "wave1c-stage2-bounds-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      defer { try? FileManager.default.removeItem(at: tempDir) }
+
+      let metadata = try NativeFullOSPackageMetadata.parse(
+        from: try JSONSerialization.data(
+          withJSONObject: [
+            "os_list": [
+              [
+                "omarchy_target": "apple-silicon-full-os",
+                "default_os_name": "Omarchy",
+                "boot_object": "m1n1.bin",
+                "next_object": "m1n1/boot.bin",
+                "icon": "omarchy-volume.icns",
+                "package": "payload.zip",
+                "supported_fw": ["26.6.2"],
+                "partitions": [
+                  [
+                    "name": "EFI", "type": "EFI", "size": "500MB", "format": "fat",
+                    "source": "esp", "copy_firmware": true, "copy_installer_data": true,
+                  ],
+                  ["name": "Boot", "type": "Linux", "size": "1GB", "image": "boot.img"],
+                  [
+                    "name": "Root", "type": "Linux", "size": "10GB", "image": "root.img",
+                    "expand": true,
+                  ],
+                ],
+              ]
+            ]
+          ]
+        )
+      )
+      let standardStrategy = Stage1BootStrategy.standardMachO(
+        StandardMachOStage1Selection(
+          stage1Member: "esp/aurora/stage1.macho",
+          stage2Member: "esp/m1n1/boot.bin"
+        )
+      )
+
+      func openPackage(bootBinEntry: PayloadZIPArchiveTests.SyntheticZIPEntry) throws
+        -> PayloadZIPArchive
+      {
+        let zipBytes = try PayloadZIPArchiveTests.buildZIP([
+          PayloadZIPArchiveTests.SyntheticZIPEntry(
+            path: "boot.img", data: Data(repeating: 0x11, count: 4096)),
+          PayloadZIPArchiveTests.SyntheticZIPEntry(
+            path: "root.img", data: Data(repeating: 0x22, count: 4096)),
+          PayloadZIPArchiveTests.SyntheticZIPEntry(
+            path: "omarchy-volume.icns", data: Data("ICON".utf8)),
+          PayloadZIPArchiveTests.SyntheticZIPEntry(
+            path: "esp/EFI/BOOT/BOOTAA64.EFI", data: Data("EFI".utf8)),
+          PayloadZIPArchiveTests.SyntheticZIPEntry(
+            path: "esp/aurora/stage1.macho", data: Data("STAGE1-MACHO".utf8)),
+          bootBinEntry,
+        ])
+        let runDir = tempDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(
+          at: runDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return try PayloadZIPArchiveTests.openArchive(from: zipBytes, in: runDir).0
+      }
+
+      let maxBytes = UInt64(Stage1BootObjectBuilder.maxStandardStage2Bytes)
+      XCTAssertEqual(maxBytes, 256 << 20)
+
+      // Empty standard Stage 2 is rejected.
+      let emptyArchive = try openPackage(
+        bootBinEntry: .init(path: "esp/m1n1/boot.bin", data: Data())
+      )
+      for strategy in [Stage1BootStrategy?.some(standardStrategy), nil] {
+        XCTAssertThrowsError(
+          try emptyArchive.validateFullOSPackage(metadata: metadata, strategy: strategy)
+        ) { error in
+          guard case PayloadZIPArchiveError.invalidImageSize(member: "esp/m1n1/boot.bin", _) = error
+          else {
+            return XCTFail("expected invalidImageSize for empty boot.bin, got \(error)")
+          }
+        }
+      }
+
+      // Exactly 256 MiB standard Stage 2 is accepted.
+      let exactArchive = try openPackage(
+        bootBinEntry: .init(
+          path: "esp/m1n1/boot.bin",
+          data: Data("STAGE2".utf8),
+          method: 8,
+          forceZIP64: true,
+          overrideUncompressedSize: maxBytes
+        )
+      )
+      XCTAssertNoThrow(
+        try exactArchive.validateFullOSPackage(metadata: metadata, strategy: standardStrategy)
+      )
+      XCTAssertNoThrow(
+        try exactArchive.validateFullOSPackage(metadata: metadata, strategy: nil)
+      )
+
+      // 256 MiB + 1 byte standard Stage 2 is rejected.
+      let oversizedArchive = try openPackage(
+        bootBinEntry: .init(
+          path: "esp/m1n1/boot.bin",
+          data: Data("STAGE2".utf8),
+          method: 8,
+          forceZIP64: true,
+          overrideUncompressedSize: maxBytes + 1
+        )
+      )
+      for strategy in [Stage1BootStrategy?.some(standardStrategy), nil] {
+        XCTAssertThrowsError(
+          try oversizedArchive.validateFullOSPackage(metadata: metadata, strategy: strategy)
+        ) { error in
+          guard case PayloadZIPArchiveError.invalidImageSize(member: "esp/m1n1/boot.bin", _) = error
+          else {
+            return XCTFail("expected invalidImageSize for oversized boot.bin, got \(error)")
+          }
+        }
+      }
+    }
+
+    func testRecoveryBundleInventorySupportedBootModesParsing() throws {
+      func makePlistData(extra: [String: Any]) throws -> Data {
+        var dict: [String: Any] = [
+          "CFBundleExecutable": "OmarchyRecovery",
+          "CFBundleIdentifier": RecoveryTemplateIdentity.identifier,
+          "CFBundleDisplayName": InstallerProductIdentity.appName,
+          "OmarchyRecoveryBuildMode": "recovery",
+          "OmarchyRecoveryDataLayout": "external-install-data-v1",
+        ]
+        for (k, v) in extra { dict[k] = v }
+        return try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+      }
+
+      // Omitting OmarchyRecoveryBootModes defaults to [.raw, .macho] (no .standard).
+      XCTAssertEqual(
+        try RecoveryBundleInventory.supportedBootModes(
+          fromInfoPlistData: try makePlistData(extra: [:])),
+        [.raw, .macho]
+      )
+      // Declaring all three modes enables .standard (unknown future strings ignored).
+      XCTAssertEqual(
+        try RecoveryBundleInventory.supportedBootModes(
+          fromInfoPlistData: try makePlistData(extra: [
+            RecoveryBundleInventory.bootModesInfoPlistKey: [
+              "raw", "macho-standard", "macho", "future-mode",
+            ]
+          ])),
+        [.raw, .standard, .macho]
+      )
+      // Non-array or non-string elements fail closed.
+      for badValue: Any in ["macho-standard", [1, 2], ["raw", 42]] {
+        XCTAssertThrowsError(
+          try RecoveryBundleInventory.supportedBootModes(
+            fromInfoPlistData: try makePlistData(extra: [
+              RecoveryBundleInventory.bootModesInfoPlistKey: badValue
+            ]))
+        ) { error in
+          guard case RecoveryBundleInventoryError.invalidBundleMetadata = error else {
+            return XCTFail("expected invalidBundleMetadata for \(badValue), got \(error)")
+          }
+        }
+      }
+    }
+
     private func makeMinimalMachOStage1() -> Data {
       func le<T: FixedWidthInteger>(_ value: T) -> [UInt8] {
         withUnsafeBytes(of: value.littleEndian, Array.init)

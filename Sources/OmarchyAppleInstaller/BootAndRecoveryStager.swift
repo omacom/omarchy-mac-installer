@@ -1664,6 +1664,11 @@
         )
       }
       let templateInventory = templateAudit.inventory
+      guard templateAudit.supportedBootModes.contains(request.bootMode) else {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "source Recovery template does not support boot mode \(request.bootMode.rawValue)"
+        )
+      }
       if let manifestURL = request.templateManifestURL {
         let manifestData = try AtomicProtectedFileWriter.readRegularFile(
           at: manifestURL,
