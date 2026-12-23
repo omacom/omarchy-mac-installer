@@ -186,7 +186,8 @@
 
       // Stage verified inputs into isolated symlink-free work subdirectories.
       var recoveryWiFiDir: URL?
-      if !manifest.recoveryInputs.wifiFiles.isEmpty {
+      if !manifest.recoveryInputs.wifiFiles.isEmpty || !manifest.recoveryInputs.wifiAliases.isEmpty
+      {
         for entry in manifest.recoveryInputs.wifiFiles {
           let sub = try strippingPrefix("recovery_inputs/wifi/", from: entry.relativePath)
           try writeStagedFile(
@@ -195,13 +196,15 @@
             data: try requireVerifiedData(entry.relativePath, from: verifiedFiles)
           )
         }
-        recoveryWiFiDir =
-          workURL
-          .appendingPathComponent("recovery", isDirectory: true)
-          .appendingPathComponent("usr", isDirectory: true)
-          .appendingPathComponent("share", isDirectory: true)
-          .appendingPathComponent("firmware", isDirectory: true)
-          .appendingPathComponent("wifi", isDirectory: true)
+        let recoveryWiFiRelative = "recovery/usr/share/firmware/wifi"
+        recoveryWiFiDir = workURL.appendingPathComponent(recoveryWiFiRelative, isDirectory: true)
+        if manifest.recoveryInputs.wifiFiles.isEmpty {
+          try FileManager.default.createDirectory(
+            at: recoveryWiFiDir!,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+          )
+        }
       }
 
       var recoveryBTDir: URL?
@@ -242,7 +245,8 @@
       }
 
       var systemWiFiDir: URL?
-      if !manifest.installedSystemWiFi.files.isEmpty
+      if (!manifest.installedSystemWiFi.files.isEmpty
+        || !manifest.installedSystemWiFi.wifiAliases.isEmpty)
         && manifest.installedSystemWiFi.sourceVolumeReadOnly
       {
         for entry in manifest.installedSystemWiFi.files {
@@ -254,6 +258,13 @@
           )
         }
         systemWiFiDir = workURL.appendingPathComponent("system_wifi", isDirectory: true)
+        if manifest.installedSystemWiFi.files.isEmpty {
+          try FileManager.default.createDirectory(
+            at: systemWiFiDir!,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+          )
+        }
       }
 
       var fudDir: URL?
@@ -318,7 +329,10 @@
         do {
           recoveryWiFiFiles = try SwiftWiFiFirmwareParser.collect(
             from: recoveryWiFiDir,
-            skipUpstreamC2: false
+            skipUpstreamC2: false,
+            aliases: manifest.recoveryInputs.wifiAliases,
+            maxFiles: limits.maxFileCount,
+            maxAliases: limits.maxWiFiAliasCount
           )
         } catch {
           throw parserFailure(
@@ -354,7 +368,10 @@
         do {
           let systemFiles = try SwiftWiFiFirmwareParser.collect(
             from: systemWiFiDir,
-            skipUpstreamC2: false
+            skipUpstreamC2: false,
+            aliases: manifest.installedSystemWiFi.wifiAliases,
+            maxFiles: limits.maxFileCount,
+            maxAliases: limits.maxWiFiAliasCount
           )
           let systemMap = try uniqueDataMap(systemFiles, errorCode: "wifi_firmware_failed")
           wifiSources.append(systemMap)
@@ -379,18 +396,40 @@
       if !selectedWiFiFiles.isEmpty {
         try addSortedToBuilder(&builder, files: selectedWiFiFiles)
       }
+      func addWiFiFallbackMembers(
+        prefix: String,
+        files: [FirmwareCapturedFile],
+        aliases: [String: String]
+      ) throws {
+        for entry in files {
+          let sub = try strippingPrefix(prefix, from: entry.relativePath)
+          fallbackMembers["firmware/wifi/\(sub)"] = try requireVerifiedData(
+            entry.relativePath, from: verifiedFiles)
+        }
+        for alias in aliases.keys.sorted() {
+          guard
+            let resolvedSub = try resolveWiFiAliasSubpath(
+              start: alias,
+              aliases: aliases
+            )
+          else { continue }
+          if let targetData = verifiedFiles["\(prefix)\(resolvedSub)"] {
+            fallbackMembers["firmware/wifi/\(alias)"] = targetData
+          }
+        }
+      }
       if selectedWiFiFromSystem {
-        for entry in manifest.installedSystemWiFi.files {
-          let sub = try strippingPrefix("installed_system_wifi/", from: entry.relativePath)
-          fallbackMembers["firmware/wifi/\(sub)"] = try requireVerifiedData(
-            entry.relativePath, from: verifiedFiles)
-        }
+        try addWiFiFallbackMembers(
+          prefix: "installed_system_wifi/",
+          files: manifest.installedSystemWiFi.files,
+          aliases: manifest.installedSystemWiFi.wifiAliases
+        )
       } else {
-        for entry in manifest.recoveryInputs.wifiFiles {
-          let sub = try strippingPrefix("recovery_inputs/wifi/", from: entry.relativePath)
-          fallbackMembers["firmware/wifi/\(sub)"] = try requireVerifiedData(
-            entry.relativePath, from: verifiedFiles)
-        }
+        try addWiFiFallbackMembers(
+          prefix: "recovery_inputs/wifi/",
+          files: manifest.recoveryInputs.wifiFiles,
+          aliases: manifest.recoveryInputs.wifiAliases
+        )
       }
 
       // 2. Bluetooth (Broadcom Recovery tree)
@@ -1096,6 +1135,56 @@
     private struct FileIdentity: Hashable {
       let dev: dev_t
       let ino: ino_t
+    }
+
+    private func resolveWiFiAliasSubpath(
+      start: String,
+      aliases: [String: String],
+      maxHops: Int = 16
+    ) throws -> String? {
+      var current = start
+      var visited = Set<String>()
+      var hops = 0
+      while true {
+        guard visited.insert(current).inserted else {
+          throw parserFailure(
+            code: "wifi_firmware_failed",
+            message: "Wi-Fi alias cycle detected at \(start)"
+          )
+        }
+        guard let target = aliases[current] else {
+          return current
+        }
+        hops += 1
+        guard hops <= maxHops else {
+          throw parserFailure(
+            code: "wifi_firmware_failed",
+            message: "Wi-Fi alias hop limit exceeded: \(start)"
+          )
+        }
+        var stack = current.split(separator: "/").dropLast().map(String.init)
+        for comp in target.split(separator: "/", omittingEmptySubsequences: false) {
+          if comp.isEmpty || comp == "." { continue }
+          if comp == ".." {
+            guard !stack.isEmpty else {
+              throw parserFailure(
+                code: "wifi_firmware_failed",
+                message: "Wi-Fi alias escapes root: \(start)"
+              )
+            }
+            stack.removeLast()
+          } else {
+            stack.append(String(comp))
+          }
+        }
+        guard !stack.isEmpty else {
+          throw parserFailure(
+            code: "wifi_firmware_failed",
+            message: "Wi-Fi alias resolves to root: \(start)"
+          )
+        }
+        current = stack.joined(separator: "/")
+      }
     }
 
     private func readVerifiedBundleFiles(

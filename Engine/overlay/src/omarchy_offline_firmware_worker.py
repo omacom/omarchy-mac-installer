@@ -65,6 +65,7 @@ SAFE_FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_FILE_COUNT = 4096
+MAX_WIFI_ALIAS_COUNT = 8192
 MAX_FACTORY_METADATA_FILE_BYTES = 16 * 1024 * 1024
 MAX_PERIPHERAL_FILE_BYTES = 64 * 1024 * 1024
 MAX_BLUETOOTH_FILE_BYTES = MAX_PERIPHERAL_FILE_BYTES
@@ -280,7 +281,7 @@ _IOREG_KEYS = frozenset(
         "bwc2_record",
     }
 )
-_RECOVERY_KEYS = frozenset(
+_RECOVERY_REQUIRED_KEYS = frozenset(
     {
         "wifi_files",
         "bluetooth_files",
@@ -291,8 +292,10 @@ _RECOVERY_KEYS = frozenset(
         "asmedia_files",
     }
 )
+_RECOVERY_KEYS = _RECOVERY_REQUIRED_KEYS | {"wifi_aliases"}
 _IPSW_KEYS = frozenset({"fud_firmware_files", "kernelcache", "pinned_radio_25g83_files"})
-_SYS_WIFI_KEYS = frozenset({"source_volume_read_only", "files"})
+_SYS_WIFI_REQUIRED_KEYS = frozenset({"source_volume_read_only", "files"})
+_SYS_WIFI_KEYS = _SYS_WIFI_REQUIRED_KEYS | {"wifi_aliases"}
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _URL_USERINFO_RE = re.compile(r"(https?://)[^/\s@]+@")
@@ -391,6 +394,8 @@ class ParsedManifest:
     system_wifi_read_only: bool
     system_wifi_files: tuple[CapturedFileEntry, ...]
     all_files: dict[str, CapturedFileEntry]
+    recovery_wifi_aliases: dict[str, str] | None = None
+    system_wifi_aliases: dict[str, str] | None = None
     manifest_sha256: str = ""
 
 
@@ -896,6 +901,147 @@ def _validate_relative_bundle_path(raw: object, expected_prefix: str) -> str:
     return raw
 
 
+def _resolve_wifi_alias_subpath(
+    start: str,
+    aliases: dict[str, str],
+    *,
+    max_hops: int = 16,
+    section: str = "wifi_aliases",
+) -> str:
+    current = start
+    visited: set[str] = set()
+    hops = 0
+    while True:
+        if current in visited:
+            raise InvalidBundleError(f"Wi-Fi alias cycle detected in {section}: {start}")
+        visited.add(current)
+        next_target = aliases.get(current)
+        if next_target is None:
+            return current
+        hops += 1
+        if hops > max_hops:
+            raise InvalidBundleError(
+                f"Wi-Fi alias hop limit ({max_hops}) exceeded in {section}: {start}"
+            )
+        stack = current.split("/")[:-1]
+        for comp in next_target.split("/"):
+            if not comp or comp == ".":
+                continue
+            if comp == "..":
+                if not stack:
+                    raise InvalidBundleError(f"Wi-Fi alias escapes root in {section}: {start}")
+                stack.pop()
+            else:
+                stack.append(comp)
+        if not stack:
+            raise InvalidBundleError(f"Wi-Fi alias resolves to root in {section}: {start}")
+        current = "/".join(stack)
+
+
+def _parse_wifi_aliases(
+    section_raw: dict[str, object],
+    section_name: str,
+    regular_subpaths: set[str],
+) -> dict[str, str]:
+    if "wifi_aliases" not in section_raw:
+        return {}
+    raw_aliases = section_raw["wifi_aliases"]
+    if not isinstance(raw_aliases, dict):
+        raise InvalidBundleError(f"{section_name}.wifi_aliases must be a JSON object")
+    if len(raw_aliases) > MAX_WIFI_ALIAS_COUNT:
+        raise InvalidBundleError(
+            f"{section_name}.wifi_aliases exceeds limit {MAX_WIFI_ALIAS_COUNT}"
+        )
+    if not raw_aliases:
+        return {}
+
+    seen_lower_regular = {
+        unicodedata.normalize("NFD", sub.lower()) for sub in regular_subpaths
+    }
+    seen_lower_aliases: set[str] = set()
+    parsed: dict[str, str] = {}
+
+    for alias in sorted(raw_aliases.keys()):
+        target = raw_aliases[alias]
+        if not isinstance(alias, str) or not isinstance(target, str):
+            raise InvalidBundleError(f"{section_name}.wifi_aliases entries must be strings")
+        try:
+            alias_utf8 = alias.encode("utf-8")
+            target_utf8 = target.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise InvalidBundleError(
+                f"{section_name}.wifi_aliases contains invalid UTF-8"
+            ) from error
+        if (
+            not alias
+            or len(alias_utf8) > 1024
+            or alias.startswith("/")
+            or alias.endswith("/")
+            or "//" in alias
+            or "\\" in alias
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in alias)
+        ):
+            raise InvalidBundleError(f"invalid Wi-Fi alias path in {section_name}: {alias!r}")
+        alias_parts = alias.split("/")
+        for part in alias_parts:
+            if not part or len(part.encode("utf-8")) > 255 or part in (".", "..") or part.startswith("."):
+                raise InvalidBundleError(f"unsafe Wi-Fi alias component in {section_name}: {alias!r}")
+        if is_forbidden_key_path(alias) or not _is_allowlisted_wifi_path(alias):
+            raise InvalidBundleError(f"disallowed Wi-Fi alias path in {section_name}: {alias!r}")
+
+        lower_alias = unicodedata.normalize("NFD", alias.lower())
+        if alias in regular_subpaths or lower_alias in seen_lower_regular:
+            raise InvalidBundleError(
+                f"Wi-Fi alias collides with regular file in {section_name}: {alias!r}"
+            )
+        if lower_alias in seen_lower_aliases:
+            raise InvalidBundleError(
+                f"duplicate case-folded Wi-Fi alias in {section_name}: {alias!r}"
+            )
+        seen_lower_aliases.add(lower_alias)
+
+        if (
+            not target
+            or len(target_utf8) > 1024
+            or target.startswith("/")
+            or target.endswith("/")
+            or "//" in target
+            or "\\" in target
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in target)
+            or is_forbidden_key_path(target)
+        ):
+            raise InvalidBundleError(
+                f"invalid Wi-Fi alias target in {section_name}: {alias!r} -> {target!r}"
+            )
+        target_parts = target.split("/")
+        for part in target_parts:
+            if not part or len(part.encode("utf-8")) > 255:
+                raise InvalidBundleError(
+                    f"unsafe Wi-Fi alias target component in {section_name}: {alias!r} -> {target!r}"
+                )
+        stack = alias_parts[:-1]
+        for comp in target_parts:
+            if comp == ".":
+                continue
+            if comp == "..":
+                if not stack:
+                    raise InvalidBundleError(
+                        f"Wi-Fi alias target escapes root in {section_name}: {alias!r} -> {target!r}"
+                    )
+                stack.pop()
+            else:
+                stack.append(comp)
+        if not stack or is_forbidden_key_path("/".join(stack)):
+            raise InvalidBundleError(
+                f"Wi-Fi alias target resolves to root or forbidden path in {section_name}: {alias!r}"
+            )
+        parsed[alias] = target
+
+    for start in sorted(parsed.keys()):
+        _resolve_wifi_alias_subpath(start, parsed, section=section_name)
+    return parsed
+
+
 def _parse_captured_file(
     raw: object,
     *,
@@ -1104,7 +1250,11 @@ def parse_manifest_json(
             raise InvalidBundleError(f"disallowed bwc2_record: {bwc2_rec.relative_path}")
 
     rec_raw = raw["recovery_inputs"]
-    if not isinstance(rec_raw, dict) or set(rec_raw.keys()) != _RECOVERY_KEYS:
+    if (
+        not isinstance(rec_raw, dict)
+        or not set(rec_raw.keys()).issubset(_RECOVERY_KEYS)
+        or not _RECOVERY_REQUIRED_KEYS.issubset(rec_raw.keys())
+    ):
         raise InvalidBundleError("invalid recovery_inputs section")
     rec_wifi = _parse_file_list(
         rec_raw,
@@ -1115,6 +1265,11 @@ def parse_manifest_json(
     for f in rec_wifi:
         if not f.relative_path.startswith("recovery_inputs/wifi/") or not _is_allowlisted_wifi_path(f.relative_path):
             raise InvalidBundleError(f"disallowed recovery Wi-Fi file: {f.relative_path}")
+    rec_wifi_aliases = _parse_wifi_aliases(
+        rec_raw,
+        "recovery_inputs",
+        {f.relative_path[len("recovery_inputs/wifi/") :] for f in rec_wifi},
+    )
     rec_bt = _parse_file_list(
         rec_raw,
         "bluetooth_files",
@@ -1209,7 +1364,11 @@ def parse_manifest_json(
                 )
 
     sys_wifi_raw = raw["installed_system_wifi"]
-    if not isinstance(sys_wifi_raw, dict) or set(sys_wifi_raw.keys()) != _SYS_WIFI_KEYS:
+    if (
+        not isinstance(sys_wifi_raw, dict)
+        or not set(sys_wifi_raw.keys()).issubset(_SYS_WIFI_KEYS)
+        or not _SYS_WIFI_REQUIRED_KEYS.issubset(sys_wifi_raw.keys())
+    ):
         raise InvalidBundleError("invalid installed_system_wifi section")
     sys_ro = sys_wifi_raw["source_volume_read_only"]
     if type(sys_ro) is not bool:
@@ -1220,7 +1379,12 @@ def parse_manifest_json(
         expected_category="installed_system_wifi",
         max_file_bytes=MAX_PERIPHERAL_FILE_BYTES,
     )
-    if sys_files and not sys_ro:
+    sys_wifi_aliases = _parse_wifi_aliases(
+        sys_wifi_raw,
+        "installed_system_wifi",
+        {f.relative_path[len("installed_system_wifi/") :] for f in sys_files},
+    )
+    if (sys_files or sys_wifi_aliases) and not sys_ro:
         raise InvalidBundleError("installed_system_wifi requires a read-only source volume")
     for f in sys_files:
         if not _is_allowlisted_wifi_path(f.relative_path):
@@ -1288,6 +1452,8 @@ def parse_manifest_json(
         system_wifi_read_only=sys_ro,
         system_wifi_files=sys_files,
         all_files=all_files,
+        recovery_wifi_aliases=rec_wifi_aliases,
+        system_wifi_aliases=sys_wifi_aliases,
     )
 
 
@@ -2076,14 +2242,19 @@ def execute_offline_parse(
             required_peripherals = set(manifest.host.required_peripherals)
 
             # Stage verified inputs into isolated symlink-free work subdirectories.
+            recovery_wifi_aliases = manifest.recovery_wifi_aliases or {}
+            system_wifi_aliases = manifest.system_wifi_aliases or {}
+
             recovery_wifi_dir: Path | None = None
-            if manifest.recovery_wifi:
+            if manifest.recovery_wifi or recovery_wifi_aliases:
                 for entry in manifest.recovery_wifi:
                     sub = entry.relative_path[len("recovery_inputs/wifi/") :]
                     _write_staged_file(
                         work_fd, f"recovery/usr/share/firmware/wifi/{sub}", verified_files[entry.relative_path]
                     )
                 recovery_wifi_dir = work_path / "recovery" / "usr" / "share" / "firmware" / "wifi"
+                if not manifest.recovery_wifi:
+                    os.close(_open_or_create_private_subdir(work_fd, "recovery", "usr", "share", "firmware", "wifi"))
 
             recovery_bt_dir: Path | None = None
             if manifest.recovery_bluetooth:
@@ -2102,11 +2273,13 @@ def execute_offline_parse(
                 recovery_usr_dir = work_path / "recovery" / "usr"
 
             system_wifi_dir: Path | None = None
-            if manifest.system_wifi_files and manifest.system_wifi_read_only:
+            if (manifest.system_wifi_files or system_wifi_aliases) and manifest.system_wifi_read_only:
                 for entry in manifest.system_wifi_files:
                     sub = entry.relative_path[len("installed_system_wifi/") :]
                     _write_staged_file(work_fd, f"system_wifi/{sub}", verified_files[entry.relative_path])
                 system_wifi_dir = work_path / "system_wifi"
+                if not manifest.system_wifi_files:
+                    os.close(_open_or_create_private_subdir(work_fd, "system_wifi"))
 
             fud_dir: Path | None = None
             if manifest.ipsw_fud_files:
@@ -2148,7 +2321,7 @@ def execute_offline_parse(
                 radios = omarchy_wifi.Radios(machine)
                 recovery_wifi_col = None
                 if recovery_wifi_dir is not None:
-                    recovery_wifi_col = wifi_cls(str(recovery_wifi_dir))
+                    recovery_wifi_col = wifi_cls(str(recovery_wifi_dir), aliases=recovery_wifi_aliases)
                     radios.wifi = omarchy_wifi.converted(recovery_wifi_col)
                     radios.sources = [radios.wifi]
                 else:
@@ -2172,7 +2345,7 @@ def execute_offline_parse(
                 selected_wifi_from_system = False
                 if radios.error is None and radios.board is not None and system_wifi_dir is not None:
                     try:
-                        system_wifi_col = wifi_cls(str(system_wifi_dir))
+                        system_wifi_col = wifi_cls(str(system_wifi_dir), aliases=system_wifi_aliases)
                         sys_outputs = omarchy_wifi.converted(system_wifi_col)
                         radios.sources.append(sys_outputs)
                         if omarchy_wifi.wifi_source(radios.board, sys_outputs, radios.wifi) == "system":
@@ -2180,7 +2353,7 @@ def execute_offline_parse(
                             radios.system = str(system_wifi_dir)
                             selected_wifi_col = system_wifi_col
                             selected_wifi_from_system = True
-                    except (OSError, ValueError, AssertionError) as error:
+                    except (OSError, ValueError, AssertionError, omarchy_wifi.WiFiError) as error:
                         _record_warning(
                             warnings,
                             "installed_wifi_unreadable",
@@ -2193,10 +2366,24 @@ def execute_offline_parse(
                     for entry in manifest.system_wifi_files:
                         sub = entry.relative_path[len("installed_system_wifi/") :]
                         fallback_members[f"firmware/wifi/{sub}"] = verified_files[entry.relative_path]
+                    for alias in sorted(system_wifi_aliases.keys()):
+                        resolved = _resolve_wifi_alias_subpath(
+                            alias, system_wifi_aliases, section="installed_system_wifi"
+                        )
+                        target_key = f"installed_system_wifi/{resolved}"
+                        if target_key in verified_files:
+                            fallback_members[f"firmware/wifi/{alias}"] = verified_files[target_key]
                 else:
                     for entry in manifest.recovery_wifi:
                         sub = entry.relative_path[len("recovery_inputs/wifi/") :]
                         fallback_members[f"firmware/wifi/{sub}"] = verified_files[entry.relative_path]
+                    for alias in sorted(recovery_wifi_aliases.keys()):
+                        resolved = _resolve_wifi_alias_subpath(
+                            alias, recovery_wifi_aliases, section="recovery_inputs"
+                        )
+                        target_key = f"recovery_inputs/wifi/{resolved}"
+                        if target_key in verified_files:
+                            fallback_members[f"firmware/wifi/{alias}"] = verified_files[target_key]
 
                 # 2. Bluetooth (Broadcom Recovery tree)
                 if recovery_bt_dir is not None:

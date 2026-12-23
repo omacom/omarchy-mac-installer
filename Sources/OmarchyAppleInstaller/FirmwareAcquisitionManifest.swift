@@ -76,6 +76,7 @@
     public let maxRecoveryInputsBytes: UInt64
     public let maxIPSWInputsBytes: UInt64
     public let maxInstalledSystemWiFiBytes: UInt64
+    public let maxWiFiAliasCount: Int
     public let maxTotalBundleBytes: UInt64
 
     /// Default production bounds across M1–M5 and Neo Macs.
@@ -89,6 +90,7 @@
       maxRecoveryInputsBytes: 512 * 1_024 * 1_024,
       maxIPSWInputsBytes: 512 * 1_024 * 1_024,
       maxInstalledSystemWiFiBytes: 256 * 1_024 * 1_024,
+      maxWiFiAliasCount: 8_192,
       maxTotalBundleBytes: 1_073_741_824
     )
 
@@ -102,6 +104,7 @@
       maxRecoveryInputsBytes: UInt64 = 512 * 1_024 * 1_024,
       maxIPSWInputsBytes: UInt64 = 512 * 1_024 * 1_024,
       maxInstalledSystemWiFiBytes: UInt64 = 256 * 1_024 * 1_024,
+      maxWiFiAliasCount: Int = 8_192,
       maxTotalBundleBytes: UInt64 = 1_073_741_824
     ) {
       self.maxManifestBytes = maxManifestBytes
@@ -113,6 +116,7 @@
       self.maxRecoveryInputsBytes = maxRecoveryInputsBytes
       self.maxIPSWInputsBytes = maxIPSWInputsBytes
       self.maxInstalledSystemWiFiBytes = maxInstalledSystemWiFiBytes
+      self.maxWiFiAliasCount = maxWiFiAliasCount
       self.maxTotalBundleBytes = maxTotalBundleBytes
     }
 
@@ -411,6 +415,7 @@
   /// `appleh16camerad`, multitouch, kernel, ALS, and ASMedia).
   public struct RecoveryInputsCaptureSection: Codable, Equatable, Sendable {
     public let wifiFiles: [FirmwareCapturedFile]
+    public let wifiAliases: [String: String]
     public let bluetoothFiles: [FirmwareCapturedFile]
     public let cameraDaemons: [FirmwareCapturedFile]
     public let multitouchFiles: [FirmwareCapturedFile]
@@ -420,6 +425,7 @@
 
     enum CodingKeys: String, CaseIterable, CodingKey {
       case wifiFiles = "wifi_files"
+      case wifiAliases = "wifi_aliases"
       case bluetoothFiles = "bluetooth_files"
       case cameraDaemons = "camera_daemons"
       case multitouchFiles = "multitouch_files"
@@ -430,6 +436,7 @@
 
     public init(
       wifiFiles: [FirmwareCapturedFile] = [],
+      wifiAliases: [String: String] = [:],
       bluetoothFiles: [FirmwareCapturedFile] = [],
       cameraDaemons: [FirmwareCapturedFile] = [],
       multitouchFiles: [FirmwareCapturedFile] = [],
@@ -438,6 +445,7 @@
       asmediaFiles: [FirmwareCapturedFile] = []
     ) {
       self.wifiFiles = wifiFiles
+      self.wifiAliases = wifiAliases
       self.bluetoothFiles = bluetoothFiles
       self.cameraDaemons = cameraDaemons
       self.multitouchFiles = multitouchFiles
@@ -454,12 +462,33 @@
       )
       let container = try decoder.container(keyedBy: CodingKeys.self)
       wifiFiles = try container.decode([FirmwareCapturedFile].self, forKey: .wifiFiles)
+      wifiAliases =
+        try StrictJSONKeyValidator.decodeOptionalNoNull(
+          [String: String].self,
+          from: container,
+          forKey: .wifiAliases,
+          context: "recovery_inputs"
+        ) ?? [:]
       bluetoothFiles = try container.decode([FirmwareCapturedFile].self, forKey: .bluetoothFiles)
       cameraDaemons = try container.decode([FirmwareCapturedFile].self, forKey: .cameraDaemons)
       multitouchFiles = try container.decode([FirmwareCapturedFile].self, forKey: .multitouchFiles)
       kernelFiles = try container.decode([FirmwareCapturedFile].self, forKey: .kernelFiles)
       alsFiles = try container.decode([FirmwareCapturedFile].self, forKey: .alsFiles)
       asmediaFiles = try container.decode([FirmwareCapturedFile].self, forKey: .asmediaFiles)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(wifiFiles, forKey: .wifiFiles)
+      if !wifiAliases.isEmpty {
+        try container.encode(wifiAliases, forKey: .wifiAliases)
+      }
+      try container.encode(bluetoothFiles, forKey: .bluetoothFiles)
+      try container.encode(cameraDaemons, forKey: .cameraDaemons)
+      try container.encode(multitouchFiles, forKey: .multitouchFiles)
+      try container.encode(kernelFiles, forKey: .kernelFiles)
+      try container.encode(alsFiles, forKey: .alsFiles)
+      try container.encode(asmediaFiles, forKey: .asmediaFiles)
     }
 
     public var allFiles: [FirmwareCapturedFile] {
@@ -543,18 +572,22 @@
   public struct InstalledSystemWiFiCaptureSection: Codable, Equatable, Sendable {
     public let sourceVolumeReadOnly: Bool
     public let files: [FirmwareCapturedFile]
+    public let wifiAliases: [String: String]
 
     enum CodingKeys: String, CaseIterable, CodingKey {
       case sourceVolumeReadOnly = "source_volume_read_only"
       case files = "files"
+      case wifiAliases = "wifi_aliases"
     }
 
     public init(
       sourceVolumeReadOnly: Bool = false,
-      files: [FirmwareCapturedFile] = []
+      files: [FirmwareCapturedFile] = [],
+      wifiAliases: [String: String] = [:]
     ) {
       self.sourceVolumeReadOnly = sourceVolumeReadOnly
       self.files = files
+      self.wifiAliases = wifiAliases
     }
 
     public init(from decoder: any Decoder) throws {
@@ -566,6 +599,22 @@
       let container = try decoder.container(keyedBy: CodingKeys.self)
       sourceVolumeReadOnly = try container.decode(Bool.self, forKey: .sourceVolumeReadOnly)
       files = try container.decode([FirmwareCapturedFile].self, forKey: .files)
+      wifiAliases =
+        try StrictJSONKeyValidator.decodeOptionalNoNull(
+          [String: String].self,
+          from: container,
+          forKey: .wifiAliases,
+          context: "installed_system_wifi"
+        ) ?? [:]
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(sourceVolumeReadOnly, forKey: .sourceVolumeReadOnly)
+      try container.encode(files, forKey: .files)
+      if !wifiAliases.isEmpty {
+        try container.encode(wifiAliases, forKey: .wifiAliases)
+      }
     }
   }
 
@@ -598,6 +647,8 @@
     case emptyCapturedFile(String)
     case trustObjectMismatch(String)
     case nonReadOnlySystemWiFiSource
+    case wifiAliasCountExceeded(section: String, count: Int, limit: Int)
+    case invalidWiFiAlias(section: String, alias: String, target: String, detail: String)
     case fileCountExceeded(count: Int, limit: Int)
     case categoryByteLimitExceeded(category: FirmwareCaptureCategory, bytes: UInt64, limit: UInt64)
     case totalByteLimitExceeded(bytes: UInt64, limit: UInt64)
@@ -812,7 +863,9 @@
       }
       try Self.validateHostMetadata(host)
 
-      if !installedSystemWiFi.files.isEmpty && !installedSystemWiFi.sourceVolumeReadOnly {
+      if (!installedSystemWiFi.files.isEmpty || !installedSystemWiFi.wifiAliases.isEmpty)
+        && !installedSystemWiFi.sourceVolumeReadOnly
+      {
         throw FirmwareAcquisitionManifestError.nonReadOnlySystemWiFiSource
       }
 
@@ -1191,6 +1244,225 @@
           expectedCategory: .installedSystemWiFi,
           maxFileBytes: Self.maxPeripheralFileBytes
         )
+      }
+
+      // 6. Wi-Fi alias metadata validation (confined relative links, zero symlinks on disk).
+      let recoveryWiFiSubpaths = Set(
+        recoveryInputs.wifiFiles.compactMap { file -> String? in
+          let prefix = "recovery_inputs/wifi/"
+          guard file.relativePath.hasPrefix(prefix) else { return nil }
+          return String(file.relativePath.dropFirst(prefix.count))
+        }
+      )
+      try Self.validateWiFiAliases(
+        recoveryInputs.wifiAliases,
+        section: "recovery_inputs.wifi_aliases",
+        regularSubpaths: recoveryWiFiSubpaths,
+        limit: limits.maxWiFiAliasCount
+      )
+
+      let systemWiFiSubpaths = Set(
+        installedSystemWiFi.files.compactMap { file -> String? in
+          let prefix = "installed_system_wifi/"
+          guard file.relativePath.hasPrefix(prefix) else { return nil }
+          return String(file.relativePath.dropFirst(prefix.count))
+        }
+      )
+      try Self.validateWiFiAliases(
+        installedSystemWiFi.wifiAliases,
+        section: "installed_system_wifi.wifi_aliases",
+        regularSubpaths: systemWiFiSubpaths,
+        limit: limits.maxWiFiAliasCount
+      )
+    }
+
+    static func validateWiFiAliases(
+      _ aliases: [String: String],
+      section: String,
+      regularSubpaths: Set<String>,
+      limit: Int
+    ) throws {
+      guard aliases.count <= limit else {
+        throw FirmwareAcquisitionManifestError.wifiAliasCountExceeded(
+          section: section,
+          count: aliases.count,
+          limit: limit
+        )
+      }
+      guard !aliases.isEmpty else { return }
+
+      var seenLowerRegular = Set<String>()
+      for sub in regularSubpaths {
+        seenLowerRegular.insert(sub.lowercased().decomposedStringWithCanonicalMapping)
+      }
+      var seenLowerAliases = Set<String>()
+
+      func hasControlOrBackslash(_ value: String) -> Bool {
+        value.unicodeScalars.contains { $0.value < 32 || $0.value == 127 || $0 == "\\" }
+      }
+
+      for alias in aliases.keys.sorted() {
+        let target = aliases[alias] ?? ""
+        guard !alias.isEmpty,
+          alias.utf8.count <= 1_024,
+          !alias.hasPrefix("/"),
+          !alias.hasSuffix("/"),
+          !alias.contains("//"),
+          !hasControlOrBackslash(alias)
+        else {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "invalid alias path syntax"
+          )
+        }
+        let aliasParts = alias.split(separator: "/", omittingEmptySubsequences: false).map(
+          String.init)
+        guard
+          aliasParts.allSatisfy({
+            !$0.isEmpty && $0.utf8.count <= 255 && $0 != "." && $0 != ".." && !$0.hasPrefix(".")
+          })
+        else {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "unsafe alias path component"
+          )
+        }
+        guard !isForbiddenKeyPath(alias), isAllowlistedWiFiRelativePath(alias) else {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "alias path is not allowlisted"
+          )
+        }
+
+        let lowerAlias = alias.lowercased().decomposedStringWithCanonicalMapping
+        if regularSubpaths.contains(alias) || seenLowerRegular.contains(lowerAlias) {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "alias collides with regular Wi-Fi file"
+          )
+        }
+        if !seenLowerAliases.insert(lowerAlias).inserted {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "duplicate case-folded alias path"
+          )
+        }
+
+        guard !target.isEmpty,
+          target.utf8.count <= 1_024,
+          !target.hasPrefix("/"),
+          !target.hasSuffix("/"),
+          !target.contains("//"),
+          !hasControlOrBackslash(target),
+          !isForbiddenKeyPath(target)
+        else {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "invalid target path syntax"
+          )
+        }
+        let targetParts = target.split(separator: "/", omittingEmptySubsequences: false).map(
+          String.init)
+        guard targetParts.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 255 }) else {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "unsafe target path component"
+          )
+        }
+        var stack = Array(aliasParts.dropLast())
+        for comp in targetParts {
+          if comp == "." { continue }
+          if comp == ".." {
+            guard !stack.isEmpty else {
+              throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+                section: section,
+                alias: alias,
+                target: target,
+                detail: "target escapes Wi-Fi root"
+              )
+            }
+            stack.removeLast()
+          } else {
+            stack.append(comp)
+          }
+        }
+        guard !stack.isEmpty, !isForbiddenKeyPath(stack.joined(separator: "/")) else {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "target resolves to Wi-Fi root or forbidden key path"
+          )
+        }
+      }
+
+      let maxHops = 16
+      for start in aliases.keys.sorted() {
+        var current = start
+        var visited = Set<String>()
+        var hops = 0
+        while true {
+          guard visited.insert(current).inserted else {
+            throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+              section: section,
+              alias: start,
+              target: aliases[start] ?? "",
+              detail: "alias cycle detected"
+            )
+          }
+          guard let nextTarget = aliases[current] else {
+            break
+          }
+          hops += 1
+          guard hops <= maxHops else {
+            throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+              section: section,
+              alias: start,
+              target: aliases[start] ?? "",
+              detail: "alias hop limit (\(maxHops)) exceeded"
+            )
+          }
+          var stack = current.split(separator: "/").dropLast().map(String.init)
+          for comp in nextTarget.split(separator: "/", omittingEmptySubsequences: false) {
+            if comp.isEmpty || comp == "." { continue }
+            if comp == ".." {
+              guard !stack.isEmpty else {
+                throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+                  section: section,
+                  alias: start,
+                  target: nextTarget,
+                  detail: "alias chain escapes Wi-Fi root"
+                )
+              }
+              stack.removeLast()
+            } else {
+              stack.append(String(comp))
+            }
+          }
+          guard !stack.isEmpty else {
+            throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+              section: section,
+              alias: start,
+              target: nextTarget,
+              detail: "alias chain resolves to Wi-Fi root"
+            )
+          }
+          current = stack.joined(separator: "/")
+        }
       }
     }
 

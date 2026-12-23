@@ -65,6 +65,7 @@
   /// Bounded live Recovery ramdisk inputs returned by `LiveFirmwareInputReading`.
   public struct LiveRecoveryInputTree: Equatable, Sendable {
     public let wifiFiles: [LiveCapturedFileSource]
+    public let wifiAliases: [String: String]
     public let bluetoothFiles: [LiveCapturedFileSource]
     /// Camera daemons from `usr/sbin` or `usr/libexec` (supporting both
     /// `appleh13camerad` and `appleh16camerad` decoupled from `j700ap`).
@@ -76,6 +77,7 @@
 
     public init(
       wifiFiles: [LiveCapturedFileSource] = [],
+      wifiAliases: [String: String] = [:],
       bluetoothFiles: [LiveCapturedFileSource] = [],
       cameraDaemons: [LiveCapturedFileSource] = [],
       multitouchFiles: [LiveCapturedFileSource] = [],
@@ -84,6 +86,7 @@
       asmediaFiles: [LiveCapturedFileSource] = []
     ) {
       self.wifiFiles = wifiFiles
+      self.wifiAliases = wifiAliases
       self.bluetoothFiles = bluetoothFiles
       self.cameraDaemons = cameraDaemons
       self.multitouchFiles = multitouchFiles
@@ -114,13 +117,16 @@
   public struct LiveInstalledSystemWiFiTree: Equatable, Sendable {
     public let sourceVolumeReadOnly: Bool
     public let files: [LiveCapturedFileSource]
+    public let wifiAliases: [String: String]
 
     public init(
       sourceVolumeReadOnly: Bool,
-      files: [LiveCapturedFileSource] = []
+      files: [LiveCapturedFileSource] = [],
+      wifiAliases: [String: String] = [:]
     ) {
       self.sourceVolumeReadOnly = sourceVolumeReadOnly
       self.files = files
+      self.wifiAliases = wifiAliases
     }
   }
 
@@ -640,6 +646,7 @@
       )
       let recoverySection = RecoveryInputsCaptureSection(
         wifiFiles: recoveryWiFi,
+        wifiAliases: liveRecovery.wifiAliases,
         bluetoothFiles: recoveryBT,
         cameraDaemons: recoveryCamera,
         multitouchFiles: recoveryMT,
@@ -689,7 +696,9 @@
           maxBytes: limits.maxInstalledSystemWiFiBytes
         )
       {
-        if !liveSystemWiFi.files.isEmpty && !liveSystemWiFi.sourceVolumeReadOnly {
+        if (!liveSystemWiFi.files.isEmpty || !liveSystemWiFi.wifiAliases.isEmpty)
+          && !liveSystemWiFi.sourceVolumeReadOnly
+        {
           throw PrivilegedFirmwareAcquisitionError.nonReadOnlySystemWiFiVolume
         }
         let sysFiles = try captureSources(
@@ -702,7 +711,8 @@
         )
         systemWiFiSection = InstalledSystemWiFiCaptureSection(
           sourceVolumeReadOnly: liveSystemWiFi.sourceVolumeReadOnly,
-          files: sysFiles
+          files: sysFiles,
+          wifiAliases: liveSystemWiFi.wifiAliases
         )
       }
 

@@ -2751,5 +2751,127 @@
         [:]
       )
     }
+
+    func testWiFiAliasMetadataValidationAndBounds() throws {
+      let host = FirmwareHostMetadata(
+        deviceClass: "j604ap",
+        deviceIdentifier: "apple,j604",
+        chipID: "0x8132",
+        macOSVersion: "27.2",
+        sfrVersion: "26.6.83.0.0,0",
+        requiredPeripherals: [.wifi]
+      )
+      let digest = String(repeating: "a", count: 64)
+      let regFile = FirmwareCapturedFile(
+        relativePath: "installed_system_wifi/C-4388__s-C2/guam.trx",
+        sizeBytes: 128,
+        sha256: digest,
+        category: .installedSystemWiFi
+      )
+
+      // Valid single-hop and chained aliases round-trip cleanly; empty wifi_aliases is omitted.
+      let validManifest = FirmwareAcquisitionManifest(
+        host: host,
+        installedSystemWiFi: InstalledSystemWiFiCaptureSection(
+          sourceVolumeReadOnly: true,
+          files: [regFile],
+          wifiAliases: [
+            "C-4388__s-C2/hostomel.trx": "guam.trx",
+            "C-4388__s-C2/mriya.trx": "hostomel.trx",
+          ]
+        )
+      )
+      XCTAssertNoThrow(try validManifest.validateStructure())
+      let encodedValid = try validManifest.canonicalJSONData()
+      let decodedValid = try JSONDecoder().decode(
+        FirmwareAcquisitionManifest.self, from: encodedValid
+      )
+      XCTAssertEqual(
+        decodedValid.installedSystemWiFi.wifiAliases,
+        validManifest.installedSystemWiFi.wifiAliases
+      )
+
+      let emptyManifest = FirmwareAcquisitionManifest(host: host)
+      let emptyJSON = String(decoding: try emptyManifest.canonicalJSONData(), as: UTF8.self)
+      XCTAssertFalse(emptyJSON.contains("wifi_aliases"))
+
+      // Explicit null wifi_aliases is rejected.
+      let nullJSON = emptyJSON.replacingOccurrences(
+        of: "\"source_volume_read_only\" : false",
+        with: "\"source_volume_read_only\" : false,\n    \"wifi_aliases\" : null"
+      )
+      XCTAssertThrowsError(
+        try JSONDecoder().decode(FirmwareAcquisitionManifest.self, from: Data(nullJSON.utf8))
+      )
+
+      // Non-read-only system Wi-Fi with aliases only is rejected.
+      let nonRO = FirmwareAcquisitionManifest(
+        host: host,
+        installedSystemWiFi: InstalledSystemWiFiCaptureSection(
+          sourceVolumeReadOnly: false,
+          files: [],
+          wifiAliases: ["C-4388__s-C2/hostomel.trx": "guam.trx"]
+        )
+      )
+      XCTAssertThrowsError(try nonRO.validateStructure()) {
+        XCTAssertEqual($0 as? FirmwareAcquisitionManifestError, .nonReadOnlySystemWiFiSource)
+      }
+
+      // Exactly 16 hops is accepted; 17 hops is rejected.
+      let sixteenHops = Dictionary(
+        uniqueKeysWithValues: (0..<16).map { i in
+          ("C-4388__s-C2/h\(i).trx", "h\(i + 1).trx")
+        }
+      )
+      let validSixteen = FirmwareAcquisitionManifest(
+        host: host,
+        installedSystemWiFi: InstalledSystemWiFiCaptureSection(
+          sourceVolumeReadOnly: true,
+          files: [regFile],
+          wifiAliases: sixteenHops
+        )
+      )
+      XCTAssertNoThrow(try validSixteen.validateStructure())
+
+      // Invalid alias cases: escape, absolute target, regular collision, case collision, cycle, >16 hops.
+      let invalidCases: [(String, [String: String])] = [
+        ("escape", ["C-4388__s-C2/a.trx": "../../etc/passwd"]),
+        ("absolute", ["C-4388__s-C2/a.trx": "/etc/passwd"]),
+        ("regular-collision", ["C-4388__s-C2/guam.trx": "other.trx"]),
+        ("case-collision", ["C-4388__s-C2/GUAM.trx": "other.trx"]),
+        ("cycle", ["C-4388__s-C2/a.trx": "b.trx", "C-4388__s-C2/b.trx": "a.trx"]),
+        (
+          "dup-alias-case",
+          ["C-4388__s-C2/alt.trx": "guam.trx", "C-4388__s-C2/ALT.trx": "guam.trx"]
+        ),
+        (
+          "over-16-hops",
+          Dictionary(
+            uniqueKeysWithValues: (0..<17).map { i in
+              ("C-4388__s-C2/h\(i).trx", "h\(i + 1).trx")
+            }
+          )
+        ),
+      ]
+      for (label, aliases) in invalidCases {
+        let m = FirmwareAcquisitionManifest(
+          host: host,
+          installedSystemWiFi: InstalledSystemWiFiCaptureSection(
+            sourceVolumeReadOnly: true,
+            files: [regFile],
+            wifiAliases: aliases
+          )
+        )
+        XCTAssertThrowsError(try m.validateStructure(), "expected rejection for \(label)")
+      }
+
+      // Alias count limit enforced.
+      let tinyLimits = FirmwareCaptureLimits(maxWiFiAliasCount: 1)
+      XCTAssertThrowsError(try validManifest.validateStructure(limits: tinyLimits)) { error in
+        guard case .wifiAliasCountExceeded = error as? FirmwareAcquisitionManifestError else {
+          return XCTFail("expected wifiAliasCountExceeded, got \(error)")
+        }
+      }
+    }
   }
 #endif

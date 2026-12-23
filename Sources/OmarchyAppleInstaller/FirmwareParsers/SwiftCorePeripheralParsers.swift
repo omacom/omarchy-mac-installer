@@ -298,6 +298,7 @@
       aliases: [String: String] = [:],
       maxDepth: Int = 8,
       maxFiles: Int = 8192,
+      maxAliases: Int = FirmwareCaptureLimits.default.maxWiFiAliasCount,
       reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
     ) throws -> [(String, SwiftFirmwareFile)] {
       let rootFD: Int32
@@ -312,7 +313,9 @@
 
       let root = TrieNode()
       var visitedFiles = 0
+      var visitedAliases = 0
       var seenRelPaths = Set<String>()
+      var cachedTargetBytes: [String: Data] = [:]
 
       func insertIntoTrie(rawName: String, subpath: String, relpath: String, rawData: Data) throws {
         var data = rawData
@@ -451,6 +454,7 @@
               "cannot read Wi-Fi firmware \(relpath): \(error)"
             )
           }
+          cachedTargetBytes[relpath] = data
           try insertIntoTrie(rawName: rawName, subpath: subpath, relpath: relpath, rawData: data)
         }
 
@@ -499,9 +503,9 @@
         }
 
         for cleanAlias in canonicalAliases.keys.sorted() {
-          visitedFiles += 1
-          guard visitedFiles <= maxFiles else {
-            throw SwiftPeripheralParserError.wifiError("Wi-Fi firmware tree exceeds file limit")
+          visitedAliases += 1
+          guard visitedAliases <= maxAliases else {
+            throw SwiftPeripheralParserError.wifiError("Wi-Fi firmware tree exceeds alias limit")
           }
           guard !seenRelPaths.contains(cleanAlias) else {
             throw SwiftPeripheralParserError.wifiError(
@@ -526,16 +530,23 @@
             start: cleanAlias,
             aliases: canonicalAliases
           )
-          guard
-            let targetBytes = try readConfinedRelativeFile(
-              rootFD: rootFD,
-              rootLabel: sourceDirectory.path,
-              relativePath: resolvedRelTarget,
-              reader: reader
-            )
-          else {
-            // Confined dangling firmware alias (e.g. 25G83 C-4388__s-C2/aruba.trx -> paradise.trx).
-            continue
+          let targetBytes: Data
+          if let cached = cachedTargetBytes[resolvedRelTarget] {
+            targetBytes = cached
+          } else {
+            guard
+              let loaded = try readConfinedRelativeFile(
+                rootFD: rootFD,
+                rootLabel: sourceDirectory.path,
+                relativePath: resolvedRelTarget,
+                reader: reader
+              )
+            else {
+              // Confined dangling or non-regular firmware alias.
+              continue
+            }
+            cachedTargetBytes[resolvedRelTarget] = loaded
+            targetBytes = loaded
           }
           let subpath = parentDirs.isEmpty ? "." : parentDirs.joined(separator: "/")
           try insertIntoTrie(
@@ -558,12 +569,18 @@
     ) throws -> String {
       var current = start
       var visited = Set<String>()
-      for _ in 0..<maxHops {
+      var hops = 0
+      while true {
         guard visited.insert(current).inserted else {
           throw SwiftPeripheralParserError.wifiError("Wi-Fi alias metadata loop at \(start)")
         }
         guard let target = aliases[current] else {
           return current
+        }
+        hops += 1
+        guard hops <= maxHops else {
+          throw SwiftPeripheralParserError.wifiError(
+            "Wi-Fi alias metadata hop limit exceeded: \(start)")
         }
         var stack = current.split(separator: "/").dropLast().map(String.init)
         for comp in target.split(separator: "/", omittingEmptySubsequences: false) {
@@ -582,8 +599,6 @@
         }
         current = stack.joined(separator: "/")
       }
-      throw SwiftPeripheralParserError.wifiError(
-        "Wi-Fi alias metadata hop limit exceeded: \(start)")
     }
 
     private static func readConfinedRelativeFile(
@@ -637,8 +652,8 @@
           "symlink forbidden in Wi-Fi tree: \(currentLabel)")
       }
       guard fmt == S_IFREG else {
-        throw SwiftPeripheralParserError.wifiError(
-          "Wi-Fi alias target is not a regular file: \(relativePath)")
+        // Non-regular targets (e.g. subdirectories) are skipped cleanly to match omarchy_wifi.py.
+        return nil
       }
       return try SwiftBoundedFileReader.readRegularFileAt(
         dirFD: currentFD,
