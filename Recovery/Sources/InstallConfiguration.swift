@@ -32,8 +32,8 @@ struct InstallConfiguration: Decodable {
         && (object["allowCustomBootArguments"] == nil || object["allowCustomBootArguments"] is Bool)
     else { throw InstallConfigurationError.invalid }
     let config = try JSONDecoder().decode(Self.self, from: data)
-    // raw loads m1n1/boot.bin; macho (an execute-window chip) loads the confined
-    // Stage 2, m1n1/boot-ctxr.bin. Nothing else is accepted.
+    // raw and macho-standard load m1n1/boot.bin; macho (an execute-window chip)
+    // loads the confined Stage 2, m1n1/boot-ctxr.bin. Nothing else is accepted.
     guard config.schema == 2, let mode = AuraBootMode(rawValue: config.bootMode),
       config.stage2Path == mode.espStage2Path,
       !config.volumeName.isEmpty, config.volumeName.count <= 80,

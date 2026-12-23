@@ -852,13 +852,12 @@
           return .bootModeMismatch
         }
       } else if let chipID = expectedChipID {
-        let usesWindow = AuraStage1Format.usesExecuteWindow(chipID: chipID)
-        if !usesWindow {
-          guard bootMode == .raw else { return .bootModeMismatch }
-        } else if expectedDeviceIdentifier != "apple,j700" {
-          // Non-Neo execute-window chips (M4/M5+) always require Mach-O Stage 1.
-          guard bootMode == .macho else { return .bootModeMismatch }
-        }
+        guard
+          bootMode.isCompatible(
+            withChipID: chipID,
+            deviceIdentifier: expectedDeviceIdentifier
+          )
+        else { return .bootModeMismatch }
       } else {
         // Without a verified chip ID or explicit boot mode, fail closed on skip.
         return .bootModeMismatch

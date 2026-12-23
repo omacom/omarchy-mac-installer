@@ -29,6 +29,10 @@
     /// APFS container `CapacityCeiling` does not match its physical store GPT
     /// partition `Size` (`PlanningError: inconsistent macOS resize metrics`).
     case inconsistentMacOSResizeMetrics = 7
+    /// macOS lacks enough free space to stage or decode the restore image stub.
+    case insufficientMacOSFreeSpace = 8
+    /// This Mac's firmware version is below the release's minimum supported firmware.
+    case firmwareBelowRelease = 9
 
     static let firmwareTooOldPrefix = "system firmware is older than macOS "
 

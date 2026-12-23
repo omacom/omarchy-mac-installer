@@ -4,28 +4,34 @@ import Foundation
 /// by chip (Engine/overlay/src/omarchy_chip.py) and recorded it in
 /// install-config.json; Recovery never picks it from a board list.
 enum AuraBootMode: String, Codable {
-  /// The raw Stage 1 image, on chips without an execute window (M1 to M3), and
-  /// on a Neo installed from an image without aura's Mach-O Stage 1.
+  /// The raw Stage 1 image, on chips without an execute window (M1 to M3) when
+  /// the payload has no Mach-O Stage 1, and on a Neo installed from an image
+  /// without aura's Mach-O Stage 1.
   case raw
+  /// Aura's unpadded Mach-O boot object for non-execute-window chips (M1 to M3).
+  /// Enrolled without `--raw` or `--compress`; loads `m1n1/boot.bin`.
+  case standard = "macho-standard"
   /// Aura's Mach-O boot object, padded for the execute window (M4, A18 Pro, M5
   /// and later) and enrolled with `--compress`. It loads the confined Stage 2.
   /// After aurora-installer 7be5339's AuraBootMode (MIT).
   case macho
+
+  var isMachO: Bool { self == .macho || self == .standard }
 
   var stage1Path: String {
     self == .raw ? "raw/aura-raw.bin" : "macho/aura-boot.macho"
   }
 
   /// The Recovery payload keeps the Stage 2 this installation chainloads under
-  /// one name in both modes; the manifest's espPath says where it goes.
+  /// one name in every mode; the manifest's espPath says where it goes.
   var stage2Path: String { "raw/boot.bin" }
 
   /// The ESP file the enrolled Stage 1 loads.
   var espStage2Path: String {
-    self == .raw ? "m1n1/boot.bin" : AuraStage1Format.confinedStage2Path
+    self == .macho ? AuraStage1Format.confinedStage2Path : AuraStage1Format.standardStage2Path
   }
 
-  /// The code window the object is padded for. A raw image has none.
+  /// The code window the object is padded for. Raw and unpadded Mach-O have none.
   var executeWindowSize: UInt64? { self == .macho ? ExecuteWindow.size : nil }
 
   func enrollmentArguments(stage1: String, volume: String) -> [String] {
@@ -33,6 +39,8 @@ enum AuraBootMode: String, Codable {
     switch self {
     case .raw:
       arguments += ["--raw", "--entry-point", "2048", "--lowest-virtual-address", "0"]
+    case .standard:
+      break
     case .macho:
       // LZFSE in Preboot, as the stock kernelcache is stored, so the padding
       // never reaches it.

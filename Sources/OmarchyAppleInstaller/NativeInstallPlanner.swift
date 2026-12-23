@@ -1521,7 +1521,7 @@
     public static func engineFailureNotice(for error: any Error) -> EngineFailureNotice? {
       if let shortfall = error as? MacOSFreeSpaceShortfall {
         return EngineFailureNotice(
-          reason: .unclassified,
+          reason: .insufficientMacOSFreeSpace,
           exitStatus: 1,
           diskUnchanged: true,
           summary: shortfall.summary
@@ -1537,8 +1537,14 @@
             summary:
               "omarchy_firmware.FirmwareRequirementError: system firmware is older than macOS \(version)"
           )
-        case .noFittingFirmware, .unreadableFirmwareVersion,
-          .firmwareBelowRelease, .pinnedSourceMismatch:
+        case .firmwareBelowRelease:
+          return EngineFailureNotice(
+            reason: .firmwareBelowRelease,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary: firmwareError.engineErrorMessage
+          )
+        case .noFittingFirmware, .unreadableFirmwareVersion, .pinnedSourceMismatch:
           return EngineFailureNotice(
             reason: .unclassified,
             exitStatus: 1,

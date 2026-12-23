@@ -106,6 +106,12 @@ enum RecoveryActions {
     }
     return UInt64(status.f_bavail) * UInt64(status.f_bsize)
   }
+  /// Stages an unpadded Mach-O Stage 1 and checks what kmutil derives from it.
+  static func stagePlainStage1(_ stage1: Data, at path: URL) throws {
+    let expected = try MachOBootObject.readOnlySize(stage1)
+    try RecoveryFileTransaction.write(stage1, to: path)
+    try inspectStagedStage1(at: path, readOnlySize: expected, staged: "checked")
+  }
   /// Pads the Mach-O Stage 1 for the execute window and checks what kmutil
   /// derives from the file it will enroll: kcbz 0, so iBoot doesn't start SPTM,
   /// and the kcrz the window needs. From aurora-installer 7be5339 (MIT).
@@ -117,6 +123,10 @@ enum RecoveryActions {
     let expanded = try MachOBootObject.expandExecuteWindow(stage1, window: window)
     try expanded.requireSpace(freeBytes: freeBytes(path.deletingLastPathComponent()))
     try expanded.write(to: path)
+    try inspectStagedStage1(
+      at: path, readOnlySize: expanded.readOnlySize, staged: "padded and checked")
+  }
+  static func inspectStagedStage1(at path: URL, readOnlySize: UInt64, staged: String) throws {
     let output: Data
     do {
       output = try run(
@@ -128,8 +138,8 @@ enum RecoveryActions {
       )
     }
     let used = try MachOBootObject.checkInspection(
-      String(decoding: output, as: UTF8.self), readOnlySize: expanded.readOnlySize)
-    InstallerLog.shared.append("Startup software padded and checked by kmutil: \(used).")
+      String(decoding: output, as: UTF8.self), readOnlySize: readOnlySize)
+    InstallerLog.shared.append("Startup software \(staged) by kmutil: \(used).")
   }
   @discardableResult static func run(_ path: String, _ args: [String]) throws -> Data {
     let logged = path != "/usr/sbin/nvram"
@@ -410,9 +420,9 @@ enum RecoveryActions {
     let m = try manifest()
     let stage1 = try asset(mode.stage1Path, manifest: m)
     let stage2 = try asset(mode.stage2Path, manifest: m)
-    if mode == .macho {
+    if mode.isMachO {
       // Before anything changes: aura's boot object, its configuration
-      // naming this ESP and the confined Stage 2.
+      // naming this ESP and the expected Stage 2.
       try MachOBootObject.check(stage1)
       let filled = try Stage1Configuration.read(stage1)
       try check(
@@ -488,6 +498,8 @@ enum RecoveryActions {
     let stage1Path = operation.appendingPathComponent("stage1")
     if let window = mode.executeWindowSize {
       try stageExpandedStage1(stage1, window: window, at: stage1Path)
+    } else if mode.isMachO {
+      try stagePlainStage1(stage1, at: stage1Path)
     } else {
       try RecoveryFileTransaction.write(stage1, to: stage1Path)
     }

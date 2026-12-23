@@ -97,8 +97,8 @@
     },
     "install_data_inventory": {
       "path": "Recovery/Sources/Account/RecoveryInstallData.swift",
-      "size_bytes": 29391,
-      "sha256": "256d9d3a527362efc5f4b40e4c0f5abe4bbdc8f5ea5d497433273f30d71aa472"
+      "size_bytes": 29410,
+      "sha256": "fad3e742bad1d68322b0bda9bb3bb196bcbb53ad6b6479150266d6f70ce540f1"
     },
     "native_authorization_dir": "Recovery/Native",
     "native_authorization_files": [

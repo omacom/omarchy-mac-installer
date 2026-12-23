@@ -12,13 +12,20 @@ import Foundation
     ]
     let config = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: value))
     precondition(config.volumeName == "Omarchy Test" && config.mode == .raw)
+    var standard = value
+    standard["bootMode"] = "macho-standard"
+    standard["stage2Path"] = "m1n1/boot.bin"
+    let stdConfig = try InstallConfiguration.decode(
+      JSONSerialization.data(withJSONObject: standard))
+    precondition(stdConfig.mode == .standard && stdConfig.stage2Path == "m1n1/boot.bin")
     var confined = value
     confined["bootMode"] = "macho"
     confined["stage2Path"] = "m1n1/boot-ctxr.bin"
     let macho = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: confined))
     precondition(macho.mode == .macho && macho.stage2Path == "m1n1/boot-ctxr.bin")
     for (mode, path) in [
-      ("macho", "m1n1/boot.bin"), ("raw", "m1n1/boot-ctxr.bin"), ("padded", "m1n1/boot-ctxr.bin"),
+      ("macho", "m1n1/boot.bin"), ("macho-standard", "m1n1/boot-ctxr.bin"),
+      ("raw", "m1n1/boot-ctxr.bin"), ("padded", "m1n1/boot-ctxr.bin"),
     ] {
       var changed = value
       changed["bootMode"] = mode

@@ -642,6 +642,21 @@
           nativeRecoveryGUI: fullMetadata.usesNativeRecoveryPayload
             || package.recoveryTemplateURL != nil
         )
+        let legacyFallbackStrategy: Stage1BootStrategy?
+        if case .standardMachO = strategy {
+          legacyFallbackStrategy = try? Stage1BootObjectBuilder.resolveStrategy(
+            deviceClass: hostFirmware.deviceClass,
+            chipID: UInt64(hostFirmware.chipID),
+            osFirmware: selectedIPSW.version,
+            espMembers: payloadZIP.nonDirectoryESPMembers,
+            commonStage1Policy: fullMetadata.auroraStage1,
+            nativeRecoveryGUI: fullMetadata.usesNativeRecoveryPayload
+              || package.recoveryTemplateURL != nil,
+            allowStandardMachO: false
+          )
+        } else {
+          legacyFallbackStrategy = nil
+        }
 
         let apfsEvidenceData = try journal.readVerifiedEvidence(for: "apfs-target-prepared")
         let installedEvidenceData = try journal.readVerifiedEvidence(for: "stub-and-esp-installed")
@@ -677,6 +692,7 @@
             deviceClass: hostFirmware.deviceClass,
             osFirmware: selectedIPSW.version,
             strategy: strategy,
+            fallbackStrategy: legacyFallbackStrategy,
             pendingSystemMountRestoreURL: journal.systemMountRestoreURL,
             expectedOwner: dependencies.expectedOwner,
             fsyncFile: dependencies.fsyncFile
@@ -1066,11 +1082,14 @@
             selectedStage2Members.first ?? "esp/\(targetStage2Relative)"
           )
         }
-        if strategy.bootMode == .macho,
-          stage2Info.uncompressedSize > UInt64(Stage1BootObjectBuilder.maxConfinedStage2Bytes)
-        {
+        let maxStage2Bytes =
+          strategy.bootMode == .macho
+          ? UInt64(Stage1BootObjectBuilder.maxConfinedStage2Bytes)
+          : UInt64(Stage1BootObjectBuilder.maxStandardStage2Bytes)
+        if stage2Info.uncompressedSize > maxStage2Bytes {
+          let label = strategy.bootMode == .macho ? "16 MiB confined" : "256 MiB standard"
           throw PayloadZIPArchiveError.invalidArchive(
-            "selected Stage 2 \(stage2SourceMember) exceeds 16 MiB confined limit")
+            "selected Stage 2 \(stage2SourceMember) exceeds \(label) limit")
         }
 
         // Dry-run Stage 1 boot object validation.
@@ -1079,6 +1098,13 @@
           let machoBytes = try payloadZIP.readMemberData(
             at: selection.stage1Member, maximumBytes: 64 * 1_024 * 1_024)
           try Stage1BootObjectBuilder.validateMachOStage1(image: machoBytes)
+        case .standardMachO(let selection):
+          let machoBytes = try payloadZIP.readMemberData(
+            at: selection.stage1Member, maximumBytes: 64 * 1_024 * 1_024)
+          try Stage1BootObjectBuilder.validateMachOStage1(
+            image: machoBytes,
+            stage2Path: AuraStage1Format.standardStage2Path
+          )
         case .commonAuroraRaw(let spec), .boardAuroraRaw(let spec):
           let rawBytes = try payloadZIP.readMemberData(
             at: spec.member, maximumBytes: 64 * 1_024 * 1_024)
@@ -1854,6 +1880,14 @@
           image: templateBytes,
           espUUID: efiUUIDLowercase,
           stage2Path: AuraStage1Format.confinedStage2Path
+        )
+      case .standardMachO(let selection):
+        let templateBytes = try payloadZIP.readMemberData(
+          at: selection.stage1Member, maximumBytes: 64 * 1_024 * 1_024)
+        return try Stage1BootObjectBuilder.fillMachOStage1(
+          image: templateBytes,
+          espUUID: efiUUIDLowercase,
+          stage2Path: AuraStage1Format.standardStage2Path
         )
       case .commonAuroraRaw(let spec), .boardAuroraRaw(let spec):
         let rawBytes = try payloadZIP.readMemberData(
