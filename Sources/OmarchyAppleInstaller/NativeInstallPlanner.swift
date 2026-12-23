@@ -84,6 +84,9 @@
     public let macOSVersion: String
     public let sfrRestoreVersion: String?
     public let boardID: UInt32?
+    /// System Fallback Recovery `SystemVersion.plist` `ProductVersion`
+    /// ("Main firmware version"), optional for backward compatibility.
+    public let mainFirmwareVersion: String?
 
     public init(
       deviceClass: String,
@@ -91,7 +94,8 @@
       systemFirmwareVersion: String,
       macOSVersion: String,
       sfrRestoreVersion: String?,
-      boardID: UInt32? = nil
+      boardID: UInt32? = nil,
+      mainFirmwareVersion: String? = nil
     ) {
       self.deviceClass = deviceClass.lowercased()
       self.chipID = chipID
@@ -99,6 +103,28 @@
       self.macOSVersion = macOSVersion
       self.sfrRestoreVersion = sfrRestoreVersion
       self.boardID = boardID
+      self.mainFirmwareVersion = mainFirmwareVersion
+    }
+
+    /// Effective macOS version for firmware admission: the newer of the
+    /// running macOS volume and `SFR/current/SystemVersion.plist`. A dual-boot
+    /// Mac booted into macOS 15 whose Main firmware is already 27.3 satisfies
+    /// a 27.2 entry's macOS floor.
+    public var effectiveFirmwareMacOSVersion: String {
+      guard let main = mainFirmwareVersion, !main.isEmpty else {
+        return macOSVersion
+      }
+      guard !macOSVersion.isEmpty else {
+        return main
+      }
+      if let mainKey = try? FirmwareVersionKey(main),
+        let runningKey = try? FirmwareVersionKey(macOSVersion),
+        let cmp = try? FirmwareVersionKey.compare(mainKey, runningKey),
+        cmp != .orderedAscending
+      {
+        return main
+      }
+      return macOSVersion
     }
 
     /// Normalizes a device class (e.g. `"j314sap"`) to its contract device
@@ -125,13 +151,16 @@
   public struct IOKitHostFirmwareReader: HostFirmwareReading {
     private let systemVersionPath: String
     private let sfrRestoreVersionPath: String
+    private let sfrSystemVersionPath: String
 
     public init(
       systemVersionPath: String = "/System/Library/CoreServices/SystemVersion.plist",
-      sfrRestoreVersionPath: String = "/System/Volumes/iSCPreboot/SFR/current/RestoreVersion.plist"
+      sfrRestoreVersionPath: String = "/System/Volumes/iSCPreboot/SFR/current/RestoreVersion.plist",
+      sfrSystemVersionPath: String = "/System/Volumes/iSCPreboot/SFR/current/SystemVersion.plist"
     ) {
       self.systemVersionPath = systemVersionPath
       self.sfrRestoreVersionPath = sfrRestoreVersionPath
+      self.sfrSystemVersionPath = sfrSystemVersionPath
     }
 
     public func read() throws -> HostFirmwareProfile {
@@ -177,13 +206,18 @@
       let boardID = copyDataProperty(chosen, key: "board-id").flatMap(Self.parseChipID)
 
       let sfrVersion = readPlistString(at: sfrRestoreVersionPath, key: "RestoreLongVersion")
+      let mainFirmwareVersion = Self.readPlistStringNoFollow(
+        at: sfrSystemVersionPath,
+        key: "ProductVersion"
+      )
       return HostFirmwareProfile(
         deviceClass: deviceClass,
         chipID: chipID,
         systemFirmwareVersion: systemFirmware,
         macOSVersion: macOSVersion,
         sfrRestoreVersion: sfrVersion,
-        boardID: boardID
+        boardID: boardID,
+        mainFirmwareVersion: mainFirmwareVersion
       )
     }
 
@@ -289,15 +323,58 @@
       }
       return value
     }
+
+    static func readPlistStringNoFollow(
+      at path: String,
+      key: String,
+      maxBytes: Int = 65_536
+    ) -> String? {
+      let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+      guard fd >= 0 else { return nil }
+      defer { Darwin.close(fd) }
+      var info = stat()
+      guard fstat(fd, &info) == 0,
+        (info.st_mode & S_IFMT) == S_IFREG,
+        info.st_size > 0,
+        info.st_size <= maxBytes
+      else {
+        return nil
+      }
+      let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+      guard let data = try? handle.read(upToCount: maxBytes + 1),
+        data.count == Int(info.st_size),
+        let plist = try? PropertyListSerialization.propertyList(
+          from: data, options: [], format: nil
+        ) as? [String: Any],
+        let value = plist[key] as? String,
+        !value.isEmpty
+      else {
+        return nil
+      }
+      return value
+    }
   }
 
   public struct FirmwareDeviceEntry: Equatable, Sendable {
     public let minimumVersion: String
     public let expertOnly: Bool
+    /// Fresh-install default floor when higher than `minimumVersion` (gated on
+    /// payload `supported_fw` including that version).
+    public let defaultMinimumVersion: String?
+    /// Exact pinned build preferred for fresh installs when payload
+    /// `supported_fw` admits that build's version.
+    public let requiredDefaultBuild: String?
 
-    public init(minimumVersion: String, expertOnly: Bool = false) {
+    public init(
+      minimumVersion: String,
+      expertOnly: Bool = false,
+      defaultMinimumVersion: String? = nil,
+      requiredDefaultBuild: String? = nil
+    ) {
       self.minimumVersion = minimumVersion
       self.expertOnly = expertOnly
+      self.defaultMinimumVersion = defaultMinimumVersion
+      self.requiredDefaultBuild = requiredDefaultBuild
     }
   }
 
@@ -309,6 +386,7 @@
     public let expertOnly: Bool
     public let devices: [String]?
     public let url: String
+    public let pin: FirmwarePin?
 
     public init(
       version: String,
@@ -317,7 +395,8 @@
       minimumSFR: String,
       expertOnly: Bool = false,
       devices: [String]?,
-      url: String
+      url: String,
+      pin: FirmwarePin? = nil
     ) {
       self.version = version
       self.minimumMacOS = minimumMacOS
@@ -326,6 +405,33 @@
       self.expertOnly = expertOnly
       self.devices = devices
       self.url = url
+      self.pin = pin
+    }
+  }
+
+  /// Identifies which requirement a Mac missed when its macOS version is
+  /// already at or above the release's target version.
+  public struct FirmwareShortfall: Equatable, Sendable {
+    public enum Check: String, Equatable, Sendable {
+      case boot = "boot firmware"
+      case macOS
+      case recovery = "Recovery"
+    }
+
+    public let version: String
+    public let check: Check
+    public let detected: String
+    public let required: String
+
+    public init(version: String, check: Check, detected: String, required: String) {
+      self.version = version
+      self.check = check
+      self.detected = detected
+      self.required = required
+    }
+
+    public var summary: String {
+      "macOS \(version) needs \(check.rawValue) \(required) or later; this Mac has \(detected)."
     }
   }
 
@@ -334,6 +440,8 @@
     case unreadableFirmwareVersion
     case noFittingFirmware
     case systemFirmwareOlderThanMacOS(String)
+    case firmwareBelowRelease(FirmwareShortfall)
+    case pinnedSourceMismatch(build: String)
 
     public var engineErrorMessage: String {
       switch self {
@@ -345,6 +453,10 @@
         return "no installation firmware fits this Mac"
       case .systemFirmwareOlderThanMacOS(let version):
         return "system firmware is older than macOS \(version)"
+      case .firmwareBelowRelease(let shortfall):
+        return shortfall.summary
+      case .pinnedSourceMismatch(let build):
+        return "restore image does not match pinned build \(build)"
       }
     }
   }
@@ -359,6 +471,7 @@
     /// `align_down(psize("6GB"), 1MiB)` = 5,999,951,872 bytes.
     public static let macOS26StubSizeBytes: UInt64 = 5_999_951_872
     public static let macOS26Threshold = "26.0"
+    public static let qualifiedDefaultCap = "27.2"
     public static let minimumHostMacOSVersion = "13.5"
 
     public let chipMinimumVersions: [UInt32: String]
@@ -394,6 +507,7 @@
         0x8122: "14.8.3",  // T8122, M3
         0x6030: "14.8.3",  // T6030, M3 Pro
         0x6031: "14.8.3",  // T6031, M3 Max (16-core)
+        0x6032: "15.3.2",  // T6032, M3 Ultra
         0x6034: "14.8.3",  // T6034, M3 Max (14-core)
         0x6040: "26.6",  // T6040, M4 Pro
         0x6041: "26.6",  // T6041, M4 Max
@@ -401,61 +515,140 @@
         0x8132: "26.6",  // T8132, M4
         0x8142: "26.5.1",  // T8142, M5
         0x8140: "26.6",  // T8140, A18 Pro
+        0x8152: "27.0",  // T8152, M6
       ],
       devices: [
         // Downstream patched boards
-        "j700ap": FirmwareDeviceEntry(minimumVersion: "26.6"),
-        "j604ap": FirmwareDeviceEntry(minimumVersion: "26.6.2"),
-        "j623ap": FirmwareDeviceEntry(minimumVersion: "26.6.2"),
-        "j624ap": FirmwareDeviceEntry(minimumVersion: "26.6.2"),
-        "j713ap": FirmwareDeviceEntry(minimumVersion: "26.6.2"),
-        "j715ap": FirmwareDeviceEntry(minimumVersion: "26.6.2"),
-        "j773gap": FirmwareDeviceEntry(minimumVersion: "26.6.2"),
-        "j614sap": FirmwareDeviceEntry(minimumVersion: "26.6.2"),
-        "j614cap": FirmwareDeviceEntry(minimumVersion: "26.6.2"),
-        "j616sap": FirmwareDeviceEntry(minimumVersion: "26.6.2"),
-        "j616cap": FirmwareDeviceEntry(minimumVersion: "26.6.2"),
-        "j773sap": FirmwareDeviceEntry(minimumVersion: "26.6.2"),
-        "j575cap": FirmwareDeviceEntry(minimumVersion: "26.6.2"),
-        "j714sap": FirmwareDeviceEntry(minimumVersion: "27.2"),
-        "j815ap": FirmwareDeviceEntry(minimumVersion: "26.5.1"),
+        "j700ap": FirmwareDeviceEntry(
+          minimumVersion: "26.6", requiredDefaultBuild: "26B123"),
+        "j604ap": FirmwareDeviceEntry(
+          minimumVersion: "26.6.2", requiredDefaultBuild: "26B123"),
+        "j623ap": FirmwareDeviceEntry(
+          minimumVersion: "26.6.2", requiredDefaultBuild: "26B123"),
+        "j624ap": FirmwareDeviceEntry(
+          minimumVersion: "26.6.2", requiredDefaultBuild: "26B123"),
+        "j713ap": FirmwareDeviceEntry(
+          minimumVersion: "26.6.2", requiredDefaultBuild: "26B123"),
+        "j715ap": FirmwareDeviceEntry(
+          minimumVersion: "26.6.2", requiredDefaultBuild: "26B123"),
+        "j773gap": FirmwareDeviceEntry(
+          minimumVersion: "26.6.2", defaultMinimumVersion: "27.2"),
+        "j614sap": FirmwareDeviceEntry(
+          minimumVersion: "26.6.2", requiredDefaultBuild: "26B123"),
+        "j614cap": FirmwareDeviceEntry(
+          minimumVersion: "26.6.2", requiredDefaultBuild: "26B123"),
+        "j616sap": FirmwareDeviceEntry(
+          minimumVersion: "26.6.2", defaultMinimumVersion: "27.2"),
+        "j616cap": FirmwareDeviceEntry(
+          minimumVersion: "26.6.2", defaultMinimumVersion: "27.2"),
+        "j773sap": FirmwareDeviceEntry(
+          minimumVersion: "26.6.2", requiredDefaultBuild: "26B123"),
+        "j575cap": FirmwareDeviceEntry(
+          minimumVersion: "26.6.2", requiredDefaultBuild: "26B123"),
+        "j575dap": FirmwareDeviceEntry(
+          minimumVersion: "15.3.2",
+          defaultMinimumVersion: "26.6.2",
+          requiredDefaultBuild: "26B123"
+        ),
+        "j704ap": FirmwareDeviceEntry(
+          minimumVersion: "26.0.1", defaultMinimumVersion: "27.2"),
+        "j714cap": FirmwareDeviceEntry(
+          minimumVersion: "26.3.1", defaultMinimumVersion: "27.2"),
+        "j714sap": FirmwareDeviceEntry(
+          minimumVersion: "27.2", defaultMinimumVersion: "27.2"),
+        "j716cap": FirmwareDeviceEntry(
+          minimumVersion: "26.3.1", defaultMinimumVersion: "27.2"),
+        "j716sap": FirmwareDeviceEntry(
+          minimumVersion: "26.3.1", defaultMinimumVersion: "27.2"),
+        "j775cap": FirmwareDeviceEntry(
+          minimumVersion: "27.0", defaultMinimumVersion: "27.2"),
+        "j775dap": FirmwareDeviceEntry(
+          minimumVersion: "27.0", defaultMinimumVersion: "27.2"),
+        "j804ap": FirmwareDeviceEntry(minimumVersion: "27.2"),
+        "j813ap": FirmwareDeviceEntry(
+          minimumVersion: "26.3.1", defaultMinimumVersion: "27.2"),
+        "j815ap": FirmwareDeviceEntry(
+          minimumVersion: "26.5.1", defaultMinimumVersion: "27.2"),
+        "j833ctap": FirmwareDeviceEntry(minimumVersion: "27.2"),
+        "j873gap": FirmwareDeviceEntry(
+          minimumVersion: "27.0", defaultMinimumVersion: "27.2"),
+        "j873sap": FirmwareDeviceEntry(
+          minimumVersion: "27.0", defaultMinimumVersion: "27.2"),
+        "k114cap": FirmwareDeviceEntry(minimumVersion: "27.2"),
+        "k114sap": FirmwareDeviceEntry(minimumVersion: "27.2"),
+        "k116cap": FirmwareDeviceEntry(minimumVersion: "27.2"),
+        "k116sap": FirmwareDeviceEntry(minimumVersion: "27.2"),
         // Upstream M1 family
-        "j274ap": FirmwareDeviceEntry(minimumVersion: "11.0"),
-        "j293ap": FirmwareDeviceEntry(minimumVersion: "11.0"),
-        "j313ap": FirmwareDeviceEntry(minimumVersion: "11.0"),
-        "j456ap": FirmwareDeviceEntry(minimumVersion: "11.3"),
-        "j457ap": FirmwareDeviceEntry(minimumVersion: "11.3"),
-        "j314cap": FirmwareDeviceEntry(minimumVersion: "12.0"),
-        "j314sap": FirmwareDeviceEntry(minimumVersion: "12.0"),
-        "j316cap": FirmwareDeviceEntry(minimumVersion: "12.0"),
-        "j316sap": FirmwareDeviceEntry(minimumVersion: "12.0"),
-        "j375cap": FirmwareDeviceEntry(minimumVersion: "12.3"),
-        "j375dap": FirmwareDeviceEntry(minimumVersion: "12.3"),
+        "j274ap": FirmwareDeviceEntry(
+          minimumVersion: "11.0", requiredDefaultBuild: "26B123"),
+        "j293ap": FirmwareDeviceEntry(
+          minimumVersion: "11.0", requiredDefaultBuild: "26B123"),
+        "j313ap": FirmwareDeviceEntry(
+          minimumVersion: "11.0", requiredDefaultBuild: "26B123"),
+        "j456ap": FirmwareDeviceEntry(
+          minimumVersion: "11.3", requiredDefaultBuild: "26B123"),
+        "j457ap": FirmwareDeviceEntry(
+          minimumVersion: "11.3", requiredDefaultBuild: "26B123"),
+        "j314cap": FirmwareDeviceEntry(
+          minimumVersion: "12.0", requiredDefaultBuild: "26B123"),
+        "j314sap": FirmwareDeviceEntry(
+          minimumVersion: "12.0", requiredDefaultBuild: "26B123"),
+        "j316cap": FirmwareDeviceEntry(
+          minimumVersion: "12.0", requiredDefaultBuild: "26B123"),
+        "j316sap": FirmwareDeviceEntry(
+          minimumVersion: "12.0", requiredDefaultBuild: "26B123"),
+        "j375cap": FirmwareDeviceEntry(
+          minimumVersion: "12.3", requiredDefaultBuild: "26B123"),
+        "j375dap": FirmwareDeviceEntry(
+          minimumVersion: "12.3", requiredDefaultBuild: "26B123"),
         // Upstream M2 family
-        "j413ap": FirmwareDeviceEntry(minimumVersion: "12.4"),
-        "j493ap": FirmwareDeviceEntry(minimumVersion: "12.4"),
-        "j414cap": FirmwareDeviceEntry(minimumVersion: "13.2"),
-        "j414sap": FirmwareDeviceEntry(minimumVersion: "13.2"),
-        "j416cap": FirmwareDeviceEntry(minimumVersion: "13.2"),
-        "j416sap": FirmwareDeviceEntry(minimumVersion: "13.2"),
-        "j473ap": FirmwareDeviceEntry(minimumVersion: "13.2"),
-        "j474sap": FirmwareDeviceEntry(minimumVersion: "13.2"),
-        "j415ap": FirmwareDeviceEntry(minimumVersion: "13.4"),
-        "j475cap": FirmwareDeviceEntry(minimumVersion: "13.4"),
-        "j475dap": FirmwareDeviceEntry(minimumVersion: "13.4"),
-        "j180dap": FirmwareDeviceEntry(minimumVersion: "13.4"),
+        "j413ap": FirmwareDeviceEntry(
+          minimumVersion: "12.4", defaultMinimumVersion: "27.2"),
+        "j493ap": FirmwareDeviceEntry(
+          minimumVersion: "12.4", defaultMinimumVersion: "27.2"),
+        "j414cap": FirmwareDeviceEntry(
+          minimumVersion: "13.2", requiredDefaultBuild: "26B123"),
+        "j414sap": FirmwareDeviceEntry(
+          minimumVersion: "13.2", requiredDefaultBuild: "26B123"),
+        "j416cap": FirmwareDeviceEntry(
+          minimumVersion: "13.2", requiredDefaultBuild: "26B123"),
+        "j416sap": FirmwareDeviceEntry(
+          minimumVersion: "13.2", requiredDefaultBuild: "26B123"),
+        "j473ap": FirmwareDeviceEntry(
+          minimumVersion: "13.2", defaultMinimumVersion: "27.2"),
+        "j474sap": FirmwareDeviceEntry(
+          minimumVersion: "13.2", requiredDefaultBuild: "26B123"),
+        "j415ap": FirmwareDeviceEntry(
+          minimumVersion: "13.4", defaultMinimumVersion: "27.2"),
+        "j475cap": FirmwareDeviceEntry(
+          minimumVersion: "13.4", requiredDefaultBuild: "26B123"),
+        "j475dap": FirmwareDeviceEntry(
+          minimumVersion: "13.4", requiredDefaultBuild: "26B123"),
+        "j180dap": FirmwareDeviceEntry(
+          minimumVersion: "13.4", requiredDefaultBuild: "26B123"),
         // Upstream M3 family
-        "j433ap": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
-        "j434ap": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
-        "j504ap": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
-        "j613ap": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
-        "j615ap": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
-        "j514sap": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
-        "j514cap": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
-        "j514map": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
-        "j516sap": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
-        "j516cap": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
-        "j516map": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
+        "j433ap": FirmwareDeviceEntry(
+          minimumVersion: "14.8.3", requiredDefaultBuild: "26B123"),
+        "j434ap": FirmwareDeviceEntry(
+          minimumVersion: "14.8.3", requiredDefaultBuild: "26B123"),
+        "j504ap": FirmwareDeviceEntry(
+          minimumVersion: "14.8.3", requiredDefaultBuild: "26B123"),
+        "j613ap": FirmwareDeviceEntry(
+          minimumVersion: "14.8.3", requiredDefaultBuild: "26B123"),
+        "j615ap": FirmwareDeviceEntry(
+          minimumVersion: "14.8.3", requiredDefaultBuild: "26B123"),
+        "j514sap": FirmwareDeviceEntry(
+          minimumVersion: "14.8.3", requiredDefaultBuild: "26B123"),
+        "j514cap": FirmwareDeviceEntry(
+          minimumVersion: "14.8.3", defaultMinimumVersion: "27.2"),
+        "j514map": FirmwareDeviceEntry(
+          minimumVersion: "14.8.3", requiredDefaultBuild: "26B123"),
+        "j516sap": FirmwareDeviceEntry(
+          minimumVersion: "14.8.3", defaultMinimumVersion: "27.2"),
+        "j516cap": FirmwareDeviceEntry(
+          minimumVersion: "14.8.3", defaultMinimumVersion: "27.2"),
+        "j516map": FirmwareDeviceEntry(
+          minimumVersion: "14.8.3", requiredDefaultBuild: "26B123"),
       ],
       // Preserves exact patched table order so `available.last` picks the exact
       // same default IPSW as Python `omarchy_firmware.default_ipsw`.
@@ -491,15 +684,6 @@
           ],
           url:
             "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"
-        ),
-        FirmwareIPSWEntry(
-          version: "27.2",
-          minimumMacOS: "27.2",
-          minimumIBoot: "mBoot-20457.41.3",
-          minimumSFR: "26.2.123.0.0,0",
-          devices: ["j714sap"],
-          url:
-            "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw"
         ),
         FirmwareIPSWEntry(
           version: "12.3.1",
@@ -540,6 +724,60 @@
           url:
             "https://updates.cdn-apple.com/2025FallFCS/patches/089-71124/49AD260A-D47F-4B5E-A793-30446187196E/com_apple_MobileAsset_MacSoftwareUpdate/f6d1ac9149f6a06401ff87fae5b262c420bfc5f7.zip"
         ),
+        // Unpinned until verified BuildManifest SHA-256 digests are published;
+        // neither board is admitted in scripts/supported-models.json.
+        FirmwareIPSWEntry(
+          version: "27.2",
+          minimumMacOS: "27.0",
+          minimumIBoot: "mBoot-20457.1.29",
+          minimumSFR: "26.2.124.7.0,0",
+          devices: ["j804ap", "j833ctap"],
+          url:
+            "https://updates.cdn-apple.com/2026FallFCS/04f50f4e-1485-4efb-bd81-f3d743fdff4a/UniversalMac_27.2_26B7124_Restore.ipsw"
+        ),
+        // Unpinned until verified BuildManifest SHA-256 digests are published;
+        // none of these boards are admitted in scripts/supported-models.json.
+        FirmwareIPSWEntry(
+          version: "27.2",
+          minimumMacOS: "27.0",
+          minimumIBoot: "iBoot-13822.120.5",
+          minimumSFR: "26.2.125.8.0,0",
+          devices: ["k114cap", "k114sap", "k116cap", "k116sap"],
+          url:
+            "https://updates.cdn-apple.com/2026FallFCS/b83bb963-ebd8-4608-8b5d-fdc70cb24927/UniversalMac_27.2_26B8125_Restore.ipsw"
+        ),
+        FirmwareIPSWEntry(
+          version: "27.2",
+          minimumMacOS: "27.2",
+          minimumIBoot: "mBoot-20457.41.3",
+          minimumSFR: "26.2.123.0.0,0",
+          devices: [
+            "j180dap", "j274ap", "j293ap", "j313ap",
+            "j314cap", "j314sap", "j316cap", "j316sap",
+            "j375cap", "j375dap",
+            "j413ap", "j414cap", "j414sap", "j415ap", "j416cap", "j416sap",
+            "j433ap", "j434ap",
+            "j456ap", "j457ap",
+            "j473ap", "j474sap", "j475cap", "j475dap",
+            "j493ap", "j504ap",
+            "j514cap", "j514map", "j514sap", "j516cap", "j516map", "j516sap",
+            "j575cap", "j575dap",
+            "j604ap", "j613ap", "j614cap", "j614sap", "j615ap", "j616cap", "j616sap",
+            "j623ap", "j624ap",
+            "j700ap", "j704ap", "j713ap", "j714cap", "j714sap", "j715ap",
+            "j716cap", "j716sap",
+            "j773gap", "j773sap", "j775cap", "j775dap",
+            "j813ap", "j815ap", "j873gap", "j873sap",
+          ],
+          url:
+            "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw",
+          pin: FirmwarePin(
+            build: "26B123",
+            sourceBytes: 25_595_669_503,
+            manifestSHA256:
+              "sha256:0fbfae04175cde81ef36d273aa280d39ffe5a54eacba8494b45a59daca462510"
+          )
+        ),
       ]
     )
 
@@ -555,11 +793,17 @@
       return !device.expertOnly || expert
     }
 
-    /// Exact port of `omarchy_firmware.available_ipsws`.
+    /// Evaluates eligible and boot-compatible IPSWs. When
+    /// `enforceDefaultPolicy` is true and `supportedFirmware` admits a board's
+    /// `requiredDefaultBuild` / `defaultMinimumVersion` (e.g. `"27.2"` on edge
+    /// payloads), selects the pinned build capped at `qualifiedDefaultCap`.
+    /// When `supportedFirmware` omits `"27.2"` (e.g. current `rc`/`stable`),
+    /// default behavior stays on `13.5`/`14.8.3`/`26.6.2`.
     public func availableIPSWs(
       host: HostFirmwareProfile,
       supportedFirmware: [String]?,
-      expert: Bool = false
+      expert: Bool = false,
+      enforceDefaultPolicy: Bool = true
     ) throws -> (minver: [FirmwareIPSWEntry], available: [FirmwareIPSWEntry]) {
       let deviceClass = host.deviceClass.lowercased()
       guard let device = devices[deviceClass] else {
@@ -569,13 +813,46 @@
         throw FirmwareEligibilityError.unreadableFirmwareVersion
       }
       let sysIBoot = try FirmwareVersionKey(host.systemFirmwareVersion)
-      let sysMacOS = try FirmwareVersionKey(host.macOSVersion)
+      let sysMacOS = try FirmwareVersionKey(host.effectiveFirmwareMacOSVersion)
       let sysSFR = try FirmwareVersionKey(sfrVersion)
       let chipMin = try FirmwareVersionKey(chipMinimumVersions[host.chipID] ?? "0")
       let deviceMin = try FirmwareVersionKey(device.minimumVersion)
-      let floorMin =
+      var floorMin =
         try FirmwareVersionKey.compare(chipMin, deviceMin) == .orderedDescending
         ? chipMin : deviceMin
+
+      let activeRequiredDefaultBuild: String?
+      let activeDefaultCap: FirmwareVersionKey? =
+        expert ? nil : try FirmwareVersionKey(Self.qualifiedDefaultCap)
+      let explicitlyAllows272 = supportedFirmware?.contains(Self.qualifiedDefaultCap) == true
+      if enforceDefaultPolicy && !expert {
+        if let defaultMin = device.defaultMinimumVersion,
+          (defaultMin == Self.qualifiedDefaultCap && explicitlyAllows272)
+            || (defaultMin != Self.qualifiedDefaultCap
+              && (supportedFirmware == nil || supportedFirmware?.contains(defaultMin) == true))
+        {
+          let defaultMinKey = try FirmwareVersionKey(defaultMin)
+          if try FirmwareVersionKey.compare(defaultMinKey, floorMin) == .orderedDescending {
+            floorMin = defaultMinKey
+          }
+        }
+        if let required = device.requiredDefaultBuild,
+          ipswVersions.contains(where: { entry in
+            entry.pin?.build == required
+              && !entry.expertOnly
+              && (entry.devices?.contains(deviceClass) ?? true)
+              && (entry.version == Self.qualifiedDefaultCap
+                ? explicitlyAllows272
+                : (supportedFirmware?.contains(entry.version) ?? true))
+          })
+        {
+          activeRequiredDefaultBuild = required
+        } else {
+          activeRequiredDefaultBuild = nil
+        }
+      } else {
+        activeRequiredDefaultBuild = nil
+      }
 
       var minver = [FirmwareIPSWEntry]()
       for ipsw in ipswVersions {
@@ -583,10 +860,21 @@
         guard try FirmwareVersionKey.compare(ipswKey, floorMin) != .orderedAscending else {
           continue
         }
+        if let activeDefaultCap,
+          try FirmwareVersionKey.compare(ipswKey, activeDefaultCap) == .orderedDescending
+        {
+          continue
+        }
+        if ipsw.version == Self.qualifiedDefaultCap && !explicitlyAllows272 {
+          continue
+        }
         if let supportedFirmware, !supportedFirmware.contains(ipsw.version) {
           continue
         }
         if let allowedDevices = ipsw.devices, !allowedDevices.contains(deviceClass) {
+          continue
+        }
+        if let activeRequiredDefaultBuild, ipsw.pin?.build != activeRequiredDefaultBuild {
           continue
         }
         minver.append(ipsw)
@@ -633,6 +921,65 @@
       throw FirmwareEligibilityError.systemFirmwareOlderThanMacOS(lowest.version)
     }
 
+    /// Host-aware variant that reports `firmwareBelowRelease` when the Mac's
+    /// effective macOS version already meets the target entry's version but its
+    /// boot firmware or Recovery (SFR) is short.
+    public func requireAvailable(
+      host: HostFirmwareProfile,
+      minver: [FirmwareIPSWEntry],
+      available: [FirmwareIPSWEntry]
+    ) throws {
+      if !available.isEmpty {
+        return
+      }
+      let usable = minver.filter { !$0.expertOnly }
+      guard !usable.isEmpty else {
+        throw FirmwareEligibilityError.noFittingFirmware
+      }
+      let effectiveMacOS = host.effectiveFirmwareMacOSVersion
+      if let sysIBoot = try? FirmwareVersionKey(host.systemFirmwareVersion),
+        let sysMacOS = try? FirmwareVersionKey(effectiveMacOS),
+        let sfrVersion = host.sfrRestoreVersion,
+        let sysSFR = try? FirmwareVersionKey(sfrVersion)
+      {
+        var shortfall: FirmwareShortfall?
+        for entry in usable {
+          guard let minMacOS = try? FirmwareVersionKey(entry.minimumMacOS),
+            let entryVersion = try? FirmwareVersionKey(entry.version),
+            let minIBoot = try? FirmwareVersionKey(entry.minimumIBoot),
+            let minSFR = try? FirmwareVersionKey(entry.minimumSFR)
+          else {
+            continue
+          }
+          let macOSOK = (try? FirmwareVersionKey.compare(minMacOS, sysMacOS)) != .orderedDescending
+          let atOrAboveEntry =
+            (try? FirmwareVersionKey.compare(sysMacOS, entryVersion)) != .orderedAscending
+          let bootOK = (try? FirmwareVersionKey.compare(minIBoot, sysIBoot)) != .orderedDescending
+          let sfrOK = (try? FirmwareVersionKey.compare(minSFR, sysSFR)) != .orderedDescending
+          if macOSOK && atOrAboveEntry && (!bootOK || !sfrOK) {
+            shortfall =
+              bootOK
+              ? FirmwareShortfall(
+                version: entry.version,
+                check: .recovery,
+                detected: sfrVersion,
+                required: entry.minimumSFR
+              )
+              : FirmwareShortfall(
+                version: entry.version,
+                check: .boot,
+                detected: host.systemFirmwareVersion,
+                required: entry.minimumIBoot
+              )
+          }
+        }
+        if let shortfall {
+          throw FirmwareEligibilityError.firmwareBelowRelease(shortfall)
+        }
+      }
+      try requireAvailable(minver: minver, available: available)
+    }
+
     /// Exact port of `omarchy_firmware.default_ipsw`.
     public func defaultIPSW(
       host: HostFirmwareProfile,
@@ -644,6 +991,39 @@
         expert: false
       )
       return available.last
+    }
+
+    /// Firmware selection for preserved-install Reset: keeps the normal
+    /// default policy when satisfied, and relaxes to the board's hardware
+    /// minimum if a raised fresh-install default floor would refuse Reset.
+    public func defaultIPSWForPreservedInstall(
+      host: HostFirmwareProfile,
+      supportedFirmware: [String]?
+    ) throws -> FirmwareIPSWEntry? {
+      let (minver, available) = try availableIPSWs(
+        host: host,
+        supportedFirmware: supportedFirmware,
+        expert: false,
+        enforceDefaultPolicy: true
+      )
+      if let selected = available.last {
+        return selected
+      }
+      do {
+        try requireAvailable(host: host, minver: minver, available: available)
+      } catch FirmwareEligibilityError.systemFirmwareOlderThanMacOS,
+        FirmwareEligibilityError.noFittingFirmware,
+        FirmwareEligibilityError.firmwareBelowRelease
+      {
+        let (_, relaxedAvailable) = try availableIPSWs(
+          host: host,
+          supportedFirmware: supportedFirmware,
+          expert: false,
+          enforceDefaultPolicy: false
+        )
+        return relaxedAvailable.last
+      }
+      return nil
     }
 
     /// Exact port of `omarchy_firmware.stub_size`.
@@ -714,7 +1094,9 @@
           existingDevice.minimumVersion,
           resolvedProfile.profile.minMacOSVersion
         ),
-        expertOnly: existingDevice.expertOnly
+        expertOnly: existingDevice.expertOnly,
+        defaultMinimumVersion: existingDevice.defaultMinimumVersion,
+        requiredDefaultBuild: existingDevice.requiredDefaultBuild
       )
 
       var mergedIPSWs = ipswVersions
@@ -729,13 +1111,17 @@
           return true
         }
         // Only retain compiled IPSWs that also match an allowed remote IPSW
-        // (strict narrowing, never adding uncompiled IPSWs or widening devices).
+        // (strict narrowing, never adding uncompiled IPSWs, widening devices,
+        // or weakening a compiled pin).
         mergedIPSWs = ipswVersions.compactMap { existing in
           guard
             let remote = allowedRemoteIPSWs.first(where: {
               $0.version == existing.version && $0.url.absoluteString == existing.url
             })
           else {
+            return nil
+          }
+          if let remotePin = remote.pin, let existingPin = existing.pin, remotePin != existingPin {
             return nil
           }
           return FirmwareIPSWEntry(
@@ -745,7 +1131,8 @@
             minimumSFR: Self.higherVersion(existing.minimumSFR, remote.minSFRVersion),
             expertOnly: existing.expertOnly || remote.expertOnly,
             devices: existing.devices,
-            url: existing.url
+            url: existing.url,
+            pin: existing.pin ?? remote.pin
           )
         }
       }
@@ -783,6 +1170,7 @@
         expert: false
       )
       try tightenedCatalog.requireAvailable(
+        host: host,
         minver: profileMinver,
         available: profileAvailable
       )
@@ -1131,6 +1519,14 @@
     /// Maps native firmware and planning errors to the exact `EngineFailureNotice`
     /// reasons rendered by `PlainLanguage.engineFailure(_:technicalDetail:)`.
     public static func engineFailureNotice(for error: any Error) -> EngineFailureNotice? {
+      if let shortfall = error as? MacOSFreeSpaceShortfall {
+        return EngineFailureNotice(
+          reason: .unclassified,
+          exitStatus: 1,
+          diskUnchanged: true,
+          summary: shortfall.summary
+        )
+      }
       if let firmwareError = error as? FirmwareEligibilityError {
         switch firmwareError {
         case .systemFirmwareOlderThanMacOS(let version):
@@ -1141,7 +1537,8 @@
             summary:
               "omarchy_firmware.FirmwareRequirementError: system firmware is older than macOS \(version)"
           )
-        case .noFittingFirmware, .unreadableFirmwareVersion:
+        case .noFittingFirmware, .unreadableFirmwareVersion,
+          .firmwareBelowRelease, .pinnedSourceMismatch:
           return EngineFailureNotice(
             reason: .unclassified,
             exitStatus: 1,
@@ -1277,7 +1674,11 @@
           supportedFirmware: metadata.supportedFirmware,
           expert: false
         )
-        try firmwareCatalog.requireAvailable(minver: minver, available: available)
+        try firmwareCatalog.requireAvailable(
+          host: firmware,
+          minver: minver,
+          available: available
+        )
         try firmwareCatalog.validateSignedHardwareProfileCompatibility(
           host: firmware,
           supportedFirmware: metadata.supportedFirmware,

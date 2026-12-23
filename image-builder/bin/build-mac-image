@@ -31,10 +31,17 @@ ESP_UUID=4F4D-5801
 ESP_SIZE=524288000
 BOOT_SIZE=2147483648
 ROOT_SIZE=34359738368
-# Every Mac's OS firmware: the engine's per-device table picks each Mac's
-# (13.5 for M1 and M2, 14.8.3 for M3, 26.6.2 for the MacBook Neo and the M4
-# family, 26.5.1 for an M5 MacBook Air J815 whose system firmware is still 26.5.1).
+# Every Mac's OS firmware: the engine/installer per-device table picks each
+# Mac's. edge adds 27.2 (pinned 26B123 for all 49 admitted models; unpinned
+# 26B7124/26B8125 entries for unadmitted boards) for 6 GB stubs; rc and
+# stable keep 13.5/14.8.3/26.5.1/26.6.2 until promoted.
 SUPPORTED_FW=(13.5 14.8.3 26.5.1 26.6.2)
+supported_fw_for_lane() {
+  case ${1:-} in
+    edge) printf '%s\n' 13.5 14.8.3 26.5.1 26.6.2 27.2 ;;
+    *) printf '%s\n' "${SUPPORTED_FW[@]}" ;;
+  esac
+}
 ICON_SHA256=cf26ed5d2831db99c00d62ca046040e01a18e08e63363d629340d04ac6ec8c23
 KERNEL=linux-aurora
 # The hardware this image is for. It is written to the image-target manifest
@@ -1800,6 +1807,14 @@ payload_name() {
 }
 
 write_installer_data() {
+  local -a fw=()
+  local target_lane=${3:-${lane:-}} line=""
+  if [[ -z $target_lane && $1 =~ -mac-(edge|rc|stable)(-lab)?-os-package\.zip$ ]]; then
+    target_lane=${BASH_REMATCH[1]}
+  fi
+  while IFS= read -r line; do
+    [[ -n $line ]] && fw+=("$line")
+  done < <(supported_fw_for_lane "$target_lane")
   jq -S -n --arg package "$1" --argjson esp "$ESP_SIZE" --argjson boot "$BOOT_SIZE" --argjson root "$ROOT_SIZE" \
     --arg volume_id "$ESP_VOLUME_ID" \
     --arg recovery_app_manifest "$(field recovery_app_manifest_sha256)" \
@@ -1813,7 +1828,7 @@ write_installer_data() {
         {name: "Boot", type: "Linux", size: "\($boot)B", image: "boot.img"},
         {name: "Root", type: "Linux", size: "\($root)B", expand: true, image: "root.img"}]}
       + (if $recovery_app_manifest != "" then {recovery_gui: "omarchy-native-v1"} else {} end)]}' \
-    "${SUPPORTED_FW[@]}" >"$2"
+    "${fw[@]}" >"$2"
 }
 
 # The key a reproduced build must match: every installed package's name,

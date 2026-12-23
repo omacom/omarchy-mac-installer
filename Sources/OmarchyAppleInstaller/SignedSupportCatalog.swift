@@ -773,6 +773,9 @@ struct SignedSupportCatalogVerifier: Sendable {
       else {
         throw SupportCatalogError.invalidField("hardwareProfiles.ipsws[\(index)].url")
       }
+      if let pin = ipsw.pin, !pin.isValid(for: url) {
+        throw SupportCatalogError.invalidField("hardwareProfiles.ipsws[\(index)].pin")
+      }
       ipsws.append(
         IPSWDescriptor(
           version: ipsw.version,
@@ -781,7 +784,8 @@ struct SignedSupportCatalogVerifier: Sendable {
           minSFRVersion: ipsw.minSFRVersion,
           expertOnly: ipsw.expertOnly,
           deviceIdentifiers: ipsw.deviceIdentifiers,
-          url: url
+          url: url,
+          pin: ipsw.pin
         )
       )
     }
@@ -1068,6 +1072,7 @@ private struct IPSWDescriptorRecord: Decodable {
   let expertOnly: Bool
   let deviceIdentifiers: [String]?
   let url: String
+  let pin: FirmwarePin?
 
   private enum CodingKeys: String, CodingKey {
     case version
@@ -1077,6 +1082,7 @@ private struct IPSWDescriptorRecord: Decodable {
     case expertOnly
     case deviceIdentifiers
     case url
+    case pin
   }
 
   init(from decoder: Decoder) throws {
@@ -1093,6 +1099,7 @@ private struct IPSWDescriptorRecord: Decodable {
     expertOnly = try container.decodeIfPresent(Bool.self, forKey: .expertOnly) ?? false
     deviceIdentifiers = try container.decodeIfPresent([String].self, forKey: .deviceIdentifiers)
     url = try container.decode(String.self, forKey: .url)
+    pin = try container.decodeIfPresent(FirmwarePin.self, forKey: .pin)
   }
 }
 

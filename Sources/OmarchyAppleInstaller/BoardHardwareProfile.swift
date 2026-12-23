@@ -21,6 +21,41 @@ public struct ISPSetfileDescriptor: Equatable, Sendable {
   }
 }
 
+/// Pin identifying one exact Apple restore image by build number, full archive
+/// byte length, and raw `BuildManifest.plist` SHA-256 digest (`sha256:<hex>`).
+/// macOS 27.2 (`26B123`) and 27.2.1 (`26B131`) report the same iBoot version
+/// while shipping different DCP and SEP firmware, so pinned entries verify all
+/// three before mutating disk.
+public struct FirmwarePin: Codable, Equatable, Sendable {
+  public let build: String
+  public let sourceBytes: UInt64
+  public let manifestSHA256: String
+
+  public init(build: String, sourceBytes: UInt64, manifestSHA256: String) {
+    self.build = build
+    self.sourceBytes = sourceBytes
+    self.manifestSHA256 = manifestSHA256
+  }
+
+  public func isValid(for sourceURL: URL) -> Bool {
+    guard !build.isEmpty,
+      build.utf8.count <= 16,
+      build.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+      sourceBytes > 0,
+      manifestSHA256.hasPrefix("sha256:")
+    else {
+      return false
+    }
+    let hex = manifestSHA256.dropFirst("sha256:".count)
+    guard hex.count == 64,
+      hex.allSatisfy({ $0.isASCII && ($0.isNumber || ("a"..."f").contains($0)) })
+    else {
+      return false
+    }
+    return sourceURL.lastPathComponent.hasSuffix("_\(build)_Restore.ipsw")
+  }
+}
+
 /// An Apple IPSW entry declared in a signed catalog's `hardwareProfiles` block.
 /// URLs are strictly restricted to Apple's compiled-in CDN host allowlist.
 public struct IPSWDescriptor: Equatable, Sendable {
@@ -31,6 +66,7 @@ public struct IPSWDescriptor: Equatable, Sendable {
   public let expertOnly: Bool
   public let deviceIdentifiers: [String]?
   public let url: URL
+  public let pin: FirmwarePin?
 
   public init(
     version: String,
@@ -39,7 +75,8 @@ public struct IPSWDescriptor: Equatable, Sendable {
     minSFRVersion: String,
     expertOnly: Bool,
     deviceIdentifiers: [String]?,
-    url: URL
+    url: URL,
+    pin: FirmwarePin? = nil
   ) {
     self.version = version
     self.minMacOSVersion = minMacOSVersion
@@ -48,6 +85,7 @@ public struct IPSWDescriptor: Equatable, Sendable {
     self.expertOnly = expertOnly
     self.deviceIdentifiers = deviceIdentifiers
     self.url = url
+    self.pin = pin
   }
 }
 

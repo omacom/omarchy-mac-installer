@@ -1087,6 +1087,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       expert: false
     )
     try FirmwareCatalog.current.requireAvailable(
+      host: firmware,
       minver: compiledMinver,
       available: compiledAvailable
     )
