@@ -961,33 +961,29 @@
       }
     }
 
-    func testCompletionDisplayHonorsRecoveryEntryPath() throws {
+    func testCompletionDisplayUsesDirectStartupDiskSteps() throws {
       let steps = ["enterOneTrueRecovery", "authenticateMachineOwner"]
       let direct = LiveInstallerEnvironment.completionDisplay(
         nextAction: .enterRecovery,
         requiredHumanSteps: steps,
-        installConf: .recorded,
-        entryPath: .startupDisk
+        installConf: .recorded
       )
-      let options = LiveInstallerEnvironment.completionDisplay(
+      let custom = LiveInstallerEnvironment.completionDisplay(
         nextAction: .enterRecovery,
         requiredHumanSteps: steps,
         installConf: .recorded,
-        entryPath: .optionsTerminal,
         volumeName: "Omarchy Disk"
       )
 
+      XCTAssertEqual(direct.handoff?.steps.last?.title, "Finish installation")
       XCTAssertEqual(
         try XCTUnwrap(direct.handoff?.steps.last?.detail),
         "Choose Omarchy, click Continue, then sign in with your macOS account."
       )
-      XCTAssertTrue(
-        try XCTUnwrap(options.handoff?.steps.last?.detail).contains(
-          "'/Volumes/Omarchy Disk/setup'")
-      )
-      XCTAssertTrue(
-        try XCTUnwrap(options.handoff?.steps.last?.detail).contains(
-          "Choose Options (not Omarchy Disk)")
+      XCTAssertEqual(custom.handoff?.steps.last?.title, "Finish installation")
+      XCTAssertEqual(
+        try XCTUnwrap(custom.handoff?.steps.last?.detail),
+        "Choose Omarchy Disk, click Continue, then sign in with your macOS account."
       )
     }
   }

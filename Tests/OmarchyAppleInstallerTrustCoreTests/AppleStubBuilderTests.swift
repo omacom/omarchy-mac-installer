@@ -860,19 +860,46 @@
       }
       XCTAssertTrue(dirtyFixture.diskRunner.recordedActions.isEmpty)
 
-      // Case C: Encrypted target volume
-      let encFixture = try makeStubTestFixture(host: m1ProHost, targetEncrypted: true)
+      // Case C1: Apple Silicon hardware-encrypted empty volume (Encryption=true, Users=[]) succeeds.
+      let hwEncFixture = try makeStubTestFixture(
+        host: m1ProHost, targetEncrypted: true, targetCryptoUsers: [])
+      let hwEncResult = try await hwEncFixture.builder.buildStub(hwEncFixture.request)
+      XCTAssertFalse(hwEncResult.systemVolumeUUID.isEmpty)
+
+      // Case C2: Encrypted target volume with cryptographic users is rejected.
+      let encUsersFixture = try makeStubTestFixture(
+        host: m1ProHost,
+        targetEncrypted: true,
+        targetCryptoUsers: [["APFSCryptoUserUUID": "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"]]
+      )
       do {
-        _ = try await encFixture.builder.buildStub(encFixture.request)
-        XCTFail("Expected targetPartitionNotEmpty for encrypted volume")
+        _ = try await encUsersFixture.builder.buildStub(encUsersFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty for volume with cryptographic users")
       } catch let error as AppleStubBuilderError {
         guard case .targetPartitionNotEmpty(let detail) = error else {
           XCTFail("Expected targetPartitionNotEmpty, got \(error)")
           return
         }
-        XCTAssertTrue(detail.contains("encrypted or locked"), "Unexpected detail: \(detail)")
+        XCTAssertTrue(detail.contains("cryptographic users"), "Unexpected detail: \(detail)")
       }
-      XCTAssertTrue(encFixture.diskRunner.recordedActions.isEmpty)
+      XCTAssertTrue(encUsersFixture.diskRunner.recordedActions.isEmpty)
+
+      // Case C3: Encrypted target volume fails closed when listUsers fails.
+      let encFailFixture = try makeStubTestFixture(
+        host: m1ProHost, targetEncrypted: true, failTargetListUsers: true)
+      do {
+        _ = try await encFailFixture.builder.buildStub(encFailFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty when listUsers fails")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+        XCTAssertTrue(
+          detail.contains("cryptographic users could not be verified"),
+          "Unexpected detail: \(detail)")
+      }
+      XCTAssertTrue(encFailFixture.diskRunner.recordedActions.isEmpty)
 
       // Case D: Target partition UUID mismatch
       let mismatchFixture = try makeStubTestFixture(
@@ -916,7 +943,130 @@
         }
         XCTAssertTrue(detail.contains("FileVault-protected or locked"), "Unexpected: \(detail)")
       }
-      XCTAssertTrue(fvFixture.diskRunner.recordedActions.isEmpty)
+      // Case G: Missing FileVault across both `apfs list` and `diskutil info` fails closed.
+      let missingFVFixture = try makeStubTestFixture(
+        host: m1ProHost,
+        targetEncrypted: true,
+        targetListFileVaultOverride: .omit,
+        targetInfoFileVaultOverride: .omit
+      )
+      do {
+        _ = try await missingFVFixture.builder.buildStub(missingFVFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty when FileVault is missing")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("missing or unverifiable"), "Unexpected: \(detail)")
+      }
+      XCTAssertTrue(missingFVFixture.diskRunner.recordedActions.isEmpty)
+
+      // Case H: Missing Locked across both `apfs list` and `diskutil info` fails closed.
+      let missingLockedFixture = try makeStubTestFixture(
+        host: m1ProHost,
+        targetEncrypted: true,
+        targetInfoLockedOverride: .omit
+      )
+      do {
+        _ = try await missingLockedFixture.builder.buildStub(missingLockedFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty when Locked is missing")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("missing or unverifiable"), "Unexpected: \(detail)")
+      }
+      XCTAssertTrue(missingLockedFixture.diskRunner.recordedActions.isEmpty)
+
+      // Case I: Malformed non-Bool FileVault/Locked metadata in either response fails closed.
+      let malformedListFixture = try makeStubTestFixture(
+        host: m1ProHost,
+        targetEncrypted: true,
+        targetListFileVaultOverride: .value("false")
+      )
+      do {
+        _ = try await malformedListFixture.builder.buildStub(malformedListFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty for malformed FileVault in apfs list")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("malformed or unverifiable"), "Unexpected: \(detail)")
+      }
+      XCTAssertTrue(malformedListFixture.diskRunner.recordedActions.isEmpty)
+
+      let malformedInfoFixture = try makeStubTestFixture(
+        host: m1ProHost,
+        targetEncrypted: true,
+        targetInfoLockedOverride: .value("false")
+      )
+      do {
+        _ = try await malformedInfoFixture.builder.buildStub(malformedInfoFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty for malformed Locked in diskutil info")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("malformed or unverifiable"), "Unexpected: \(detail)")
+      }
+      XCTAssertTrue(malformedInfoFixture.diskRunner.recordedActions.isEmpty)
+
+      // Case J: Numeric NSNumber(0/1) plist values must NOT bridge to Bool.
+      let numericZeroListFixture = try makeStubTestFixture(
+        host: m1ProHost,
+        targetEncrypted: true,
+        targetListFileVaultOverride: .value(NSNumber(value: 0))
+      )
+      do {
+        _ = try await numericZeroListFixture.builder.buildStub(numericZeroListFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty for numeric 0 FileVault in apfs list")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("malformed or unverifiable"), "Unexpected: \(detail)")
+      }
+      XCTAssertTrue(numericZeroListFixture.diskRunner.recordedActions.isEmpty)
+
+      let numericOneInfoFixture = try makeStubTestFixture(
+        host: m1ProHost,
+        targetEncrypted: true,
+        targetInfoLockedOverride: .value(NSNumber(value: 1))
+      )
+      do {
+        _ = try await numericOneInfoFixture.builder.buildStub(numericOneInfoFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty for numeric 1 Locked in diskutil info")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("malformed or unverifiable"), "Unexpected: \(detail)")
+      }
+      XCTAssertTrue(numericOneInfoFixture.diskRunner.recordedActions.isEmpty)
+
+      let numericZeroInfoFVFixture = try makeStubTestFixture(
+        host: m1ProHost,
+        targetEncrypted: true,
+        targetListFileVaultOverride: .omit,
+        targetInfoFileVaultOverride: .value(NSNumber(value: 0))
+      )
+      do {
+        _ = try await numericZeroInfoFVFixture.builder.buildStub(numericZeroInfoFVFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty for numeric 0 FileVault in diskutil info")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("malformed or unverifiable"), "Unexpected: \(detail)")
+      }
+      XCTAssertTrue(numericZeroInfoFVFixture.diskRunner.recordedActions.isEmpty)
     }
 
     func testBuildStubVerifiesUnmountedTargetVolumeReadOnlyBeforeAnyMutation() async throws {
@@ -2056,7 +2206,10 @@
       // 7. Visibility transitions (.28/stub.py:130-158).
       try Data("fake-boot-bin".utf8).write(to: result.bootObjectURL)
       XCTAssertTrue(AppleStubBuilder.checkExistingStub(systemMount: result.systemMountURL))
-      try AppleStubBuilder.prepareForStep2(systemMount: result.systemMountURL)
+      try AppleStubBuilder.prepareForStep2(
+        systemMount: result.systemMountURL,
+        mountController: fixture.mountController
+      )
       XCTAssertFalse(
         FileManager.default.fileExists(
           atPath: result.systemMountURL
@@ -2069,13 +2222,24 @@
             .appendingPathComponent("System/Library/CoreServices/SystemVersion-disabled.plist").path
         )
       )
-      try AppleStubBuilder.prepareForBless(systemMount: result.systemMountURL)
+      XCTAssertEqual(fixture.mountController.bootableCalls.last?.bootable, false)
+      var markerStat = stat()
+      XCTAssertEqual(
+        lstat(result.systemMountURL.appendingPathComponent(".IAPhysicalMedia").path, &markerStat),
+        0
+      )
+      XCTAssertEqual(markerStat.st_mode & 0o777, 0o644)
+      try AppleStubBuilder.prepareForBless(
+        systemMount: result.systemMountURL,
+        mountController: fixture.mountController
+      )
       XCTAssertTrue(
         FileManager.default.fileExists(
           atPath: result.systemMountURL
             .appendingPathComponent("System/Library/CoreServices/SystemVersion.plist").path
         )
       )
+      XCTAssertEqual(fixture.mountController.bootableCalls.last?.bootable, true)
 
       // 8. Versioned atomic 0600 asahi/stub_info.json receipt + legacy reader compatibility!
       let receiptURL = try XCTUnwrap(result.receiptURL)
@@ -2278,18 +2442,35 @@
       XCTAssertFalse(FileManager.default.fileExists(atPath: result.volumeIconURL.path))
     }
 
+    func testBuildStubIgnoresConnectedExternalAPFSContainer() async throws {
+      let fixture = try makeStubTestFixture(
+        host: m1ProHost, includeFailingExternalContainer: true)
+      let result = try await fixture.builder.buildStub(fixture.request)
+      XCTAssertFalse(result.systemVolumeUUID.isEmpty)
+      XCTAssertFalse(
+        fixture.diskRunner.queriedVolumeGroupContainers.contains("disk9"),
+        "listVolumeGroups must not be called for external container disk9")
+    }
+
     func testVisibilityTransitionsFailClosedWhenFilesMissing() throws {
       let fakeMount = tempRoot.appendingPathComponent("empty-visibility-sys", isDirectory: true)
       let csDir = fakeMount.appendingPathComponent("System/Library/CoreServices", isDirectory: true)
       try FileManager.default.createDirectory(at: csDir, withIntermediateDirectories: true)
+      let mountController = MockStubMountController()
 
-      XCTAssertThrowsError(try AppleStubBuilder.prepareForBless(systemMount: fakeMount)) { error in
+      XCTAssertThrowsError(
+        try AppleStubBuilder.prepareForBless(
+          systemMount: fakeMount, mountController: mountController)
+      ) { error in
         guard case .unsafeFilesystemPath = error as? AppleStubBuilderError else {
           XCTFail("Expected unsafeFilesystemPath, got \(error)")
           return
         }
       }
-      XCTAssertThrowsError(try AppleStubBuilder.prepareForStep2(systemMount: fakeMount)) { error in
+      XCTAssertThrowsError(
+        try AppleStubBuilder.prepareForStep2(
+          systemMount: fakeMount, mountController: mountController)
+      ) { error in
         guard case .unsafeFilesystemPath = error as? AppleStubBuilderError else {
           XCTFail("Expected unsafeFilesystemPath, got \(error)")
           return
@@ -2300,13 +2481,73 @@
       // prepareForStep2 must fail BEFORE renaming SystemVersion.plist.
       let svURL = csDir.appendingPathComponent("SystemVersion.plist")
       try Data("plist".utf8).write(to: svURL)
-      XCTAssertThrowsError(try AppleStubBuilder.prepareForStep2(systemMount: fakeMount)) { error in
+      XCTAssertThrowsError(
+        try AppleStubBuilder.prepareForStep2(
+          systemMount: fakeMount, mountController: mountController)
+      ) { error in
         guard case .unsafeFilesystemPath = error as? AppleStubBuilderError else {
           XCTFail("Expected unsafeFilesystemPath, got \(error)")
           return
         }
       }
       XCTAssertTrue(FileManager.default.fileExists(atPath: svURL.path))
+      XCTAssertTrue(mountController.bootableCalls.isEmpty)
+
+      // prepareForStep2 normalizes a 0600 disabled marker to 0644 and clears VolBootable.
+      let disabledMarkerURL = fakeMount.appendingPathComponent("IAPhysicalMedia-disabled.plist")
+      try Data("marker".utf8).write(to: disabledMarkerURL)
+      XCTAssertEqual(Darwin.chmod(disabledMarkerURL.path, 0o600), 0)
+      try AppleStubBuilder.prepareForStep2(
+        systemMount: fakeMount, mountController: mountController)
+      let activeMarkerURL = fakeMount.appendingPathComponent(".IAPhysicalMedia")
+      var markerStat = stat()
+      XCTAssertEqual(lstat(activeMarkerURL.path, &markerStat), 0)
+      XCTAssertEqual(markerStat.st_mode & 0o777, 0o644)
+      XCTAssertEqual(mountController.bootableCalls.last?.bootable, false)
+
+      // Both prepareForBless and prepareForStep2 fail closed when setAPFSVolumeBootable throws.
+      mountController.bootableError = AppleStubBuilderError.mountControlFailed(
+        operation: "fsctl(APFSIOC_VOL_BOOTABLE)", detail: "injected failure")
+      XCTAssertThrowsError(
+        try AppleStubBuilder.prepareForBless(
+          systemMount: fakeMount, mountController: mountController)
+      ) { error in
+        guard case .mountControlFailed = error as? AppleStubBuilderError else {
+          XCTFail("Expected mountControlFailed, got \(error)")
+          return
+        }
+      }
+      XCTAssertThrowsError(
+        try AppleStubBuilder.prepareForStep2(
+          systemMount: fakeMount, mountController: mountController)
+      ) { error in
+        guard case .mountControlFailed = error as? AppleStubBuilderError else {
+          XCTFail("Expected mountControlFailed, got \(error)")
+          return
+        }
+      }
+    }
+
+    func testLiveSetAPFSVolumeBootableRejectsNonMountpointAndRoot() {
+      let live = LiveStubMountController()
+      XCTAssertThrowsError(
+        try live.setAPFSVolumeBootable(mountPath: tempRoot, bootable: false)
+      ) { error in
+        guard case .mountControlFailed(_, let detail) = error as? AppleStubBuilderError else {
+          XCTFail("Expected mountControlFailed, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("errno \(EINVAL)"), "got \(detail)")
+      }
+      XCTAssertThrowsError(
+        try live.setAPFSVolumeBootable(mountPath: URL(fileURLWithPath: "/"), bootable: false)
+      ) { error in
+        guard case .mountControlFailed(_, let detail) = error as? AppleStubBuilderError else {
+          XCTFail("Expected mountControlFailed, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("errno \(EINVAL)"), "got \(detail)")
+      }
     }
 
     func testEndToEndBuildStubMacBookNeoUsesNCAAndDecryptsAEAImagesInPlace() async throws {
@@ -2644,8 +2885,14 @@
       targetSharesSourceContainer: Bool = false,
       targetCapacityInUseBytes: UInt64 = 1_048_576,
       targetEncrypted: Bool = false,
+      targetCryptoUsers: [[String: Any]] = [],
+      failTargetListUsers: Bool = false,
+      includeFailingExternalContainer: Bool = false,
       targetInfoFileVault: Bool = false,
       targetInfoLocked: Bool = false,
+      targetListFileVaultOverride: PlistFieldOverride = .default,
+      targetInfoFileVaultOverride: PlistFieldOverride = .default,
+      targetInfoLockedOverride: PlistFieldOverride = .default,
       targetInitiallyMounted: Bool = true,
       failTargetReadOnlyMount: Bool = false,
       failTargetUnmount: Bool = false,
@@ -2722,8 +2969,14 @@
         targetSharesSourceContainer: targetSharesSourceContainer,
         targetCapacityInUseBytes: targetCapacityInUseBytes,
         targetEncrypted: targetEncrypted,
+        targetCryptoUsers: targetCryptoUsers,
+        failTargetListUsers: failTargetListUsers,
+        includeFailingExternalContainer: includeFailingExternalContainer,
         targetInfoFileVault: targetInfoFileVault,
         targetInfoLocked: targetInfoLocked,
+        targetListFileVaultOverride: targetListFileVaultOverride,
+        targetInfoFileVaultOverride: targetInfoFileVaultOverride,
+        targetInfoLockedOverride: targetInfoLockedOverride,
         targetInitiallyMounted: targetInitiallyMounted,
         failTargetReadOnlyMount: failTargetReadOnlyMount,
         failTargetUnmount: failTargetUnmount,
@@ -3339,6 +3592,12 @@
     func verifyStage1(input: URL, expectedSHA256: String, expectedSizeBytes: Int) throws {}
   }
 
+  private enum PlistFieldOverride {
+    case `default`
+    case omit
+    case value(Any)
+  }
+
   private final class MockStubMountController: StubMountControlling, @unchecked Sendable {
     var bootableCalls: [(path: String, bootable: Bool)] = []
     var immutableCalls: [(path: String, immutable: Bool)] = []
@@ -3350,10 +3609,14 @@
     var failNonForceDetach = false
     var failForceDetach = false
     var throwOnStatPath: String?
+    var bootableError: Error?
     var mountedVolumeIdentityOverride: StubMountedVolumeIdentity?
     var onStatMountedVolumeFD: ((Int32) -> Void)?
 
     func setAPFSVolumeBootable(mountPath: URL, bootable: Bool) throws {
+      if let bootableError {
+        throw bootableError
+      }
       bootableCalls.append((mountPath.path, bootable))
     }
 
@@ -3418,8 +3681,15 @@
     let targetSharesSourceContainer: Bool
     let targetCapacityInUseBytes: UInt64
     let targetEncrypted: Bool
+    let targetCryptoUsers: [[String: Any]]
+    let failTargetListUsers: Bool
+    let includeFailingExternalContainer: Bool
+    var queriedVolumeGroupContainers: [String] = []
     let targetInfoFileVault: Bool
     let targetInfoLocked: Bool
+    let targetListFileVaultOverride: PlistFieldOverride
+    let targetInfoFileVaultOverride: PlistFieldOverride
+    let targetInfoLockedOverride: PlistFieldOverride
     let targetInitiallyMounted: Bool
     let failTargetReadOnlyMount: Bool
     let failTargetUnmount: Bool
@@ -3453,8 +3723,14 @@
       targetSharesSourceContainer: Bool,
       targetCapacityInUseBytes: UInt64,
       targetEncrypted: Bool,
+      targetCryptoUsers: [[String: Any]] = [],
+      failTargetListUsers: Bool = false,
+      includeFailingExternalContainer: Bool = false,
       targetInfoFileVault: Bool = false,
       targetInfoLocked: Bool = false,
+      targetListFileVaultOverride: PlistFieldOverride = .default,
+      targetInfoFileVaultOverride: PlistFieldOverride = .default,
+      targetInfoLockedOverride: PlistFieldOverride = .default,
       targetInitiallyMounted: Bool = true,
       failTargetReadOnlyMount: Bool = false,
       failTargetUnmount: Bool = false,
@@ -3481,8 +3757,14 @@
       self.targetSharesSourceContainer = targetSharesSourceContainer
       self.targetCapacityInUseBytes = targetCapacityInUseBytes
       self.targetEncrypted = targetEncrypted
+      self.targetCryptoUsers = targetCryptoUsers
+      self.failTargetListUsers = failTargetListUsers
+      self.includeFailingExternalContainer = includeFailingExternalContainer
       self.targetInfoFileVault = targetInfoFileVault
       self.targetInfoLocked = targetInfoLocked
+      self.targetListFileVaultOverride = targetListFileVaultOverride
+      self.targetInfoFileVaultOverride = targetInfoFileVaultOverride
+      self.targetInfoLockedOverride = targetInfoLockedOverride
       self.targetInitiallyMounted = targetInitiallyMounted
       self.targetInitialCurrentlyMounted = targetInitiallyMounted
       self.failTargetReadOnlyMount = failTargetReadOnlyMount
@@ -3503,17 +3785,23 @@
 
       // Matches real macOS `diskutil apfs list -plist`, which omits `MountPoint`
       // and `APFSVolumeGroupID` (those are queried via `diskutil info -plist`).
-      self.targetVolumes = [
-        [
-          "DeviceIdentifier": "disk4s1",
-          "APFSVolumeUUID": stubDataUUID,
-          "Name": "Omarchy",
-          "Roles": [String](),
-          "CapacityInUse": NSNumber(value: targetCapacityInUseBytes),
-          "Encryption": targetEncrypted,
-          "FileVault": false,
-        ]
+      var targetVolEntry: [String: Any] = [
+        "DeviceIdentifier": "disk4s1",
+        "APFSVolumeUUID": stubDataUUID,
+        "Name": "Omarchy",
+        "Roles": [String](),
+        "CapacityInUse": NSNumber(value: targetCapacityInUseBytes),
+        "Encryption": targetEncrypted,
       ]
+      switch targetListFileVaultOverride {
+      case .default:
+        targetVolEntry["FileVault"] = false
+      case .omit:
+        break
+      case .value(let raw):
+        targetVolEntry["FileVault"] = raw
+      }
+      self.targetVolumes = [targetVolEntry]
     }
 
     func runDiskutilPlist(_ arguments: [String]) throws -> Data {
@@ -3531,6 +3819,18 @@
           ],
         ]
         return try encodePlist(plist)
+      }
+
+      if arguments.count == 4 && arguments[0] == "apfs" && arguments[1] == "listUsers"
+        && arguments[3] == "-plist"
+      {
+        if failTargetListUsers {
+          throw AppleStubBuilderError.diskutilFailed(
+            command: "diskutil apfs listUsers",
+            detail: "injected listUsers failure"
+          )
+        }
+        return try encodePlist(["Users": targetCryptoUsers])
       }
 
       if arguments == ["info", "-plist", "disk0s4"] {
@@ -3599,6 +3899,21 @@
             "Volumes": targetVolumes,
           ])
         }
+        if includeFailingExternalContainer {
+          containers.append([
+            "ContainerReference": "disk9",
+            "APFSContainerUUID": "99999999-0000-4000-8000-000000000009",
+            "DesignatedPhysicalStore": "disk5s2",
+            "Volumes": [
+              [
+                "DeviceIdentifier": "disk9s1",
+                "APFSVolumeUUID": "99999999-1111-4111-8111-000000000001",
+                "Name": "External Backup",
+                "Roles": ["System"],
+              ]
+            ],
+          ])
+        }
         return try encodePlist(["Containers": containers])
       }
 
@@ -3613,6 +3928,18 @@
             ]
           ]
         ])
+      }
+
+      if arguments.count == 4 && arguments[0] == "apfs" && arguments[1] == "listVolumeGroups"
+        && arguments[3] == "-plist"
+      {
+        queriedVolumeGroupContainers.append(arguments[2])
+        if includeFailingExternalContainer && arguments[2] == "disk9" {
+          throw AppleStubBuilderError.diskutilFailed(
+            command: "diskutil apfs listVolumeGroups disk9",
+            detail: "external drive disconnected or unreadable"
+          )
+        }
       }
 
       if arguments == ["apfs", "listVolumeGroups", "disk3", "-plist"] {
@@ -3658,10 +3985,24 @@
       if arguments.count == 3, arguments[0] == "info", arguments[1] == "-plist" {
         if arguments[2] == "disk4s1" {
           var dict: [String: Any] = [
-            "DeviceIdentifier": "disk4s1",
-            "FileVault": targetInfoFileVault,
-            "Locked": targetInfoLocked,
+            "DeviceIdentifier": "disk4s1"
           ]
+          switch targetInfoFileVaultOverride {
+          case .default:
+            dict["FileVault"] = targetInfoFileVault
+          case .omit:
+            break
+          case .value(let raw):
+            dict["FileVault"] = raw
+          }
+          switch targetInfoLockedOverride {
+          case .default:
+            dict["Locked"] = targetInfoLocked
+          case .omit:
+            break
+          case .value(let raw):
+            dict["Locked"] = raw
+          }
           if mountedStubData {
             dict["MountPoint"] = stubDataMount
           } else if targetInitialCurrentlyMounted {

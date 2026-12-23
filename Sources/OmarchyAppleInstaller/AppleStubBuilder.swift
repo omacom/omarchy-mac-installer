@@ -176,9 +176,10 @@
     public let capacityInUseBytes: UInt64?
     public let mountPoint: String?
     public let volumeGroupUUID: String?
-    public let isEncrypted: Bool
-    public let isFileVault: Bool
-    public let isLocked: Bool
+    public let isEncrypted: Bool?
+    public let isFileVault: Bool?
+    public let isLocked: Bool?
+    public let hasMalformedEncryptionMetadata: Bool
 
     public init(
       deviceIdentifier: String,
@@ -188,9 +189,10 @@
       capacityInUseBytes: UInt64? = nil,
       mountPoint: String? = nil,
       volumeGroupUUID: String? = nil,
-      isEncrypted: Bool = false,
-      isFileVault: Bool = false,
-      isLocked: Bool = false
+      isEncrypted: Bool? = nil,
+      isFileVault: Bool? = nil,
+      isLocked: Bool? = nil,
+      hasMalformedEncryptionMetadata: Bool = false
     ) {
       self.deviceIdentifier = deviceIdentifier
       self.uuid = uuid
@@ -202,6 +204,7 @@
       self.isEncrypted = isEncrypted
       self.isFileVault = isFileVault
       self.isLocked = isLocked
+      self.hasMalformedEncryptionMetadata = hasMalformedEncryptionMetadata
     }
   }
 
@@ -3082,8 +3085,12 @@
         && (fm.fileExists(atPath: sysver.path) || fm.fileExists(atPath: sysverDisabled.path))
     }
 
-    /// Re-enables `SystemVersion.plist` before invoking `bless` (`.28/stub.py:149-151`).
-    public static func prepareForBless(systemMount: URL) throws {
+    /// Re-enables `SystemVersion.plist` and APFS `VolBootable` before invoking
+    /// `bless` (`.28/stub.py:149-151`).
+    public static func prepareForBless(
+      systemMount: URL,
+      mountController: any StubMountControlling = LiveStubMountController()
+    ) throws {
       let coreServices =
         systemMount
         .appendingPathComponent("System", isDirectory: true)
@@ -3109,11 +3116,17 @@
           to: "SystemVersion.plist"
         )
       }
+      try mountController.setAPFSVolumeBootable(mountPath: systemMount, bootable: true)
     }
 
-    /// Hides `SystemVersion.plist` and activates `.IAPhysicalMedia` so Recovery
-    /// opens Finish Installation on boot (`.28/stub.py:153-158`).
-    public static func prepareForStep2(systemMount: URL) throws {
+    /// Hides `SystemVersion.plist`, activates `.IAPhysicalMedia` (`0644`), and
+    /// clears APFS `VolBootable` so Boot Picker hands off in-place to paired
+    /// 1TR instead of claiming the stub as a normal macOS volume
+    /// (`.28/stub.py:153-158`).
+    public static func prepareForStep2(
+      systemMount: URL,
+      mountController: any StubMountControlling = LiveStubMountController()
+    ) throws {
       let coreServices =
         systemMount
         .appendingPathComponent("System", isDirectory: true)
@@ -3159,6 +3172,29 @@
           to: ".IAPhysicalMedia"
         )
       }
+      let markerFD = Darwin.openat(sysFD, ".IAPhysicalMedia", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      guard markerFD >= 0 else {
+        throw AppleStubBuilderError.ioFailed(
+          operation: "openat(.IAPhysicalMedia)",
+          detail: "errno \(errno)"
+        )
+      }
+      defer { StubFilesystemGuard.closeFD(markerFD) }
+      var markerStat = stat()
+      guard fstat(markerFD, &markerStat) == 0,
+        (markerStat.st_mode & S_IFMT) == S_IFREG
+      else {
+        throw AppleStubBuilderError.unsafeFilesystemPath(
+          ".IAPhysicalMedia is not a regular file"
+        )
+      }
+      guard fchmod(markerFD, 0o644) == 0 else {
+        throw AppleStubBuilderError.ioFailed(
+          operation: "fchmod(.IAPhysicalMedia)",
+          detail: "errno \(errno)"
+        )
+      }
+      try mountController.setAPFSVolumeBootable(mountPath: systemMount, bootable: false)
     }
 
     // MARK: - 5. STEP2_SCRIPT Rendering (Compiled Ceiling Gated)
@@ -4154,7 +4190,17 @@
         }
       }
 
-      // Resolve target container and source macOS container/Preboot.
+      // Resolve target container and source macOS container/Preboot strictly on
+      // `validated.targetDisk`. Connected external drives and mounted APFS disk
+      // images are skipped so they can neither break `listVolumeGroups` nor
+      // duplicate the internal source volume group UUID.
+      let targetDiskPrefix = "\(validated.targetDisk)s"
+      func isPartitionOnTargetDisk(_ identifier: String) -> Bool {
+        guard identifier.hasPrefix(targetDiskPrefix) else { return false }
+        let suffix = identifier.dropFirst(targetDiskPrefix.count)
+        return !suffix.isEmpty && suffix.allSatisfy { $0.isASCII && $0.isNumber }
+      }
+
       var targetContainer: [String: Any]?
       var targetStores = Set<String>()
       var sourceMatches:
@@ -4177,9 +4223,13 @@
             }
           }
         }
-        if stores.contains(request.targetPartition) {
+        let containsTarget = stores.contains(request.targetPartition)
+        if containsTarget {
           targetContainer = container
           targetStores = stores
+        }
+        guard containsTarget || stores.contains(where: isPartitionOnTargetDisk) else {
+          continue
         }
 
         let vgData = try diskRunner.runDiskutilPlist([
@@ -4278,9 +4328,14 @@
             "target APFS container already holds role-assigned volumes"
           )
         }
-        if vol.isEncrypted || vol.isFileVault || vol.isLocked {
+        if vol.hasMalformedEncryptionMetadata {
           throw AppleStubBuilderError.targetPartitionNotEmpty(
-            "target APFS volume is encrypted or locked and cannot be reused as an empty stub"
+            "target APFS volume encryption metadata is malformed or unverifiable"
+          )
+        }
+        if vol.isFileVault == true || vol.isLocked == true {
+          throw AppleStubBuilderError.targetPartitionNotEmpty(
+            "target APFS volume is FileVault-protected or locked and cannot be reused as an empty stub"
           )
         }
         guard let used = vol.capacityInUseBytes else {
@@ -4308,10 +4363,62 @@
             "target APFS volume already belongs to volume group \(vg)"
           )
         }
-        if (volInfo["FileVault"] as? Bool) == true || (volInfo["Locked"] as? Bool) == true {
+        for key in ["Encryption", "FileVault", "Locked"] {
+          if let raw = volInfo[key], Self.strictBoolValue(raw) == nil {
+            throw AppleStubBuilderError.targetPartitionNotEmpty(
+              "target APFS volume encryption metadata is malformed or unverifiable"
+            )
+          }
+        }
+        let infoEncrypted = Self.strictBoolValue(volInfo["Encryption"])
+        let infoFileVault = Self.strictBoolValue(volInfo["FileVault"])
+        let infoLocked = Self.strictBoolValue(volInfo["Locked"])
+        if infoFileVault == true || infoLocked == true {
           throw AppleStubBuilderError.targetPartitionNotEmpty(
             "target APFS volume is FileVault-protected or locked"
           )
+        }
+        let fileVaultExplicitlyFalse = (vol.isFileVault == false) || (infoFileVault == false)
+        let lockedExplicitlyFalse = (vol.isLocked == false) || (infoLocked == false)
+        guard fileVaultExplicitlyFalse && lockedExplicitlyFalse else {
+          throw AppleStubBuilderError.targetPartitionNotEmpty(
+            "target APFS volume FileVault or lock state is missing or unverifiable"
+          )
+        }
+        // Apple Silicon sets `Encryption = true` (hardware AES at rest) on
+        // every newly created internal APFS volume, with zero cryptographic
+        // users. Allow hardware-encrypted or unspecified-encryption empty
+        // volumes only when `diskutil apfs listUsers` explicitly reports an
+        // empty `Users` array.
+        let encryptionExplicitlyFalse = (vol.isEncrypted == false) || (infoEncrypted == false)
+        if vol.isEncrypted == true || infoEncrypted == true || !encryptionExplicitlyFalse {
+          let usersData: Data
+          do {
+            usersData = try diskRunner.runDiskutilPlist([
+              "apfs", "listUsers", vol.deviceIdentifier, "-plist",
+            ])
+          } catch {
+            throw AppleStubBuilderError.targetPartitionNotEmpty(
+              "target APFS volume is encrypted and its cryptographic users could not be verified"
+            )
+          }
+          guard
+            let usersDict = try? PropertyListSerialization.propertyList(
+              from: usersData,
+              options: [],
+              format: nil
+            ) as? [String: Any],
+            let cryptoUsers = usersDict["Users"] as? [[String: Any]]
+          else {
+            throw AppleStubBuilderError.targetPartitionNotEmpty(
+              "target APFS volume is encrypted and its cryptographic users could not be verified"
+            )
+          }
+          if !cryptoUsers.isEmpty {
+            throw AppleStubBuilderError.targetPartitionNotEmpty(
+              "target APFS volume has cryptographic users and cannot be reused as an empty stub"
+            )
+          }
         }
         let observedMountPoint = (volInfo["MountPoint"] as? String) ?? vol.mountPoint
         if let mountPoint = observedMountPoint, !mountPoint.isEmpty {
@@ -5021,6 +5128,15 @@
       let dataDeviceIdentifier: String?
     }
 
+    private static func strictBoolValue(_ raw: Any?) -> Bool? {
+      guard let number = raw as? NSNumber,
+        CFGetTypeID(number) == CFBooleanGetTypeID()
+      else {
+        return nil
+      }
+      return number.boolValue
+    }
+
     private static func parseContainerVolumes(
       from container: [String: Any]
     ) -> [APFSContainerVolumeRecord] {
@@ -5035,9 +5151,15 @@
         let used = uint64Value(vol["CapacityInUse"])
         let mount = vol["MountPoint"] as? String
         let vgUUID = vol["APFSVolumeGroupID"] as? String
-        let encrypted = (vol["Encryption"] as? Bool) ?? false
-        let fileVault = (vol["FileVault"] as? Bool) ?? false
-        let locked = (vol["Locked"] as? Bool) ?? false
+        let hasMalformedEncryptionMetadata = ["Encryption", "FileVault", "Locked"].contains { key in
+          if let raw = vol[key] {
+            return strictBoolValue(raw) == nil
+          }
+          return false
+        }
+        let encrypted = strictBoolValue(vol["Encryption"])
+        let fileVault = strictBoolValue(vol["FileVault"])
+        let locked = strictBoolValue(vol["Locked"])
         return APFSContainerVolumeRecord(
           deviceIdentifier: devID,
           uuid: uuid,
@@ -5048,7 +5170,8 @@
           volumeGroupUUID: vgUUID,
           isEncrypted: encrypted,
           isFileVault: fileVault,
-          isLocked: locked
+          isLocked: locked,
+          hasMalformedEncryptionMetadata: hasMalformedEncryptionMetadata
         )
       }
     }

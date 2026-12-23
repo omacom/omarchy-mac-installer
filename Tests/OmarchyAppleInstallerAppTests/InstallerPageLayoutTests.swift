@@ -112,7 +112,7 @@
       )
     }
 
-    func testOptionsTerminalRecoveryStepsFitWithoutClippingInDefaultWindow() throws {
+    func testRecoveryStepsFitWithoutClippingInDefaultWindow() throws {
       let window = NSWindow(
         contentRect: CGRect(x: 0, y: 0, width: 760, height: 500),
         styleMask: [.titled, .fullSizeContentView],
@@ -126,21 +126,20 @@
       var headerFrame: CGRect?
       var contentFrame: CGRect?
       var footerFrame: CGRect?
-      let optionsHandoff = HandoffDisplay(
+      let handoff = HandoffDisplay(
         headline: PlainLanguage.recoveryHeadline,
         steps: PlainLanguage.recoverySteps(
-          for: ["enterOneTrueRecovery", "authenticateMachineOwner"],
-          entryPath: .optionsTerminal
+          for: ["enterOneTrueRecovery", "authenticateMachineOwner"]
         ),
         warning: nil
       )
       let warningHandoff = HandoffDisplay(
         headline: PlainLanguage.recoveryHeadline,
-        steps: optionsHandoff.steps,
+        steps: handoff.steps,
         warning: "Test warning"
       )
       let alignment = OnePageInstallerView.pageContentAlignment(
-        for: .awaitingRecovery(optionsHandoff),
+        for: .awaitingRecovery(handoff),
         hasPendingRecoveryHandoff: false
       )
       XCTAssertEqual(alignment, .center)
@@ -173,10 +172,10 @@
           }
         } content: {
           VStack(alignment: .leading, spacing: Space.s) {
-            Text(optionsHandoff.headline)
+            Text(handoff.headline)
               .font(OmarchyTheme.heading)
               .padding(.bottom, Space.xs)
-            ForEach(optionsHandoff.steps) { step in
+            ForEach(handoff.steps) { step in
               RecoveryStepRow(step: step)
             }
           }
@@ -209,11 +208,11 @@
       let footer = try XCTUnwrap(footerFrame)
       XCTAssertGreaterThanOrEqual(
         content.minY, header.maxY,
-        "Options recovery content clipped under header: header=\(header) content=\(content)"
+        "Recovery content clipped under header: header=\(header) content=\(content)"
       )
       XCTAssertLessThanOrEqual(
         content.maxY, footer.minY,
-        "Options recovery content overflowed default 760x500 window: content=\(content) footer=\(footer)"
+        "Recovery content overflowed default 760x500 window: content=\(content) footer=\(footer)"
       )
     }
 

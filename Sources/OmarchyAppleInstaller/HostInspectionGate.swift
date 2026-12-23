@@ -474,7 +474,6 @@
       metadata: InstallerPayloadMetadata = .bundledDefault,
       onTopologyCaptured: (@Sendable (StorageTopology) -> Void)? = nil,
       onRecognitionCaptured: (@Sendable (StorageInstallRecognition) -> Void)? = nil,
-      onFirmwareCaptured: (@Sendable (HostFirmwareProfile) -> Void)? = nil,
       fallbackInspectEngine:
         (@Sendable (AppleSiliconHostInspection) async throws -> EngineInspectionOutput)? = nil
     ) -> HostInspectionGate {
@@ -513,7 +512,6 @@
         },
         inspectEngine: { host in
           let firmware = try await readFirmware()
-          onFirmwareCaptured?(firmware)
           let topology = box.load()
           do {
             let result = try planner.inspect(

@@ -7,6 +7,8 @@ out="${1:?test output directory}"
 mkdir -p "$out"
 xcrun clang -Wall -Wextra -Werror Tests/AuthorizationCheck.c -o "$out/authorization-check"
 "$out/authorization-check"
+xcrun clang -Wall -Wextra -Werror Native/volume-bootable.c Tests/VolumeBootableCheck.c -o "$out/volume-bootable-check"
+"$out/volume-bootable-check"
 compile_run() {
   local name=$1
   shift
@@ -14,6 +16,7 @@ compile_run() {
   "$out/$name"
 }
 compile_run enrollment Sources/EnrollmentGate.swift Tests/EnrollmentGateCheck.swift
+compile_run shutdown-guard Sources/RecoveryShutdownGuard.swift Tests/RecoveryShutdownGuardCheck.swift
 compile_run digest Sources/Account/RecoveryDigest.swift Tests/RecoveryDigestCheck.swift
 compile_run owner Sources/RecoveryOwner.swift Tests/RecoveryOwnerCheck.swift
 compile_run bootstrap-owner Sources/RecoveryOwner.swift Tests/BootstrapOwnerCheck.swift

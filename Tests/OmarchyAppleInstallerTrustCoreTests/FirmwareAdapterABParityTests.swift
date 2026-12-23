@@ -1453,6 +1453,140 @@
       }
     }
 
+    // MARK: - 9. Fallback Archive Hardlink Deduplication & A/B Parity
+
+    func testFallbackArchiveDeduplicatesIdenticalPayloadsViaHardlinksInAdapterAAndB() throws {
+      let engine28Dir = try requireEngine28PythonDir()
+      let stagingParent = try makePrivateDir("ab-fallback-hardlink-acq")
+      let outA = try makePrivateDir("ab-fallback-hardlink-out-a")
+      let outB = try makePrivateDir("ab-fallback-hardlink-out-b")
+
+      // Shared 1 MiB blob across 4 Wi-Fi alias files + duplicate FUD .im4p files.
+      let sharedWiFiBlob = Data(repeating: 0xAB, count: 1 * 1_024 * 1_024)
+      let uniqueCLMB = Data("m1-clmb-data".utf8)
+      let uniqueNVRAM = Data("ccode=AU\r\nboardrev=0x1100\r\n".utf8)
+      let sharedFUD = makeTrackpadMTFWIM4P(deviceKey: "C1FD0,0")
+
+      let reader = ParityMockLiveFirmwareReader()
+      reader.recoveryInputs = LiveRecoveryInputTree(
+        wifiFiles: [
+          LiveCapturedFileSource(relativePath: "C-4378__s-B1/alpha.trx", data: sharedWiFiBlob),
+          LiveCapturedFileSource(relativePath: "C-4378__s-B1/beta.trx", data: sharedWiFiBlob),
+          LiveCapturedFileSource(relativePath: "C-4378__s-B1/delta.trx", data: sharedWiFiBlob),
+          LiveCapturedFileSource(relativePath: "C-4378__s-B1/gamma.trx", data: sharedWiFiBlob),
+          LiveCapturedFileSource(relativePath: "C-4378__s-B1/alpha.clmb", data: uniqueCLMB),
+          LiveCapturedFileSource(
+            relativePath: "C-4378__s-B1/P-alpha_M-HRPN.txt",
+            data: uniqueNVRAM
+          ),
+        ],
+        bluetoothFiles: [
+          LiveCapturedFileSource(
+            relativePath: "bcm4378b1_PCIE_j314s_USI.bin", data: Data("bt-bin".utf8)),
+          LiveCapturedFileSource(
+            relativePath: "bcm4378b1_PCIE_j314s_USI.ptb", data: Data("bt-ptb".utf8)),
+        ],
+        cameraDaemons: [
+          LiveCapturedFileSource(
+            relativePath: "usr/sbin/appleh13camerad",
+            data: makeISPBlob(magic: 0x1921_0106, size: 0xAD40, fill: 0x31)
+          )
+        ]
+      )
+      reader.ipswInputs = LiveIPSWInputTree(
+        fudFirmwareFiles: [
+          LiveCapturedFileSource(relativePath: "Firmware/J314_Multitouch.im4p", data: sharedFUD),
+          LiveCapturedFileSource(relativePath: "j314s/Multitouch.im4p", data: sharedFUD),
+        ]
+      )
+      reader.ioregSnapshots[.wlan] = try makePlist([
+        [
+          "IORegistryEntryName": "wlan",
+          "compatible": Data("wlan-pcie,bcm4378\0".utf8),
+          "vendor-id": Data([0xE4, 0x14, 0x00, 0x00]),
+          "module-instance": Data("alpha\0".utf8),
+        ]
+      ])
+      reader.ioregSnapshots[.als] = try makePlist([
+        [
+          "IORegistryEntryName": "als",
+          "IORegistryEntryChildren": [
+            [
+              "IORegistryEntryChildren": [
+                ["IORegistryEntryChildren": [["CalibrationData": Data("ALS_CAL_HL".utf8)]]]
+              ]
+            ]
+          ],
+        ]
+      ])
+
+      let host = FirmwareHostMetadata(
+        deviceClass: "j314sap",
+        deviceIdentifier: "apple,j314s",
+        chipID: "0x6000",
+        macOSVersion: "26.6.2",
+        sfrVersion: "26.6.83.0.0,0",
+        requiredPeripherals: [.wifi, .bluetooth, .camera, .multitouch, .als]
+      )
+      let bundle = try PrivilegedFirmwareAcquisition().acquire(
+        request: FirmwareAcquisitionRequest.standard(for: host),
+        reader: reader,
+        stagingParentDirectory: stagingParent
+      )
+
+      let resultA = try makeAdapterA(engine28Dir: engine28Dir).parse(
+        bundle: bundle, outputDirectory: outA
+      )
+      let resultB = try SwiftOfflineFirmwareParserAdapter().parse(
+        bundle: bundle, outputDirectory: outB
+      )
+
+      let parity = try FirmwareOutputParityReport.compare(
+        baselineOutputDirectory: outA,
+        baselineLabel: "adapter-a-fallback-hardlink",
+        candidateOutputDirectory: outB,
+        candidateLabel: "adapter-b-fallback-hardlink"
+      )
+      XCTAssertTrue(parity.isExactMatch, "Fallback hardlink A/B diffs: \(parity.differences)")
+
+      // Confirm Wi-Fi duplicates share a single canonical regular entry.
+      let entries = resultB.paritySnapshot.fallbackArchiveEntries
+      let canonicalWiFi = "firmware/wifi/C-4378__s-B1/alpha.trx"
+      XCTAssertEqual(entries[canonicalWiFi]?.kind, .regularFile)
+      XCTAssertEqual(entries[canonicalWiFi]?.sizeBytes, UInt64(sharedWiFiBlob.count))
+      for dup in [
+        "firmware/wifi/C-4378__s-B1/beta.trx",
+        "firmware/wifi/C-4378__s-B1/delta.trx",
+        "firmware/wifi/C-4378__s-B1/gamma.trx",
+      ] {
+        XCTAssertEqual(entries[dup]?.kind, .hardlink, "\(dup) should be a hardlink")
+        XCTAssertEqual(entries[dup]?.linkTarget, canonicalWiFi)
+        XCTAssertEqual(entries[dup]?.sizeBytes, 0)
+      }
+
+      // Confirm duplicated FUD .im4p shares a single canonical regular entry.
+      let canonicalFUD = "fud_firmware/Firmware/J314_Multitouch.im4p"
+      let dupFUD = "fud_firmware/j314s/Multitouch.im4p"
+      XCTAssertEqual(entries[canonicalFUD]?.kind, .regularFile)
+      XCTAssertEqual(entries[dupFUD]?.kind, .hardlink)
+      XCTAssertEqual(entries[dupFUD]?.linkTarget, canonicalFUD)
+      XCTAssertEqual(entries[dupFUD]?.sizeBytes, 0)
+
+      // Confirm Adapter A emitted the exact same hardlink structure and decompressed size
+      // is far below the naive 4 MiB+ duplicated payload size.
+      let gzB = try Data(contentsOf: outB.appendingPathComponent("asahi/all_firmware.tar.gz"))
+      let rawTarB = try FirmwareOutputContractVerifier.gunzipVerified(
+        gzB,
+        maxDecompressedBytes: FirmwareOutputContractVerifier.defaultMaxFallbackDecompressedBytes
+      )
+      XCTAssertLessThan(rawTarB.count, 2 * 1_024 * 1_024)
+      XCTAssertEqual(
+        resultA.paritySnapshot.fallbackArchiveEntries[dupFUD]?.linkTarget,
+        canonicalFUD
+      )
+      try assertZeroLeftoverScratchDirectories(in: tempRoot)
+    }
+
     // MARK: - Synthetic Multi-Device & Neo MT7932/J7RP Test Fixture Helpers
 
     private func makeMultiDeviceMTFWIM4P(deviceKeys: [String]) -> Data {

@@ -973,6 +973,7 @@
       }
       var writer = SwiftTarArchiveWriter()
       var seenNames = Set<String>()
+      var canonicalPathBySHA256: [String: String] = [:]
       var totalBytes: UInt64 = 0
       let maxFallbackBytes = UInt64(SwiftFirmwareArchiveBuilder.defaultMaxFallbackBytes)
 
@@ -998,6 +999,18 @@
           )
         }
         guard let payload = members[rawName] else { continue }
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        if let canonicalTarget = canonicalPathBySHA256[digest] {
+          do {
+            try writer.addHardlink(path: normalized, target: canonicalTarget, mode: 0o644)
+          } catch {
+            throw parserFailure(
+              code: "invalid_firmware_output",
+              message: "failed to add fallback tar hardlink \(normalized): \(error)"
+            )
+          }
+          continue
+        }
         let payloadLen = UInt64(payload.count)
         guard payloadLen <= maxFallbackBytes - totalBytes else {
           throw parserFailure(
@@ -1014,10 +1027,18 @@
             message: "failed to add fallback tar entry \(normalized): \(error)"
           )
         }
+        canonicalPathBySHA256[digest] = normalized
       }
 
+      let tarData = writer.finalize()
+      guard UInt64(tarData.count) <= maxFallbackBytes else {
+        throw parserFailure(
+          code: "invalid_firmware_output",
+          message: "fallback archive size limit exceeded"
+        )
+      }
       do {
-        return try SwiftDeterministicGzip.compress(writer.finalize())
+        return try SwiftDeterministicGzip.compress(tarData)
       } catch {
         throw parserFailure(
           code: "invalid_firmware_output",
