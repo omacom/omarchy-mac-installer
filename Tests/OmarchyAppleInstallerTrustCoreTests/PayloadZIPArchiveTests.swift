@@ -1064,23 +1064,82 @@
         Set([
           "C-4387__s-C2/trinidad.trx",
           "C-4388__s-C2/guam.trx",
-          "C-4388__s-C2/hostomel.trx",
-          "C-4388__s-C2/alt-trinidad.trx",
         ])
       )
-      XCTAssertEqual(wifiByPath["C-4388__s-C2/hostomel.trx"]?.data, Data("guam-fw-bytes".utf8))
-      XCTAssertEqual(wifiByPath["C-4388__s-C2/hostomel.trx"]?.isSymlink, false)
-      XCTAssertEqual(wifiByPath["C-4388__s-C2/alt-trinidad.trx"]?.data, Data("wifi".utf8))
+      XCTAssertEqual(
+        recoveryTree.wifiAliases,
+        [
+          "C-4388__s-C2/hostomel.trx": "guam.trx",
+          "C-4388__s-C2/alt-trinidad.trx": "../C-4387__s-C2/trinidad.trx",
+        ]
+      )
       XCTAssertNil(wifiByPath["C-4388__s-C2/dangling.trx"], "dangling alias must be skipped")
+      XCTAssertNil(recoveryTree.wifiAliases["C-4388__s-C2/dangling.trx"])
 
       let installedWiFi = try XCTUnwrap(try reader.readInstalledSystemWiFi(maxBytes: 10_000_000))
       let instByPath = Dictionary(
         uniqueKeysWithValues: installedWiFi.files.map { ($0.relativePath, $0) })
-      XCTAssertEqual(
-        Set(instByPath.keys),
-        Set(["C-4388__s-C2/guam.trx", "C-4388__s-C2/hostomel.trx"])
+      XCTAssertEqual(Set(instByPath.keys), Set(["C-4388__s-C2/guam.trx"]))
+      XCTAssertEqual(installedWiFi.wifiAliases, ["C-4388__s-C2/hostomel.trx": "guam.trx"])
+      XCTAssertNil(installedWiFi.wifiAliases["C-4388__s-C2/broken.trx"])
+
+      // Synthetic tree where dereferenced aliases would exceed 256 MiB (2 MiB * 150 = 300 MiB)
+      // MUST succeed because only regular files consume the byte budget.
+      let hugeAliasDir = tempDir.appendingPathComponent("huge-alias-wifi", isDirectory: true)
+      let hugeSub = hugeAliasDir.appendingPathComponent("C-4388__s-C2", isDirectory: true)
+      try FileManager.default.createDirectory(at: hugeSub, withIntermediateDirectories: true)
+      let twoMiB = Data(repeating: 0x5A, count: 2 * 1_024 * 1_024)
+      try twoMiB.write(to: hugeSub.appendingPathComponent("guam.trx"))
+      for idx in 0..<150 {
+        try FileManager.default.createSymbolicLink(
+          atPath: hugeSub.appendingPathComponent("alias\(idx).trx").path,
+          withDestinationPath: "guam.trx"
+        )
+      }
+      let hugeAliasReader = LiveHostFirmwareInputReader(
+        storeIdentifier: "disk0",
+        recoveryBaseSystemURL: fakeDMG,
+        fudFirmwareDirectory: nil,
+        kernelcacheURL: nil,
+        scratchParentDirectory: tempDir,
+        installedSystemWiFiPath: hugeAliasDir.path,
+        mountController: mountController
       )
-      XCTAssertEqual(instByPath["C-4388__s-C2/hostomel.trx"]?.data, Data("installed-guam".utf8))
+      let hugeWiFi = try XCTUnwrap(
+        try hugeAliasReader.readInstalledSystemWiFi(
+          maxBytes: FirmwareCaptureLimits.default.maxInstalledSystemWiFiBytes
+        )
+      )
+      XCTAssertEqual(hugeWiFi.files.count, 1)
+      XCTAssertEqual(hugeWiFi.wifiAliases.count, 150)
+
+      // On macOS hosts carrying /usr/share/firmware/wifi, default limits MUST suffice.
+      if FileManager.default.fileExists(
+        atPath: LiveHostFirmwareInputReader.defaultInstalledSystemWiFiPath
+      ) {
+        let hostReader = LiveHostFirmwareInputReader(
+          storeIdentifier: "disk0",
+          recoveryBaseSystemURL: fakeDMG,
+          fudFirmwareDirectory: nil,
+          kernelcacheURL: nil,
+          scratchParentDirectory: tempDir,
+          mountController: mountController
+        )
+        let hostWiFi = try XCTUnwrap(
+          try hostReader.readInstalledSystemWiFi(
+            maxBytes: FirmwareCaptureLimits.default.maxInstalledSystemWiFiBytes
+          )
+        )
+        let totalRegularBytes = hostWiFi.files.reduce(UInt64(0)) { $0 + UInt64($1.data.count) }
+        XCTAssertLessThanOrEqual(
+          totalRegularBytes,
+          FirmwareCaptureLimits.default.maxInstalledSystemWiFiBytes
+        )
+        XCTAssertLessThanOrEqual(
+          hostWiFi.wifiAliases.count,
+          FirmwareCaptureLimits.default.maxWiFiAliasCount
+        )
+      }
 
       // Escaping Wi-Fi symlink (`../../outside.trx`) MUST fail closed!
       let escapeWiFiDir = tempDir.appendingPathComponent("escape-wifi", isDirectory: true)

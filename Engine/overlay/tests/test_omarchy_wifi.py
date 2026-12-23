@@ -623,6 +623,55 @@ class CollectorTests(unittest.TestCase):
             with self.assertRaises(wifi.WiFiError):
                 self.stub.subprocess.run(["tar", "czf", "all_firmware.tar.gz", "-C", "elsewhere", "firmware"])
 
+    def test_wifi_collection_loads_confined_alias_metadata_and_rejects_invalid(self):
+        cls = wifi.collection_class(UPSTREAM)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c2 = root / "C-4388__s-C2"
+            c2.mkdir()
+            (c2 / "guam.trx").write_bytes(FIRMWARE)
+            (c2 / "guam.clmb").write_bytes(b"clm")
+            (c2 / "P-guam_M-SPPR.txt").write_bytes(b"x=1\n")
+            (c2 / "subdir").mkdir()
+
+            col = cls(
+                str(root),
+                aliases={
+                    "C-4388__s-C2/hostomel.trx": "guam.trx",
+                    "C-4388__s-C2/mriya.trx": "hostomel.trx",
+                    "C-4388__s-C2/dangling.trx": "missing.trx",
+                    "C-4388__s-C2/diralias.trx": "subdir",
+                },
+            )
+            files = dict(col.files())
+            self.assertEqual(files["brcm/brcmfmac4388c2-pcie.apple,hostomel.bin"].data, FIRMWARE)
+            self.assertEqual(files["brcm/brcmfmac4388c2-pcie.apple,mriya.bin"].data, FIRMWARE)
+            self.assertNotIn("brcm/brcmfmac4388c2-pcie.apple,dangling.bin", files)
+            self.assertNotIn("brcm/brcmfmac4388c2-pcie.apple,diralias.bin", files)
+
+            # Cached regular-file target bytes are reused across aliases without rereading disk.
+            many_aliases = {f"C-4388__s-C2/a{i}.trx": "guam.trx" for i in range(150)}
+            with mock.patch.object(wifi, "_open_confined_regular", side_effect=AssertionError("unexpected reread")):
+                many_col = cls(str(root), aliases=many_aliases)
+            many_files = dict(many_col.files())
+            self.assertIs(
+                many_files["brcm/brcmfmac4388c2-pcie.apple,a0.bin"].data,
+                many_files["brcm/brcmfmac4388c2-pcie.apple,a149.bin"].data,
+            )
+
+            with self.assertRaisesRegex(wifi.WiFiError, "collides"):
+                cls(str(root), aliases={"C-4388__s-C2/guam.trx": "other.trx"})
+            with self.assertRaisesRegex(wifi.WiFiError, "escapes"):
+                cls(str(root), aliases={"C-4388__s-C2/bad.trx": "../../etc/passwd"})
+            with self.assertRaisesRegex(wifi.WiFiError, "loop"):
+                cls(
+                    str(root),
+                    aliases={
+                        "C-4388__s-C2/a.trx": "b.trx",
+                        "C-4388__s-C2/b.trx": "a.trx",
+                    },
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

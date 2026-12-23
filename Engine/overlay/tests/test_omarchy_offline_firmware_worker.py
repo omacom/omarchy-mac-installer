@@ -2239,6 +2239,39 @@ class TestCloseFailureAndCeilingAlignment(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "invalid_firmware_output")
         self.assertIn("uncompressed tar exceeds", str(ctx.exception))
 
+    def test_parse_wifi_aliases_validation_and_bounds(self):
+        reg = {"C-4388__s-C2/guam.trx"}
+        self.assertEqual(worker._parse_wifi_aliases({}, "installed_system_wifi", reg), {})
+        valid = {
+            "C-4388__s-C2/hostomel.trx": "guam.trx",
+            "C-4388__s-C2/mriya.trx": "hostomel.trx",
+        }
+        self.assertEqual(
+            worker._parse_wifi_aliases({"wifi_aliases": valid}, "installed_system_wifi", reg),
+            valid,
+        )
+        sixteen_hops = {f"C-4388__s-C2/h{i}.trx": f"h{i + 1}.trx" for i in range(16)}
+        self.assertEqual(
+            worker._parse_wifi_aliases({"wifi_aliases": sixteen_hops}, "installed_system_wifi", reg),
+            sixteen_hops,
+        )
+        invalid_inputs = [
+            None,
+            [],
+            {1: "guam.trx"},
+            {"C-4388__s-C2/a.trx": 123},
+            {"C-4388__s-C2/a.trx": "/etc/passwd"},
+            {"C-4388__s-C2/a.trx": "../../etc/passwd"},
+            {"C-4388__s-C2/guam.trx": "other.trx"},
+            {"C-4388__s-C2/GUAM.trx": "other.trx"},
+            {"C-4388__s-C2/a.trx": "b.trx", "C-4388__s-C2/b.trx": "a.trx"},
+            {"C-4388__s-C2/alt.trx": "guam.trx", "C-4388__s-C2/ALT.trx": "guam.trx"},
+            {f"C-4388__s-C2/h{i}.trx": f"h{i + 1}.trx" for i in range(17)},
+        ]
+        for bad in invalid_inputs:
+            with self.assertRaises(worker.InvalidBundleError):
+                worker._parse_wifi_aliases({"wifi_aliases": bad}, "installed_system_wifi", reg)
+
 
 if __name__ == "__main__":
     unittest.main()

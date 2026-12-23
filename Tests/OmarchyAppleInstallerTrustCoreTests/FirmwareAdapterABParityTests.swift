@@ -1587,6 +1587,182 @@
       try assertZeroLeftoverScratchDirectories(in: tempRoot)
     }
 
+    func testWiFiAliasMetadataParityInAdapterAAndB() throws {
+      let engine28Dir = try requireEngine28PythonDir()
+      let stagingParent = try makePrivateDir("ab-wifi-alias-acq")
+      let outA = try makePrivateDir("ab-wifi-alias-out-a")
+      let outB = try makePrivateDir("ab-wifi-alias-out-b")
+
+      let sharedWiFiBlob = Data(repeating: 0xCD, count: 256 * 1_024)
+      let reader = ParityMockLiveFirmwareReader()
+      reader.recoveryInputs = LiveRecoveryInputTree(
+        wifiFiles: [
+          LiveCapturedFileSource(
+            relativePath: "C-4388__s-C2/aruba.clmb",
+            data: Data("aruba-clmb".utf8)
+          ),
+          LiveCapturedFileSource(
+            relativePath: "C-4388__s-C2/P-aruba_M-SPPR.txt",
+            data: Data("ccode=AU\r\n".utf8)
+          ),
+        ],
+        wifiAliases: [
+          "C-4388__s-C2/aruba.trx": "paradise.trx"
+        ],
+        bluetoothFiles: [
+          LiveCapturedFileSource(
+            relativePath: "bcm4388c2_PCIE_j715_USI.bin", data: Data("bt-bin".utf8)),
+          LiveCapturedFileSource(
+            relativePath: "bcm4388c2_PCIE_j715_USI.ptb", data: Data("bt-ptb".utf8)),
+        ],
+        cameraDaemons: [
+          LiveCapturedFileSource(
+            relativePath: "usr/sbin/appleh13camerad",
+            data: makeISPBlob(magic: 0x1921_0106, size: 0xAD40, fill: 0x41)
+          )
+        ]
+      )
+      reader.installedSystemWiFi = LiveInstalledSystemWiFiTree(
+        sourceVolumeReadOnly: true,
+        files: [
+          LiveCapturedFileSource(
+            relativePath: "C-4388__s-C2/guam.trx",
+            data: sharedWiFiBlob
+          ),
+          LiveCapturedFileSource(
+            relativePath: "C-4388__s-C2/j715.clmb",
+            data: Data("j715-clmb".utf8)
+          ),
+          LiveCapturedFileSource(
+            relativePath: "C-4388__s-C2/P-j715_M-SPPR.txt",
+            data: Data("macaddr=00:11:22:33:44:55\r\nccode=AU\r\n".utf8)
+          ),
+        ],
+        wifiAliases: [
+          "C-4388__s-C2/j715.trx": "guam.trx",
+          "C-4388__s-C2/hostomel.trx": "j715.trx",
+          "C-4388__s-C2/dangling.trx": "missing.trx",
+        ]
+      )
+      reader.ioregSnapshots[.wlan] = try makePlist([
+        [
+          "IORegistryEntryName": "wlan",
+          "compatible": Data("wlan-pcie,bcm4388\0".utf8),
+          "vendor-id": Data([0xE4, 0x14, 0x00, 0x00]),
+          "module-instance": Data("j715\0".utf8),
+        ]
+      ])
+      reader.ioregSnapshots[.als] = try makePlist([
+        [
+          "IORegistryEntryName": "als",
+          "IORegistryEntryChildren": [
+            [
+              "IORegistryEntryChildren": [
+                ["IORegistryEntryChildren": [["CalibrationData": Data("ALS_CAL_WA".utf8)]]]
+              ]
+            ]
+          ],
+        ]
+      ])
+
+      let host = FirmwareHostMetadata(
+        deviceClass: "j715ap",
+        deviceIdentifier: "apple,j715",
+        chipID: "0x6041",
+        macOSVersion: "27.2",
+        sfrVersion: "26.6.83.0.0,0",
+        requiredPeripherals: [.wifi, .bluetooth, .camera, .als]
+      )
+      let bundle = try PrivilegedFirmwareAcquisition().acquire(
+        request: FirmwareAcquisitionRequest.standard(for: host),
+        reader: reader,
+        stagingParentDirectory: stagingParent
+      )
+
+      let resultA = try makeAdapterA(engine28Dir: engine28Dir).parse(
+        bundle: bundle, outputDirectory: outA
+      )
+      let resultB = try SwiftOfflineFirmwareParserAdapter().parse(
+        bundle: bundle, outputDirectory: outB
+      )
+
+      let parity = try FirmwareOutputParityReport.compare(
+        baselineOutputDirectory: outA,
+        baselineLabel: "adapter-a-wifi-alias",
+        candidateOutputDirectory: outB,
+        candidateLabel: "adapter-b-wifi-alias"
+      )
+      XCTAssertTrue(parity.isExactMatch, "Wi-Fi alias A/B diffs: \(parity.differences)")
+
+      // Verify alias-resolved binary landed in vendorfw and hardlinked in all_firmware.tar.gz.
+      XCTAssertNotNil(
+        resultB.paritySnapshot.manifestEntries["brcm/brcmfmac4388c2-pcie.apple,j715.bin"]
+      )
+      // Verify Swift parser enforces independent file/alias caps (1 regular + 8,192 aliases allowed),
+      // skips non-regular directory alias targets to match omarchy_wifi.py, and caches target bytes.
+      let boundaryDir = try makePrivateDir("swift-wifi-alias-boundary")
+      let bSub = boundaryDir.appendingPathComponent("C-4388__s-C2", isDirectory: true)
+      try FileManager.default.createDirectory(at: bSub, withIntermediateDirectories: true)
+      try FileManager.default.createDirectory(
+        at: bSub.appendingPathComponent("subdir", isDirectory: true),
+        withIntermediateDirectories: true
+      )
+      try Data("guam-bin".utf8).write(to: bSub.appendingPathComponent("guam.trx"))
+      var boundaryAliases = Dictionary(
+        uniqueKeysWithValues: (0..<FirmwareCaptureLimits.default.maxWiFiAliasCount).map { i in
+          ("C-4388__s-C2/a\(i).trx", "guam.trx")
+        }
+      )
+      XCTAssertNoThrow(
+        try SwiftWiFiFirmwareParser.collect(
+          from: boundaryDir,
+          skipUpstreamC2: false,
+          aliases: boundaryAliases,
+          maxFiles: FirmwareCaptureLimits.default.maxFileCount,
+          maxAliases: FirmwareCaptureLimits.default.maxWiFiAliasCount
+        )
+      )
+      boundaryAliases["C-4388__s-C2/overflow.trx"] = "guam.trx"
+      XCTAssertThrowsError(
+        try SwiftWiFiFirmwareParser.collect(
+          from: boundaryDir,
+          skipUpstreamC2: false,
+          aliases: boundaryAliases,
+          maxFiles: FirmwareCaptureLimits.default.maxFileCount,
+          maxAliases: FirmwareCaptureLimits.default.maxWiFiAliasCount
+        )
+      )
+      let nonRegCollected = try SwiftWiFiFirmwareParser.collect(
+        from: boundaryDir,
+        skipUpstreamC2: false,
+        aliases: ["C-4388__s-C2/diralias.trx": "subdir"],
+        maxFiles: FirmwareCaptureLimits.default.maxFileCount,
+        maxAliases: FirmwareCaptureLimits.default.maxWiFiAliasCount
+      )
+      XCTAssertFalse(
+        nonRegCollected.contains(where: { $0.0.contains("diralias") })
+      )
+      let fallback = resultB.paritySnapshot.fallbackArchiveEntries
+      XCTAssertEqual(fallback["firmware/wifi/C-4388__s-C2/guam.trx"]?.kind, .regularFile)
+      XCTAssertEqual(fallback["firmware/wifi/C-4388__s-C2/j715.trx"]?.kind, .hardlink)
+      XCTAssertEqual(
+        fallback["firmware/wifi/C-4388__s-C2/j715.trx"]?.linkTarget,
+        "firmware/wifi/C-4388__s-C2/guam.trx"
+      )
+      XCTAssertEqual(fallback["firmware/wifi/C-4388__s-C2/hostomel.trx"]?.kind, .hardlink)
+      XCTAssertEqual(
+        fallback["firmware/wifi/C-4388__s-C2/hostomel.trx"]?.linkTarget,
+        "firmware/wifi/C-4388__s-C2/guam.trx"
+      )
+      XCTAssertNil(fallback["firmware/wifi/C-4388__s-C2/dangling.trx"])
+      XCTAssertEqual(
+        resultA.paritySnapshot.fallbackArchiveEntries["firmware/wifi/C-4388__s-C2/hostomel.trx"]?
+          .linkTarget,
+        "firmware/wifi/C-4388__s-C2/guam.trx"
+      )
+      try assertZeroLeftoverScratchDirectories(in: tempRoot)
+    }
+
     // MARK: - Synthetic Multi-Device & Neo MT7932/J7RP Test Fixture Helpers
 
     private func makeMultiDeviceMTFWIM4P(deviceKeys: [String]) -> Data {

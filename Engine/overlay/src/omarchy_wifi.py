@@ -35,6 +35,7 @@ import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -69,11 +70,111 @@ class WiFiError(Exception):
     pass
 
 
+def _resolve_confined_alias(start, aliases, max_hops=16):
+    current = start
+    visited = set()
+    hops = 0
+    while True:
+        if current in visited:
+            raise WiFiError(f"Wi-Fi alias metadata loop at {start}")
+        visited.add(current)
+        target = aliases.get(current)
+        if target is None:
+            return current
+        hops += 1
+        if hops > max_hops:
+            raise WiFiError(f"Wi-Fi alias metadata hop limit exceeded: {start}")
+        if not target or target.startswith("/") or "\\" in target:
+            raise WiFiError(f"Invalid Wi-Fi alias target for {start}: {target!r}")
+        stack = current.split("/")[:-1]
+        for comp in target.split("/"):
+            if not comp or comp == ".":
+                continue
+            if comp == "..":
+                if not stack:
+                    raise WiFiError(f"Wi-Fi alias escapes root: {start}")
+                stack.pop()
+            else:
+                stack.append(comp)
+        if not stack:
+            raise WiFiError(f"Wi-Fi alias resolves to root: {start}")
+        current = "/".join(stack)
+
+
+def _open_confined_regular(source_path, rel_path):
+    """Open `rel_path` strictly beneath `source_path` using O_NOFOLLOW per component."""
+    root_fd = os.open(source_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parts = rel_path.split("/")
+        cur_fd = root_fd
+        opened_dirs = []
+        try:
+            for seg in parts[:-1]:
+                try:
+                    nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                except (FileNotFoundError, NotADirectoryError):
+                    return None
+                opened_dirs.append(nxt)
+                cur_fd = nxt
+            leaf = parts[-1]
+            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            try:
+                fd = os.open(leaf, flags, dir_fd=cur_fd)
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                return None
+            return fd
+        finally:
+            for dir_fd in reversed(opened_dirs):
+                os.close(dir_fd)
+    finally:
+        os.close(root_fd)
+
+
 def collection_class(upstream):
     """upstream.WiFiFWCollection, converting C2 like any other directory."""
 
     class WiFiFWCollection(upstream.WiFiFWCollection):
-        def load(self, source_path):
+        def __init__(self, source_path, aliases=None):
+            self._aliases = dict(aliases) if aliases else {}
+            super().__init__(source_path)
+
+        def _add_file(self, subpath, name, relpath, data):
+            if not name.endswith(".txt"):
+                name = "P-" + name
+            idpath, ext = os.path.join(subpath, name).rsplit(".", 1)
+            props = {}
+            for i in idpath.replace("/", "_").split("_"):
+                if not i:
+                    continue
+                k, v = i.split("-", 1)
+                if k == "P" and "-" in v:
+                    plat, ant = v.split("-", 1)
+                    props["P"] = plat
+                    props["A"] = ant
+                else:
+                    props[k] = v
+            ident = [ext]
+            for dim in self.DIMS:
+                if dim in props:
+                    ident.append(props.pop(dim))
+            assert not props
+
+            node = self.root
+            for k in ident:
+                node = node.leaves.setdefault(k, upstream.FWNode())
+            if name.endswith(".txt"):
+                data = self.process_nvram(data)
+            node.this = upstream.FWFile(relpath, data)
+
+        def load(self, source_path, aliases=None):
+            effective_aliases = (
+                dict(aliases) if aliases is not None else getattr(self, "_aliases", {})
+            )
+            seen_relpaths = set()
+            cached_target_bytes = {}
             # Upstream's load, without the C-4388__s-C2 rule and with a
             # dangling alias skipped by itself.
             for dirpath, dirnames, filenames in os.walk(source_path):
@@ -90,7 +191,7 @@ def collection_class(upstream):
                     if "_gen" in name:
                         continue
                     path = os.path.join(dirpath, name)
-                    relpath = os.path.join(subpath, name)
+                    relpath = os.path.join(subpath, name) if subpath != "." else name
                     # Some Recovery images ship aliases whose target is absent
                     # (25G83's C-4388__s-C2/aruba.trx names a missing
                     # paradise.trx). Such a link carries no firmware: skip it,
@@ -99,36 +200,37 @@ def collection_class(upstream):
                     if not os.path.exists(path):
                         log.info(f"Skipping dangling firmware alias {relpath}")
                         continue
-                    if not name.endswith(".txt"):
-                        name = "P-" + name
-                    idpath, ext = os.path.join(subpath, name).rsplit(".", 1)
-                    props = {}
-                    for i in idpath.replace("/", "_").split("_"):
-                        if not i:
-                            continue
-                        k, v = i.split("-", 1)
-                        if k == "P" and "-" in v:
-                            plat, ant = v.split("-", 1)
-                            props["P"] = plat
-                            props["A"] = ant
-                        else:
-                            props[k] = v
-                    ident = [ext]
-                    for dim in self.DIMS:
-                        if dim in props:
-                            ident.append(props.pop(dim))
-                    assert not props
-
-                    node = self.root
-                    for k in ident:
-                        node = node.leaves.setdefault(k, upstream.FWNode())
                     with open(path, "rb") as fd:
                         data = fd.read()
+                    seen_relpaths.add(relpath)
+                    cached_target_bytes[relpath] = data
+                    self._add_file(subpath, name, relpath, data)
 
-                    if name.endswith(".txt"):
-                        data = self.process_nvram(data)
-
-                    node.this = upstream.FWFile(relpath, data)
+            for clean_alias in sorted(effective_aliases.keys()):
+                if clean_alias in seen_relpaths:
+                    raise WiFiError(f"Wi-Fi alias collides with regular file: {clean_alias}")
+                parts = clean_alias.split("/")
+                name = parts[-1]
+                parent_dirs = parts[:-1]
+                if "perf" in parent_dirs or "assert" in parent_dirs:
+                    continue
+                if not any(name.endswith("." + i) for i in self.EXTMAP):
+                    continue
+                if "_gen" in name:
+                    continue
+                resolved = _resolve_confined_alias(clean_alias, effective_aliases)
+                if resolved in cached_target_bytes:
+                    data = cached_target_bytes[resolved]
+                else:
+                    fd = _open_confined_regular(source_path, resolved)
+                    if fd is None:
+                        log.info(f"Skipping dangling firmware alias {clean_alias}")
+                        continue
+                    with os.fdopen(fd, "rb") as stream:
+                        data = stream.read()
+                    cached_target_bytes[resolved] = data
+                subpath = "/".join(parent_dirs) if parent_dirs else "."
+                self._add_file(subpath, name, clean_alias, data)
 
     return WiFiFWCollection
 

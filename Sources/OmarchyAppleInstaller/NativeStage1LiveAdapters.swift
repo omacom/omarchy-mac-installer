@@ -516,16 +516,14 @@
       ) { mountedRoot in
         var budget = maxBytes
 
-        // 1. Wi-Fi (allowlisted regular files & confined board aliases under usr/share/firmware/wifi)
+        // 1. Wi-Fi (allowlisted regular files & confined board alias metadata under usr/share/firmware/wifi)
         let wifiRoot = mountedRoot.appendingPathComponent(
           "usr/share/firmware/wifi", isDirectory: true)
-        let wifiFiles = try Self.collectRegularFiles(
+        let (wifiFiles, wifiAliases) = try Self.collectWiFiFilesAndAliases(
           under: wifiRoot,
-          relativePrefix: nil,
           maxTotalBytes: budget,
-          optionalIfMissing: true,
-          resolveConfinedFileSymlinks: true,
-          filter: { FirmwareAcquisitionManifest.isAllowlistedWiFiRelativePath($0) }
+          maxAliasCount: FirmwareCaptureLimits.default.maxWiFiAliasCount,
+          optionalIfMissing: true
         )
         budget = budget.saturatingSubtract(Self.sumBytes(wifiFiles))
 
@@ -618,6 +616,7 @@
 
         return LiveRecoveryInputTree(
           wifiFiles: wifiFiles,
+          wifiAliases: wifiAliases,
           bluetoothFiles: bluetoothFiles,
           cameraDaemons: cameraDaemons,
           multitouchFiles: multitouchFiles,
@@ -673,15 +672,17 @@
         return nil
       }
       let isReadOnly = (Int32(fsStat.f_flags) & MNT_RDONLY) != 0
-      let files = try Self.collectRegularFiles(
+      let (files, aliases) = try Self.collectWiFiFilesAndAliases(
         under: URL(fileURLWithPath: installedSystemWiFiPath, isDirectory: true),
-        relativePrefix: nil,
         maxTotalBytes: maxBytes,
-        optionalIfMissing: true,
-        resolveConfinedFileSymlinks: true,
-        filter: { FirmwareAcquisitionManifest.isAllowlistedWiFiRelativePath($0) }
+        maxAliasCount: FirmwareCaptureLimits.default.maxWiFiAliasCount,
+        optionalIfMissing: true
       )
-      return LiveInstalledSystemWiFiTree(sourceVolumeReadOnly: isReadOnly, files: files)
+      return LiveInstalledSystemWiFiTree(
+        sourceVolumeReadOnly: isReadOnly,
+        files: files,
+        wifiAliases: aliases
+      )
     }
 
     // MARK: - Bounded Symlink-Safe File Collection Helpers
@@ -766,22 +767,21 @@
       return results
     }
 
-    static func collectRegularFiles(
+    static func collectWiFiFilesAndAliases(
       under rootDirectory: URL,
-      relativePrefix: String?,
       maxTotalBytes: UInt64,
-      optionalIfMissing: Bool = false,
-      resolveConfinedFileSymlinks: Bool = false,
-      filter: ((String) -> Bool)? = nil
-    ) throws -> [LiveCapturedFileSource] {
+      maxAliasCount: Int = FirmwareCaptureLimits.default.maxWiFiAliasCount,
+      optionalIfMissing: Bool = false
+    ) throws -> (files: [LiveCapturedFileSource], aliases: [String: String]) {
       let rootFD = Darwin.open(rootDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
       guard rootFD >= 0 else {
-        if optionalIfMissing { return [] }
+        if optionalIfMissing { return ([], [:]) }
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT)
       }
       defer { Darwin.close(rootFD) }
 
       var results = [LiveCapturedFileSource]()
+      var aliases = [String: String]()
       var usedBytes: UInt64 = 0
 
       func readlinkAt(dirFD: Int32, name: String) throws -> String? {
@@ -799,12 +799,13 @@
 
       /// Resolves a file symlink strictly inside `rootFD` using only `readlinkat`
       /// and `openat(..., O_NOFOLLOW)` (zero path-based TOCTOU), rejecting absolute
-      /// targets, `..` escapes above `rootFD`, or symlink loops (>8 hops), while
-      /// returning `nil` for dangling links so they can be skipped cleanly.
-      func openConfinedSymlinkTarget(
+      /// targets, `..` escapes above `rootFD`, or symlink loops (>8 hops). Returns
+      /// the resolved canonical relative path components without reading target bytes,
+      /// or `nil` for dangling/non-regular targets.
+      func resolveConfinedSymlinkTargetComponents(
         startingRelativeComponents: [String],
         aliasOutputRelativePath: String
-      ) throws -> Int32? {
+      ) throws -> [String]? {
         let maxHops = 8
         var components = startingRelativeComponents
         var hops = 0
@@ -918,9 +919,111 @@
             if errno == ENOENT || errno == ENOTDIR { return nil }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
           }
-          return fileFD
+          Darwin.close(fileFD)
+          return components
         }
       }
+
+      func relativePath(fromParent parentComponents: [String], to targetComponents: [String])
+        -> String
+      {
+        var common = 0
+        while common < parentComponents.count && common < targetComponents.count
+          && parentComponents[common] == targetComponents[common]
+        {
+          common += 1
+        }
+        var parts = Array(repeating: "..", count: parentComponents.count - common)
+        parts.append(contentsOf: targetComponents[common...])
+        return parts.joined(separator: "/")
+      }
+
+      func walk(dirFD: Int32, relativeDir: String) throws {
+        let dupFD = Darwin.dup(dirFD)
+        guard dupFD >= 0, let dir = fdopendir(dupFD) else {
+          if dupFD >= 0 { Darwin.close(dupFD) }
+          return
+        }
+        var names = [String]()
+        while let entry = readdir(dir) {
+          let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN)) { String(cString: $0) }
+          }
+          if name == "." || name == ".." { continue }
+          names.append(name)
+        }
+        closedir(dir)
+        names.sort()
+
+        for name in names {
+          var st = stat()
+          guard fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+          let fileType = st.st_mode & S_IFMT
+          let rel = relativeDir.isEmpty ? name : "\(relativeDir)/\(name)"
+          if fileType == S_IFDIR {
+            let subFD = Darwin.openat(dirFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard subFD >= 0 else { continue }
+            defer { Darwin.close(subFD) }
+            try walk(dirFD: subFD, relativeDir: rel)
+          } else if fileType == S_IFREG {
+            guard FirmwareAcquisitionManifest.isAllowlistedWiFiRelativePath(rel) else { continue }
+            let fd = Darwin.openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            defer { Darwin.close(fd) }
+            let remaining = maxTotalBytes.saturatingSubtract(usedBytes)
+            let data = try readBoundedRegularFD(fd: fd, maxBytes: remaining)
+            usedBytes += UInt64(data.count)
+            results.append(LiveCapturedFileSource(relativePath: rel, data: data))
+          } else if fileType == S_IFLNK {
+            guard FirmwareAcquisitionManifest.isAllowlistedWiFiRelativePath(rel) else { continue }
+            let relComponents = rel.split(separator: "/").map(String.init)
+            guard
+              let targetComponents = try resolveConfinedSymlinkTargetComponents(
+                startingRelativeComponents: relComponents,
+                aliasOutputRelativePath: rel
+              )
+            else {
+              // Skip dangling or non-regular symlinks cleanly.
+              continue
+            }
+            let targetRel = targetComponents.joined(separator: "/")
+            guard FirmwareAcquisitionManifest.isAllowlistedWiFiRelativePath(targetRel),
+              !FirmwareAcquisitionManifest.isForbiddenKeyPath(targetRel)
+            else {
+              continue
+            }
+            guard aliases.count < maxAliasCount else {
+              throw PrivilegedFirmwareAcquisitionError.fileCountExceeded(
+                count: aliases.count + 1,
+                limit: maxAliasCount
+              )
+            }
+            let parentComponents = Array(relComponents.dropLast())
+            aliases[rel] = relativePath(fromParent: parentComponents, to: targetComponents)
+          }
+        }
+      }
+
+      try walk(dirFD: rootFD, relativeDir: "")
+      return (results, aliases)
+    }
+
+    static func collectRegularFiles(
+      under rootDirectory: URL,
+      relativePrefix: String?,
+      maxTotalBytes: UInt64,
+      optionalIfMissing: Bool = false,
+      filter: ((String) -> Bool)? = nil
+    ) throws -> [LiveCapturedFileSource] {
+      let rootFD = Darwin.open(rootDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard rootFD >= 0 else {
+        if optionalIfMissing { return [] }
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT)
+      }
+      defer { Darwin.close(rootFD) }
+
+      var results = [LiveCapturedFileSource]()
+      var usedBytes: UInt64 = 0
 
       func walk(dirFD: Int32, relativeDir: String) throws {
         let dupFD = Darwin.dup(dirFD)
@@ -957,24 +1060,6 @@
             defer { Darwin.close(fd) }
             let remaining = maxTotalBytes.saturatingSubtract(usedBytes)
             let data = try readBoundedRegularFD(fd: fd, maxBytes: remaining)
-            usedBytes += UInt64(data.count)
-            results.append(LiveCapturedFileSource(relativePath: outputRel, data: data))
-          } else if fileType == S_IFLNK && resolveConfinedFileSymlinks {
-            let outputRel = relativePrefix.map { "\($0)/\(rel)" } ?? rel
-            if let filter, !filter(outputRel) { continue }
-            let relComponents = rel.split(separator: "/").map(String.init)
-            guard
-              let resolvedFD = try openConfinedSymlinkTarget(
-                startingRelativeComponents: relComponents,
-                aliasOutputRelativePath: outputRel
-              )
-            else {
-              // Skip dangling or non-regular symlinks cleanly.
-              continue
-            }
-            defer { Darwin.close(resolvedFD) }
-            let remaining = maxTotalBytes.saturatingSubtract(usedBytes)
-            let data = try readBoundedRegularFD(fd: resolvedFD, maxBytes: remaining)
             usedBytes += UInt64(data.count)
             results.append(LiveCapturedFileSource(relativePath: outputRel, data: data))
           }
