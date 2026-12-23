@@ -773,6 +773,94 @@
       return Dictionary(uniqueKeysWithValues: entries.map { ($0.relativeSubpath, $0) })
     }()
 
+    /// Authoritative Apple 26B123 (macOS 27.2) Neo MT7932 radio file pins derived
+    /// from `Sources/OmarchyFirmwareRecipes/Resources/j700-26B123-ranges.json`
+    /// (13 files, explicitly excluding `camera/appleh16camerad`).
+    public static let authoritative26B123RadioPins: [String: PinnedRadio25G83Pin] = {
+      let entries: [PinnedRadio25G83Pin] = [
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_W7932_2.bin",
+          sizeBytes: 1_190_852,
+          sha256: "b49f3089925ce42b916e43799e3c71d6f0b376b8c271cac642a58083ebf8d0df"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_WIFI_MT7932_patch_mcu_1_2_hdr.bin",
+          sizeBytes: 33_568,
+          sha256: "ed4ff92f104f904bb4f2b2b4bf82762b92408d8f07ac95336f6ea77aa7c7e7b9"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_PPR_MT7932.bin",
+          sizeBytes: 412,
+          sha256: "5b3193034aed2b73be88dc8074699992a04c0e450d051d52af44489093b9b1e8"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_wifi.cfg",
+          sizeBytes: 1_711,
+          sha256: "a5ecba66ff85201406b762460f38ecfc29d5cc6e8a94c64db6795e2fe817842e"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_db.dat",
+          sizeBytes: 140_412,
+          sha256: "a2dbccb78b5fc6c75acd94cf020e8e4323a9696fa35762c10bdc4b0492fe819f"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit6G_MT79x1.dat",
+          sizeBytes: 16_082_295,
+          sha256: "e774fd68c2b4bebfce5d729e63d3ece6513ca65a7350658ea5a0c6d63859cdab"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit_MT79x1.dat",
+          sizeBytes: 20_104_839,
+          sha256: "03ee51df5231d131c1976f1d2ea7f81a1396988e63a132a318a9893e8ef5ec38"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit_SAR.dat",
+          sizeBytes: 153_930,
+          sha256: "d8dc9dfff2ad2d1ddf301d892e60c93f476603992f71de9e742194a395ca850d"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit_2gCommonPath.dat",
+          sizeBytes: 48_957,
+          sha256: "43185e334cb074b9c89b71aa6440d5d22cc45e9d8dc1fdc66c8a4933f2376b6c"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit_SDB.dat",
+          sizeBytes: 1_119,
+          sha256: "042906f4b23f05d82f211549b22f195a57d3437b137009fda0a0e40935abbfd0"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "bluetooth/MT7932B0_OS_TypeB_0.1.44.0_241001003711.bin",
+          sizeBytes: 603_360,
+          sha256: "01cce2cbcdaf712d0f44472260e4cf1cf129f3abf4be60c035b26a8cf2f7f76e"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "bluetooth/MT7932B1_OS_TypeB_2.0.177.0_260706180356.bin",
+          sizeBytes: 614_432,
+          sha256: "fcbb298658b7c97d6910e612cc33e41fd88967dedbdc9b1721b00124b61f9f68"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "bluetooth/MT7932_PTB_IzubaA_0.1.0.0_20251021141303.ptx",
+          sizeBytes: 198,
+          sha256: "2d50c3e4f703f9705c39d050808f33232a5fe3b616e0f3b1444c8b30851656e7"
+        ),
+      ]
+      return Dictionary(uniqueKeysWithValues: entries.map { ($0.relativeSubpath, $0) })
+    }()
+
+    /// Selects the single authoritative pin map matching a Neo radio file set
+    /// (`25G83` vs `26B123`), preventing cross-build mixing.
+    public static func selectNeoRadioPinMap(
+      forSubpaths subpaths: [String],
+      default25G83Pins: [String: PinnedRadio25G83Pin]
+    ) -> (build: String, pins: [String: PinnedRadio25G83Pin]) {
+      if subpaths.contains("sunrise/IZUBA_TxPwrLimit6G_MT79x1.dat")
+        || subpaths.contains("bluetooth/MT7932B1_OS_TypeB_2.0.177.0_260706180356.bin")
+      {
+        return ("26B123", authoritative26B123RadioPins)
+      }
+      return ("25G83", default25G83Pins)
+    }
+
     public let schemaVersion: Int
     public let host: FirmwareHostMetadata
     public let iscFactory: ISCFactoryCaptureSection
@@ -1202,6 +1290,14 @@
           maxFileBytes: Self.maxKernelFileBytes
         )
       }
+      let neoSubpaths = ipswInputs.pinnedRadio25G83Files.compactMap { file -> String? in
+        guard file.relativePath.hasPrefix("ipsw_inputs/radio_25g83/") else { return nil }
+        return String(file.relativePath.dropFirst("ipsw_inputs/radio_25g83/".count))
+      }
+      let (neoBuild, activeNeoPins) = Self.selectNeoRadioPinMap(
+        forSubpaths: neoSubpaths,
+        default25G83Pins: pinned25G83RadioPins
+      )
       for file in ipswInputs.pinnedRadio25G83Files {
         guard Self.isAllowlistedPinned25G83RelativePath(file.relativePath) else {
           throw FirmwareAcquisitionManifestError.disallowedFileInSection(
@@ -1210,22 +1306,22 @@
           )
         }
         let subpath = String(file.relativePath.dropFirst("ipsw_inputs/radio_25g83/".count))
-        guard let pin = pinned25G83RadioPins[subpath] else {
+        guard let pin = activeNeoPins[subpath] else {
           throw FirmwareAcquisitionManifestError.unpinned25G83RadioFile(
             path: file.relativePath,
-            detail: "not in pinned Apple 25G83 radio inventory"
+            detail: "not in pinned Apple \(neoBuild) radio inventory"
           )
         }
         guard file.sizeBytes == pin.sizeBytes else {
           throw FirmwareAcquisitionManifestError.unpinned25G83RadioFile(
             path: file.relativePath,
-            detail: "size \(file.sizeBytes) does not match pinned 25G83 size \(pin.sizeBytes)"
+            detail: "size \(file.sizeBytes) does not match pinned \(neoBuild) size \(pin.sizeBytes)"
           )
         }
         guard file.sha256 == pin.sha256 else {
           throw FirmwareAcquisitionManifestError.unpinned25G83RadioFile(
             path: file.relativePath,
-            detail: "sha256 does not match pinned 25G83 digest"
+            detail: "sha256 does not match pinned \(neoBuild) digest"
           )
         }
         try record(file, expectedCategory: .ipswInput)

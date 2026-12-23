@@ -156,7 +156,8 @@
         fallbackArchiveTarGz: verifiedContract.fallbackArchiveTarGz,
         manifestEntryCount: verifiedContract.manifestEntryCount,
         warnings: parseOutcome.warnings,
-        paritySnapshot: verifiedContract.paritySnapshot
+        paritySnapshot: verifiedContract.paritySnapshot,
+        selectedWiFiFromSystem: parseOutcome.selectedWiFiFromSystem
       )
     }
 
@@ -166,6 +167,7 @@
       let vendorArtifacts: SwiftVendorFirmwareArtifacts
       let fallbackTarGz: Data
       let warnings: [OfflineFirmwareWarning]
+      let selectedWiFiFromSystem: Bool?
     }
 
     private func runPureSwiftCollectors(
@@ -364,32 +366,86 @@
       var selectedWiFiMap = recoveryWiFiMap
       var selectedWiFiFromSystem = false
 
+      let isAuthoritativeSealedWiFi = !isNeo && recoveryWiFiDir == nil && systemWiFiDir != nil
+      if isAuthoritativeSealedWiFi && (wlanBoardError != nil || broadcomBoard == nil) {
+        let detail = wlanBoardError ?? "no Broadcom wlan board detected from wlan_plist"
+        throw parserFailure(
+          code: "wifi_firmware_failed",
+          message: "Sealed IPSW Wi-Fi firmware requires a valid Broadcom board: \(detail)"
+        )
+      }
+
       if wlanBoardError == nil, let board = broadcomBoard, let systemWiFiDir {
-        do {
-          let systemFiles = try SwiftWiFiFirmwareParser.collect(
-            from: systemWiFiDir,
-            skipUpstreamC2: false,
-            aliases: manifest.installedSystemWiFi.wifiAliases,
-            maxFiles: limits.maxFileCount,
-            maxAliases: limits.maxWiFiAliasCount
-          )
-          let systemMap = try uniqueDataMap(systemFiles, errorCode: "wifi_firmware_failed")
-          wifiSources.append(systemMap)
-          if SwiftWiFiFirmwareParser.selectWiFiSource(
-            board: board,
-            system: systemMap,
-            recovery: recoveryWiFiMap
-          ) == .system {
-            selectedWiFiFiles = systemFiles
-            selectedWiFiMap = systemMap
-            selectedWiFiFromSystem = true
+        if isAuthoritativeSealedWiFi {
+          let systemFiles: [(String, SwiftFirmwareFile)]
+          do {
+            systemFiles = try SwiftWiFiFirmwareParser.collect(
+              from: systemWiFiDir,
+              skipUpstreamC2: false,
+              aliases: manifest.installedSystemWiFi.wifiAliases,
+              maxFiles: limits.maxFileCount,
+              maxAliases: limits.maxWiFiAliasCount
+            )
+          } catch {
+            throw parserFailure(
+              code: "wifi_firmware_failed",
+              message: "Sealed IPSW Wi-Fi firmware collection failed: \(error)"
+            )
           }
-        } catch {
-          recordWarning(
-            &warnings,
-            code: "installed_wifi_unreadable",
-            message: "Installed macOS Wi-Fi firmware unreadable: \(error)"
-          )
+          let systemMap = try uniqueDataMap(systemFiles, errorCode: "wifi_firmware_failed")
+          guard !systemFiles.isEmpty,
+            SwiftWiFiFirmwareParser.carriesWiFi(outputs: systemMap, board: board)
+          else {
+            throw parserFailure(
+              code: "wifi_firmware_failed",
+              message: "Sealed IPSW Wi-Fi firmware carried no usable files for board \(board)"
+            )
+          }
+          if let required = NativeSystemWiFiFirmware.m4ProMaxWiFi[machine] {
+            let missing = SwiftWiFiFirmwareParser.missingWiFi(
+              outputs: systemMap,
+              chip: required.chip,
+              board: board
+            )
+            guard missing.isEmpty else {
+              throw parserFailure(
+                code: "wifi_firmware_failed",
+                message: "Sealed IPSW Wi-Fi firmware incomplete for \(machine) (\(board)): "
+                  + missing.joined(separator: ", ")
+              )
+            }
+          }
+          wifiSources = [systemMap]
+          selectedWiFiFiles = systemFiles
+          selectedWiFiMap = systemMap
+          selectedWiFiFromSystem = true
+        } else {
+          do {
+            let systemFiles = try SwiftWiFiFirmwareParser.collect(
+              from: systemWiFiDir,
+              skipUpstreamC2: false,
+              aliases: manifest.installedSystemWiFi.wifiAliases,
+              maxFiles: limits.maxFileCount,
+              maxAliases: limits.maxWiFiAliasCount
+            )
+            let systemMap = try uniqueDataMap(systemFiles, errorCode: "wifi_firmware_failed")
+            wifiSources.append(systemMap)
+            if SwiftWiFiFirmwareParser.selectWiFiSource(
+              board: board,
+              system: systemMap,
+              recovery: recoveryWiFiMap
+            ) == .system {
+              selectedWiFiFiles = systemFiles
+              selectedWiFiMap = systemMap
+              selectedWiFiFromSystem = true
+            }
+          } catch {
+            recordWarning(
+              &warnings,
+              code: "installed_wifi_unreadable",
+              message: "Installed macOS Wi-Fi firmware unreadable: \(error)"
+            )
+          }
         }
       }
 
@@ -774,7 +830,8 @@
       return PureSwiftParseOutcome(
         vendorArtifacts: vendorArtifacts,
         fallbackTarGz: fallbackTarGz,
-        warnings: warnings
+        warnings: warnings,
+        selectedWiFiFromSystem: selectedWiFiFromSystem
       )
     }
 
@@ -834,22 +891,42 @@
 
         let chosenData = try requireVerifiedData(chosenEntry.relativePath, from: verifiedFiles)
         let neoRootURL = workURL.appendingPathComponent(neoRootRel, isDirectory: true)
+        let is26B123 = manifest.ipswInputs.pinnedRadio25G83Files.contains {
+          $0.relativePath == "ipsw_inputs/radio_25g83/sunrise/IZUBA_TxPwrLimit6G_MT79x1.dat"
+            || $0.relativePath
+              == "ipsw_inputs/radio_25g83/bluetooth/MT7932B1_OS_TypeB_2.0.177.0_260706180356.bin"
+        }
+        let btNames =
+          is26B123
+          ? SwiftMT7932FirmwareParser.btFirmware26B123
+          : SwiftMT7932FirmwareParser.btFirmware
 
         let baseFiles = try SwiftMT7932FirmwareParser.collect(
           fromRoot: neoRootURL,
           factoryDataDirectory: nil,
           chosenPlistData: chosenData,
           includePolicy: false,
-          policyPins: policyPinConfiguration
+          policyPins: policyPinConfiguration,
+          btFirmwareNames: btNames
         )
 
         var policyFiles: [String: Data] = [:]
         var policyError: Error?
         do {
-          let derived = try SwiftMT7932FirmwareParser.deriveCountryPolicy(
-            fromRoot: neoRootURL,
-            pins: policyPinConfiguration
-          )
+          let derived: [String: Data]
+          if is26B123 {
+            var tableInputs = [String: Data]()
+            for name in Neo26B123RegulatoryPolicy.inputSHA256.keys {
+              let bundlePath = "ipsw_inputs/radio_25g83/sunrise/\(name)"
+              tableInputs[name] = try requireVerifiedData(bundlePath, from: verifiedFiles)
+            }
+            derived = try Neo26B123RegulatoryPolicy.derive(tableInputs)
+          } else {
+            derived = try SwiftMT7932FirmwareParser.deriveCountryPolicy(
+              fromRoot: neoRootURL,
+              pins: policyPinConfiguration
+            )
+          }
           let missingBaseline = SwiftMT7932PolicyCompiler.requiredBaselinePolicies
             .map(\.path)
             .filter { derived[$0]?.isEmpty ?? true }
@@ -860,11 +937,15 @@
             )
           }
           policyFiles = derived
+        } catch is CancellationError {
+          throw CancellationError()
         } catch {
+          try Task.checkCancellation()
           policyError = error
         }
 
-        var requiredNames = SwiftMT7932FirmwareParser.requiredBaseFirmwareNames
+        var requiredNames = SwiftMT7932FirmwareParser.requiredBaseFirmwareNames(
+          btFirmwareNames: btNames)
         if required {
           if let policyError {
             throw SwiftMT7932Error.policyError("Wi-Fi country policy: \(policyError)")
@@ -902,7 +983,10 @@
         // downgrade to an optional warning.
       } catch let error as OfflineFirmwareParserError {
         throw error
+      } catch is CancellationError {
+        throw CancellationError()
       } catch {
+        try Task.checkCancellation()
         if required {
           throw parserFailure(
             code: "neo_radio_firmware_failed",
@@ -986,7 +1070,10 @@
         // downgrade to an optional warning.
       } catch let error as OfflineFirmwareParserError {
         throw error
+      } catch is CancellationError {
+        throw CancellationError()
       } catch {
+        try Task.checkCancellation()
         if required {
           throw parserFailure(
             code: "neo_touch_id_failed",

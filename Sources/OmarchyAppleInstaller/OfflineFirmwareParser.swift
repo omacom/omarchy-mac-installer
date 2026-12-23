@@ -53,6 +53,7 @@
     public let manifestEntryCount: Int
     public let warnings: [OfflineFirmwareWarning]
     public let paritySnapshot: FirmwareOutputParitySnapshot
+    public let selectedWiFiFromSystem: Bool?
 
     public init(
       outputDirectoryURL: URL,
@@ -64,7 +65,8 @@
       fallbackArchiveTarGz: VerifiedOutputArtifact,
       manifestEntryCount: Int,
       warnings: [OfflineFirmwareWarning],
-      paritySnapshot: FirmwareOutputParitySnapshot
+      paritySnapshot: FirmwareOutputParitySnapshot,
+      selectedWiFiFromSystem: Bool? = nil
     ) {
       self.outputDirectoryURL = outputDirectoryURL
       self.deviceClass = deviceClass
@@ -76,6 +78,7 @@
       self.manifestEntryCount = manifestEntryCount
       self.warnings = warnings
       self.paritySnapshot = paritySnapshot
+      self.selectedWiFiFromSystem = selectedWiFiFromSystem
     }
   }
 
@@ -1971,12 +1974,33 @@
             "mediatek/mt7932/policy/world-XZ.bin",
             "mediatek/mt7932/policy/US.bin",
             "mediatek/MT7932B0_OS_TypeB_0.1.44.0_241001003711.bin",
-            "mediatek/MT7932B1_OS_TypeB_0.1.133.0_260128190103.bin",
             "mediatek/MT7932_PTB_IzubaA_0.1.0.0_20251021141303.ptx",
             "mediatek/j700-mt7932-btcal.bin",
             "mediatek/j700-mt7932-bdaddr.bin",
           ]
-          let missingRadio = requiredRadio.filter { !names.contains($0) }
+          var missingRadio = requiredRadio.filter { !names.contains($0) }
+          let b1For25G83 = "mediatek/MT7932B1_OS_TypeB_0.1.133.0_260128190103.bin"
+          let b1For26B123 = "mediatek/MT7932B1_OS_TypeB_2.0.177.0_260706180356.bin"
+          let neoSubpaths = bundle.manifest.ipswInputs.pinnedRadio25G83Files.compactMap {
+            file -> String? in
+            guard file.relativePath.hasPrefix("ipsw_inputs/radio_25g83/") else { return nil }
+            return String(file.relativePath.dropFirst("ipsw_inputs/radio_25g83/".count))
+          }
+          let (neoBuild, _) = FirmwareAcquisitionManifest.selectNeoRadioPinMap(
+            forSubpaths: neoSubpaths,
+            default25G83Pins: FirmwareAcquisitionManifest.authoritative25G83RadioPins
+          )
+          let expectedB1 = neoBuild == "26B123" ? b1For26B123 : b1For25G83
+          let forbiddenB1 = neoBuild == "26B123" ? b1For25G83 : b1For26B123
+          if !names.contains(expectedB1) {
+            missingRadio.append(expectedB1)
+          }
+          if names.contains(forbiddenB1) {
+            throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+              peripheral: "radio",
+              missingFiles: ["unexpected-cross-build:\(forbiddenB1)"]
+            )
+          }
           if !missingRadio.isEmpty {
             throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
               peripheral: "radio",

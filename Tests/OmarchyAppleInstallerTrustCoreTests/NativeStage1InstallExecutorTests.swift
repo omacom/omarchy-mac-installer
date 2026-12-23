@@ -1408,6 +1408,22 @@
           neoCalls.value += 1
           return PreparedNeo25G83RadioResult(files: [], warnings: neoWarningsToEmit)
         },
+        prepareNeo26B123Radio: { _, _ in
+          neoCalls.value += 1
+          return PreparedNeo25G83RadioResult(files: [], warnings: neoWarningsToEmit)
+        },
+        prepareStubWiFi: { _, machine, board, _ in
+          NativeSystemWiFiFirmware.ExtractedBoardWiFi(
+            build: "25G83",
+            board: board ?? "mock-\(machine)",
+            files: [
+              LiveCapturedFileSource(
+                relativePath: "C-4388__s-C2/P-mock.trx",
+                data: Data("mock-wifi".utf8)
+              )
+            ]
+          )
+        },
         firmwareInputReaderFactory: { _ in MockFirmwareReader() },
         offlineFirmwareParser: offlineParserOverride ?? MockOfflineFirmwareParser(),
         rawDeviceOpener: disk,

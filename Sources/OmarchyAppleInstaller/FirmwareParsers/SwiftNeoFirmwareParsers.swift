@@ -613,6 +613,10 @@
       "MT7932B0_OS_TypeB_0.1.44.0_241001003711.bin",
       "MT7932B1_OS_TypeB_0.1.133.0_260128190103.bin",
     ]
+    public static let btFirmware26B123 = [
+      "MT7932B0_OS_TypeB_0.1.44.0_241001003711.bin",
+      "MT7932B1_OS_TypeB_2.0.177.0_260706180356.bin",
+    ]
     public static let btTrailer = Data("ALPS".utf8) + Data([0x8A, 0x10, 0x8A, 0x10])
     public static let btPTX = "MT7932_PTB_IzubaA_0.1.0.0_20251021141303.ptx"
 
@@ -620,19 +624,24 @@
     public static let wcalMaximum = 1024
     public static let btcalMaximum = 0xFFFF
 
-    public static let requiredBaseFirmwareNames: Set<String> = Set(
-      [
-        "mediatek/mt7932/\(wifiPatch)",
-        "mediatek/mt7932/\(wifiRAM)",
-        "mediatek/mt7932/ppr.bin",
-        "mediatek/mt7932/oca2.bin",
-        "mediatek/mt7932/wcal.bin",
-        "mediatek/mt7932/config-original.bin",
-        "mediatek/\(btPTX)",
-        "mediatek/j700-mt7932-btcal.bin",
-        "mediatek/j700-mt7932-bdaddr.bin",
-      ] + btFirmware.map { "mediatek/\($0)" }
-    )
+    public static func requiredBaseFirmwareNames(btFirmwareNames: [String]) -> Set<String> {
+      Set(
+        [
+          "mediatek/mt7932/\(wifiPatch)",
+          "mediatek/mt7932/\(wifiRAM)",
+          "mediatek/mt7932/ppr.bin",
+          "mediatek/mt7932/oca2.bin",
+          "mediatek/mt7932/wcal.bin",
+          "mediatek/mt7932/config-original.bin",
+          "mediatek/\(btPTX)",
+          "mediatek/j700-mt7932-btcal.bin",
+          "mediatek/j700-mt7932-bdaddr.bin",
+        ] + btFirmwareNames.map { "mediatek/\($0)" }
+      )
+    }
+
+    public static let requiredBaseFirmwareNames: Set<String> = requiredBaseFirmwareNames(
+      btFirmwareNames: btFirmware)
 
     /// Exact port of `omarchy_mt7932.bwc2_fields`: extracts tagged fields (e.g. OCA2, WCAL, BCAL)
     /// from a factory BWC2 IMG4 record containing high-tag-number DER elements.
@@ -953,6 +962,7 @@
       chosenPlistData: Data,
       includePolicy: Bool = true,
       policyPins: SwiftMT7932PolicyPinConfiguration = .pinned25G83,
+      btFirmwareNames: [String] = btFirmware,
       reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
     ) throws -> [String: Data] {
       let izubaLabel = root.appendingPathComponent(izubaSubpath, isDirectory: true).path
@@ -1044,7 +1054,7 @@
         }
       }
 
-      for name in btFirmware {
+      for name in btFirmwareNames {
         let fw = try readInputAt(dirFD: btFD, name: name, dirLabel: btLabel, reader: reader)
         try validateBluetoothFirmware(fw)
         files["mediatek/\(name)"] = fw

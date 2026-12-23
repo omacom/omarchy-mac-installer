@@ -18,6 +18,8 @@
     public let stubResult: AppleStubBuildResult
     public let fudFirmwareDirectory: URL
     public let preExtractedNeoRadioFiles: [LiveCapturedFileSource]
+    public let preExtractedStubWiFiFiles: [LiveCapturedFileSource]
+    public let skipInstalledSystemWiFiRead: Bool
     public let scratchParentDirectory: URL
   }
 
@@ -35,6 +37,12 @@
     public let prepareNeo25G83Radio:
       @Sendable (_ scratchParent: URL, _ radioRequired: Bool) async throws
         -> PreparedNeo25G83RadioResult
+    public let prepareNeo26B123Radio:
+      @Sendable (_ scratchParent: URL, _ radioRequired: Bool) async throws
+        -> PreparedNeo25G83RadioResult
+    public let prepareStubWiFi:
+      @Sendable (_ source: URL, _ machine: String, _ board: String?, _ scratchParent: URL)
+        async throws -> NativeSystemWiFiFirmware.ExtractedBoardWiFi?
     public let firmwareInputReaderFactory:
       @Sendable (NativeFirmwareReaderInput) -> any LiveFirmwareInputReading
     public let offlineFirmwareParser: any OfflineFirmwareParsing
@@ -83,6 +91,16 @@
           @Sendable (_ scratchParent: URL, _ radioRequired: Bool) async throws
             -> PreparedNeo25G83RadioResult
         )? = nil,
+      prepareNeo26B123Radio:
+        (
+          @Sendable (_ scratchParent: URL, _ radioRequired: Bool) async throws
+            -> PreparedNeo25G83RadioResult
+        )? = nil,
+      prepareStubWiFi:
+        (
+          @Sendable (_ source: URL, _ machine: String, _ board: String?, _ scratchParent: URL)
+            async throws -> NativeSystemWiFiFirmware.ExtractedBoardWiFi?
+        )? = nil,
       firmwareInputReaderFactory:
         (@Sendable (NativeFirmwareReaderInput) -> any LiveFirmwareInputReading)? = nil,
       offlineFirmwareParser: (any OfflineFirmwareParsing)? = nil,
@@ -117,6 +135,8 @@
         livePartitionVerifier: livePartitionVerifier,
         stubBuilderFactory: stubBuilderFactory,
         prepareNeo25G83Radio: prepareNeo25G83Radio,
+        prepareNeo26B123Radio: prepareNeo26B123Radio,
+        prepareStubWiFi: prepareStubWiFi,
         firmwareInputReaderFactory: firmwareInputReaderFactory,
         offlineFirmwareParser: offlineFirmwareParser,
         rawDeviceOpener: rawDeviceOpener,
@@ -157,6 +177,16 @@
         (
           @Sendable (_ scratchParent: URL, _ radioRequired: Bool) async throws
             -> PreparedNeo25G83RadioResult
+        )? = nil,
+      prepareNeo26B123Radio:
+        (
+          @Sendable (_ scratchParent: URL, _ radioRequired: Bool) async throws
+            -> PreparedNeo25G83RadioResult
+        )? = nil,
+      prepareStubWiFi:
+        (
+          @Sendable (_ source: URL, _ machine: String, _ board: String?, _ scratchParent: URL)
+            async throws -> NativeSystemWiFiFirmware.ExtractedBoardWiFi?
         )? = nil,
       firmwareInputReaderFactory:
         (@Sendable (NativeFirmwareReaderInput) -> any LiveFirmwareInputReading)? = nil,
@@ -212,6 +242,24 @@
             radioRequired: radioRequired
           )
         }
+      self.prepareNeo26B123Radio =
+        prepareNeo26B123Radio
+        ?? { scratchParent, radioRequired in
+          try await LiveHostFirmwareInputReader.prepareNeo26B123RadioInputs(
+            scratchParent: scratchParent,
+            radioRequired: radioRequired
+          )
+        }
+      self.prepareStubWiFi =
+        prepareStubWiFi
+        ?? { source, machine, board, scratchParent in
+          try await NativeSystemWiFiFirmware.extractBoardWiFi(
+            source: source,
+            machine: machine,
+            board: board,
+            scratchParent: scratchParent
+          )
+        }
       self.firmwareInputReaderFactory =
         firmwareInputReaderFactory
         ?? { input in
@@ -221,6 +269,8 @@
             fudFirmwareDirectory: input.fudFirmwareDirectory,
             kernelcacheURL: input.stubResult.kernelcacheURL,
             preExtractedNeoRadioFiles: input.preExtractedNeoRadioFiles,
+            preExtractedStubWiFiFiles: input.preExtractedStubWiFiFiles,
+            skipInstalledSystemWiFiRead: input.skipInstalledSystemWiFiRead,
             scratchParentDirectory: input.scratchParentDirectory
           )
         }
@@ -1356,14 +1406,27 @@
           }
         )
 
-        // 4. Async Neo 25G83 range prep -> PrivilegedFirmwareAcquisition -> Offline Parser.
+        // 4. Async Neo range prep (26B123 on 27.2, 25G83 on 26.6.2) or covered
+        //    Broadcom sealed IPSW Wi-Fi extraction -> PrivilegedFirmwareAcquisition
+        //    -> Offline Parser. `vendorfw/manifest.txt` stays strictly FILE/LINK;
+        //    Wi-Fi provenance is recorded in the Stage 1 journal.
         let neoRadioFiles: [LiveCapturedFileSource]
+        let stubWiFiFiles: [LiveCapturedFileSource]
+        let skipHostWiFiRead: Bool
+        var pendingWiFiProvenance: (seconds: TimeInterval, fields: [String: String])?
         if hostFirmware.deviceClass == "j700ap" {
           let neoStart = Date()
-          let neoPrep = try await dependencies.prepareNeo25G83Radio(
-            scratchDirectory,
-            fullMetadata.requiredNeoPeripherals.contains(.radio)
-          )
+          let is272 = preflight.selectedIPSW.version == "27.2"
+          let neoPrep =
+            is272
+            ? try await dependencies.prepareNeo26B123Radio(
+              scratchDirectory,
+              fullMetadata.requiredNeoPeripherals.contains(.radio)
+            )
+            : try await dependencies.prepareNeo25G83Radio(
+              scratchDirectory,
+              fullMetadata.requiredNeoPeripherals.contains(.radio)
+            )
           let neoSeconds = Date().timeIntervalSince(neoStart)
           for warning in neoPrep.warnings {
             journal.recordPerformance(
@@ -1374,8 +1437,52 @@
             )
           }
           neoRadioFiles = neoPrep.files
+          stubWiFiFiles = []
+          skipHostWiFiRead = true
         } else {
           neoRadioFiles = []
+          let machine =
+            hostFirmware.deviceClass.hasSuffix("ap")
+            ? String(hostFirmware.deviceClass.dropLast(2))
+            : hostFirmware.deviceClass
+          let isCoveredIPSW = try RadioFirmwareRestoreImages.covers(
+            stubSource: preflight.selectedIPSWURL,
+            machine: machine
+          )
+          if isCoveredIPSW {
+            let wifiStart = Date()
+            let board = try NativeSystemWiFiFirmware.board()
+            guard
+              let extracted = try await dependencies.prepareStubWiFi(
+                preflight.selectedIPSWURL,
+                machine,
+                board,
+                scratchDirectory
+              ),
+              !extracted.files.isEmpty
+            else {
+              throw RadioFirmwareRestoreImageError.boardMissingForMachine(
+                build: preflight.selectedIPSWURL.lastPathComponent,
+                machine: machine
+              )
+            }
+            stubWiFiFiles = extracted.files
+            skipHostWiFiRead = true
+            pendingWiFiProvenance = (
+              seconds: Date().timeIntervalSince(wifiStart),
+              fields: [
+                "wifi_source": extracted.provenance,
+                "wifi_board": extracted.board,
+              ]
+            )
+          } else {
+            stubWiFiFiles = []
+            skipHostWiFiRead = false
+            pendingWiFiProvenance = (
+              seconds: 0,
+              fields: ["wifi_source": "stub:recovery"]
+            )
+          }
         }
 
         let firmwareHostMeta = try buildFirmwareHostMetadata(
@@ -1389,6 +1496,8 @@
             stubResult: stubResult,
             fudFirmwareDirectory: fudDir,
             preExtractedNeoRadioFiles: neoRadioFiles,
+            preExtractedStubWiFiFiles: stubWiFiFiles,
+            skipInstalledSystemWiFiRead: skipHostWiFiRead,
             scratchParentDirectory: scratchDirectory
           )
         )
@@ -1412,6 +1521,26 @@
           bundle: acquiredBundle,
           outputDirectory: parserOutputDir
         )
+        // Record actual Wi-Fi provenance only after acquisition & parsing succeed.
+        if let pendingWiFiProvenance {
+          var fields = pendingWiFiProvenance.fields
+          if !skipHostWiFiRead {
+            switch parsedFirmware.selectedWiFiFromSystem {
+            case true?:
+              fields["wifi_source"] = "host:system-wifi"
+            case false?:
+              fields["wifi_source"] = "stub:recovery"
+            case nil:
+              fields["wifi_source"] = "unknown"
+            }
+          }
+          journal.recordPerformance(
+            phase: "stub_wifi_firmware",
+            seconds: pendingWiFiProvenance.seconds,
+            outcome: "completed",
+            extraFields: fields
+          )
+        }
         let firmwareSeconds = Date().timeIntervalSince(firmwareStart)
         for warning in parsedFirmware.warnings {
           journal.recordPerformance(

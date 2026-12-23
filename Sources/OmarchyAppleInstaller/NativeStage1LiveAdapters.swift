@@ -223,6 +223,8 @@
     private let fudFirmwareDirectory: URL?
     private let kernelcacheURL: URL?
     private let preExtractedNeoRadioFiles: [LiveCapturedFileSource]
+    private let preExtractedStubWiFiFiles: [LiveCapturedFileSource]
+    private let skipInstalledSystemWiFiRead: Bool
     private let scratchParentDirectory: URL
     private let factoryDataCachePath: String
     private let installedSystemWiFiPath: String
@@ -235,6 +237,8 @@
       fudFirmwareDirectory: URL?,
       kernelcacheURL: URL?,
       preExtractedNeoRadioFiles: [LiveCapturedFileSource] = [],
+      preExtractedStubWiFiFiles: [LiveCapturedFileSource] = [],
+      skipInstalledSystemWiFiRead: Bool = false,
       scratchParentDirectory: URL,
       factoryDataCachePath: String = LiveHostFirmwareInputReader.defaultFactoryDataCachePath,
       installedSystemWiFiPath: String = LiveHostFirmwareInputReader.defaultInstalledSystemWiFiPath,
@@ -246,6 +250,8 @@
       self.fudFirmwareDirectory = fudFirmwareDirectory
       self.kernelcacheURL = kernelcacheURL
       self.preExtractedNeoRadioFiles = preExtractedNeoRadioFiles
+      self.preExtractedStubWiFiFiles = preExtractedStubWiFiFiles
+      self.skipInstalledSystemWiFiRead = skipInstalledSystemWiFiRead
       self.scratchParentDirectory = scratchParentDirectory
       self.factoryDataCachePath = factoryDataCachePath
       self.installedSystemWiFiPath = installedSystemWiFiPath
@@ -369,6 +375,132 @@
         }
         throw NativeStage1LiveAdapterError.neoRangeRecipeInvalid(
           "the J700 range recipe radio inventory mismatch (missing: \(missingPins.joined(separator: ", ")), extra: \(unexpectedPins.joined(separator: ", ")))"
+        )
+      }
+      return PreparedNeo25G83RadioResult(files: files, warnings: [])
+    }
+
+    /// Extracts ONLY the 13 pinned `sunrise/` and `bluetooth/` files from the
+    /// embedded J700 `26B123` (macOS 27.2) sealed range recipe (excluding
+    /// `camera/appleh16camerad`).
+    public static func prepareNeo26B123RadioInputs(
+      scratchParent: URL,
+      radioRequired: Bool,
+      decryptor: any StubImageDecrypting = InProcessRestoreImageDecryptor()
+    ) async throws -> PreparedNeo25G83RadioResult {
+      let recipeData = EmbeddedNeo26B123Recipe.bytes
+      let expectedSHA = EmbeddedNeo26B123Recipe.sha256
+      guard recipeData.count == EmbeddedNeo26B123Recipe.sizeBytes else {
+        throw NativeStage1LiveAdapterError.neoRangeRecipeInvalid(
+          "embedded J700 26B123 range recipe failed size check")
+      }
+      let actualSHA = SHA256.hash(data: recipeData).map { String(format: "%02x", $0) }.joined()
+      guard actualSHA == expectedSHA else {
+        throw NativeStage1LiveAdapterError.neoRangeRecipeInvalid(
+          "embedded J700 26B123 range recipe digest mismatch")
+      }
+      let workDir = scratchParent.appendingPathComponent(
+        "neo-26b123-ranges-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      guard Darwin.mkdir(workDir.path, 0o700) == 0 else {
+        throw NativeStage1LiveAdapterError.neoRangeRecipeInvalid(
+          "unable to create range staging dir (errno=\(errno))")
+      }
+      defer { try? FileManager.default.removeItem(at: workDir) }
+
+      let recipeFileURL = workDir.appendingPathComponent(
+        "j700-26B123-ranges.json", isDirectory: false)
+      let fd = Darwin.open(
+        recipeFileURL.path,
+        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+        0o600
+      )
+      guard fd >= 0 else {
+        throw NativeStage1LiveAdapterError.neoRangeRecipeInvalid(
+          "unable to write 26B123 range recipe (errno=\(errno))")
+      }
+      do {
+        _ = fchmod(fd, 0o600)
+        try PayloadZIPArchive.writeAll(fd: fd, data: recipeData)
+        _ = fsync(fd)
+        Darwin.close(fd)
+      } catch {
+        Darwin.close(fd)
+        throw error
+      }
+
+      let fetchedDir = workDir.appendingPathComponent("fetched", isDirectory: true)
+      do {
+        try await decryptor.extractFirmwareRanges(
+          recipePath: recipeFileURL,
+          expectedSHA256: expectedSHA,
+          outputDirectory: fetchedDir
+        )
+      } catch is CancellationError {
+        try Task.checkCancellation()
+        if !radioRequired {
+          return PreparedNeo25G83RadioResult(
+            files: [],
+            warnings: [
+              "Optional MacBook Neo 26B123 radio range extraction unavailable: timed out"
+            ]
+          )
+        }
+        throw AppleStubBuilderError.aeaDecryptionFailed(
+          "MacBook Neo 26B123 radio range extraction timed out"
+        )
+      } catch {
+        try Task.checkCancellation()
+        if !radioRequired {
+          return PreparedNeo25G83RadioResult(
+            files: [],
+            warnings: ["Optional MacBook Neo 26B123 radio range extraction unavailable: \(error)"]
+          )
+        }
+        throw error
+      }
+
+      var files = [LiveCapturedFileSource]()
+      for subdir in ["sunrise", "bluetooth"] {
+        let dirURL = fetchedDir.appendingPathComponent(subdir, isDirectory: true)
+        var st = stat()
+        guard lstat(dirURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+          if !radioRequired {
+            return PreparedNeo25G83RadioResult(
+              files: [],
+              warnings: ["Optional MacBook Neo 26B123 range extraction missed \(subdir)/"]
+            )
+          }
+          throw NativeStage1LiveAdapterError.neoRangeRecipeInvalid(
+            "the J700 26B123 range recipe produced no \(subdir) files")
+        }
+        let collected = try Self.collectRegularFiles(
+          under: dirURL,
+          relativePrefix: subdir,
+          maxTotalBytes: FirmwareCaptureLimits.default.maxIPSWInputsBytes
+        )
+        files.append(contentsOf: collected)
+      }
+      files.sort { $0.relativePath < $1.relativePath }
+      let expectedPins = Set(FirmwareAcquisitionManifest.authoritative26B123RadioPins.keys)
+      let collectedPaths = Set(files.map(\.relativePath))
+      let missingPins = expectedPins.subtracting(collectedPaths).sorted()
+      let unexpectedPins = collectedPaths.subtracting(expectedPins).sorted()
+      if !missingPins.isEmpty || !unexpectedPins.isEmpty {
+        if !radioRequired {
+          return PreparedNeo25G83RadioResult(
+            files: [],
+            warnings: [
+              "Optional MacBook Neo 26B123 range extraction radio inventory mismatch "
+                + "(missing=\(missingPins.count), extra=\(unexpectedPins.count))"
+            ]
+          )
+        }
+        throw NativeStage1LiveAdapterError.neoRangeRecipeInvalid(
+          "the J700 26B123 range recipe radio inventory mismatch "
+            + "(missing: \(missingPins.joined(separator: ", ")), "
+            + "extra: \(unexpectedPins.joined(separator: ", ")))"
         )
       }
       return PreparedNeo25G83RadioResult(files: files, warnings: [])
@@ -516,16 +648,25 @@
       ) { mountedRoot in
         var budget = maxBytes
 
-        // 1. Wi-Fi (allowlisted regular files & confined board alias metadata under usr/share/firmware/wifi)
-        let wifiRoot = mountedRoot.appendingPathComponent(
-          "usr/share/firmware/wifi", isDirectory: true)
-        let (wifiFiles, wifiAliases) = try Self.collectWiFiFilesAndAliases(
-          under: wifiRoot,
-          maxTotalBytes: budget,
-          maxAliasCount: FirmwareCaptureLimits.default.maxWiFiAliasCount,
-          optionalIfMissing: true
-        )
-        budget = budget.saturatingSubtract(Self.sumBytes(wifiFiles))
+        // 1. Wi-Fi: skip Recovery Wi-Fi collection when sealed IPSW Wi-Fi is
+        //    authoritative (covered Broadcom IPSWs or Neo), so Recovery Wi-Fi
+        //    never competes with the sealed System-volume board set.
+        let wifiFiles: [LiveCapturedFileSource]
+        let wifiAliases: [String: String]
+        if !preExtractedStubWiFiFiles.isEmpty || skipInstalledSystemWiFiRead {
+          wifiFiles = []
+          wifiAliases = [:]
+        } else {
+          let wifiRoot = mountedRoot.appendingPathComponent(
+            "usr/share/firmware/wifi", isDirectory: true)
+          (wifiFiles, wifiAliases) = try Self.collectWiFiFilesAndAliases(
+            under: wifiRoot,
+            maxTotalBytes: budget,
+            maxAliasCount: FirmwareCaptureLimits.default.maxWiFiAliasCount,
+            optionalIfMissing: true
+          )
+          budget = budget.saturatingSubtract(Self.sumBytes(wifiFiles))
+        }
 
         // 2. Bluetooth (usr/share/firmware/bluetooth)
         let btRoot = mountedRoot.appendingPathComponent(
@@ -661,6 +802,16 @@
     }
 
     public func readInstalledSystemWiFi(maxBytes: UInt64) throws -> LiveInstalledSystemWiFiTree? {
+      if !preExtractedStubWiFiFiles.isEmpty {
+        return LiveInstalledSystemWiFiTree(
+          sourceVolumeReadOnly: true,
+          files: preExtractedStubWiFiFiles,
+          wifiAliases: [:]
+        )
+      }
+      if skipInstalledSystemWiFiRead {
+        return nil
+      }
       var st = stat()
       guard lstat(installedSystemWiFiPath, &st) == 0,
         (st.st_mode & S_IFMT) == S_IFDIR

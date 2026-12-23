@@ -1050,6 +1050,11 @@
       _ sources: [LiveCapturedFileSource],
       writer: inout StagingBundleWriter
     ) throws -> [FirmwareCapturedFile] {
+      let neoSubpaths = sources.compactMap { try? sanitizeSourceRelativePath($0.relativePath) }
+      let (neoBuild, activeNeoPins) = FirmwareAcquisitionManifest.selectNeoRadioPinMap(
+        forSubpaths: neoSubpaths,
+        default25G83Pins: pinned25G83RadioPins
+      )
       var captured: [FirmwareCapturedFile] = []
       for source in sources.sorted(by: { $0.relativePath < $1.relativePath }) {
         if source.isSymlink {
@@ -1069,23 +1074,24 @@
             path: source.relativePath
           )
         }
-        guard let pin = pinned25G83RadioPins[cleaned] else {
+        guard let pin = activeNeoPins[cleaned] else {
           throw PrivilegedFirmwareAcquisitionError.unpinned25G83RadioFile(
             path: bundleRelPath,
-            detail: "not in pinned Apple 25G83 radio inventory"
+            detail: "not in pinned Apple \(neoBuild) radio inventory"
           )
         }
         guard UInt64(source.data.count) == pin.sizeBytes else {
           throw PrivilegedFirmwareAcquisitionError.unpinned25G83RadioFile(
             path: bundleRelPath,
-            detail: "size \(source.data.count) does not match pinned 25G83 size \(pin.sizeBytes)"
+            detail:
+              "size \(source.data.count) does not match pinned \(neoBuild) size \(pin.sizeBytes)"
           )
         }
         let digest = SHA256.hash(data: source.data).map { String(format: "%02x", $0) }.joined()
         guard digest == pin.sha256 else {
           throw PrivilegedFirmwareAcquisitionError.unpinned25G83RadioFile(
             path: bundleRelPath,
-            detail: "sha256 does not match pinned 25G83 digest"
+            detail: "sha256 does not match pinned \(neoBuild) digest"
           )
         }
         let record = try writer.writeFile(
