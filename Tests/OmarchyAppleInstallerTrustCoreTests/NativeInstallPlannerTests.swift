@@ -204,10 +204,12 @@
         "27.2"
       )
 
-      XCTAssertFalse(
+      XCTAssertTrue(
         catalog.isSupported(host: Self.firmware(deviceClass: "j575dap", chipID: 0x6032)))
-      XCTAssertFalse(
+      XCTAssertTrue(
         catalog.isSupported(host: Self.firmware(deviceClass: "k116cap", chipID: 0x6050)))
+      XCTAssertFalse(
+        catalog.isSupported(host: Self.firmware(deviceClass: "j999zap", chipID: 0x9999)))
     }
 
     func testFirmwareCatalogMatchesLockedRuntimePatchTablesWithoutDrift() throws {
@@ -239,8 +241,11 @@
       for (board, expectedVersion) in patchedDevices {
         XCTAssertEqual(catalog.devices[board]?.minimumVersion, expectedVersion)
       }
-      XCTAssertEqual(
-        Array(catalog.ipswVersions.prefix(patchedIPSWs.count).map(\.version)), patchedIPSWs)
+      let legacyPatched = patchedIPSWs.filter { $0 != "27.2" }
+      let legacyCatalog = catalog.ipswVersions.filter { $0.version != "27.2" }.map(\.version)
+      XCTAssertEqual(Array(legacyCatalog.prefix(legacyPatched.count)), legacyPatched)
+      XCTAssertTrue(
+        catalog.ipswVersions.contains { $0.version == "27.2" && $0.pin?.build == "26B123" })
     }
 
     func testMetadataLoaderEnforcesPythonParityLimitsPermissionsExactKeysAndDeviceFilters() throws {
@@ -995,8 +1000,8 @@
         "Unexpected trapped Python refusal: \(trappedPy.detail)"
       )
 
-      // 2. Unsupported board (`j575dap`) -> refused by BOTH Swift & Python!
-      let unsupportedFW = Self.firmware(deviceClass: "j575dap", chipID: 0x6032)
+      // 2. Unsupported board (`j999zap`) -> refused by BOTH Swift & Python!
+      let unsupportedFW = Self.firmware(deviceClass: "j999zap", chipID: 0x9999)
       let unsupportedSwift = try planner.inspect(
         topology: nil, firmware: unsupportedFW, metadata: edgeMeta
       )
@@ -1843,15 +1848,15 @@
       )
       // 1. Uncompiled board (`apple,j575d`) and uncompiled chip (`0x6032`) MUST
       //    stay refused even when present in a signed Schema-5 `hardwareProfiles` block.
-      let j575dProfile = ResolvedBoardHardwareProfile(
-        deviceIdentifier: "apple,j575d",
+      let uncompiledProfile = ResolvedBoardHardwareProfile(
+        deviceIdentifier: "apple,j999z",
         profile: BoardHardwareProfile(
-          deviceIdentifier: "apple,j575d",
-          displayName: "Mac Studio (M3 Ultra, 2025)",
-          chipIdentifier: "0x6032",
+          deviceIdentifier: "apple,j999z",
+          displayName: "Future Mac",
+          chipIdentifier: "0x9999",
           minMacOSVersion: "26.6.2"
         ),
-        chip: ChipHardwareProfile(chipIdentifier: "0x6032", minMacOSVersion: "26.6"),
+        chip: ChipHardwareProfile(chipIdentifier: "0x9999", minMacOSVersion: "26.6"),
         ipsws: [
           IPSWDescriptor(
             version: "26.6.2",
@@ -1859,24 +1864,24 @@
             minIBootVersion: "mBoot-18000.161.10",
             minSFRVersion: "25.7.83.0.0,0",
             expertOnly: false,
-            deviceIdentifiers: ["apple,j575d"],
+            deviceIdentifiers: ["apple,j999z"],
             url: ipswURL
           )
         ],
         allowsCustomBootArguments: false
       )
-      let afterUncompiled = FirmwareCatalog.current.applying(j575dProfile)
-      let j575dHost = HostFirmwareProfile(
-        deviceClass: "j575dap",
-        chipID: 0x6032,
+      let afterUncompiled = FirmwareCatalog.current.applying(uncompiledProfile)
+      let uncompiledHost = HostFirmwareProfile(
+        deviceClass: "j999zap",
+        chipID: 0x9999,
         systemFirmwareVersion: "mBoot-18000.161.10",
         macOSVersion: "26.6.2",
         sfrRestoreVersion: "25.7.83.0.0,0"
       )
-      XCTAssertFalse(FirmwareCatalog.current.isSupported(host: j575dHost))
-      XCTAssertFalse(afterUncompiled.isSupported(host: j575dHost))
-      XCTAssertNil(afterUncompiled.devices["j575dap"])
-      XCTAssertNil(afterUncompiled.chipMinimumVersions[0x6032])
+      XCTAssertFalse(FirmwareCatalog.current.isSupported(host: uncompiledHost))
+      XCTAssertFalse(afterUncompiled.isSupported(host: uncompiledHost))
+      XCTAssertNil(afterUncompiled.devices["j999zap"])
+      XCTAssertNil(afterUncompiled.chipMinimumVersions[0x9999])
       XCTAssertEqual(afterUncompiled, FirmwareCatalog.current)
 
       // 2. Compiled board floor can only be tightened, never weakened.

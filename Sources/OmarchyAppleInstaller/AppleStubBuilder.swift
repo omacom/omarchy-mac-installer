@@ -26,6 +26,7 @@
     case disallowedIPSWURL(String)
     case unsafeLocalIPSW(String)
     case ipswDigestMismatch(expected: String, actual: String)
+    case pinnedSourceMismatch(build: String, detail: String)
     case ipswArchiveError(String)
     case buildIdentityNotFound(
       deviceClass: String,
@@ -129,6 +130,7 @@
     public let receiptDirectory: URL?
     public let fudFirmwareOutputDirectory: URL?
     public let stagingParentDirectory: URL?
+    public let expectedPin: FirmwarePin?
 
     public init(
       targetPartition: String,
@@ -146,7 +148,8 @@
       logoIconData: Data? = nil,
       receiptDirectory: URL? = nil,
       fudFirmwareOutputDirectory: URL? = nil,
-      stagingParentDirectory: URL? = nil
+      stagingParentDirectory: URL? = nil,
+      expectedPin: FirmwarePin? = nil
     ) {
       self.targetPartition = targetPartition
       self.expectedPartitionUUID = expectedPartitionUUID
@@ -164,6 +167,7 @@
       self.receiptDirectory = receiptDirectory
       self.fudFirmwareOutputDirectory = fudFirmwareOutputDirectory
       self.stagingParentDirectory = stagingParentDirectory
+      self.expectedPin = expectedPin
     }
   }
 
@@ -564,6 +568,7 @@
   /// Read-only view over an opened IPSW or OTA ZIP archive.
   public protocol StubIPSWArchive: Sendable {
     var isOTA: Bool { get }
+    var archiveSizeBytes: UInt64? { get }
     func listEntryPaths() throws -> [String]
     func entryInfo(at path: String) throws -> StubIPSWEntryInfo?
     func readEntry(at path: String) throws -> Data
@@ -574,10 +579,38 @@
     ) throws
   }
 
+  extension StubIPSWArchive {
+    public var archiveSizeBytes: UInt64? { nil }
+  }
+
   /// Validates and opens an IPSW/OTA archive from either Apple's CDN or a
   /// pinned, private local file.
   public protocol StubIPSWFetching: Sendable {
     func openArchive(source: StubIPSWSource, stagingDirectory: URL) throws -> any StubIPSWArchive
+    func openArchive(
+      source: StubIPSWSource,
+      stagingDirectory: URL,
+      expectedPin: FirmwarePin?
+    ) throws -> any StubIPSWArchive
+  }
+
+  extension StubIPSWFetching {
+    public func openArchive(
+      source: StubIPSWSource,
+      stagingDirectory: URL,
+      expectedPin: FirmwarePin?
+    ) throws -> any StubIPSWArchive {
+      let archive = try openArchive(source: source, stagingDirectory: stagingDirectory)
+      if let expectedPin, let actualSize = archive.archiveSizeBytes,
+        actualSize != expectedPin.sourceBytes
+      {
+        throw AppleStubBuilderError.pinnedSourceMismatch(
+          build: expectedPin.build,
+          detail: "expected \(expectedPin.sourceBytes) bytes, got \(actualSize)"
+        )
+      }
+      return archive
+    }
   }
 
   // MARK: - Default Live Implementations
@@ -1165,17 +1198,44 @@
       source: StubIPSWSource,
       stagingDirectory: URL
     ) throws -> any StubIPSWArchive {
+      try openArchive(source: source, stagingDirectory: stagingDirectory, expectedPin: nil)
+    }
+
+    public func openArchive(
+      source: StubIPSWSource,
+      stagingDirectory: URL,
+      expectedPin: FirmwarePin?
+    ) throws -> any StubIPSWArchive {
+      if let expectedPin, !expectedPin.isValid(for: source.url) {
+        throw AppleStubBuilderError.pinnedSourceMismatch(
+          build: expectedPin.build,
+          detail: "source URL does not match pinned build \(expectedPin.build)"
+        )
+      }
       switch source {
       case .remoteHTTPS(_, let url):
         try StubIPSWURLValidator.validateRemoteURL(url)
-        return try AppleCDNRangeIPSWArchive(url: url, isOTA: source.isOTA)
+        return try AppleCDNRangeIPSWArchive(
+          url: url,
+          isOTA: source.isOTA,
+          expectedPin: expectedPin
+        )
       case .localPinned(_, let url, let expectedSHA256):
         let stagedURL = try Self.stageVerifiedLocalIPSW(
           sourceURL: url,
           expectedSHA256: expectedSHA256,
           stagingDirectory: stagingDirectory
         )
-        return try LocalZIPStubIPSWArchive(fileURL: stagedURL, isOTA: source.isOTA)
+        let archive = try LocalZIPStubIPSWArchive(fileURL: stagedURL, isOTA: source.isOTA)
+        if let expectedPin, let actualSize = archive.archiveSizeBytes,
+          actualSize != expectedPin.sourceBytes
+        {
+          throw AppleStubBuilderError.pinnedSourceMismatch(
+            build: expectedPin.build,
+            detail: "expected \(expectedPin.sourceBytes) bytes, got \(actualSize)"
+          )
+        }
+        return archive
       }
     }
 
@@ -1316,6 +1376,7 @@
     public let isOTA: Bool
     private let fileURL: URL
     private let totalSize: UInt64
+    public var archiveSizeBytes: UInt64? { totalSize }
     private let entries: [String: CentralDirectoryEntry]
     private let orderedPaths: [String]
 
@@ -1501,11 +1562,12 @@
     public let isOTA: Bool
     private let url: URL
     private let totalSize: UInt64
+    public var archiveSizeBytes: UInt64? { totalSize }
     private let entries: [String: ZIPCentralDirectoryRecord]
     private let orderedPaths: [String]
     private let session: URLSession
 
-    public init(url: URL, isOTA: Bool) throws {
+    public init(url: URL, isOTA: Bool, expectedPin: FirmwarePin? = nil) throws {
       try StubIPSWURLValidator.validateRemoteURL(url)
       self.url = url
       self.isOTA = isOTA
@@ -1522,6 +1584,14 @@
       )
       do {
         let fetchedSize = try Self.fetchContentLength(url: url, session: createdSession)
+        if let expectedPin, fetchedSize != expectedPin.sourceBytes {
+          throw AppleStubBuilderError.pinnedSourceMismatch(
+            build: expectedPin.build,
+            detail:
+              "expected \(expectedPin.sourceBytes) bytes before reading ZIP directory, "
+              + "got \(fetchedSize)"
+          )
+        }
         let parsed = try ZIPCentralDirectoryParser.parse(totalSize: fetchedSize) {
           offset, length in
           try Self.fetchRange(
@@ -2694,7 +2764,8 @@
     /// and resolves `bootcaches.plist` `bless2.RestoreBundlePath`.
     public static func selectBuildIdentity(
       from archive: any StubIPSWArchive,
-      host: StubHostIdentity
+      host: StubHostIdentity,
+      expectedPin: FirmwarePin? = nil
     ) throws -> StubBuildIdentity {
       let manifestPath = archiveMemberPath("BuildManifest.plist", isOTA: archive.isOTA)
       let bootcachesPath = archiveMemberPath(
@@ -2703,6 +2774,18 @@
       )
 
       let manifestData = try archive.readEntry(at: manifestPath)
+      if let expectedPin {
+        let actualDigest =
+          "sha256:" + SHA256.hash(data: manifestData).map { String(format: "%02x", $0) }.joined()
+        guard actualDigest == expectedPin.manifestSHA256 else {
+          throw AppleStubBuilderError.pinnedSourceMismatch(
+            build: expectedPin.build,
+            detail:
+              "BuildManifest.plist SHA-256 mismatch (expected \(expectedPin.manifestSHA256), "
+              + "got \(actualDigest))"
+          )
+        }
+      }
       let bootcachesData = try archive.readEntry(at: bootcachesPath)
 
       guard
@@ -2773,6 +2856,12 @@
           chipID: expectedChipID,
           variant: expectedVariant,
           behavior: expectedBehavior
+        )
+      }
+      if let expectedPin, buildNumber != expectedPin.build {
+        throw AppleStubBuilderError.pinnedSourceMismatch(
+          build: expectedPin.build,
+          detail: "BuildNumber mismatch (expected \(expectedPin.build), got \(buildNumber))"
         )
       }
 
@@ -3429,12 +3518,27 @@
       // Phase A: Initial target & source admission before touching network/IPSW.
       _ = try inspectAndAdmitTargetAndSource(request: request, validated: validated)
 
-      // Phase B: Open IPSW/OTA archive and select host BuildIdentity.
+      // Phase B: Open IPSW/OTA archive and select host BuildIdentity (verifying
+      // pinned byte length, BuildManifest SHA-256, and BuildNumber before any
+      // disk mutation).
       let archive = try ipswFetcher.openArchive(
         source: request.ipsw,
-        stagingDirectory: runStagingDir
+        stagingDirectory: runStagingDir,
+        expectedPin: request.expectedPin
       )
-      let identity = try Self.selectBuildIdentity(from: archive, host: request.host)
+      if let expectedPin = request.expectedPin, let actualSize = archive.archiveSizeBytes,
+        actualSize != expectedPin.sourceBytes
+      {
+        throw AppleStubBuilderError.pinnedSourceMismatch(
+          build: expectedPin.build,
+          detail: "expected \(expectedPin.sourceBytes) bytes, got \(actualSize)"
+        )
+      }
+      let identity = try Self.selectBuildIdentity(
+        from: archive,
+        host: request.host,
+        expectedPin: request.expectedPin
+      )
 
       // Phase C: Re-verify target & source immediately before APFS mutation.
       let admitted = try inspectAndAdmitTargetAndSource(request: request, validated: validated)

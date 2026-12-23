@@ -788,36 +788,36 @@
 
     func testPythonFallbackChecksCompiledStagedStubParityAndEligibility() throws {
       // 1. Uncompiled board stays refused even with a signed hardwareProfile.
-      let j575dHost = HostFirmwareProfile(
-        deviceClass: "j575dap",
-        chipID: 0x6041,
+      let unknownHost = HostFirmwareProfile(
+        deviceClass: "j999zap",
+        chipID: 0x9999,
         systemFirmwareVersion: "mBoot-18000.161.10",
         macOSVersion: "26.6.2",
         sfrRestoreVersion: "25.7.83.0.0,0"
       )
-      let j575dProfile = ResolvedBoardHardwareProfile(
-        deviceIdentifier: "apple,j575d",
+      let unknownProfile = ResolvedBoardHardwareProfile(
+        deviceIdentifier: "apple,j999z",
         profile: BoardHardwareProfile(
-          deviceIdentifier: "apple,j575d",
-          displayName: "Mac Studio (M3 Ultra, 2025)",
-          chipIdentifier: "0x6041",
+          deviceIdentifier: "apple,j999z",
+          displayName: "Future Mac",
+          chipIdentifier: "0x9999",
           minMacOSVersion: "26.6.2"
         ),
-        chip: ChipHardwareProfile(chipIdentifier: "0x6041", minMacOSVersion: "26.6"),
+        chip: ChipHardwareProfile(chipIdentifier: "0x9999", minMacOSVersion: "26.6"),
         ipsws: [],
         allowsCustomBootArguments: false
       )
       XCTAssertThrowsError(
         try LiveInstallerEnvironment.validatePythonFallbackMetadataParity(
-          firmware: j575dHost,
+          firmware: unknownHost,
           stagedMetadata: .bundledDefault,
-          signedHardwareProfile: j575dProfile
+          signedHardwareProfile: unknownProfile
         )
       ) { error in
         guard case NativePlanningError.metadataDriftOnFallback(let detail) = error else {
           return XCTFail("Expected metadataDriftOnFallback, got \(error)")
         }
-        XCTAssertTrue(detail.contains("j575dap"))
+        XCTAssertTrue(detail.contains("j999zap"))
       }
 
       // 2. J613 signed-profile stub divergence (`compiledStaged` 2.5 GB vs

@@ -94,9 +94,14 @@ def engine_metadata(package: str) -> dict:
     metadata = omarchy_asahi.load_metadata(str(ENGINE / "installer_data.json"))
     templates = [t for t in metadata["os_list"] if t.get("omarchy_target") == omarchy_asahi.TARGET]
     assert len(templates) == 1, "Engine/installer_data.json has exactly one full-OS target"
-    # The image adds the MacBook Neo's 26.6.2, which the engine's per-device
-    # table gives only to the M3 Airs and the Neo (UnifiedFirmwareTest).
-    templates[0].update(package=package, supported_fw=["13.5", "14.8.3", "26.5.1", "26.6.2"])
+    # edge adds 27.2 (pinned 26B123 for all admitted models) for 6 GB stubs; rc/stable
+    # keep the pre-27.2 firmware list until promoted.
+    supported_fw = (
+        ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"]
+        if "-mac-edge" in package
+        else ["13.5", "14.8.3", "26.5.1", "26.6.2"]
+    )
+    templates[0].update(package=package, supported_fw=supported_fw)
     return metadata
 
 
@@ -159,7 +164,7 @@ class UnifiedFirmwareTest(unittest.TestCase):
         return [ipsw.version for ipsw in avail]
 
     def test_every_mac_takes_its_own_firmware_from_the_one_image(self):
-        self.assertEqual(self.supported_fw, ["13.5", "14.8.3", "26.5.1", "26.6.2"])
+        self.assertEqual(self.supported_fw, ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"])
         # A default install takes the last available entry, in the table's order.
         for device_class, chip_id, firmware in (("j313ap", 0x8103, "13.5"), ("j413ap", 0x8112, "13.5"),
                                                 ("j433ap", 0x8122, "14.8.3"), ("j514sap", 0x6030, "14.8.3"),
@@ -209,7 +214,7 @@ class EngineContractTest(unittest.TestCase):
                                        ("j700ap", "26.6.2")):
             with self.subTest(device_class):
                 self.assertEqual(engine_admits(metadata, payload, device_class, firmware),
-                                 [["13.5", "14.8.3", "26.5.1", "26.6.2"]])
+                                 [["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"]])
         # The engine boots a J613 on 26.6.2 through a J613 Stage 1 the image does not carry; the
         # table never makes 26.6.2 its default, and a forced pick is refused before any disk change.
         with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "no esp/aurora/stage1-j613.bin"):
@@ -224,7 +229,7 @@ class EngineContractTest(unittest.TestCase):
         payload = self.out / NAME
         fixtures.write_payload(payload, check.BOOT_UUID, check.ROOT_UUID, recovery_app=recovery)
         check.check_payload("edge", payload, metadata, recovery_digest=digest)
-        self.assertEqual(engine_admits(metadata, payload, "j700ap"), [["13.5", "14.8.3", "26.5.1", "26.6.2"]])
+        self.assertEqual(engine_admits(metadata, payload, "j700ap"), [["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"]])
         executable = recovery / fixtures.recovery_app.APP / "Contents/MacOS/OmarchyRecovery"
         executable.write_bytes(b"changed executable")
         fixtures.write_payload(payload, check.BOOT_UUID, check.ROOT_UUID, recovery_app=recovery)
@@ -253,7 +258,7 @@ class EngineContractTest(unittest.TestCase):
         for device_class, chip_id in (("j700ap", 0x8140), ("j713ap", 0x8132)):
             with self.subTest(device_class):
                 self.assertEqual(engine_admits(metadata, payload, device_class, "26.6.2", chip_id),
-                                 [["13.5", "14.8.3", "26.5.1", "26.6.2"]])
+                                 [["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"]])
                 self.assertEqual(omarchy_asahi.confined_stage1(device_class, chip_id, members),
                                  ("esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin"))
         self.assertIsNone(omarchy_asahi.board_stage1("j700ap", "26.6.2", members))

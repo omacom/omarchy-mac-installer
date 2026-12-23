@@ -48,6 +48,12 @@
     let prepareHelperRecoveryTemplate:
       @Sendable (ImportedEngineHandoffPackage) throws -> PreparedNativeRecoveryTemplate
     public let startupDiskBlesser: any StartupDiskBlessing
+    public let stagingFreeBytesProvider: @Sendable (URL) -> UInt64?
+    public let ipswPinVerifier:
+      @Sendable (
+        _ url: URL, _ version: String, _ pin: FirmwarePin, _ host: StubHostIdentity,
+        _ stagingDirectory: URL
+      ) throws -> Void
     public let expectedOwner: uid_t
     public let fullReadback: Bool
     let fsyncFile: @Sendable (Int32) -> Int32
@@ -91,6 +97,13 @@
         )? =
         nil,
       startupDiskBlesser: any StartupDiskBlessing = LiveStartupDiskBlesser(),
+      stagingFreeBytesProvider: @escaping @Sendable (URL) -> UInt64? =
+        NativeStubStagingRequirement.availableFreeBytes(at:),
+      ipswPinVerifier:
+        @escaping @Sendable (
+          _ url: URL, _ version: String, _ pin: FirmwarePin, _ host: StubHostIdentity,
+          _ stagingDirectory: URL
+        ) throws -> Void = NativeStage1ExecutorDependencies.liveVerifyPinnedIPSW,
       expectedOwner: uid_t = geteuid(),
       fullReadback: Bool = ProcessInfo.processInfo.environment["OMARCHY_FULL_READBACK"] == "1"
     ) {
@@ -114,6 +127,8 @@
         recoveryStagingVerifierFactory: recoveryStagingVerifierFactory,
         prepareHelperRecoveryTemplate: nil,
         startupDiskBlesser: startupDiskBlesser,
+        stagingFreeBytesProvider: stagingFreeBytesProvider,
+        ipswPinVerifier: ipswPinVerifier,
         expectedOwner: expectedOwner,
         fullReadback: fullReadback
       )
@@ -159,6 +174,13 @@
       prepareHelperRecoveryTemplate:
         (@Sendable (ImportedEngineHandoffPackage) throws -> PreparedNativeRecoveryTemplate)?,
       startupDiskBlesser: any StartupDiskBlessing = LiveStartupDiskBlesser(),
+      stagingFreeBytesProvider: @escaping @Sendable (URL) -> UInt64? =
+        NativeStubStagingRequirement.availableFreeBytes(at:),
+      ipswPinVerifier:
+        @escaping @Sendable (
+          _ url: URL, _ version: String, _ pin: FirmwarePin, _ host: StubHostIdentity,
+          _ stagingDirectory: URL
+        ) throws -> Void = NativeStage1ExecutorDependencies.liveVerifyPinnedIPSW,
       expectedOwner: uid_t = geteuid(),
       fullReadback: Bool = ProcessInfo.processInfo.environment["OMARCHY_FULL_READBACK"] == "1",
       fsyncFile: @escaping @Sendable (Int32) -> Int32 = { Darwin.fsync($0) },
@@ -226,10 +248,32 @@
       self.prepareHelperRecoveryTemplate =
         prepareHelperRecoveryTemplate ?? { try NativeRecoveryTemplate.prepare(package: $0) }
       self.startupDiskBlesser = startupDiskBlesser
+      self.stagingFreeBytesProvider = stagingFreeBytesProvider
+      self.ipswPinVerifier = ipswPinVerifier
       self.expectedOwner = expectedOwner
       self.fullReadback = fullReadback
       self.fsyncFile = fsyncFile
       self.rollbackFsyncDirectory = rollbackFsyncDirectory
+    }
+
+    public static func liveVerifyPinnedIPSW(
+      url: URL,
+      version: String,
+      pin: FirmwarePin,
+      host: StubHostIdentity,
+      stagingDirectory: URL
+    ) throws {
+      let source = StubIPSWSource.remoteHTTPS(version: version, url: url)
+      let archive = try LiveStubIPSWFetcher().openArchive(
+        source: source,
+        stagingDirectory: stagingDirectory,
+        expectedPin: pin
+      )
+      _ = try AppleStubBuilder.selectBuildIdentity(
+        from: archive,
+        host: host,
+        expectedPin: pin
+      )
     }
 
     private static func liveAuthorizeOwner(
@@ -801,6 +845,29 @@
       )
       defer { preflight.recoveryTemplate.remove() }
 
+      // Verify non-purgeable staging free space before ANY disk mutation.
+      try NativeStubStagingRequirement.conservative(
+        forStubVersion: preflight.selectedIPSW.version
+      ).verify(at: runScratch, freeBytesProvider: dependencies.stagingFreeBytesProvider)
+
+      // Verify pinned IPSW size, BuildManifest SHA-256, and BuildNumber
+      // BEFORE Stage 1 shrinks APFS or creates the stub partition.
+      if let pin = preflight.selectedIPSW.pin, let boardID = hostFirmware.boardID {
+        let hostIdentity = StubHostIdentity(
+          deviceIdentifier: deviceIdentifier,
+          deviceClass: hostFirmware.deviceClass,
+          boardID: boardID,
+          chipID: hostFirmware.chipID
+        )
+        try dependencies.ipswPinVerifier(
+          preflight.selectedIPSWURL,
+          preflight.selectedIPSW.version,
+          pin,
+          hostIdentity,
+          runScratch
+        )
+      }
+
       let targetPlan = try buildTargetPartitionPlan(
         request: request,
         recordedInventory: effectiveInventory,
@@ -875,7 +942,7 @@
             supportedFirmware: fullMetadata.supportedFirmware,
             expert: false
           )
-          try catalog.requireAvailable(minver: minver, available: available)
+          try catalog.requireAvailable(host: hostFirmware, minver: minver, available: available)
           try FirmwareCatalog.current.validateSignedHardwareProfileCompatibility(
             host: hostFirmware,
             supportedFirmware: fullMetadata.supportedFirmware,
@@ -1169,6 +1236,13 @@
       scratchDirectory: URL,
       journal: NativeStage1ExecutionJournal
     ) async throws -> ReconstructedStage3Target {
+      // Re-verify non-purgeable staging free space after APFS shrink BEFORE
+      // recording `stub_and_esp_started` so a shortfall never leaves the
+      // journal in an ambiguous non-resumable state.
+      try NativeStubStagingRequirement.conservative(
+        forStubVersion: preflight.selectedIPSW.version
+      ).verify(at: scratchDirectory, freeBytesProvider: dependencies.stagingFreeBytesProvider)
+
       try journal.appendEvent(planDigest: request.planDigest, name: "stub_and_esp_started")
       let start = Date()
       do {
@@ -1204,7 +1278,8 @@
           machineOwner: authorization.username,
           logoIconData: preflight.iconBytes,
           fudFirmwareOutputDirectory: fudDir,
-          stagingParentDirectory: scratchDirectory
+          stagingParentDirectory: scratchDirectory,
+          expectedPin: preflight.selectedIPSW.pin
         )
         let stubBuilder = dependencies.stubBuilderFactory()
         let stubResult = try await stubBuilder.buildStub(stubRequest)
@@ -1829,7 +1904,7 @@
         supportedFirmware: supportedFirmware,
         expert: false
       )
-      try catalog.requireAvailable(minver: minver, available: available)
+      try catalog.requireAvailable(host: host, minver: minver, available: available)
       guard let selected = available.last else {
         throw FirmwareEligibilityError.noFittingFirmware
       }
