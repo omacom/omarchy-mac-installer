@@ -1090,9 +1090,16 @@
         try await RestoreImageCore.withDeadline(seconds: Self.decodeImageDeadlineSeconds) {
           try await RestoreImageCore.decodeImage(input, digest: expectedSHA256, output: output)
         }
+      } catch is CancellationError {
+        try Task.checkCancellation()
+        throw AppleStubBuilderError.aeaDecryptionFailed(
+          "restore-image decryption timed out after \(Self.decodeImageDeadlineSeconds)s"
+        )
       } catch let failure as RestoreFailure {
+        try Task.checkCancellation()
         throw AppleStubBuilderError.aeaDecryptionFailed(failure.message)
       } catch {
+        try Task.checkCancellation()
         throw AppleStubBuilderError.aeaDecryptionFailed(error.localizedDescription)
       }
     }
@@ -1110,9 +1117,16 @@
             output: outputDirectory
           )
         }
+      } catch is CancellationError {
+        try Task.checkCancellation()
+        throw AppleStubBuilderError.aeaDecryptionFailed(
+          "restore-image range extraction timed out after \(Self.firmwareRangesDeadlineSeconds)s"
+        )
       } catch let failure as RestoreFailure {
+        try Task.checkCancellation()
         throw AppleStubBuilderError.aeaDecryptionFailed(failure.message)
       } catch {
+        try Task.checkCancellation()
         throw AppleStubBuilderError.aeaDecryptionFailed(error.localizedDescription)
       }
     }
@@ -1124,9 +1138,14 @@
           digest: expectedSHA256,
           size: String(expectedSizeBytes)
         )
+      } catch is CancellationError {
+        try Task.checkCancellation()
+        throw AppleStubBuilderError.aeaDecryptionFailed("restore-image verification cancelled")
       } catch let failure as RestoreFailure {
+        try Task.checkCancellation()
         throw AppleStubBuilderError.aeaDecryptionFailed(failure.message)
       } catch {
+        try Task.checkCancellation()
         throw AppleStubBuilderError.aeaDecryptionFailed(error.localizedDescription)
       }
     }
