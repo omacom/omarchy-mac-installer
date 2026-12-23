@@ -1441,15 +1441,16 @@
           skipHostWiFiRead = true
         } else {
           neoRadioFiles = []
+          let machine =
+            hostFirmware.deviceClass.hasSuffix("ap")
+            ? String(hostFirmware.deviceClass.dropLast(2))
+            : hostFirmware.deviceClass
           let isCoveredIPSW = try RadioFirmwareRestoreImages.covers(
-            stubSource: preflight.selectedIPSWURL
+            stubSource: preflight.selectedIPSWURL,
+            machine: machine
           )
           if isCoveredIPSW {
             let wifiStart = Date()
-            let machine =
-              hostFirmware.deviceClass.hasSuffix("ap")
-              ? String(hostFirmware.deviceClass.dropLast(2))
-              : hostFirmware.deviceClass
             let board = try NativeSystemWiFiFirmware.board()
             guard
               let extracted = try await dependencies.prepareStubWiFi(

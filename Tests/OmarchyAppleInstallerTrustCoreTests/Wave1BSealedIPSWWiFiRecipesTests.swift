@@ -96,6 +96,12 @@
       )
       XCTAssertNil(uncovered)
 
+      // Covered IPSWs still return false for developer-supported M5 j815ap (no recipe entry).
+      XCTAssertFalse(
+        try RadioFirmwareRestoreImages.covers(stubSource: url25G83, machine: "j815ap"))
+      XCTAssertFalse(
+        try RadioFirmwareRestoreImages.covers(stubSource: url26B123, machine: "j815ap"))
+
       // 26B7124 is listed with empty boards/recipes so board lookup fails closed.
       XCTAssertTrue(try RadioFirmwareRestoreImages.covers(stubSource: url26B7124))
       XCTAssertFalse(
@@ -238,6 +244,142 @@
       XCTAssertEqual(Neo26B123RegulatoryPolicy.inputSHA256.count, 6)
       XCTAssertNotNil(Neo26B123RegulatoryPolicy.inputSHA256["IZUBA_TxPwrLimit6G_MT79x1.dat"])
       XCTAssertThrowsError(try Neo26B123RegulatoryPolicy.derive([:]))
+    }
+
+    func testNeo26B123RegulatoryPolicySyntheticSixTableEmitsV1V2V4AndExcludesV3() throws {
+      let countries = ["XZ", "US", "CA", "GB", "KR", "AU", "JP", "IN"]
+      let sixGroups = ["ofdm", "ru26", "ru52", "ru106", "ru242", "ru484", "ru996", "ru996X2"]
+      let sixChannels =
+        [2]
+        + (1...233).filter {
+          $0 != 231 && $0 & 1 == 1 && Neo26B123RegulatoryPolicy.width6($0) != 255
+        }
+
+      var powerParts = [
+        Neo26B123RegulatoryPolicy.versions["IZUBA_TxPwrLimit_MT79x1.dat"]!,
+        "<Ver:03>",
+      ]
+      for (cIdx, country) in countries.enumerated() {
+        var block = ["[\(country)]"]
+        for name in SwiftMT7932PolicyCompiler.groups {
+          let cols = SwiftMT7932PolicyCompiler.powerColumns[name]!
+          block.append("<\(name), \(cols.joined(separator: ", "))>")
+          let baseVal = 20 + cIdx
+          let vals = (0..<cols.count).map { $0 == 0 ? String(baseVal + 14) : String(baseVal) }
+          for ch in ["ch001", "ch014", "ch036", "ch038", "ch040", "ch042", "ch050"] {
+            block.append("\(ch),\(vals.joined(separator: ","))")
+          }
+          block.append("</\(name)>")
+        }
+        powerParts.append(block.joined(separator: "\r\n"))
+      }
+
+      var power6Parts = [
+        Neo26B123RegulatoryPolicy.versions["IZUBA_TxPwrLimit6G_MT79x1.dat"]!,
+        "<Ver:03>",
+      ]
+      for powerClass in ["VLP", "LP"] {
+        var block = ["[US,\(powerClass)]"]
+        for name in sixGroups {
+          let cols = SwiftMT7932PolicyCompiler.powerColumns[name]!
+          block.append("<\(name), \(cols.joined(separator: ", "))>")
+          let vals = (0..<cols.count).map { $0 == 0 ? "30" : "18" }.joined(separator: ",")
+          for ch in sixChannels {
+            block.append(String(format: "ch%03d,%@", ch, vals))
+          }
+          block.append("</\(name)>")
+        }
+        power6Parts.append(block.joined(separator: "\r\n"))
+      }
+
+      var sarParts = [
+        Neo26B123RegulatoryPolicy.versions["IZUBA_TxPwrLimit_SAR.dat"]!,
+        "<Ver:01>",
+      ]
+      for (cIdx, country) in countries.enumerated() {
+        var block = [
+          "[\(country)]", "<tab, \(SwiftMT7932PolicyCompiler.sarColumns.joined(separator: ", "))>",
+        ]
+        for sub in 1...20 {
+          block.append("subband\(sub),\(cIdx + 1),\(cIdx + 2),\(cIdx + 3),\(cIdx + 4)")
+        }
+        block.append("</tab>")
+        sarParts.append(block.joined(separator: "\r\n"))
+      }
+
+      var commonParts = [
+        Neo26B123RegulatoryPolicy.versions["IZUBA_TxPwrLimit_2gCommonPath.dat"]!
+      ]
+      for (cIdx, country) in countries.enumerated() {
+        commonParts.append(
+          "[\(country)]\r\n<common_path_backoff, backoff>\r\nch001,\(cIdx)\r\nch013,-2\r\n</common_path_backoff>"
+        )
+      }
+
+      func makeDBBlock(
+        name: String,
+        columns: [String],
+        rows: [(String, [String])]
+      ) -> String {
+        let header = "<\(name),\(columns.joined(separator: ","))>"
+        var lines = [header]
+        for (label, cells) in rows {
+          lines.append("\(label),\(cells.joined(separator: ",")),")
+        }
+        lines.append("</end>")
+        return lines.joined(separator: "\r\n")
+      }
+      let twoGCols = (0..<76).map { "c\($0)" }
+      let twoGRows: [(String, [String])] = [
+        ("XZ", "0"), ("US", "1"), ("CA", "1"), ("GB", "1"),
+        ("KR", "1"), ("AU", "1"), ("JP", "1"), ("IN", "1"),
+      ].map { label, val in
+        var cells = Array(repeating: "1", count: 76)
+        cells[75] = val
+        return (label, cells)
+      }
+      let sixGCols =
+        sixChannels.map { "6g\($0)" } + ["vht40", "vht80", "vht160", "c2clpi", "vlpp2p", "flag"]
+      let sixGRows: [(String, [String])] = [("US", "1/2"), ("AU", "3/1/2")].map { label, val in
+        var cells = Array(repeating: "1", count: sixGCols.count)
+        cells[1] = val  // channel 1 (20 MHz) so mask != 0 for both VLP and LP
+        return (label, cells)
+      }
+      let dbText =
+        [
+          Neo26B123RegulatoryPolicy.versions["IZUBA_db.dat"]!,
+          makeDBBlock(name: "2gCC", columns: twoGCols, rows: twoGRows),
+          makeDBBlock(name: "6gCC", columns: sixGCols, rows: sixGRows),
+        ].joined(separator: "\r\n") + "\r\n"
+
+      var sdbLines = [
+        Neo26B123RegulatoryPolicy.versions["IZUBA_TxPwrLimit_SDB.dat"]!,
+        "<sdb, \(SwiftMT7932PolicyCompiler.sdbColumns.joined(separator: ", "))>",
+      ]
+      for sub in 1...17 {
+        let row = (0..<12).map { $0 == 0 ? "x" : String((sub + $0) % 10) }.joined(separator: ",")
+        sdbLines.append("subband\(sub),\(row)")
+      }
+      sdbLines.append("</sdb>")
+
+      let inputs: [String: Data] = [
+        "IZUBA_TxPwrLimit_MT79x1.dat": Data((powerParts.joined(separator: "\r\n") + "\r\n").utf8),
+        "IZUBA_TxPwrLimit6G_MT79x1.dat": Data(
+          (power6Parts.joined(separator: "\r\n") + "\r\n").utf8),
+        "IZUBA_TxPwrLimit_SAR.dat": Data((sarParts.joined(separator: "\r\n") + "\r\n").utf8),
+        "IZUBA_TxPwrLimit_2gCommonPath.dat": Data(
+          (commonParts.joined(separator: "\r\n") + "\r\n").utf8),
+        "IZUBA_db.dat": Data(dbText.utf8),
+        "IZUBA_TxPwrLimit_SDB.dat": Data((sdbLines.joined(separator: "\r\n") + "\r\n").utf8),
+      ]
+      let outputs = try Neo26B123RegulatoryPolicy.derive(inputs, authenticated: false)
+      XCTAssertNotNil(outputs["mediatek/mt7932/policy/world-XZ.bin"])
+      XCTAssertNotNil(outputs["mediatek/mt7932/policy/US.bin"])
+      let v2US = try XCTUnwrap(outputs["mediatek/mt7932/policy-v2/US.bin"])
+      XCTAssertEqual(v2US[4], 2)  // J7RP v2 header version byte
+      let v4US = try XCTUnwrap(outputs["mediatek/mt7932/policy-v4/US.bin"])
+      XCTAssertEqual(v4US[4], 4)  // J7RP v4 header version byte
+      XCTAssertTrue(outputs.keys.allSatisfy { !$0.contains("policy-v3/") })
     }
 
     func testStrictNeoBluetoothB1BindingRejectsCrossBuildMismatch() throws {

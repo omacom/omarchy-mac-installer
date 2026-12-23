@@ -937,10 +937,12 @@ import Foundation
       try archiveLPIInputs(inputs, authenticated: true)
     }
 
-    static func archiveLPIInputs(_ inputs: [String: Data], authenticated: Bool) throws
-      -> [String: Data]
-    {
-      let baseline = try deriveLegacy(inputs, authenticated: authenticated)
+    static func archiveLPIInputs(
+      _ inputs: [String: Data],
+      authenticated: Bool,
+      baseline providedBaseline: [String: Data]? = nil
+    ) throws -> [String: Data] {
+      let baseline = try providedBaseline ?? deriveLegacy(inputs, authenticated: authenticated)
       let powers = try sections(
         inputs["IZUBA_TxPwrLimit6G_MT79x1.dat"]!, name: "IZUBA_TxPwrLimit6G_MT79x1.dat",
         expected: columns.filter { sixGroups.contains($0.key) }, allowY: true, sixGHz: true)
@@ -1034,7 +1036,9 @@ import Foundation
       var result = try deriveLegacy(inputs, authenticated: authenticated)
       // v3 remains an opt-in unbound archive. Bind only authenticated LP/VLP
       // records under a new path that older kernels never open.
-      for (path, archive) in try archiveLPIInputs(inputs, authenticated: authenticated) {
+      for (path, archive) in try archiveLPIInputs(
+        inputs, authenticated: authenticated, baseline: result)
+      {
         var bytes = Array(archive)
         var at = 16 + Int(bytes[8]) * 328
         for _ in 0..<13 { at += Int(bytes[at + 2]) | (Int(bytes[at + 3]) << 8) }
