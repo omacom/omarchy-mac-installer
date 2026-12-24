@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixtures  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+MACHO_FIXTURE = fixtures.load("macho_fixture", "../Engine/overlay/tests/macho_fixture.py")
 loader = importlib.machinery.SourceFileLoader("mac_image_check", str(ROOT / "bin/mac-image-check"))
 spec = importlib.util.spec_from_loader("mac_image_check", loader)
 check = importlib.util.module_from_spec(spec)
@@ -41,6 +43,10 @@ CHANNEL_INPUTS = {
     "omarchy_channel": "edge",
     "omarchy_db_sha256": CHANNEL_DB,
 }
+# An rc build's inputs (resolve --channel rc --release-tag v4.5.0-rc2): the lane's set, tag and revision.
+RC_INPUTS = dict(CHANNEL_INPUTS, channel_set=f"omarchy-rc-{CHANNEL_DB[:12]}", omarchy_channel="rc",
+                 release_tag="v4.5.0-rc2", mac_revision="1")
+RC_NAME = "omarchy-2026.09.25-aarch64-apple-silicon-mac-rc-os-package.zip"
 CHANNEL_PACKAGES = [
     ("omarchy-dev", "4.0.0.r6971.g492b883-1", "omarchy-candidates", "omarchy-dev-4.0.0.r6971.g492b883-1-aarch64.pkg.tar.zst",
      "3" * 64),
@@ -67,14 +73,15 @@ def package_set(packages) -> str:
 def build(out: Path, packages=PACKAGES, candidates=PACKAGES[:2], inspection="passed", image_edit=None,
           profile=(), provenance_profile=None, name=None, inspection_digest=None, target_edit=None,
           sources=(("omarchy", "a" * 40),), runtime_sources=None, provenance_edit=None, legacy=False,
-          inputs=INPUTS, pin=None, report_edit=None, recovery_app=None, builder_commit="c" * 40, grow=None) -> None:
+          inputs=INPUTS, pin=None, report_edit=None, recovery_app=None, builder_commit="c" * 40, grow=None,
+          lane="edge", inputs_format="3") -> None:
     """A build directory as build-mac-image writes it; LEGACY, as a build before builds recorded their identity.
     With CHANNEL_INPUTS, a channel build: the image target names the channel set and database, INSPECTION the
     set it inspected, and PIN (the test image pin, empty for a public image) is recorded. BUILDER_COMMIT names
     the builder, and GROW (fixtures.write_payload) changes the payload's bytes, as a builder fix would."""
     lab = "profile=lab" in profile
     channel = "channel_set" in inputs
-    name = name or (LAB_NAME if lab else NAME)
+    name = name or (LAB_NAME if lab else NAME if lane == "edge" else RC_NAME)
     zip_path = out / name
     fixtures.write_payload(zip_path, check.BOOT_UUID, check.ROOT_UUID, recovery_app=recovery_app, grow=grow)
     (out / "installer_data.json").write_text(json.dumps(check.expected_metadata(name, recovery_app is not None)))
@@ -97,11 +104,18 @@ def build(out: Path, packages=PACKAGES, candidates=PACKAGES[:2], inspection="pas
         report.update(profile="lab", lab_access_sha256=digest)
     if channel:
         report.update(set_kind="channel", set=inputs["channel_set"], database_sha256=inputs["omarchy_db_sha256"])
+    if "release_tag" in inputs:
+        tag, revision = inputs["release_tag"], inputs["mac_revision"]
+        report["install_receipt"] = {
+            "format": "1", "image": f"omarchy-mac-{tag[1:]}-r{revision}-2026.09.25-{package_set(packages)[:12]}",
+            "release_tag": tag, "mac_revision": revision, "lane": lane, "catalog_channel": lane,
+            "omarchy_mirror": lane, "omarchy_runtime_package": "omarchy", "omarchy_settings_package": "omarchy-settings",
+            "omarchy_image_ref": tag, "package_set_sha256": package_set(packages), "built": BUILT}
     if report_edit:
         report_edit(report)
     (out / "INSPECTION").write_text(json.dumps(report))
-    (out / "inputs").write_text("format=2\n" + "".join(f"{k}={v}\n" for k, v in inputs.items()))
-    lines = ["format=2", "kind=mac-image", "lane=edge", "kernel=linux-aurora", "platform=apple-silicon",
+    (out / "inputs").write_text(f"format={inputs_format}\n" + "".join(f"{k}={v}\n" for k, v in inputs.items()))
+    lines = ["format=2", "kind=mac-image", f"lane={lane}", "kernel=linux-aurora", "platform=apple-silicon",
              "builder_commit=" + builder_commit, "builder_tree_clean=true", f"inputs_sha256={sha(out / 'inputs')}"]
     lines += [f"input.{k}={v}" for k, v in inputs.items()]
     lines += [f"candidate={n}|{v}|{f}|{s}" for n, v, _, f, s in candidates]
@@ -116,9 +130,10 @@ def build(out: Path, packages=PACKAGES, candidates=PACKAGES[:2], inspection="pas
     if provenance_edit:
         lines = provenance_edit(lines)
     (out / "PROVENANCE").write_text("\n".join(lines) + "\n")
-    digests = check.check_payload("edge", zip_path, out / "installer_data.json", "lab" if name == LAB_NAME else "release")
-    image = ["format=2", "lane=edge", "platform=apple-silicon", "builder_commit=" + builder_commit, "builder_tree_clean=true",
-             *[f"{k}={v}" for k, v in inputs.items()],
+    digests = check.check_payload(lane, zip_path, out / "installer_data.json", "lab" if name == LAB_NAME else "release")
+    image = ["format=2", f"lane={lane}", "platform=apple-silicon", "builder_commit=" + builder_commit, "builder_tree_clean=true",
+             # write_image's image_inputs: a format 2 record's asahi-alarm pins stay in inputs and PROVENANCE.
+             *[f"{k}={v}" for k, v in inputs.items() if not k.startswith("asahi_alarm_")],
              "hardware_setup=build", *([] if pin is None else [f"test_image_pin={pin}"]), *profile,
              f"package_set_sha256={package_set(packages)}",
              *([] if legacy else [f"built={BUILT}"]),
@@ -126,6 +141,28 @@ def build(out: Path, packages=PACKAGES, candidates=PACKAGES[:2], inspection="pas
     if image_edit:
         image = image_edit(image)
     (out / "IMAGE").write_text("\n".join(image) + "\n")
+
+
+class RuntimeProvidersTest(unittest.TestCase):
+    """The names an image's packages fill under another name, from its set's import.json."""
+
+    def providers(self, **summary):
+        support = [{"name": n, "group": "support"} for n in ("aurora-audio", "alsa-ucm-conf-aurora", "speakerguardd",
+                                                              "omarchy-aurora-firmware")]
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "import.json").write_text(json.dumps(dict(summary, packages=summary["packages"] + support)))
+            return check.runtime_providers(Path(directory))
+
+    def test_an_edge_image_s_aura_fills_m1n1_aurora(self):
+        edge = self.providers(boot_loader={"stage2": "aura", "stage1": "m1n1-aurora"},
+                              packages=[{"name": "aura", "group": "boot"}, {"name": "m1n1-aurora", "group": "stage1"}])
+        self.assertEqual(edge["m1n1-aurora"], "aura")
+        rc = self.providers(boot_loader={"stage2": "m1n1-aurora", "stage1": "m1n1-aurora"},
+                            packages=[{"name": "m1n1-aurora", "group": "boot"}])
+        self.assertNotIn("m1n1-aurora", rc)
+        with self.assertRaisesRegex(check.CheckError, "boot loader aura is not among its boot packages"):
+            self.providers(boot_loader={"stage2": "aura", "stage1": "m1n1-aurora"},
+                           packages=[{"name": "m1n1-aurora", "group": "stage1"}])
 
 
 class ChannelBuildDirectoryTest(unittest.TestCase):
@@ -148,6 +185,14 @@ class ChannelBuildDirectoryTest(unittest.TestCase):
         settings = dict(packages=CHANNEL_PACKAGES, candidates=CHANNEL_PACKAGES[:2], inputs=self.inputs, pin="",
                         sources=(("omarchy-mac", "b" * 40),), recovery_app=self.recovery)
         build(self.out, **{**settings, **options})
+
+    def test_an_older_build_with_a_format_2_record_still_checks(self):
+        # Before omarchy-pkgs built asahi-alarm's packages, the record pinned asahi-alarm too.
+        self.inputs.update(asahi_alarm_server="https://github.com/asahi-alarm/asahi-alarm/releases/download/aarch64",
+                           asahi_alarm_db_sha256="2" * 64)
+        self.build(inputs_format="2")
+        check.check_provenance("edge", self.out)
+        check.check_descriptor("edge", self.out)
 
     def test_a_channel_build_is_a_public_image_with_its_database_and_digests(self):
         self.build()
@@ -269,7 +314,7 @@ class ChannelBuildDirectoryTest(unittest.TestCase):
         target = metadata["os_list"][0]
         self.assertNotIn("allowed_device_classes", target)
         self.assertNotIn("excluded_device_classes", target)
-        self.assertEqual(target["supported_fw"], ["13.5", "14.8.3", "26.6.2"])
+        self.assertEqual(target["supported_fw"], ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"])
         for member in ("esp/aurora/stage1-j700.bin", "esp/m1n1/boot-j700.bin"):
             with self.subTest(member):
                 fixtures.write_payload(self.out / NAME, check.BOOT_UUID, check.ROOT_UUID, omit=(member,),
@@ -277,12 +322,83 @@ class ChannelBuildDirectoryTest(unittest.TestCase):
                 with self.assertRaisesRegex(check.CheckError, "missing members"):
                     check.check_payload("edge", self.out / NAME, self.out / "installer_data.json")
 
+    @staticmethod
+    def boot_object(subtype=0, **changes):
+        """The engine tests' aura-shaped fileset boot object (Engine/overlay/tests/macho_fixture.py),
+        with CPU subtype SUBTYPE."""
+        data = bytearray(MACHO_FIXTURE.macho_stage1(fixtures.raw_stage1(), **changes))
+        struct.pack_into("<I", data, 8, subtype)
+        return bytes(data)
+
+    @staticmethod
+    def linker_macho():
+        """aura edgeB2's packaged usr/share/aura/stage1/aura.macho: a fileset header, linker segments."""
+        names = ("_HDR", "TEXT", "RODA", "DATA", "PYLD")
+        commands = b"".join(MACHO_FIXTURE.segment(name, 0, 0, 0, 0) for name in names)
+        header = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 2, 12, len(names), len(commands), 0, 0)
+        return header + commands + fixtures.raw_stage1()
+
+    def confined_payload(self, **changes):
+        extra = {"esp/aurora/stage1.macho": self.boot_object(),
+                 "esp/m1n1/boot-ctxr.bin": b"m1n1" * 64}
+        extra.update(changes)
+        fixtures.write_payload(self.out / NAME, check.BOOT_UUID, check.ROOT_UUID, recovery_app=self.recovery,
+                               extra={name: data for name, data in extra.items() if data is not None})
+
+    def test_the_builders_macho_check_is_the_engines(self):
+        # The build container mounts only image-builder/, so the check carries a copy.
+        self.assertEqual((ROOT / "builder/omarchy_macho.py").read_bytes(),
+                         (ROOT.parent / "Engine/overlay/src/omarchy_macho.py").read_bytes(),
+                         "builder/omarchy_macho.py must stay a copy of the engine's")
+
+    def test_a_payload_may_carry_the_m4_macho_stage1_and_confined_stage2(self):
+        self.build()
+        self.confined_payload()
+        check.check_payload("edge", self.out / NAME, self.out / "installer_data.json")
+        # aura writes CPU_SUBTYPE_ARM64E with kernel capability bits; a plain arm64 object passes too.
+        for subtype in (0xC0000002, 0x2, 0):
+            with self.subTest(subtype=hex(subtype)):
+                self.confined_payload(**{"esp/aurora/stage1.macho": self.boot_object(subtype)})
+                check.check_payload("edge", self.out / NAME, self.out / "installer_data.json")
+        # An empty __TEXT_BOOT_EXEC gives kcbz 0, as the engine allows.
+        self.confined_payload(**{"esp/aurora/stage1.macho": self.boot_object(
+            extra_segments=(("__TEXT_BOOT_EXEC", 0),))})
+        check.check_payload("edge", self.out / NAME, self.out / "installer_data.json")
+
+    def test_the_m4_boot_payloads_are_refused_unless_matched_and_well_formed(self):
+        self.build()
+        cases = {
+            "need esp/aurora/stage1.macho": {"esp/aurora/stage1.macho": None},
+            "needs esp/m1n1/boot-ctxr.bin": {"esp/m1n1/boot-ctxr.bin": None},
+            "not a 64-bit Arm Mach-O image": {"esp/aurora/stage1.macho": fixtures.raw_stage1()},
+            "not a fileset boot object": {"esp/aurora/stage1.macho": self.boot_object(filetype=2)},
+            "it has no __TEXT segment": {"esp/aurora/stage1.macho": self.linker_macho()},
+            "16 MiB slot": {"esp/m1n1/boot-ctxr.bin": bytes((16 << 20) + 1)},
+            "esp/m1n1/boot-ctxr-j713.bin is a per-board confined Stage 2": {"esp/m1n1/boot-ctxr-j713.bin": b"m1n1 j713"},
+            "__TEXT_BOOT_EXEC, so iBoot would start SPTM": {"esp/aurora/stage1.macho": self.boot_object(
+                extra_segments=(("__TEXT_BOOT_EXEC", 0x4000),))},
+            "its entry point is outside __TEXT_EXEC": {"esp/aurora/stage1.macho": self.boot_object(
+                entry_offset=0x10000)},
+            "does not enter aura at its entry point": {"esp/aurora/stage1.macho": self.boot_object(
+                entry_offset=0x804)},
+            "does not start with aura": {"esp/aurora/stage1.macho": self.boot_object(load_header=None)},
+            "duplicate segment __LINKEDIT": {"esp/aurora/stage1.macho": self.boot_object(
+                extra_segments=(("__LINKEDIT", 0x4000),))},
+            "is not file-backed at its virtual offset": {
+                "esp/aurora/stage1.macho": self.boot_object()[:0x8000]},
+        }
+        for message, changes in cases.items():
+            with self.subTest(message):
+                self.confined_payload(**changes)
+                with self.assertRaisesRegex(check.CheckError, message):
+                    check.check_payload("edge", self.out / NAME, self.out / "installer_data.json")
+
     def test_the_payload_passes_the_engine_contract(self):
         self.build()
         metadata = json.loads((self.out / "installer_data.json").read_text())
         engine = json.loads((ROOT.parent / "Engine/installer_data.json").read_text())
-        # A public image adds only the native Recovery declaration to the engine's template.
-        engine["os_list"][0].update(package=NAME, supported_fw=["13.5", "14.8.3", "26.6.2"],
+        # A public edge image adds pinned 27.2 and the native Recovery declaration to the engine's template.
+        engine["os_list"][0].update(package=NAME, supported_fw=["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"],
                                     recovery_gui="omarchy-native-v1")
         self.assertEqual(metadata, engine)
 
@@ -344,6 +460,111 @@ class ChannelBuildDirectoryTest(unittest.TestCase):
                     check.image_name("edge", self.out)
 
 
+class RcBuildDirectoryTest(unittest.TestCase):
+    """An rc build's records carry its release tag and Mac revision, its image carries the install
+    receipt that names them, and its name comes from the tag."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self.tmp.name) / "out"
+        self.recovery = Path(self.tmp.name) / "recovery"
+        self.inputs = dict(RC_INPUTS, recovery_app_manifest_sha256=fixtures.make_recovery_app(self.recovery))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def build(self, **options):
+        if self.out.exists():
+            shutil.rmtree(self.out)
+        self.out.mkdir()
+        settings = dict(packages=CHANNEL_PACKAGES, candidates=CHANNEL_PACKAGES[:2], inputs=self.inputs, pin="",
+                        sources=(("omarchy-mac", "b" * 40),), recovery_app=self.recovery, lane="rc")
+        build(self.out, **{**settings, **options})
+
+    def refused(self, pattern, mode="descriptor", **options):
+        self.build(**options)
+        with self.assertRaisesRegex(check.CheckError, pattern):
+            getattr(check, f"check_{mode}")("rc", self.out)
+
+    def test_an_rc_build_passes_and_is_named_from_its_tag_and_revision(self):
+        self.build()
+        check.check_descriptor("rc", self.out)
+        check.check_provenance("rc", self.out)
+        expected = f"omarchy-mac-4.5.0-rc2-r1-2026.09.25-{package_set(CHANNEL_PACKAGES)[:12]}"
+        self.assertEqual(check.image_name("rc", self.out), expected)
+        self.assertRegex(expected, check.RELEASE_IMAGE_NAME)
+        result = subprocess.run([sys.executable, str(ROOT / "bin/mac-image-check"), "name", "rc", str(self.out)],
+                                capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout), (0, f"{expected}\n"))
+
+    def test_a_final_tag_is_named_apart_on_the_rc_lane(self):
+        sha = "0123456789ab" + "0" * 52
+        rc = check.release_image_name("rc", "v4.5.0", "1", "2026.11.04", sha)
+        self.assertEqual(rc, "omarchy-mac-4.5.0-rc-r1-2026.11.04-0123456789ab")
+        self.assertRegex(rc, check.RELEASE_IMAGE_NAME)
+        self.assertEqual(check.release_image_name("stable", "v4.5.0", "1", "2026.11.04", sha),
+                         "omarchy-mac-4.5.0-r1-2026.11.04-0123456789ab")
+
+    def test_a_respin_takes_the_next_revision_and_keeps_its_bytes_out_of_the_name(self):
+        self.inputs["mac_revision"] = "2"
+        self.build(grow={"esp/limine.conf": 1})
+        self.assertEqual(check.image_name("rc", self.out),
+                         f"omarchy-mac-4.5.0-rc2-r2-2026.09.25-{package_set(CHANNEL_PACKAGES)[:12]}")
+
+    def test_image_must_name_the_tag_and_revision_the_inputs_pin(self):
+        self.refused("IMAGE does not name release_tag once",
+                     image_edit=lambda lines: [l for l in lines if not l.startswith("release_tag=")])
+        self.refused("IMAGE release_tag does not match the inputs record",
+                     image_edit=lambda lines: [l.replace("v4.5.0-rc2", "v4.5.0-rc3") for l in lines])
+        self.refused("IMAGE mac_revision does not match PROVENANCE",
+                     provenance_edit=lambda lines: [l.replace("input.mac_revision=1", "input.mac_revision=2") for l in lines])
+
+    def test_an_edge_image_names_no_release(self):
+        out = Path(self.tmp.name) / "edge"
+        out.mkdir()
+        build(out, packages=CHANNEL_PACKAGES, candidates=CHANNEL_PACKAGES[:2], pin="", sources=(("omarchy-mac", "b" * 40),),
+              recovery_app=self.recovery, inputs=dict(CHANNEL_INPUTS, recovery_app_manifest_sha256=self.inputs[
+                  "recovery_app_manifest_sha256"]),
+              image_edit=lambda lines: lines[:-1] + ["release_tag=v4.5.0-rc2", "mac_revision=1", lines[-1]])
+        with self.assertRaisesRegex(check.CheckError, "an edge IMAGE names no release"):
+            check.check_descriptor("edge", out)
+
+    def test_the_receipt_must_name_this_build(self):
+        def receipt(**changes):
+            return lambda report: report["install_receipt"].update(changes)
+        for changes, pattern in (({"release_tag": "v4.5.0-rc3"}, "the install receipt's release_tag does not match"),
+                                 ({"mac_revision": "2"}, "the install receipt's mac_revision does not match"),
+                                 ({"lane": "edge"}, "the install receipt's lane does not match"),
+                                 ({"image": "omarchy-mac-4.5.0-rc2-r1-2026.09.26-" + "0" * 12},
+                                  "the install receipt names the image omarchy-mac-4.5.0-rc2-r1-2026.09.26"),
+                                 ({"package_set_sha256": "0" * 64},
+                                  "the install receipt's package_set_sha256 does not match")):
+            with self.subTest(changes=changes):
+                self.refused(pattern, mode="provenance", report_edit=receipt(**changes))
+        self.refused("INSPECTION records no install receipt", mode="provenance",
+                     report_edit=lambda report: report.pop("install_receipt"))
+
+    def test_an_edge_build_carries_no_receipt(self):
+        out = Path(self.tmp.name) / "edge"
+        out.mkdir()
+        build(out, packages=CHANNEL_PACKAGES, candidates=CHANNEL_PACKAGES[:2], pin="", sources=(("omarchy-mac", "b" * 40),),
+              recovery_app=self.recovery, inputs=dict(CHANNEL_INPUTS, recovery_app_manifest_sha256=self.inputs[
+                  "recovery_app_manifest_sha256"]),
+              report_edit=lambda report: report.update(install_receipt={"lane": "edge"}))
+        with self.assertRaisesRegex(check.CheckError, "an edge image carries no install receipt"):
+            check.check_provenance("edge", out)
+
+    def test_the_release_name_pattern(self):
+        for name, matches in (("omarchy-mac-4.5.0-rc2-r1-2026.10.28-71656b684cbe", True),
+                              ("omarchy-mac-4.5.0-r3-2026.10.28-71656b684cbe", True),
+                              ("omarchy-mac-4.5.0-rc2-r0-2026.10.28-71656b684cbe", False),
+                              ("omarchy-mac-v4.5.0-rc2-r1-2026.10.28-71656b684cbe", False),
+                              ("omarchy-mac-4.5.0-rc2-r1-2026.10.28-71656b684cbe-0123456789ab", False),
+                              ("omarchy-mac-edge-2026.10.28-71656b684cbe-0123456789ab", False)):
+            with self.subTest(name):
+                self.assertEqual(check.RELEASE_IMAGE_NAME.fullmatch(name) is not None, matches)
+
+
 class BuildDirectoryTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -363,8 +584,25 @@ class BuildDirectoryTest(unittest.TestCase):
         with self.assertRaisesRegex(check.CheckError, "only a public image"):
             check.image_name("edge", self.out)
 
+    def test_an_edge_stage1_source_is_recorded_and_never_installed(self):
+        # An edge set's m1n1-aurora: carried for the Neo's raw Stage 1 beside the installed aura.
+        source = "stage1_source=m1n1-aurora|1.6.1.aurora23-4|m1n1-aurora-1.6.1.aurora23-4-aarch64.pkg.tar.zst|" + "e" * 64
+        build(self.out, provenance_edit=lambda lines: lines + [source])
+        check.check_provenance("edge", self.out)
+        installed = PACKAGES[0][0]
+        for lines, message in (([source, source], "malformed Stage 1 source"),
+                               ([source.rsplit("|", 1)[0] + "|bad"], "malformed Stage 1 source"),
+                               ([source.replace("m1n1-aurora|", f"{installed}|", 1)],
+                                f"installs {installed}, which the set carries only for its raw Stage 1")):
+            with self.subTest(message=message):
+                shutil.rmtree(self.out)
+                self.out.mkdir()
+                build(self.out, provenance_edit=lambda base, extra=lines: base + extra)
+                with self.assertRaisesRegex(check.CheckError, message):
+                    check.check_provenance("edge", self.out)
+
     def test_a_candidate_installed_from_another_repository(self):
-        packages = [PACKAGES[0], ("uboot-aurora", "2026.07-1", "asahi-alarm", PACKAGES[1][3], PACKAGES[1][4]), PACKAGES[2]]
+        packages = [PACKAGES[0], ("uboot-aurora", "2026.07-1", "extra", PACKAGES[1][3], PACKAGES[1][4]), PACKAGES[2]]
         build(self.out, packages=packages)
         with self.assertRaisesRegex(check.CheckError, "uboot-aurora from the candidate set"):
             check.check_provenance("edge", self.out)
@@ -677,7 +915,7 @@ class BootTreeTest(unittest.TestCase):
 class SyncDatabasesTest(unittest.TestCase):
     """First boot resolves packages offline from the sync databases the image keeps."""
 
-    REPOSITORIES = ("omarchy", "asahi-alarm", "core", "extra", "alarm", "aur")
+    REPOSITORIES = ("omarchy", "core", "extra", "alarm", "aur")
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
@@ -714,6 +952,52 @@ class SyncDatabasesTest(unittest.TestCase):
                 edit()
                 with self.assertRaisesRegex(check.CheckError, message):
                     check.check_sync_databases(self.root)
+
+
+class ImagePackagesTest(unittest.TestCase):
+    def test_an_image_needs_the_aurora_tools(self):
+        packages = set(check.IMAGE_PACKAGES)
+        self.assertEqual(check.missing_image_packages(packages), [])
+        self.assertEqual(check.missing_image_packages(packages - {"aurora-scripts", "aurora-fwextract"}),
+                         ["aurora-fwextract", "aurora-scripts"])
+
+    def test_an_older_image_carries_the_asahi_names(self):
+        packages = set(check.IMAGE_PACKAGES) - {"aurora-scripts", "aurora-fwextract"} | {"asahi-scripts", "asahi-fwextract"}
+        self.assertEqual(check.missing_image_packages(packages), [])
+
+
+class EspGeneratorTest(unittest.TestCase):
+    """fstab's shared IDs are only safe with the generator in place (#219)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.installed = self.root / check.ESP_GENERATOR
+        self.installed.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / "builder/omarchy-esp-generator", self.installed)
+        self.installed.chmod(0o755)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_builder_generator_passes(self):
+        check.check_esp_generator(self.root)
+
+    def test_a_missing_generator_is_refused(self):
+        self.installed.unlink()
+        with self.assertRaisesRegex(check.CheckError, "is missing"):
+            check.check_esp_generator(self.root)
+
+    def test_a_generator_that_does_not_run_is_refused(self):
+        self.installed.chmod(0o644)
+        with self.assertRaisesRegex(check.CheckError, "not mode 0755"):
+            check.check_esp_generator(self.root)
+
+    def test_another_generator_is_refused(self):
+        self.installed.write_bytes(self.installed.read_bytes() + b"# changed\n")
+        with self.assertRaisesRegex(check.CheckError, "is not builder/omarchy-esp-generator"):
+            check.check_esp_generator(self.root)
+
 
 if __name__ == "__main__":
     unittest.main()

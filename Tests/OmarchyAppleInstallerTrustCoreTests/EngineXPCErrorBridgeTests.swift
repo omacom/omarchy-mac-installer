@@ -49,7 +49,8 @@
         notice: EngineFailureNotice(
           reason: .approvedSpaceChanged, exitStatus: 1, diskUnchanged: true,
           summary: "omarchy_execution.ExecutionAdmissionError: approved extent changed"),
-        redactedStandardErrorTail: "TAIL-THAT-MUST-STAY-IN-THE-HELPER"
+        redactedStandardErrorTail: "TAIL-THAT-MUST-STAY-IN-THE-HELPER",
+        redactedStandardOutputTail: "STDOUT-THAT-MUST-STAY-IN-THE-HELPER"
       )
       let bridged = EngineXPCErrorBridge.serviceError(
         for: PinnedAsahiEngineExecutionError.engineFailed(report))
@@ -63,6 +64,7 @@
           EngineXPCErrorBridge.summaryKey,
         ])
       XCTAssertFalse("\(bridged.userInfo)".contains("TAIL-THAT-MUST-STAY"))
+      XCTAssertFalse("\(bridged.userInfo)".contains("STDOUT-THAT-MUST-STAY"))
 
       // NSXPCConnection moves NSError through secure coding.
       let archived = try NSKeyedArchiver.archivedData(

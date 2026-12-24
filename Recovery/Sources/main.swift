@@ -1,6 +1,5 @@
 import AppKit
 import CoreServices
-import SwiftUI
 
 // Explicit macOS previews simulate the flow; enrollment requires paired 1TR.
 // Credentials stay in memory and never enter command arguments or logs.
@@ -8,40 +7,58 @@ enum Stage: Int, CaseIterable {
   case welcome, installing, account, complete
 }
 
-final class InstallerModel: ObservableObject {
+final class InstallerModel {
+  var onChange: (() -> Void)?
+  private func changed() { onChange?() }
   let recoveryInterface =
     CommandLine.arguments.contains("--recovery-preview")
     || (!RecoveryActions.isPreview && RecoveryActions.recovering)
-  @Published var stage: Stage = .welcome
-  @Published var password = ""
-  @Published var authorizationOwner: RecoveryOwner?
-  @Published var authorizationUsesSourceOwner = false
-  @Published var progress = 0.0
-  @Published var currentOperation = "Preparing installation"
-  @Published var machoBootMode = false {
-    didSet {
-      if !machoBootMode { nestedVirtualization = false }
-    }
-  }
-  @Published var nestedVirtualization = false
-  @Published var operations: [String] = []
-  @Published var failure: String?
-  @Published var environmentIssue: EnrollmentGateIssue?
-  @Published var checkingEnvironment = false
-  @Published var debugEnabled = false
-  @Published var proxyEnabled = false
-  @Published var accountUsername = ""
-  @Published var accountPassword = ""
-  @Published var accountConfirmation = ""
-  @Published var accountAlreadyStarted = false
-  @Published var creatingAccount = false
-  @Published var restartingWithoutAccount = false
-  @Published var accountNeedsAuthorization = false
+  var stage: Stage = .welcome { didSet { changed() } }
+  var password = "" { didSet { changed() } }
+  var authorizationOwner: RecoveryOwner? { didSet { changed() } }
+  var authorizationUsesSourceOwner = false { didSet { changed() } }
+  /// The first screen asks for the password to install, or to repair the
+  /// startup disk after a wrong-Recovery issue.
+  var authorizationPurpose = AuthorizationPrompt.Purpose.install { didSet { changed() } }
+  var authorizationRejection: String? { didSet { changed() } }
+  var progress = 0.0 { didSet { changed() } }
+  var currentOperation = "Preparing installation" { didSet { changed() } }
+  var operations: [String] = [] { didSet { changed() } }
+  var failure: String? { didSet { changed() } }
+  var environmentIssue: EnrollmentGateIssue? { didSet { changed() } }
+  var checkingEnvironment = false { didSet { changed() } }
+  var debugEnabled = false { didSet { changed() } }
+  var proxyEnabled = false { didSet { changed() } }
+  var accountUsername = "" { didSet { changed() } }
+  var accountPassword = "" { didSet { changed() } }
+  var accountConfirmation = "" { didSet { changed() } }
+  var accountAlreadyStarted = false { didSet { changed() } }
+  var creatingAccount = false { didSet { changed() } }
+  var restartingWithoutAccount = false { didSet { changed() } }
+  var restartingCompletedSetup = false { didSet { changed() } }
+  var accountNeedsAuthorization = false { didSet { changed() } }
+  /// The recovery account has not been started and stays optional: the
+  /// finished screen restarts straight away and only opens the account form
+  /// when the person holds Shift or chooses Utilities → Create Recovery Account….
+  var accountOffered = false { didSet { changed() } }
+  var previewNotice: (title: String, message: String)? { didSet { changed() } }
   private var checkingAccount = false
   private var awaitingStartupDiskReturn = false
+  private var returnStageAfterRepair: Stage = .welcome
+
+  private func errorMessage(for error: Error) -> String {
+    if let issue = error as? EnrollmentGateIssue {
+      return issue.message(
+        volumePath: RecoveryActions.volume.path,
+        volumeName: RecoveryActions.volumeName,
+        systemUUID: RecoveryActions.systemUUID,
+        hasSetupLauncher: RecoveryActions.hasVerifiedSetupLauncher)
+    }
+    return error.localizedDescription
+  }
 
   var canCreateAccount: Bool {
-    !creatingAccount && !restartingWithoutAccount
+    !creatingAccount && !restartingWithoutAccount && !checkingEnvironment
       && RecoveryAccountInstaller.validName(accountUsername)
       && !accountPassword.isEmpty && accountPassword == accountConfirmation
       && (try? RecoveryAccountInstaller.validatePassword(Data(accountPassword.utf8))) != nil
@@ -50,13 +67,34 @@ final class InstallerModel: ObservableObject {
   private func showAccountStep(_ record: RecoveryAccountRecord?, required: Bool = true) {
     accountUsername = record?.username ?? ""
     accountAlreadyStarted = record != nil
-    accountNeedsAuthorization = required && record?.phase != "finalized"
+    accountNeedsAuthorization = required && record != nil && record?.phase != "finalized"
     accountPassword = ""
     accountConfirmation = ""
-    stage =
-      !required
-        || record?.phase == "finalized"
-      ? .complete : .account
+    // An account that was started resumes on its form; one never started is
+    // only offered from the finished screen.
+    accountOffered = required && record == nil
+    stage = accountNeedsAuthorization ? .account : .complete
+  }
+
+  /// The finished screen can still open the optional account form.
+  var canShowRecoveryAccountForm: Bool {
+    stage == .complete && accountOffered && !restartingWithoutAccount && !checkingEnvironment
+  }
+
+  func showRecoveryAccountForm() {
+    guard canShowRecoveryAccountForm else { return }
+    stage = .account
+  }
+
+  func returnToCompletion() {
+    guard stage == .account, accountOffered, !creatingAccount, !restartingWithoutAccount,
+      !checkingEnvironment
+    else {
+      return
+    }
+    accountPassword = ""
+    accountConfirmation = ""
+    stage = .complete
   }
 
   func resumeAccountSetup() {
@@ -96,6 +134,9 @@ final class InstallerModel: ObservableObject {
     creatingAccount = true
     if RecoveryActions.isPreview {
       creatingAccount = false
+      accountAlreadyStarted = true
+      accountNeedsAuthorization = true
+      accountOffered = false
       stage = .complete
       return
     }
@@ -110,30 +151,37 @@ final class InstallerModel: ObservableObject {
           self.creatingAccount = false
           self.accountAlreadyStarted = true
           self.accountNeedsAuthorization = record.phase != "finalized"
+          self.accountOffered = false
           self.stage = .complete
         }
       } catch {
-        InstallerLog.shared.append("Recovery account setup failed: " + error.localizedDescription)
+        InstallerLog.shared.append(
+          "Recovery account setup failed: " + self.errorMessage(for: error))
         DispatchQueue.main.async {
           self.creatingAccount = false
-          self.failure = error.localizedDescription
+          if let issue = error as? EnrollmentGateIssue {
+            self.environmentIssue = issue
+          } else {
+            self.failure = error.localizedDescription
+          }
         }
       }
     }
   }
 
   func skipRecoveryAccountAndRestart() {
-    guard stage == .account, !creatingAccount, !restartingWithoutAccount, !checkingAccount else {
+    guard stage == .account || (stage == .complete && accountOffered), !creatingAccount,
+      !restartingWithoutAccount, !checkingAccount, !checkingEnvironment
+    else {
       return
     }
     accountPassword = ""
     accountConfirmation = ""
     if RecoveryActions.isPreview {
-      let alert = NSAlert()
-      alert.messageText = "Restart simulated"
-      alert.informativeText =
+      previewNotice = (
+        "Restart simulated",
         "Recovery account setup is deferred. This preview does not restart your Mac."
-      alert.runModal()
+      )
       return
     }
     restartingWithoutAccount = true
@@ -195,7 +243,7 @@ final class InstallerModel: ObservableObject {
           ready()
         }
       } catch {
-        InstallerLog.shared.append("Recovery preflight failed: " + error.localizedDescription)
+        InstallerLog.shared.append("Recovery preflight failed: " + self.errorMessage(for: error))
         DispatchQueue.main.async {
           self.checkingEnvironment = false
           self.password.removeAll(keepingCapacity: false)
@@ -209,7 +257,65 @@ final class InstallerModel: ObservableObject {
     }
   }
 
-  func repairRecoveryBoot(password: String? = nil, needsPassword: @escaping () -> Void) {
+  var authorizationPrompt: AuthorizationPrompt {
+    AuthorizationPrompt(
+      purpose: authorizationPurpose,
+      owner: RecoveryActions.inRecovery
+        ? (authorizationOwner?.username ?? "the volume owner") : NSUserName(),
+      // Outside Recovery the preview asks for the current macOS user, like the
+      // original-owner bootstrap does.
+      macOSOwner: !RecoveryActions.inRecovery || authorizationUsesSourceOwner,
+      rejection: authorizationRejection)
+  }
+
+  /// The first screen asks for a password, except Repair startup's Restore screen.
+  var asksForAuthorization: Bool { !recoveryInterface || authorizationPurpose == .repair }
+
+  var canAuthorize: Bool { stage == .welcome && asksForAuthorization && !checkingEnvironment }
+
+  /// Submits the password typed on the first screen. Installing rechecks the
+  /// Recovery environment first, as the old Continue button did.
+  func authorize(with credential: String) {
+    guard canAuthorize, !credential.isEmpty else { return }
+    authorizationRejection = nil
+    if authorizationPurpose == .repair {
+      repairRecoveryBoot(password: credential) { [weak self] rejection in
+        self?.requestRepairPassword(rejection)
+      }
+      return
+    }
+    checkEnrollmentEnvironment { [weak self] in
+      guard let self else { return }
+      self.password = credential
+      self.startDemo { [weak self] rejection in self?.authorizationRejection = rejection }
+    }
+  }
+
+  /// Set Startup Disk and Shut Down; the first screen asks for the owner's
+  /// password only if selecting the startup disk needs it.
+  func repairStartupDisk() {
+    repairRecoveryBoot { [weak self] rejection in self?.requestRepairPassword(rejection) }
+  }
+
+  private func requestRepairPassword(_ rejection: String?) {
+    if authorizationPurpose != .repair {
+      returnStageAfterRepair = stage
+    }
+    authorizationPurpose = .repair
+    authorizationRejection = rejection
+    stage = .welcome
+  }
+
+  func cancelStartupDiskRepair() {
+    guard authorizationPurpose == .repair, !checkingEnvironment else { return }
+    authorizationPurpose = .install
+    authorizationRejection = nil
+    stage = returnStageAfterRepair
+    returnStageAfterRepair = .welcome
+  }
+
+  /// `needsPassword` receives the reason when a password was refused.
+  func repairRecoveryBoot(password: String? = nil, needsPassword: @escaping (String?) -> Void) {
     guard !checkingEnvironment else { return }
     checkingEnvironment = true
     let previousOwner = authorizationOwner
@@ -219,24 +325,30 @@ final class InstallerModel: ObservableObject {
           password: password, owner: previousOwner)
         let owner = complete ? nil : try RecoveryActions.resolveOwner()
         DispatchQueue.main.async {
-          self.checkingEnvironment = false
           if !complete {
+            self.checkingEnvironment = false
             self.authorizationOwner = owner
-            needsPassword()
+            needsPassword(nil)
           }
         }
       } catch {
         DispatchQueue.main.async {
           self.checkingEnvironment = false
-          self.failure = error.localizedDescription
+          if error is RecoveryPasswordRejected {
+            needsPassword(error.localizedDescription)
+          } else {
+            self.failure = error.localizedDescription
+          }
         }
       }
     }
   }
 
   private var installationTask: Task<Void, Never>?
+  /// The mode the engine recorded for this Mac's chip; raw when unreadable,
+  /// which install() then refuses against the configuration.
   var bootSelection: BootSelection {
-    BootSelection(machoEnabled: machoBootMode, nestedVirtualization: nestedVirtualization)
+    BootSelection(mode: (try? RecoveryActions.configuration.get())?.mode ?? .raw)
   }
 
   var steps: [String] {
@@ -284,7 +396,8 @@ final class InstallerModel: ObservableObject {
     }
   }
 
-  func startDemo() {
+  /// `passwordRejected` asks for the password again instead of reporting a failure.
+  func startDemo(passwordRejected: ((String) -> Void)? = nil) {
     guard RecoveryActions.isPreview || RecoveryActions.inRecovery else {
       password.removeAll(keepingCapacity: false)
       environmentIssue = .notRecovery
@@ -314,14 +427,15 @@ final class InstallerModel: ObservableObject {
           let account = try RecoveryActions.recoveryAccount()
           DispatchQueue.main.async { self.showAccountStep(account) }
         } catch {
-          InstallerLog.shared.append("Setup failed: " + error.localizedDescription)
+          InstallerLog.shared.append("Setup failed: " + self.errorMessage(for: error))
           DispatchQueue.main.async {
             if let issue = error as? EnrollmentGateIssue {
               self.environmentIssue = issue
-            } else {
+            } else if !(error is RecoveryPasswordRejected) || passwordRejected == nil {
               self.failure = error.localizedDescription
             }
             self.stage = .welcome
+            if error is RecoveryPasswordRejected { passwordRejected?(error.localizedDescription) }
           }
         }
       }
@@ -344,19 +458,53 @@ final class InstallerModel: ObservableObject {
         }
         self.operations.append("\(step) — simulated")
       }
-      self.stage = self.recoveryInterface ? .complete : .account
+      self.accountOffered = !self.recoveryInterface
+      self.stage = .complete
     }
   }
 
-  func openStartupDisk() {
-    if RecoveryActions.isPreview {
-      let alert = NSAlert()
-      alert.messageText = "Choose your startup disk"
-      alert.informativeText =
-        "In Recovery, this opens Startup Disk. Select \(DestinationVolume.name), click Restart, and authorize your recovery account when asked."
-      alert.runModal()
+  func finishSetup() {
+    guard !checkingEnvironment else { return }
+    if !accountNeedsAuthorization {
+      if RecoveryActions.isPreview {
+        previewNotice = ("Restart simulated", "This preview does not restart your Mac.")
+        return
+      }
+      guard !restartingCompletedSetup else { return }
+      restartingCompletedSetup = true
+      DispatchQueue.global(qos: .userInitiated).async {
+        do {
+          guard try RecoveryActions.targetIsDefaultBoot() else {
+            InstallerLog.shared.append(
+              "This installation is not the startup disk. Opening Startup Disk.")
+            DispatchQueue.main.async {
+              self.restartingCompletedSetup = false
+              self.openStartupDisk()
+            }
+            return
+          }
+          try RecoveryActions.restartCompletedSetup()
+        } catch {
+          InstallerLog.shared.append("Restart failed: " + error.localizedDescription)
+          DispatchQueue.main.async {
+            self.restartingCompletedSetup = false
+            self.failure = error.localizedDescription
+          }
+        }
+      }
       return
     }
+    if RecoveryActions.isPreview {
+      previewNotice = (
+        "Choose your startup disk",
+        "In Recovery, this opens Startup Disk. Select \(RecoveryActions.volumeName), click Restart, and authorize your recovery account when asked."
+      )
+      return
+    }
+    openStartupDisk()
+  }
+
+  private func openStartupDisk() {
     guard RecoveryActions.inRecovery else {
       environmentIssue = .notRecovery
       return
@@ -386,514 +534,11 @@ final class InstallerModel: ObservableObject {
   }
 }
 
-enum DestinationVolume {
-  static let url = RecoveryActions.volume
-  static let name = RecoveryActions.volumeName
-  static let icon: NSImage = {
-    // Read the actual custom volume icon without synchronously asking
-    // LaunchServices/IconServices while Recovery is launching this app.
-    if let image = NSImage(contentsOf: url.appendingPathComponent(".VolumeIcon.icns")) {
-      return image
-    }
-    if let bundled = Bundle.main.url(forResource: "OmarchyVolumeIcon", withExtension: "png"),
-      let image = NSImage(contentsOf: bundled)
-    {
-      return image
-    }
-    return NSImage(systemSymbolName: "internaldrive", accessibilityDescription: "Startup volume")
-      ?? NSImage(size: NSSize(width: 96, height: 96))
-  }()
-}
-
-enum InstallerSheet: String, Identifiable {
-  case authorization, advanced, details
-  var id: String { rawValue }
-}
-
-struct NestedVirtualizationInfo: View {
-  @State private var isPresented = false
-  private let explanation =
-    "Enables KVM support and recursive nested virtualization. Normal OS operations may incur up to a 20% performance hit."
-
-  var body: some View {
-    Button {
-      isPresented = true
-    } label: {
-      Image(systemName: "info.circle")
-        .font(OmarchyTheme.mono(13))
-        .foregroundColor(OmarchyTheme.secondaryText)
-        .frame(width: 24, height: 24)
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .onHover { hovering in
-      if hovering { isPresented = true }
-    }
-    .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-      Text(explanation)
-        .font(OmarchyTheme.mono(12))
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(14)
-        .frame(width: 280)
-    }
-    .accessibilityLabel("About nested virtualization")
-    .accessibilityHint(explanation)
-  }
-}
-
-struct InstallerView: View {
-  @ObservedObject var model: InstallerModel
-  @ObservedObject private var log = InstallerLog.shared
-  @FocusState private var passwordFocused: Bool
-  @FocusState private var accountField: AccountField?
-  private enum AccountField: Hashable { case username, password, confirmation }
-  @State private var activeSheet: InstallerSheet?
-  @State private var authorizingRecoveryRepair = false
-  @State private var copyingLog = false
-
-  private var title: String {
-    switch model.stage {
-    case .welcome: return model.recoveryInterface ? "Repair startup" : "Finish setup"
-    case .installing:
-      return model.recoveryInterface ? "Restoring startup software" : "Setting up Omarchy"
-    case .account:
-      return model.accountAlreadyStarted ? "Resume recovery setup" : "Create a recovery account"
-    case .complete:
-      if model.accountNeedsAuthorization { return "Authorize recovery account" }
-      return model.recoveryInterface ? "Recovery complete" : "Installation complete"
-    }
-  }
-
-  var body: some View {
-    VStack(spacing: 0) {
-      OmarchyWordmark()
-        .frame(width: 400, height: 94)
-        .padding(.top, 72)
-        .padding(.bottom, 28)
-      Text(title)
-        .font(OmarchyTheme.title)
-        .foregroundColor(OmarchyTheme.text)
-        .frame(width: model.stage == .account ? 380 : nil, alignment: .leading)
-        .padding(.bottom, 24)
-        .accessibilityAddTraits(.isHeader)
-
-      Group {
-        switch model.stage {
-        case .welcome: welcome
-        case .installing: installing
-        case .account: account
-        case .complete: complete
-        }
-      }
-      .frame(maxWidth: 510)
-      .frame(height: model.stage == .account ? 288 : 244, alignment: .top)
-      Spacer(minLength: 12)
-
-      Group {
-        if model.stage == .welcome {
-          HStack(spacing: 5) {
-            Text("Made with")
-            Image(systemName: "heart.fill")
-              .font(OmarchyTheme.mono(10))
-              .foregroundColor(OmarchyTheme.danger)
-            Text("by")
-            Text("Aurora Silicon")
-          }
-          .font(OmarchyTheme.detail)
-          .foregroundColor(OmarchyTheme.secondaryText)
-          .accessibilityElement(children: .ignore)
-          .accessibilityLabel("Made with love by Aurora Silicon")
-        } else {
-          Color.clear.accessibilityHidden(true)
-        }
-      }
-      .frame(height: 24)
-      .padding(.bottom, 10)
-
-      ZStack {
-        navigation
-        HStack {
-          Spacer()
-          if model.stage == .welcome && !model.recoveryInterface {
-            Button {
-              activeSheet = .advanced
-            } label: {
-              Image(systemName: "slider.horizontal.3")
-                .font(OmarchyTheme.mono(17))
-                .frame(width: 32, height: 32)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundColor(OmarchyTheme.secondaryText)
-            .help("Advanced Options")
-            .accessibilityLabel("Advanced Options")
-          }
-          if model.stage != .welcome || !log.text.isEmpty {
-            Button("Show details") { activeSheet = .details }
-              .buttonStyle(.plain)
-              .font(OmarchyTheme.mono(12))
-              .foregroundColor(OmarchyTheme.secondaryText)
-          }
-        }
-      }
-      .padding(.horizontal, 32)
-      .frame(height: 72)
-      .padding(.bottom, 10)
-    }
-    .frame(width: 780, height: 660)
-    .background(OmarchyTheme.window)
-    .foregroundColor(OmarchyTheme.text)
-    .tint(OmarchyTheme.accent)
-    .preferredColorScheme(.dark)
-    .ignoresSafeArea()
-    .alert(
-      model.environmentIssue?.title ?? "Setup could not finish",
-      isPresented: Binding(
-        get: { model.environmentIssue != nil || model.failure != nil },
-        set: {
-          if !$0 {
-            model.environmentIssue = nil
-            model.failure = nil
-          }
-        })
-    ) {
-      if model.environmentIssue?.canRepairStartupSelection == true {
-        Button("Set Startup Disk and Shut Down") {
-          model.environmentIssue = nil
-          model.repairRecoveryBoot {
-            authorizingRecoveryRepair = true
-            activeSheet = .authorization
-          }
-        }
-        Button("Cancel", role: .cancel) { model.environmentIssue = nil }
-      } else {
-        Button("Show details") {
-          model.environmentIssue = nil
-          model.failure = nil
-          activeSheet = .details
-        }
-        Button("OK") {
-          model.environmentIssue = nil
-          model.failure = nil
-        }
-      }
-    } message: {
-      Text(model.environmentIssue?.message ?? model.failure ?? "")
-    }
-    .sheet(item: $activeSheet) { sheet in
-      switch sheet {
-      case .authorization: authorization
-      case .advanced: advancedOptions
-      case .details: details
-      }
-    }
-  }
-
-  private var welcome: some View {
-    VStack(spacing: 8) {
-      Text(
-        model.recoveryInterface
-          ? "Restore the startup software for your Mac." : "Finish setting up Omarchy on your Mac."
-      )
-      .font(OmarchyTheme.mono(15)).foregroundColor(OmarchyTheme.secondaryText)
-      Text(
-        model.recoveryInterface
-          ? "Use the saved recovery files to repair your\nstartup software."
-          : "The final step installs the startup software for your\nselected Omarchy volume."
-      )
-      .font(OmarchyTheme.mono(13)).foregroundColor(OmarchyTheme.secondaryText)
-      .multilineTextAlignment(.center).lineSpacing(4)
-      .padding(.top, 4)
-      VStack(spacing: 13) {
-        Image(nsImage: DestinationVolume.icon)
-          .resizable()
-          .interpolation(.high)
-          .scaledToFit()
-          .frame(width: 96, height: 96)
-          .accessibilityHidden(true)
-        Text(DestinationVolume.name)
-          .font(OmarchyTheme.mono(14, .medium))
-          .lineLimit(1)
-      }
-      .padding(.top, 32)
-      .accessibilityElement(children: .combine)
-      .accessibilityLabel("Selected startup volume: \(DestinationVolume.name)")
-    }
-  }
-
-  private var authorization: some View {
-    VStack(alignment: .leading, spacing: 20) {
-      VStack(alignment: .leading, spacing: 5) {
-        Text(authorizingRecoveryRepair ? "Authorize startup disk" : "Authorize installation")
-          .font(OmarchyTheme.mono(17, .semibold))
-        Text(
-          "Enter password for \(RecoveryActions.inRecovery ? (model.authorizationOwner?.username ?? "the volume owner") : NSUserName())"
-        )
-        .font(OmarchyTheme.mono(12)).foregroundColor(OmarchyTheme.secondaryText)
-        if !authorizingRecoveryRepair {
-          Text(
-            model.authorizationUsesSourceOwner
-              ? "Use your existing macOS owner’s password to set up Omarchy. Your macOS security settings are unaffected."
-              : "Use your Omarchy installation’s credentials to adjust its security settings. The security of your macOS installations is unaffected."
-          )
-          .font(OmarchyTheme.mono(12)).foregroundColor(OmarchyTheme.secondaryText)
-          .fixedSize(horizontal: false, vertical: true)
-          .padding(.top, 8)
-          if RecoveryActions.allowsCustomBootArguments {
-            Text("Omarchy will also allow custom Aura boot arguments, including USB proxy mode.")
-              .font(OmarchyTheme.mono(12)).foregroundColor(OmarchyTheme.secondaryText)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-        }
-      }
-      SecureField("Password", text: $model.password)
-        .textFieldStyle(.roundedBorder)
-        .focused($passwordFocused)
-        .onSubmit { authorize() }
-        .accessibilityLabel("Password")
-      HStack(spacing: 10) {
-        Spacer()
-        Button("Cancel") {
-          model.password.removeAll(keepingCapacity: false)
-          activeSheet = nil
-        }
-        .keyboardShortcut(.cancelAction)
-        Button(authorizingRecoveryRepair ? "Shut Down" : "Install") { authorize() }
-          .keyboardShortcut(.defaultAction)
-          .disabled(model.password.isEmpty)
-      }
-    }
-    .padding(28)
-    .frame(width: 410)
-    .onAppear { passwordFocused = true }
-    .onDisappear { model.password.removeAll(keepingCapacity: false) }
-  }
-
-  private func authorize() {
-    guard !model.password.isEmpty else { return }
-    if authorizingRecoveryRepair {
-      let credential = model.password
-      model.password.removeAll(keepingCapacity: false)
-      activeSheet = nil
-      model.repairRecoveryBoot(password: credential) {
-        activeSheet = .authorization
-      }
-    } else {
-      model.startDemo()
-      activeSheet = nil
-    }
-  }
-
-  private var advancedOptions: some View {
-    VStack(alignment: .leading, spacing: 26) {
-      Text("Advanced Options")
-        .font(OmarchyTheme.mono(19, .semibold))
-      Toggle("Enable Mach-O Boot Mode", isOn: $model.machoBootMode)
-        .toggleStyle(.checkbox)
-        .disabled(!RecoveryActions.supportsMachO)
-      HStack(spacing: 8) {
-        Toggle("Enable Nested Virtualization", isOn: $model.nestedVirtualization)
-          .toggleStyle(.checkbox)
-          .fixedSize()
-          .disabled(!RecoveryActions.supportsMachO || !model.machoBootMode)
-        NestedVirtualizationInfo()
-        Spacer(minLength: 0)
-      }
-      HStack {
-        Spacer()
-        Button("Done") { activeSheet = nil }
-          .keyboardShortcut(.defaultAction)
-      }
-    }
-    .padding(28)
-    .frame(width: 430)
-  }
-
-  private var installing: some View {
-    VStack(spacing: 14) {
-      Text("\(model.recoveryInterface ? "Restoring" : "Setting up") \(DestinationVolume.name)")
-        .font(OmarchyTheme.mono(14)).foregroundColor(OmarchyTheme.secondaryText)
-      ProgressView(value: model.progress)
-        .progressViewStyle(.linear)
-        .frame(width: 380).padding(.top, 12)
-      Text(model.currentOperation + "…")
-        .font(OmarchyTheme.mono(12)).foregroundColor(OmarchyTheme.secondaryText)
-        .accessibilityLabel("Simulating: \(model.currentOperation)")
-    }
-  }
-
-  private var complete: some View {
-    VStack(spacing: 16) {
-      Text(
-        model.accountNeedsAuthorization
-          ? "\(DestinationVolume.name) is ready for authorization."
-          : "\(DestinationVolume.name) is ready to start."
-      )
-      .font(OmarchyTheme.mono(15))
-      .foregroundColor(OmarchyTheme.secondaryText)
-      Image(nsImage: DestinationVolume.icon)
-        .resizable()
-        .interpolation(.high)
-        .scaledToFit()
-        .frame(width: 96, height: 96)
-        .padding(.vertical, 12)
-        .accessibilityHidden(true)
-      VStack(spacing: 8) {
-        Text("Select “\(DestinationVolume.name)”, click “Restart…”, then “Authorize Users…”.")
-        Text(
-          "Enter the credentials for your macOS account and the recovery account you just created."
-        )
-        .foregroundColor(OmarchyTheme.secondaryText)
-      }
-      .font(OmarchyTheme.mono(12))
-      .multilineTextAlignment(.center)
-    }
-  }
-
-  private var account: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Text(
-        model.accountAlreadyStarted
-          ? "Verify your recovery account’s password to resume authorization.\n\nYour Linux login is separate."
-          : "Create a separate recovery account for your Linux volume. Next, authorize it as a volume owner to manage Linux boot settings independently of your macOS account.\n\nYour Linux login is separate."
-      )
-      .font(OmarchyTheme.mono(12)).foregroundColor(OmarchyTheme.secondaryText)
-      VStack(alignment: .leading, spacing: 5) {
-        Text("Username").font(OmarchyTheme.mono(12))
-        TextField("omarchy-owner", text: $model.accountUsername)
-          .textContentType(.username).autocorrectionDisabled()
-          .disabled(model.accountAlreadyStarted)
-          .focused($accountField, equals: .username)
-          .onSubmit { accountField = .password }
-      }
-      VStack(alignment: .leading, spacing: 5) {
-        Text("Password").font(OmarchyTheme.mono(12))
-        SecureField("Password", text: $model.accountPassword)
-          .privacySensitive()
-          .focused($accountField, equals: .password)
-          .onSubmit { accountField = .confirmation }
-      }
-      VStack(alignment: .leading, spacing: 5) {
-        Text("Retype password").font(OmarchyTheme.mono(12))
-        SecureField("Retype password", text: $model.accountConfirmation)
-          .privacySensitive()
-          .focused($accountField, equals: .confirmation)
-          .onSubmit { model.createRecoveryAccount() }
-      }
-    }
-    .frame(width: 380)
-    .textFieldStyle(.roundedBorder)
-    .disabled(model.creatingAccount || model.restartingWithoutAccount)
-    .onAppear { accountField = model.accountAlreadyStarted ? .password : .username }
-    .onDisappear {
-      model.accountPassword = ""
-      model.accountConfirmation = ""
-    }
-  }
-
-  @ViewBuilder private var navigation: some View {
-    switch model.stage {
-    case .welcome:
-      HStack(spacing: 12) {
-        Button(model.recoveryInterface ? "Restore" : "Continue") {
-          if model.recoveryInterface {
-            model.restore()
-          } else {
-            model.checkEnrollmentEnvironment {
-              authorizingRecoveryRepair = false
-              activeSheet = .authorization
-            }
-          }
-        }
-        if model.recoveryInterface {
-          Button(model.debugEnabled ? "Disable Debug" : "Enable Debug") {
-            model.toggleBootFlag("debug")
-          }
-          Button(model.proxyEnabled ? "Disable Proxy" : "Enable Proxy") {
-            model.toggleBootFlag("proxy")
-          }
-        }
-      }
-      .buttonStyle(RecoveryPrimaryButtonStyle()).controlSize(.large)
-      .disabled(model.checkingEnvironment)
-    case .installing:
-      EmptyView()
-    case .account:
-      VStack(spacing: 8) {
-        HStack(spacing: 12) {
-          ProgressView().controlSize(.small)
-            .frame(width: 16, height: 16)
-            .opacity(model.creatingAccount ? 1 : 0)
-            .accessibilityLabel("Preparing account")
-            .accessibilityHidden(!model.creatingAccount)
-          Button(model.accountAlreadyStarted ? "Continue" : "Create Account") {
-            model.createRecoveryAccount()
-          }
-          .buttonStyle(RecoveryPrimaryButtonStyle()).controlSize(.large)
-          .disabled(!model.canCreateAccount)
-          Color.clear.frame(width: 16, height: 16).accessibilityHidden(true)
-        }
-        Button(model.restartingWithoutAccount ? "Restarting…" : "Skip, Restart Now") {
-          model.skipRecoveryAccountAndRestart()
-        }
-        .buttonStyle(.plain)
-        .font(OmarchyTheme.mono(12))
-        .foregroundColor(OmarchyTheme.secondaryText)
-        .disabled(model.creatingAccount || model.restartingWithoutAccount)
-      }
-    case .complete:
-      Button("Restart") { model.openStartupDisk() }
-        .buttonStyle(RecoveryPrimaryButtonStyle()).controlSize(.large)
-    }
-  }
-
-  private var details: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      Text("Installation details").font(OmarchyTheme.mono(20, .semibold))
-      Text(
-        "Boot security is reduced only for this Omarchy installation. Your macOS security settings are unchanged."
-      )
-      .font(OmarchyTheme.mono(12))
-      .foregroundColor(OmarchyTheme.secondaryText)
-      .fixedSize(horizontal: false, vertical: true)
-      LogTextView(text: log.text.isEmpty ? model.operations.joined(separator: "\n") : log.text)
-        .frame(height: 200)
-      if log.truncated {
-        Text("Showing recent output. Copy Log includes this attempt’s full log.")
-          .font(OmarchyTheme.mono(11)).foregroundColor(OmarchyTheme.secondaryText)
-      }
-      HStack {
-        Button(copyingLog ? "Copying…" : "Copy Log") { copyFullLog() }
-          .disabled(copyingLog)
-        Spacer()
-        Button("Done") { activeSheet = nil }.keyboardShortcut(.defaultAction)
-      }
-    }.padding(28).frame(width: 530)
-  }
-  private func copyFullLog() {
-    copyingLog = true
-    DispatchQueue.global(qos: .userInitiated).async {
-      let result = Result { try log.fullText() }
-      DispatchQueue.main.async {
-        copyingLog = false
-        switch result {
-        case .success(let text):
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(text, forType: .string)
-        case .failure(let error): model.failure = error.localizedDescription
-        }
-      }
-    }
-  }
-
-}
-
-// Let AppKit own the outer rounded frame, including the sheet dimming layer.
-// Clipping only the SwiftUI content of a borderless window does not clip that layer.
+// AppKit owns the window and sheets, including their titlebar and background.
 final class InstallerWindow: NSWindow {
   init() {
     super.init(
-      contentRect: NSRect(x: 0, y: 0, width: 780, height: 660),
+      contentRect: RecoveryWindowLayout.initialFrame,
       styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
     titleVisibility = .hidden
     titlebarAppearsTransparent = true
@@ -901,15 +546,18 @@ final class InstallerWindow: NSWindow {
     for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
       standardWindowButton(button)?.isHidden = true
     }
+    // Views are built in code, so let AppKit derive Tab order from layout.
+    autorecalculatesKeyViewLoop = true
     isMovableByWindowBackground = true
     // Full-size content occupies the titlebar too. Preserve the original outer
     // dimensions instead of adding AppKit's titlebar height to the layout.
-    setFrame(NSRect(x: 0, y: 0, width: 780, height: 660), display: false)
+    setFrame(RecoveryWindowLayout.initialFrame, display: false)
   }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
   private var window: NSWindow?
+  private var controller: InstallerView?
   private lazy var model = InstallerModel()
 
   func applicationDidBecomeActive(_ notification: Notification) {
@@ -924,14 +572,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     window.backgroundColor = .clear
     window.hasShadow = true
     window.isMovableByWindowBackground = true
-    NSApp.applicationIconImage = DestinationVolume.icon
     LaunchTrace.mark("window.creatingContent")
-    let content = NSHostingView(rootView: InstallerView(model: model))
-    // This fixed-size design includes the transparent titlebar. Do not let
-    // hosting's preferred-content sizing add that titlebar a second time.
-    content.sizingOptions = []
-    window.contentView = content
-    window.setFrame(NSRect(x: 0, y: 0, width: 780, height: 660), display: false)
+    let controller = InstallerView(model: model)
+    window.contentViewController = controller
+    self.controller = controller
+    window.setFrame(RecoveryWindowLayout.initialFrame, display: false)
     LaunchTrace.mark("window.contentCreated")
     window.center()
     window.makeKeyAndOrderFront(nil)
@@ -1002,6 +647,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       withTitle: "Terminal", action: #selector(openTerminal(_:)), keyEquivalent: "t")
     terminal.keyEquivalentModifierMask = [.command, .option]
     terminal.target = self
+    utilities.addItem(.separator())
+    let details = utilities.addItem(
+      withTitle: "Show Details", action: #selector(InstallerView.showDetails(_:)),
+      keyEquivalent: "")
+    details.target = controller
+    let account = utilities.addItem(
+      withTitle: "Create Recovery Account…",
+      action: #selector(InstallerView.showRecoveryAccountForm(_:)), keyEquivalent: "")
+    account.target = controller
 
     let windows = submenu("Window")
     windows.addItem(

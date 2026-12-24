@@ -13,18 +13,6 @@
         RemovalHelperStart(helper: HelperDisplay(status: .disabled, canInstall: false)), .scan)
     }
 
-    func testABlockedModelNeverSetsUpTheHelper() {
-      for status in [InstallerHelperStatus.current, .outdated, .disabled, .missing] {
-        for canInstall in [true, false] {
-          XCTAssertEqual(
-            RemovalHelperStart(
-              helper: HelperDisplay(status: status, canInstall: canInstall), blockedModel: true),
-            .blockedModel, "\(status) canInstall=\(canInstall)")
-        }
-      }
-      XCTAssertTrue(PlainLanguage.removalBlockedModel.hasSuffix("No disk changes were made."))
-    }
-
     func testABusyHelperIsLeftToFinish() {
       for canInstall in [true, false] {
         XCTAssertEqual(
@@ -166,6 +154,58 @@
       XCTAssertFalse(
         PlainLanguage.removalServiceNotResponding.contains(PlainLanguage.installerPackage))
       XCTAssertFalse(PlainLanguage.removalCredentialsFirst.contains(PlainLanguage.installerPackage))
+    }
+
+    func testOneStepPolicyAllowsOnlyStandardOmarchyInstallationWithoutNotes() throws {
+      func makeTicket(
+        kind: OmarchyRemovalKind = .installation,
+        containerTitle: String? = "Startup container “Omarchy”",
+        notes: [String] = [],
+        startupDisk: OmarchyRemovalItem? = nil,
+        verifiedOmarchy: Bool? = true
+      ) -> OmarchyRemovalTicket {
+        let deletions =
+          containerTitle.map {
+            [OmarchyRemovalItem(title: $0, detail: "disk0s3 · APFS", bytes: 2_500_000_000)]
+          } ?? []
+        return OmarchyRemovalTicket(
+          id: UUID(), kind: kind, reclaimBytes: 100_000_000_000,
+          macOSBytesAfter: 500_000_000_000, deletions: deletions, notes: notes,
+          startupDisk: startupDisk, verifiedOmarchy: verifiedOmarchy)
+      }
+
+      XCTAssertTrue(RemovalOneStepPolicy.canExecuteDirectly(ticket: makeTicket()))
+      XCTAssertTrue(
+        RemovalOneStepPolicy.canExecuteDirectly(
+          ticket: makeTicket(
+            startupDisk: OmarchyRemovalItem(
+              title: "Set macOS “Macintosh HD” as the startup disk",
+              detail: "Your Mac starts up from “Omarchy” now", bytes: 0))))
+      // A non-Omarchy install whose APFS volume happens to be named "Omarchy"
+      // lacks positive provenance and must pause for explicit review.
+      XCTAssertFalse(
+        RemovalOneStepPolicy.canExecuteDirectly(ticket: makeTicket(verifiedOmarchy: nil)))
+      XCTAssertFalse(
+        RemovalOneStepPolicy.canExecuteDirectly(ticket: makeTicket(verifiedOmarchy: false)))
+      // Older helper wire format (no verifiedOmarchy field) fails closed to review.
+      let legacyJSON = Data(
+        """
+        {"id":"11111111-1111-4111-8111-111111111111","kind":"installation","reclaimBytes":100,"macOSBytesAfter":200,"deletions":[{"title":"Startup container “Omarchy”","detail":"disk0s3 · APFS","bytes":100}],"kept":[],"notes":[]}
+        """.utf8)
+      let legacyTicket = try JSONDecoder().decode(OmarchyRemovalTicket.self, from: legacyJSON)
+      XCTAssertNil(legacyTicket.verifiedOmarchy)
+      XCTAssertFalse(RemovalOneStepPolicy.canExecuteDirectly(ticket: legacyTicket))
+      XCTAssertFalse(
+        RemovalOneStepPolicy.canExecuteDirectly(
+          ticket: makeTicket(containerTitle: "Startup container “Arch Linux ARM”")))
+      XCTAssertFalse(
+        RemovalOneStepPolicy.canExecuteDirectly(
+          ticket: makeTicket(notes: ["An earlier install stopped partway."])))
+      XCTAssertFalse(
+        RemovalOneStepPolicy.canExecuteDirectly(
+          ticket: makeTicket(kind: .freeSpace, containerTitle: nil)))
+      XCTAssertFalse(
+        RemovalOneStepPolicy.canExecuteDirectly(ticket: makeTicket(containerTitle: nil)))
     }
   }
 #endif

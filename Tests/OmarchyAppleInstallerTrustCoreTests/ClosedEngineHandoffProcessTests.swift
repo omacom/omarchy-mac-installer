@@ -80,6 +80,52 @@
         ])
     }
 
+    func testNonAlignedMultiChunkPayloadCopiesByteIdenticallyWithoutLeakingFileDescriptors()
+      async throws
+    {
+      // Exceed two 4 MiB clone-verification chunks so the loop reads at least three
+      // chunks, with a non-repeating per-MiB-mixed byte pattern so chunk replay fails.
+      let payloadSize = 9 * 1_048_576 + 137
+      var payload = Data(count: payloadSize)
+      payload.withUnsafeMutableBytes { buffer in
+        guard let base = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+        for index in 0..<payloadSize {
+          let mixed = (index &* 17) ^ (index >> 7) ^ (index >> 15) ^ ((index >> 20) &* 53)
+          base[index] = UInt8(truncatingIfNeeded: mixed)
+        }
+      }
+      let beforeFDs = try openRegularFileDescriptors()
+      let fixture = try makeFixture(payloadData: payload)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let submitter = RecordingHandoffSubmitter(transcript: fixture.executionTranscript)
+      let process = ClosedEngineHandoffProcess(
+        assets: fixture.assets,
+        handoffDirectory: fixture.handoffDirectory,
+        submitter: submitter,
+        authorization: try machineOwnerAuthorization(),
+        restoreImage: fixture.restoreImage,
+        recoveryTemplate: nil
+      )
+
+      let result = try await ClosedEngineProcessAdapter().execute(
+        fixture.request,
+        approval: fixture.approval,
+        authorization: GrantedEngineAuthorization(),
+        process: process
+      )
+
+      XCTAssertEqual(result.completion, .awaitingRecovery)
+      let recordedSnapshot = await submitter.snapshot
+      let snapshot = try XCTUnwrap(recordedSnapshot)
+      XCTAssertEqual(snapshot.payload.count, payloadSize)
+      XCTAssertEqual(snapshot.payload, payload)
+      XCTAssertEqual(
+        try openRegularFileDescriptors().subtracting(beforeFDs),
+        [],
+        "Handoff left open regular-file descriptors"
+      )
+    }
+
     func testRecoveryTemplateOnlyTravelsWithLegacyImage() async throws {
       for imageNativeRecovery in [false, true] {
         let fixture = try makeFixture(imageNativeRecovery: imageNativeRecovery)
@@ -396,18 +442,134 @@
       XCTAssertEqual(submissionCount, 0)
     }
 
+    func testDirectFileDescriptorsModeSkipsAppPayloadCopyAndRejectsHardlinks() async throws {
+      let fixture = try makeFixture(payloadData: Data(repeating: 0x4B, count: 16_384))
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      let envelope = HelperCatalogEnvelope(
+        catalogPayload: fixture.request.catalogPayload,
+        catalogSignature: fixture.request.catalogSignature,
+        expectedChannel: fixture.request.expectedChannel,
+        isSealedCatalog: fixture.request.isSealedCatalog,
+        installerVersion: "2.6.0",
+        installerVersionPolicy: .failClosed
+      )
+
+      final class DirectObservationSubmitter: EngineHandoffSubmitting, @unchecked Sendable {
+        private let transcript: Data
+        private let lock = NSLock()
+        private var _mode: HandoffArtifactTransferMode?
+        private var _hasEnvelope = false
+        private var _payloadCopiedInHandoffDir = true
+        private var _payloadDescriptorInode: ino_t?
+
+        init(transcript: Data) { self.transcript = transcript }
+
+        func submit(
+          _ handoff: PreparedEngineHandoff,
+          authorization: MachineOwnerAuthorization,
+          operation: EngineHandoffOperation
+        ) async throws -> Data {
+          let payloadInPackage = handoff.packageURL.appendingPathComponent(
+            handoff.payloadURL.lastPathComponent
+          )
+          var fdStat = stat()
+          let fdInode: ino_t? =
+            handoff.artifactDescriptors.flatMap { descriptors in
+              fstat(descriptors.payload.fileDescriptor, &fdStat) == 0 ? fdStat.st_ino : nil
+            }
+          lock.withLock {
+            _mode = handoff.transferMode
+            _hasEnvelope = handoff.catalogEnvelope != nil
+            _payloadCopiedInHandoffDir = FileManager.default.fileExists(
+              atPath: payloadInPackage.path
+            )
+            _payloadDescriptorInode = fdInode
+          }
+          return transcript
+        }
+
+        var mode: HandoffArtifactTransferMode? { lock.withLock { _mode } }
+        var hasEnvelope: Bool { lock.withLock { _hasEnvelope } }
+        var payloadCopiedInHandoffDir: Bool { lock.withLock { _payloadCopiedInHandoffDir } }
+        var payloadDescriptorInode: ino_t? { lock.withLock { _payloadDescriptorInode } }
+      }
+
+      var stagedStat = stat()
+      XCTAssertEqual(lstat(fixture.assets.payload.fileURL.path, &stagedStat), 0)
+
+      let observer = DirectObservationSubmitter(transcript: fixture.executionTranscript)
+      let process = ClosedEngineHandoffProcess(
+        assets: fixture.assets,
+        handoffDirectory: fixture.handoffDirectory,
+        submitter: observer,
+        authorization: try machineOwnerAuthorization(),
+        restoreImage: fixture.restoreImage,
+        recoveryTemplate: nil,
+        catalogEnvelope: envelope
+      )
+      _ = try await ClosedEngineProcessAdapter().execute(
+        fixture.request,
+        approval: fixture.approval,
+        authorization: GrantedEngineAuthorization(),
+        process: process
+      )
+      XCTAssertEqual(observer.mode, .directFileDescriptors)
+      XCTAssertTrue(observer.hasEnvelope)
+      XCTAssertFalse(observer.payloadCopiedInHandoffDir)
+      XCTAssertEqual(observer.payloadDescriptorInode, stagedStat.st_ino)
+      XCTAssertTrue(
+        try FileManager.default.contentsOfDirectory(atPath: fixture.handoffDirectory.path).isEmpty
+      )
+
+      // Hardlinking the staged payload must be rejected before submission.
+      let hardlink = fixture.root.appendingPathComponent("payload-hardlink.zip")
+      XCTAssertEqual(link(fixture.assets.payload.fileURL.path, hardlink.path), 0)
+      let rejectedSubmitter = RecordingHandoffSubmitter(transcript: fixture.executionTranscript)
+      await assertThrows(
+        try await ClosedEngineProcessAdapter().execute(
+          fixture.request,
+          approval: fixture.approval,
+          authorization: GrantedEngineAuthorization(),
+          process: ClosedEngineHandoffProcess(
+            assets: fixture.assets,
+            handoffDirectory: fixture.handoffDirectory,
+            submitter: rejectedSubmitter,
+            authorization: try machineOwnerAuthorization(),
+            restoreImage: fixture.restoreImage,
+            recoveryTemplate: nil,
+            catalogEnvelope: envelope
+          )
+        )
+      ) {
+        XCTAssertEqual(
+          ($0 as? InstallerPreSubmissionFailure)?.underlying as? ClosedEngineHandoffError,
+          .unsafeArtifact("payload")
+        )
+      }
+      let rejectedCount = await rejectedSubmitter.submissionCount
+      XCTAssertEqual(rejectedCount, 0)
+    }
+
     private func makeFixture(
       corruptEngine: Bool = false,
       symlinkPayload: Bool = false,
       repair: Bool = false,
       replace: Bool = false,
       strayRepairManifestAsset: Bool = false,
-      imageNativeRecovery: Bool = false
+      imageNativeRecovery: Bool = false,
+      payloadData: Data = Data("payload".utf8)
     ) throws -> HandoffFixture {
       let root = FileManager.default.temporaryDirectory.appendingPathComponent(
         "omarchy-handoff-tests-\(UUID().uuidString.lowercased())",
         isDirectory: true
       )
+      var fixtureReady = false
+      defer {
+        if !fixtureReady {
+          try? FileManager.default.removeItem(at: root)
+        }
+      }
       try FileManager.default.createDirectory(
         at: root,
         withIntermediateDirectories: false,
@@ -430,7 +592,7 @@
           #"{"os_list":[{"omarchy_target":"apple-silicon-full-os","recovery_gui":"omarchy-native-v1"}]}"#
             .utf8)
         : Data(#"{"os_list":[{"omarchy_target":"apple-silicon-full-os"}]}"#.utf8)
-      let payload = Data("payload".utf8)
+      let payload = payloadData
       let restoreImageBytes = Data("signed decoder".utf8)
       let restoreImage = root.appendingPathComponent("Helpers/\(RestoreImageHelper.fileName)")
       try FileManager.default.createDirectory(
@@ -533,7 +695,8 @@
         catalogPayload: catalog,
         catalogSignature: signature,
         trustRoot: trustRoot,
-        validationTime: now
+        validationTime: now,
+        expectedChannel: nil
       )
       let identity = try ClosedEngineProcessAdapter().candidateIdentity(
         for: request
@@ -564,6 +727,7 @@
           )
           : nil
       )
+      fixtureReady = true
       return HandoffFixture(
         root: root,
         handoffDirectory: handoffDirectory,

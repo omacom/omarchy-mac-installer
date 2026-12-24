@@ -6,7 +6,11 @@ public struct ClosedEngineCandidateRequest: Sendable {
   public let catalogSignature: Data
   public let trustRoot: AppOwnedTrustRoot
   public let validationTime: Date
+  /// The channel whose URL the catalog came from; nil only where there is no
+  /// destination to check against.
+  public let expectedChannel: String?
   public let previouslyAcceptedCatalog: AcceptedCatalogIdentity?
+  public let isSealedCatalog: Bool
 
   public init(
     planningTranscript: Data,
@@ -14,14 +18,18 @@ public struct ClosedEngineCandidateRequest: Sendable {
     catalogSignature: Data,
     trustRoot: AppOwnedTrustRoot,
     validationTime: Date,
-    previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil
+    expectedChannel: String?,
+    previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil,
+    isSealedCatalog: Bool = false
   ) {
     self.planningTranscript = planningTranscript
     self.catalogPayload = catalogPayload
     self.catalogSignature = catalogSignature
     self.trustRoot = trustRoot
     self.validationTime = validationTime
+    self.expectedChannel = expectedChannel
     self.previouslyAcceptedCatalog = previouslyAcceptedCatalog
+    self.isSealedCatalog = isSealedCatalog
   }
 }
 
@@ -72,7 +80,6 @@ public enum ClosedEngineProcessError: Error, Equatable, Sendable {
 }
 
 public struct ClosedEngineProcessAdapter: Sendable {
-  private static let explicitlyUnsupportedDevices = ["apple,j614s"]
   private let trustCore: AppleInstallerTrustCore
 
   public init() {
@@ -120,15 +127,17 @@ public struct ClosedEngineProcessAdapter: Sendable {
       signature: request.catalogSignature,
       trustRoot: request.trustRoot,
       now: request.validationTime,
-      previouslyAccepted: request.previouslyAcceptedCatalog
+      expectedChannel: request.expectedChannel,
+      previouslyAccepted: request.previouslyAcceptedCatalog,
+      isSealedCatalog: request.isSealedCatalog
     )
     let transcript = try trustCore.validateEngineTranscript(
       request.planningTranscript
     )
 
-    guard transcript.support == .supported,
-      !Self.explicitlyUnsupportedDevices.contains(transcript.deviceIdentifier)
-    else {
+    // Which Macs install is the engine's chip and board tables and the signed
+    // catalog's decision; no board is refused by name here.
+    guard transcript.support == .supported else {
       throw ClosedEngineProcessError.unsupportedDevice(
         transcript.deviceIdentifier
       )
@@ -175,9 +184,7 @@ public struct ClosedEngineProcessAdapter: Sendable {
     guard transcript.deviceIdentifier == invocation.plan.deviceIdentifier else {
       throw ClosedEngineProcessError.transcriptDeviceMismatch
     }
-    guard transcript.support == .supported,
-      !Self.explicitlyUnsupportedDevices.contains(transcript.deviceIdentifier)
-    else {
+    guard transcript.support == .supported else {
       throw ClosedEngineProcessError.unsupportedDevice(
         transcript.deviceIdentifier
       )

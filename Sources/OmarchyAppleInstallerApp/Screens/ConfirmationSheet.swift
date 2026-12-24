@@ -12,28 +12,29 @@ struct ConfirmationSheet: View {
   let onCancel: () -> Void
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
+    VStack(alignment: .leading, spacing: Space.m) {
       Text(title)
-        .font(OmarchyTheme.title)
+        .font(OmarchyTheme.sheetTitle)
+        .foregroundStyle(OmarchyTheme.text)
         .fixedSize(horizontal: false, vertical: true)
-        .padding(.bottom, 14)
       Text(message)
-        .font(OmarchyTheme.body)
+        .font(OmarchyTheme.detail)
         .foregroundStyle(OmarchyTheme.secondaryText)
         .fixedSize(horizontal: false, vertical: true)
-        .padding(.bottom, 34)
-      HStack(spacing: 16) {
+      HStack(spacing: Space.s) {
         Spacer(minLength: 0)
         Button(PlainLanguage.cancel, action: onCancel)
-          .omarchySecondaryButton()
+          .omarchySecondaryButton(size: .large)
           .keyboardShortcut(.cancelAction)
+          .focusEffectDisabled()
         Button(action, action: onConfirm)
-          .omarchyPrimaryButton()
+          .omarchyPrimaryButton(size: .large)
           .keyboardShortcut(.defaultAction)
       }
+      .padding(.top, Space.s)
     }
-    .padding(32)
-    .frame(width: 520)
+    .padding(Space.l + Space.xs)
+    .frame(width: 400)
     .omarchyTypography()
     .foregroundStyle(OmarchyTheme.text)
     .background(OmarchyTheme.window)

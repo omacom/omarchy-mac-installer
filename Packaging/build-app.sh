@@ -33,8 +33,9 @@ export CARGO_BUILD_JOBS="$build_jobs"
 
 marketing_version="${OMARCHY_APP_VERSION:-2.1.0}"
 # SMJobBless never replaces a helper with a lower build, so a developer build
-# defaults to its UTC build minute (YYMMDDHHMM): each one installs over the
-# helper an earlier one left, without anyone tracking numbers by hand.
+# defaults to its UTC build minute (YYMMDDHHMM), as releases use: the newest
+# build installs over the helper an earlier one left, without anyone tracking
+# numbers by hand.
 if [[ ${OMARCHY_DEVELOPER_BUILD:-0} == "1" ]]; then
   build_number="${OMARCHY_APP_BUILD_NUMBER:-$(date -u +%y%m%d%H%M)}"
 else
@@ -248,11 +249,39 @@ trap 'rm -rf "$assembly_root"' EXIT
 # Info.plist: they cannot install their helper and rely on the package.
 helper_plists="$assembly_root/helper-plists"
 mkdir "$helper_plists"
+helper_non_standard=false
+if [[ ${OMARCHY_PRIVATE_PLAIN_TEST:-0} == "1" \
+  || ${OMARCHY_PRIVATE_LIMINE_TEST:-0} == "1" \
+  || ${OMARCHY_DEVELOPER_BUILD:-0} == "1" \
+  || ${OMARCHY_OFFLINE_BUILD:-0} == "1" ]]; then
+  helper_non_standard=true
+fi
+if [[ $helper_non_standard != "true" ]]; then
+  cmp -s "$trust_root" "$package_directory/Release/trust-root.ed25519.pub" \
+    || fail "standard builds must use Release/trust-root.ed25519.pub so app and helper trust roots match"
+fi
 if [[ $signing_identity == "-" ]]; then
+  OMARCHY_PRIVATE_PLAIN_TEST="${OMARCHY_PRIVATE_PLAIN_TEST:-0}" \
+  OMARCHY_PRIVATE_LIMINE_TEST="${OMARCHY_PRIVATE_LIMINE_TEST:-0}" \
+  OMARCHY_DEVELOPER_BUILD="${OMARCHY_DEVELOPER_BUILD:-0}" \
+  OMARCHY_OFFLINE_BUILD="${OMARCHY_OFFLINE_BUILD:-0}" \
+  OMARCHY_HELPER_TRUST_ROOT_FILE="$trust_root" \
   "$script_directory/helper-plists" "$helper_plists" "$build_number" "$marketing_version" >/dev/null
 else
+  OMARCHY_PRIVATE_PLAIN_TEST="${OMARCHY_PRIVATE_PLAIN_TEST:-0}" \
+  OMARCHY_PRIVATE_LIMINE_TEST="${OMARCHY_PRIVATE_LIMINE_TEST:-0}" \
+  OMARCHY_DEVELOPER_BUILD="${OMARCHY_DEVELOPER_BUILD:-0}" \
+  OMARCHY_OFFLINE_BUILD="${OMARCHY_OFFLINE_BUILD:-0}" \
+  OMARCHY_HELPER_TRUST_ROOT_FILE="$trust_root" \
   "$script_directory/helper-plists" "$helper_plists" "$build_number" "$marketing_version" \
     "$client_requirement" >/dev/null
+fi
+if [[ $helper_non_standard == "true" ]]; then
+  helper_trust_root_b64="$(/usr/bin/plutil -extract OmarchyCatalogTrustRootBase64 raw -o - "$helper_plists/helper-info.plist")"
+  helper_fingerprint="sha256:$(printf '%s' "$helper_trust_root_b64" | /usr/bin/base64 --decode | /usr/bin/shasum -a 256 | awk '{print $1}')"
+  if [[ $helper_fingerprint != "$actual_fingerprint" ]]; then
+    fail "helper embedded trust root fingerprint does not match app release trust root"
+  fi
 fi
 helper_link_arguments=(
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist
@@ -302,6 +331,10 @@ python3 "$package_directory/Engine/verify-restore-image.py" "$restore_image_path
 install -m 0444 "$package_directory/Engine/RestoreImage/LICENSE" "$resources/omarchy-restore-image.LICENSE"
 install -m 0444 "$release_descriptor" "$resources/Release/release.json"
 install -m 0444 "$trust_root" "$resources/Release/trust-root.ed25519.pub"
+bundled_trust_fingerprint="sha256:$(/usr/bin/shasum -a 256 "$resources/Release/trust-root.ed25519.pub" | awk '{print $1}')"
+if [[ $bundled_trust_fingerprint != "$actual_fingerprint" ]]; then
+  fail "bundled trust-root.ed25519.pub changed before signing"
+fi
 install -m 0444 "$package_directory/Design/Assets/MacBookPowerButton.png" "$resources/MacBookPowerButton.png"
 install -m 0444 "$package_directory/Design/Assets/MacDesktopPowerButton.png" "$resources/MacDesktopPowerButton.png"
 mkdir -p "$resources/RecoveryTemplate"
@@ -395,6 +428,9 @@ plutil -replace MachServices \
   "$contents/Library/LaunchDaemons/$daemon_plist_name"
 plutil -replace BundleProgram \
   -string "$helper_relative_path" \
+  "$contents/Library/LaunchDaemons/$daemon_plist_name"
+plutil -replace AssociatedBundleIdentifiers \
+  -json "[\"$app_identifier\"]" \
   "$contents/Library/LaunchDaemons/$daemon_plist_name"
 if [[ $signing_identity != "-" ]]; then
   plutil -replace SMPrivilegedExecutables \

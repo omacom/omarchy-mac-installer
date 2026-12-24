@@ -36,30 +36,36 @@ refuse_plan() {
 }
 
 expect_plan "a pushed v* tag is a Developer ID release of the tag's version" \
-  $'dry_run=false\nsigning=developer-id\nversion=2.2.0\nbuild_number=107\nstand_in_trust_root=false' \
-  EVENT=push REF=refs/tags/v2.2.0 RUN_NUMBER=7
+  $'dry_run=false\nsigning=developer-id\nversion=2.2.0\nbuild_number=' \
+  EVENT=push REF=refs/tags/v2.2.0
+planned_build=$(plan EVENT=push REF=refs/tags/v2.2.0 | sed -n 's/^build_number=//p')
+# A lab Mac kept a developer helper of this build until 2.3.13's build 122 could
+# not replace it: SMJobBless never replaces a helper with a lower build.
+[[ $planned_build =~ ^[0-9]{10}$ ]] && ((10#$planned_build > 2610300205)) ||
+  fail "a release build outranks earlier developer builds" "$planned_build"
+pass "a release build outranks earlier developer builds"
 expect_plan "a dispatch defaults to an ad hoc dry run" \
   $'dry_run=true\nsigning=ad-hoc\nversion=0.0.0-dry-run' \
-  EVENT=workflow_dispatch REF=refs/heads/some-branch RUN_NUMBER=1 VERSION=0.0.0-dry-run
+  EVENT=workflow_dispatch REF=refs/heads/some-branch VERSION=0.0.0-dry-run
 expect_plan "main may dry-run with the Developer ID (to test the secrets)" "signing=developer-id" \
-  EVENT=workflow_dispatch REF=refs/heads/main RUN_NUMBER=1 DRY_RUN=true SIGNING=developer-id VERSION=2.2.0
+  EVENT=workflow_dispatch REF=refs/heads/main DRY_RUN=true SIGNING=developer-id VERSION=2.2.0
 expect_plan "a dispatch on a v* tag takes the tag's version" "version=2.3.0" \
-  EVENT=workflow_dispatch REF=refs/tags/v2.3.0 RUN_NUMBER=1 DRY_RUN=false SIGNING=developer-id
-refuse_plan "pull requests never run the release" EVENT=pull_request REF=refs/pull/1/merge RUN_NUMBER=1
-refuse_plan "pull_request_target never runs the release" EVENT=pull_request_target REF=refs/heads/main RUN_NUMBER=1
-refuse_plan "a push to a branch is not a release" EVENT=push REF=refs/heads/main RUN_NUMBER=1
-refuse_plan "a tag that is not v<version> is refused" EVENT=push REF=refs/tags/vnext RUN_NUMBER=1
-refuse_plan "a release version is plain X.Y.Z (the app compares only that)" EVENT=push REF=refs/tags/v2.2.0-preview.2 RUN_NUMBER=1
+  EVENT=workflow_dispatch REF=refs/tags/v2.3.0 DRY_RUN=false SIGNING=developer-id
+refuse_plan "pull requests never run the release" EVENT=pull_request REF=refs/pull/1/merge
+refuse_plan "pull_request_target never runs the release" EVENT=pull_request_target REF=refs/heads/main
+refuse_plan "a push to a branch is not a release" EVENT=push REF=refs/heads/main
+refuse_plan "a tag that is not v<version> is refused" EVENT=push REF=refs/tags/vnext
+refuse_plan "a release version is plain X.Y.Z (the app compares only that)" EVENT=push REF=refs/tags/v2.2.0-preview.2
 refuse_plan "only a v* tag publishes" \
-  EVENT=workflow_dispatch REF=refs/heads/main RUN_NUMBER=1 DRY_RUN=false SIGNING=developer-id VERSION=2.2.0
+  EVENT=workflow_dispatch REF=refs/heads/main DRY_RUN=false SIGNING=developer-id VERSION=2.2.0
 refuse_plan "a release is never ad hoc" \
-  EVENT=workflow_dispatch REF=refs/tags/v2.2.0 RUN_NUMBER=1 DRY_RUN=false SIGNING=ad-hoc
+  EVENT=workflow_dispatch REF=refs/tags/v2.2.0 DRY_RUN=false SIGNING=ad-hoc
 refuse_plan "the Developer ID signs only main and v* tags" \
-  EVENT=workflow_dispatch REF=refs/heads/feature RUN_NUMBER=1 DRY_RUN=true SIGNING=developer-id VERSION=2.2.0
+  EVENT=workflow_dispatch REF=refs/heads/feature DRY_RUN=true SIGNING=developer-id VERSION=2.2.0
 refuse_plan "a stand-in trust root never meets the Developer ID" \
-  EVENT=workflow_dispatch REF=refs/heads/main RUN_NUMBER=1 SIGNING=developer-id STAND_IN_TRUST_ROOT=true VERSION=2.2.0
+  EVENT=workflow_dispatch REF=refs/heads/main SIGNING=developer-id STAND_IN_TRUST_ROOT=true VERSION=2.2.0
 refuse_plan "a tag dispatch cannot override the tag's version" \
-  EVENT=workflow_dispatch REF=refs/tags/v2.2.0 RUN_NUMBER=1 VERSION=9.9.9
+  EVENT=workflow_dispatch REF=refs/tags/v2.2.0 VERSION=9.9.9
 
 # ── sign-app: inside-out, hardened runtime, timestamps, never --deep ───────
 stubs=$test_tmp/stubs
@@ -178,7 +184,14 @@ case "$1 $2" in
       ls "$GH_SERVER"
     fi
     ;;
-  "release create") ;;
+  "release create")
+    args=("$@")
+    for (( i = 0; i < ${#args[@]}; i++ )); do
+      if [[ ${args[i]} == --notes && -n ${GH_NOTES_OUT:-} ]]; then
+        printf '%s' "${args[i + 1]}" >"$GH_NOTES_OUT"
+      fi
+    done
+    ;;
   "release upload")
     shift 5
     for file in "$@"; do
@@ -218,6 +231,36 @@ cmp -s "$dmg" "$server/${dmg##*/}" && cmp -s "$dmg.sha256" "$server/${dmg##*/}.s
   fail "publish-app uploads the dmg and its sha256"
 grep -q '^release download v2.2.0' "$test_tmp/gh.log" || fail "publish-app downloads its files back"
 pass "publish-app creates a draft prerelease, never latest, and checks what it uploaded"
+
+fresh
+printf '# Release Notes\r\n\r\n## 2.2.0 — Test Release\r\n\r\n- First change (#101).\r\n\r\n```markdown\r\n## Not a section break\r\n```\r\n\r\n- Second change (#102).\r\n\r\n```inline-span```\r\n\r\n##\t2.1.0\r\n\r\n- Older release note.\r\n' >"$test_tmp/CHANGELOG.md"
+output=$(publish env GH_STATE=missing GH_TAGGED=abcdef1234567890 RELEASE_COMMIT=abcdef1234567890 \
+  OMARCHY_CHANGELOG_FILE="$test_tmp/CHANGELOG.md" GH_NOTES_OUT="$test_tmp/notes.txt") ||
+  fail "publish-app uses matching CHANGELOG.md section" "$output"
+notes_body=$(cat "$test_tmp/notes.txt")
+[[ $notes_body == *"Notarized installer app 2.2.0 from main abcdef1."* \
+  && $notes_body == *"- First change (#101)."* \
+  && $notes_body == *"## Not a section break"* \
+  && $notes_body == *"- Second change (#102)."* \
+  && $notes_body != *"Older release note"* \
+  && $notes_body != *$'\r'* ]] ||
+  fail "publish-app extracts only the matching CHANGELOG.md section across CRLF, fences, and tab headings" "$notes_body"
+pass "publish-app populates draft release notes from CHANGELOG.md (CRLF, code fences, tab headings)"
+
+fresh
+printf '# Release Notes\n\n## 2.1.0\n\n- Older release note.\n' >"$test_tmp/CHANGELOG-other.md"
+output=$(publish env GH_STATE=missing OMARCHY_CHANGELOG_FILE="$test_tmp/CHANGELOG-other.md" \
+  GH_NOTES_OUT="$test_tmp/notes-unmatched.txt") ||
+  fail "publish-app falls back when CHANGELOG.md lacks the version" "$output"
+[[ $(cat "$test_tmp/notes-unmatched.txt") == "Draft: notarized installer app 2.2.0."* ]] ||
+  fail "publish-app uses fallback draft notes when no section matches" "$(cat "$test_tmp/notes-unmatched.txt")"
+fresh
+output=$(publish env GH_STATE=missing OMARCHY_CHANGELOG_FILE="$test_tmp/no-such-changelog.md" \
+  GH_NOTES_OUT="$test_tmp/notes-missing.txt") ||
+  fail "publish-app falls back when CHANGELOG.md is absent" "$output"
+[[ $(cat "$test_tmp/notes-missing.txt") == "Draft: notarized installer app 2.2.0."* ]] ||
+  fail "publish-app uses fallback draft notes when file is absent" "$(cat "$test_tmp/notes-missing.txt")"
+pass "publish-app falls back cleanly when CHANGELOG.md is missing or lacks the version"
 
 fresh
 output=$(publish env GH_STATE=missing GH_TAGGED=other) && fail "publish-app refuses a tag that moved" "$output"

@@ -16,8 +16,8 @@
     case invalidBundle
     case launchFailed
     /// The engine exited non-zero. The report's notice is the only part that
-    /// may leave the privileged helper; the redacted stderr tail stays in its
-    /// root-only diagnostics.
+    /// may leave the privileged helper; the redacted stderr and stdout tails
+    /// stay in its root-only diagnostics.
     case engineFailed(EngineFailureReport)
     case recoveryAuthorizationFailed
     case unsafeTranscript
@@ -66,6 +66,9 @@
     private let verifyRestoreImage: @Sendable (URL, String) throws -> Void
     private let prepareRecoveryTemplate:
       @Sendable (ImportedEngineHandoffPackage) throws -> PreparedNativeRecoveryTemplate
+    private let onExecutionAttempt: (@Sendable () -> Void)?
+    private let onArchiveExtractionAttempt: (@Sendable (URL) -> Void)?
+    private let onPythonProcessLaunchAttempt: (@Sendable (URL) -> Void)?
 
     /// `restoreImageRequirement` is the code requirement an install's decoder
     /// must satisfy; by default the one this process's launchd job implies.
@@ -80,6 +83,9 @@
       self.restoreImageRequirement = restoreImageRequirement
       verifyRestoreImage = { try RestoreImageHelper.verify($0, requirement: $1) }
       prepareRecoveryTemplate = { try NativeRecoveryTemplate.prepare(package: $0) }
+      onExecutionAttempt = nil
+      onArchiveExtractionAttempt = nil
+      onPythonProcessLaunchAttempt = nil
     }
 
     init(
@@ -94,7 +100,10 @@
         @escaping @Sendable (ImportedEngineHandoffPackage) throws -> PreparedNativeRecoveryTemplate =
         {
           try NativeRecoveryTemplate.prepare(package: $0)
-        }
+        },
+      onExecutionAttempt: (@Sendable () -> Void)? = nil,
+      onArchiveExtractionAttempt: (@Sendable (URL) -> Void)? = nil,
+      onPythonProcessLaunchAttempt: (@Sendable (URL) -> Void)? = nil
     ) {
       self.effectiveUserID = effectiveUserID
       self.expectedFileOwnerID = expectedFileOwnerID
@@ -102,6 +111,9 @@
       self.restoreImageRequirement = restoreImageRequirement
       self.verifyRestoreImage = verifyRestoreImage
       self.prepareRecoveryTemplate = prepareRecoveryTemplate
+      self.onExecutionAttempt = onExecutionAttempt
+      self.onArchiveExtractionAttempt = onArchiveExtractionAttempt
+      self.onPythonProcessLaunchAttempt = onPythonProcessLaunchAttempt
     }
 
     public func execute(
@@ -109,8 +121,12 @@
       authorization: MachineOwnerAuthorization,
       operation: EngineHandoffOperation = .install
     ) async throws -> Data {
+      onExecutionAttempt?()
       guard effectiveUserID() == 0 else {
         throw PinnedAsahiEngineExecutionError.privilegeRequired
+      }
+      if let verifiedHandles = package.verifiedArtifactHandles {
+        try verifyArtifactContinuity(verifiedHandles, package: package)
       }
       // The decoder runs as root, so only the root-only imported copy whose
       // signature satisfies this helper's own requirement is handed on.
@@ -146,6 +162,7 @@
       environment[RestoreImageHelper.requirementEnvironmentVariable] = restoreImageRequirement
       return try run(
         archive: package.engineURL,
+        verifiedArchiveHandle: package.verifiedArtifactHandles?.engine,
         executionParent: package.packageURL.deletingLastPathComponent(),
         journal: journal,
         additionalEnvironment: environment,
@@ -217,6 +234,7 @@
 
     private func run(
       archive: URL,
+      verifiedArchiveHandle: VerifiedImportedArtifactHandle? = nil,
       expectedDigest: String? = nil,
       expectedSizeBytes: UInt64? = nil,
       executionParent: URL,
@@ -228,6 +246,7 @@
     ) throws -> Data {
       try validateArchive(
         archive,
+        verifiedHandle: verifiedArchiveHandle,
         expectedDigest: expectedDigest,
         expectedSizeBytes: expectedSizeBytes
       )
@@ -238,6 +257,7 @@
           "engine-execution-\(UUID().uuidString.lowercased())",
           isDirectory: true
         )
+      onArchiveExtractionAttempt?(archive)
       try FileManager.default.createDirectory(
         at: executionRoot,
         withIntermediateDirectories: false,
@@ -254,8 +274,8 @@
         withIntermediateDirectories: false,
         attributes: [.posixPermissions: 0o700]
       )
-      try validateArchiveEntries(archive)
-      try extract(archive, into: bundle)
+      try validateArchiveEntries(archive, verifiedHandle: verifiedArchiveHandle)
+      try extract(archive, verifiedHandle: verifiedArchiveHandle, into: bundle)
       try validateExtractedBundle(bundle)
       if additionalEnvironment["OMARCHY_RECOVERY_APP"] != nil {
         do {
@@ -291,21 +311,37 @@
       process.currentDirectoryURL = bundle
       let inputPipe = standardInput == nil ? nil : Pipe()
       process.standardInput = inputPipe ?? FileHandle.nullDevice
-      process.standardOutput = FileHandle.nullDevice
-      // stderr is drained concurrently into a bounded tail so a chatty engine
-      // can neither block on a full pipe nor grow the helper's memory.
+      // Both stdout and stderr are drained concurrently into bounded tails so
+      // a chatty engine can neither block on a full pipe nor grow the helper's
+      // memory, and upstream `p_error()` messages on stdout are never lost.
+      let outputPipe = Pipe()
       let errorPipe = Pipe()
+      process.standardOutput = outputPipe
       process.standardError = errorPipe
+      let outputCollector = BoundedStandardErrorCollector(
+        label: InstallerProductIdentity.appIdentifier + ".engine-stdout"
+      )
       let errorCollector = BoundedStandardErrorCollector()
       do {
+        try outputCollector.start(reading: outputPipe.fileHandleForReading)
         try errorCollector.start(reading: errorPipe.fileHandleForReading)
       } catch {
+        outputCollector.cancel()
+        errorCollector.cancel()
         throw PinnedAsahiEngineExecutionError.launchFailed
       }
-      // Every exit from here, including a failed stdin write, stops the reader.
-      defer { errorCollector.cancel() }
+      // Every exit from here, including a failed stdin write, stops both readers.
+      defer {
+        outputCollector.cancel()
+        errorCollector.cancel()
+      }
       do {
+        if let executableURL = process.executableURL {
+          onPythonProcessLaunchAttempt?(executableURL)
+        }
         try process.run()
+        try? outputPipe.fileHandleForWriting.close()
+        try? errorPipe.fileHandleForWriting.close()
         if let standardInput, let inputPipe {
           try inputPipe.fileHandleForWriting.write(contentsOf: standardInput)
           try inputPipe.fileHandleForWriting.close()
@@ -314,7 +350,9 @@
       } catch {
         throw PinnedAsahiEngineExecutionError.launchFailed
       }
-      let capturedError = errorCollector.finish()
+      let drainDeadline = DispatchTime.now() + 5
+      let capturedOutput = outputCollector.finish(timeout: drainDeadline)
+      let capturedError = errorCollector.finish(timeout: drainDeadline)
       guard process.terminationReason == .exit,
         process.terminationStatus == 0
       else {
@@ -330,6 +368,7 @@
         throw PinnedAsahiEngineExecutionError.engineFailed(
           failureReport(
             standardError: capturedError,
+            standardOutput: capturedOutput,
             secrets: secrets,
             exitStatus: process.terminationStatus,
             journal: journal
@@ -341,30 +380,45 @@
 
     private func failureReport(
       standardError: (data: Data, truncated: Bool),
+      standardOutput: (data: Data, truncated: Bool),
       secrets: [Data],
       exitStatus: Int32,
       journal: URL?
     ) -> EngineFailureReport {
-      let redacted = EngineStandardErrorRedactor.redact(
+      let redactedStderr = EngineStandardErrorRedactor.redact(
         standardError.data,
         truncated: standardError.truncated,
         secrets: secrets
       )
-      let final = EngineStandardErrorRedactor.finalException(in: redacted)
+      let redactedStdout = EngineStandardErrorRedactor.redact(
+        standardOutput.data,
+        truncated: standardOutput.truncated,
+        secrets: secrets
+      )
+      let final = EngineStandardErrorRedactor.finalException(in: redactedStderr)
       let reason =
         final.map {
           EngineFailureReason.classify(exception: $0.exception, message: $0.message)
         } ?? .unclassified
+      let summary: String
+      if let final {
+        summary = EngineStandardErrorRedactor.summary(from: final.line, secrets: secrets)
+      } else if let upstreamSummary = EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+        in: redactedStdout
+      ) {
+        summary = EngineStandardErrorRedactor.summary(from: upstreamSummary, secrets: secrets)
+      } else {
+        summary = ""
+      }
       return EngineFailureReport(
         notice: EngineFailureNotice(
           reason: reason,
           exitStatus: exitStatus,
           diskUnchanged: journal.map(journalProvesNoMutation) ?? false,
-          summary: final.map {
-            EngineStandardErrorRedactor.summary(from: $0.line, secrets: secrets)
-          } ?? ""
+          summary: summary
         ),
-        redactedStandardErrorTail: redacted
+        redactedStandardErrorTail: redactedStderr,
+        redactedStandardOutputTail: redactedStdout
       )
     }
 
@@ -554,11 +608,115 @@
       return values
     }
 
+    private func verifyArtifactContinuity(
+      _ handles: VerifiedImportedArtifactHandles,
+      package: ImportedEngineHandoffPackage
+    ) throws {
+      try verifySingleArtifactContinuity(handles.engine, expectedURL: package.engineURL)
+      try verifySingleArtifactContinuity(handles.metadata, expectedURL: package.metadataURL)
+      try verifySingleArtifactContinuity(handles.payload, expectedURL: package.payloadURL)
+      guard let restoreImageURL = package.restoreImageURL else {
+        throw PinnedAsahiEngineExecutionError.restoreImageUnavailable
+      }
+      try verifySingleArtifactContinuity(handles.restoreImage, expectedURL: restoreImageURL)
+      if let repairHandle = handles.repairManifest {
+        guard let repairURL = package.repairManifestURL else {
+          throw PinnedAsahiEngineExecutionError.unsafeArchive
+        }
+        try verifySingleArtifactContinuity(repairHandle, expectedURL: repairURL)
+      } else if package.repairManifestURL != nil {
+        throw PinnedAsahiEngineExecutionError.unsafeArchive
+      }
+      if let recoveryHandle = handles.recoveryTemplate {
+        guard let recoveryURL = package.recoveryTemplateURL else {
+          throw PinnedAsahiEngineExecutionError.unsafeArchive
+        }
+        try verifySingleArtifactContinuity(recoveryHandle, expectedURL: recoveryURL)
+      } else if package.recoveryTemplateURL != nil {
+        throw PinnedAsahiEngineExecutionError.unsafeArchive
+      }
+    }
+
+    private func verifySingleArtifactContinuity(
+      _ handle: VerifiedImportedArtifactHandle,
+      expectedURL: URL
+    ) throws {
+      guard handle.fileURL.standardizedFileURL == expectedURL.standardizedFileURL else {
+        throw PinnedAsahiEngineExecutionError.unsafeArchive
+      }
+      let fd = handle.fileHandle.fileDescriptor
+      guard fd >= 0 else {
+        throw PinnedAsahiEngineExecutionError.unsafeArchive
+      }
+      let owner = expectedFileOwnerID()
+      var fdStat = stat()
+      guard fstat(fd, &fdStat) == 0,
+        (fdStat.st_mode & S_IFMT) == S_IFREG,
+        fdStat.st_dev == handle.deviceID,
+        fdStat.st_ino == handle.inode,
+        fdStat.st_uid == owner,
+        fdStat.st_nlink == 1,
+        fdStat.st_mode & 0o077 == 0,
+        UInt64(fdStat.st_size) == handle.sizeBytes
+      else {
+        throw PinnedAsahiEngineExecutionError.unsafeArchive
+      }
+      var pathStat = stat()
+      guard lstat(expectedURL.path, &pathStat) == 0,
+        (pathStat.st_mode & S_IFMT) == S_IFREG,
+        pathStat.st_dev == handle.deviceID,
+        pathStat.st_ino == handle.inode,
+        pathStat.st_uid == owner,
+        pathStat.st_nlink == 1,
+        pathStat.st_mode & 0o077 == 0,
+        UInt64(pathStat.st_size) == handle.sizeBytes
+      else {
+        throw PinnedAsahiEngineExecutionError.unsafeArchive
+      }
+    }
+
+    private func duplicatedRewoundHandle(
+      for verifiedHandle: VerifiedImportedArtifactHandle,
+      expectedURL: URL
+    ) throws -> FileHandle {
+      try verifySingleArtifactContinuity(verifiedHandle, expectedURL: expectedURL)
+      let fd = verifiedHandle.fileHandle.fileDescriptor
+      guard Darwin.lseek(fd, 0, SEEK_SET) == 0 else {
+        throw PinnedAsahiEngineExecutionError.unsafeArchive
+      }
+      let duplicated = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+      guard duplicated >= 0 else {
+        throw PinnedAsahiEngineExecutionError.launchFailed
+      }
+      return FileHandle(fileDescriptor: duplicated, closeOnDealloc: true)
+    }
+
     private func validateArchive(
       _ archive: URL,
+      verifiedHandle: VerifiedImportedArtifactHandle? = nil,
       expectedDigest: String?,
       expectedSizeBytes: UInt64?
     ) throws {
+      if let verifiedHandle {
+        try verifySingleArtifactContinuity(verifiedHandle, expectedURL: archive)
+        guard verifiedHandle.sizeBytes > 0,
+          verifiedHandle.sizeBytes <= Self.maximumArchiveBytes
+        else {
+          throw PinnedAsahiEngineExecutionError.unsafeArchive
+        }
+        if let expectedSizeBytes {
+          guard verifiedHandle.sizeBytes == expectedSizeBytes else {
+            throw PinnedAsahiEngineExecutionError.archiveSizeMismatch
+          }
+        }
+        if let expectedDigest {
+          guard verifiedHandle.digest == expectedDigest else {
+            throw PinnedAsahiEngineExecutionError.archiveDigestMismatch
+          }
+        }
+        return
+      }
+
       let descriptor = Darwin.open(
         archive.path,
         O_RDONLY | O_CLOEXEC | O_NOFOLLOW
@@ -590,9 +748,7 @@
         )
         var hasher = SHA256()
         var bytesRead: UInt64 = 0
-        while let chunk = try handle.read(upToCount: 1_048_576),
-          !chunk.isEmpty
-        {
+        try streamChunksAutoreleased(from: handle) { chunk in
           hasher.update(data: chunk)
           bytesRead += UInt64(chunk.count)
         }
@@ -606,13 +762,26 @@
       }
     }
 
-    private func validateArchiveEntries(_ archive: URL) throws {
+    private func validateArchiveEntries(
+      _ archive: URL,
+      verifiedHandle: VerifiedImportedArtifactHandle? = nil
+    ) throws {
       let output = Pipe()
       let process = Process()
       process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-      process.arguments = ["-tzf", archive.path]
+      let inputHandle: FileHandle?
+      if let verifiedHandle {
+        let rewound = try duplicatedRewoundHandle(for: verifiedHandle, expectedURL: archive)
+        inputHandle = rewound
+        process.arguments = ["-tzf", "-"]
+        process.standardInput = rewound
+      } else {
+        inputHandle = nil
+        process.arguments = ["-tzf", archive.path]
+        process.standardInput = FileHandle.nullDevice
+      }
+      defer { try? inputHandle?.close() }
       process.environment = Self.systemEnvironment
-      process.standardInput = FileHandle.nullDevice
       process.standardOutput = output
       process.standardError = FileHandle.nullDevice
       do {
@@ -620,12 +789,37 @@
       } catch {
         throw PinnedAsahiEngineExecutionError.launchFailed
       }
-      let listing = try output.fileHandleForReading.readToEnd() ?? Data()
+      try? output.fileHandleForWriting.close()
+      let maxListingBytes = 8_388_608
+      let readFD = output.fileHandleForReading.fileDescriptor
+      var listing = Data()
+      var exceededLimit = false
+      var buffer = [UInt8](repeating: 0, count: 65_536)
+      while true {
+        let count = Darwin.read(readFD, &buffer, buffer.count)
+        if count < 0 {
+          if errno == EINTR { continue }
+          process.terminate()
+          process.waitUntilExit()
+          throw PinnedAsahiEngineExecutionError.unsafeArchiveEntry
+        }
+        if count == 0 {
+          break
+        }
+        if listing.count + count > maxListingBytes {
+          exceededLimit = true
+          process.terminate()
+          break
+        }
+        listing.append(contentsOf: buffer[0..<count])
+      }
+      try? output.fileHandleForReading.close()
       process.waitUntilExit()
-      guard process.terminationReason == .exit,
+      guard !exceededLimit,
+        process.terminationReason == .exit,
         process.terminationStatus == 0,
         !listing.isEmpty,
-        listing.count <= 8_388_608,
+        listing.count <= maxListingBytes,
         let names = String(data: listing, encoding: .utf8)
       else {
         throw PinnedAsahiEngineExecutionError.unsafeArchiveEntry
@@ -651,17 +845,35 @@
       }
     }
 
-    private func extract(_ archive: URL, into bundle: URL) throws {
+    private func extract(
+      _ archive: URL,
+      verifiedHandle: VerifiedImportedArtifactHandle? = nil,
+      into bundle: URL
+    ) throws {
       let process = Process()
       process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-      process.arguments =
-        extractionOptions + [
-          "-xzf", archive.path, "-C", bundle.path, "--no-same-owner",
-          "--no-same-permissions",
-        ]
+      let inputHandle: FileHandle?
+      if let verifiedHandle {
+        let rewound = try duplicatedRewoundHandle(for: verifiedHandle, expectedURL: archive)
+        inputHandle = rewound
+        process.arguments =
+          extractionOptions + [
+            "-xzf", "-", "-C", bundle.path, "--no-same-owner",
+            "--no-same-permissions",
+          ]
+        process.standardInput = rewound
+      } else {
+        inputHandle = nil
+        process.arguments =
+          extractionOptions + [
+            "-xzf", archive.path, "-C", bundle.path, "--no-same-owner",
+            "--no-same-permissions",
+          ]
+        process.standardInput = FileHandle.nullDevice
+      }
+      defer { try? inputHandle?.close() }
       process.environment = Self.systemEnvironment
       process.currentDirectoryURL = bundle
-      process.standardInput = FileHandle.nullDevice
       process.standardOutput = FileHandle.nullDevice
       process.standardError = FileHandle.nullDevice
       do {

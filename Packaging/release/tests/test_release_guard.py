@@ -206,12 +206,14 @@ class ReleaseGuardTest(unittest.TestCase):
 
     def test_the_derived_requirements_match_the_helper(self):
         # RestoreImageHelper.developerIDRequirement and RecoveryTemplateIdentity.developerIDRequirement.
-        swift = (GUARD.parents[2] / "Sources/OmarchyAppleInstaller/RecoveryAccountHandoff.swift").read_text()
+        sources = GUARD.parents[2] / "Sources/OmarchyAppleInstaller"
+        swift = (sources / "RecoveryAccountHandoff.swift").read_text()
+        identity = (sources / "HelperCodeSigningIdentity.swift").read_text()
         self.assertIn(f'static let identifier = "{guard.RECOVERY_IDENTIFIER}"', swift)
         for field in ("certificate 1[field.1.2.840.113635.100.6.2.6]",
                       "certificate leaf[field.1.2.840.113635.100.6.1.13]"):
             self.assertIn(field, guard.developer_id_requirement("x", TEAM))
-            self.assertIn(field, swift)
+            self.assertIn(field, identity)
 
     def test_recovery_preview_or_foreign_bundle_is_rejected(self):
         app = self.recovery_template()

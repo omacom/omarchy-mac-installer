@@ -154,8 +154,17 @@ struct OmarchyAppleInstallerApp: App {
           }, onClose: { showsRemoval = false }, onRequiresReview: { removalNeedsReview = true },
           simulationScenario: previewRemovalScenario)
       }
+      #if DEBUG
+        .task {
+          guard isSimulation,
+            ProcessInfo.processInfo.arguments.contains("--simulate-removal")
+          else { return }
+          try? await Task.sleep(for: .milliseconds(350))
+          showsRemoval = true
+        }
+      #endif
       .preferredColorScheme(previewColorScheme)
-      .frame(minWidth: 640, maxWidth: .infinity, minHeight: 560, maxHeight: .infinity)
+      .frame(minWidth: 700, maxWidth: .infinity, minHeight: 450, maxHeight: .infinity)
       .ignoresSafeArea(.container, edges: .top)
       .omarchyTypography()
       .tint(OmarchyTheme.accent)
@@ -163,7 +172,8 @@ struct OmarchyAppleInstallerApp: App {
       // translucent system title bar never tints from the wallpaper behind.
       .containerBackground(OmarchyTheme.window, for: .window)
     }
-    .defaultSize(width: 780, height: 660)
+    .defaultSize(width: 760, height: 500)
+    .restorationBehavior(.disabled)
     .windowResizability(.contentMinSize)
     .windowStyle(.hiddenTitleBar)
     .commands {
@@ -183,7 +193,6 @@ struct OmarchyAppleInstallerApp: App {
             Toggle("Slow Playback", isOn: $simulation.slow)
             Toggle("Dark Appearance", isOn: $simulation.dark)
             Divider()
-            Button("Preview Recovery Handoff…") { simulation.previewsRecoveryHandoff = true }
             Picker("Removal Scenario", selection: $simulation.removalScenario) {
               ForEach(RemovalPreviewScenario.allCases, id: \.self) { item in
                 Text(item.rawValue).tag(item)
@@ -204,6 +213,14 @@ struct OmarchyAppleInstallerApp: App {
       CommandMenu("Installation") {
         Button("Remove Omarchy…") { showsRemoval = true }
           .disabled(removalNeedsReview || showsRemoval || liveSession?.canOpenRemoval != true)
+        if liveSession?.recoveryAccountDeferred == true {
+          Button(
+            liveSession?.recoveryAccountStarted == true
+              ? PlainLanguage.finishRecoveryAccount : PlainLanguage.setUpRecoveryAccount
+          ) { liveSession?.setUpRecoveryAccount() }
+          .disabled(
+            removalNeedsReview || showsRemoval || liveSession?.canSetUpRecoveryAccount != true)
+        }
       }
       if InstallerBuildProfile.current.showsReleaseChannels {
         CommandMenu(PlainLanguage.channelMenuTitle) {

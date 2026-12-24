@@ -2,7 +2,7 @@
 
 # Builds an Apple Silicon image payload from a signed candidate set: the
 # Omarchy runtime, its Apple add-on and boot packages, the Aurora stack (the
-# kernel with every Mac's device tree, Aura's m1n1 and Stage 1, the Aurora
+# kernel with every Mac's device tree, m1n1-aurora's Stage 2 and Stage 1 (on edge aura's Stage 2 and m1n1-aurora's Stage 1), the Aurora
 # U-Boot and the Aurora support packages) exactly as the set signed them, the rest from the package
 # databases the inputs record pins, set up by the runtime's own system setup
 # inside an isolated chroot, with a sealed @factory snapshot, first boot armed
@@ -31,9 +31,17 @@ ESP_UUID=4F4D-5801
 ESP_SIZE=524288000
 BOOT_SIZE=2147483648
 ROOT_SIZE=34359738368
-# Every Mac's OS firmware: the engine's per-device table picks each Mac's
-# (13.5 for M1 and M2, 14.8.3 for M3, 26.6.2 for the MacBook Neo).
-SUPPORTED_FW=(13.5 14.8.3 26.6.2)
+# Every Mac's OS firmware: the engine/installer per-device table picks each
+# Mac's. edge adds 27.2 (pinned 26B123 for all 49 admitted models; unpinned
+# 26B7124/26B8125 entries for unadmitted boards) for 6 GB stubs; rc and
+# stable keep 13.5/14.8.3/26.5.1/26.6.2 until promoted.
+SUPPORTED_FW=(13.5 14.8.3 26.5.1 26.6.2)
+supported_fw_for_lane() {
+  case ${1:-} in
+    edge) printf '%s\n' 13.5 14.8.3 26.5.1 26.6.2 27.2 ;;
+    *) printf '%s\n' "${SUPPORTED_FW[@]}" ;;
+  esac
+}
 ICON_SHA256=cf26ed5d2831db99c00d62ca046040e01a18e08e63363d629340d04ac6ec8c23
 KERNEL=linux-aurora
 # The hardware this image is for. It is written to the image-target manifest
@@ -45,21 +53,17 @@ KERNEL=linux-aurora
 PLATFORM=apple-silicon
 PLATFORM_COMPATIBLE=apple,arm-platform
 
-# The keyring asahi-alarm's packages are signed with.
-ASAHI_KEYRING_FILE=asahi-alarm-keyring-20241216-1-any.pkg.tar.xz
-ASAHI_KEYRING_SHA256=798f4b283ad2819aee950d042f26566ae1a68f87c12247301ce449bea3b2d81e
-ASAHI_KEY=12CE6799A94A3F1B5DDFFE88F576553597FB8FEB
 OMARCHY_REPOSITORY_KEY=40DFB630FF42BCFFB047046CF0134EE680CAC571
 CANDIDATE_KEY=E11E851AF82E02AEF54C8794599A6024E3D35379
 
 # The first transaction: a bootable base and the settings package, so its
 # pacman platform guard is resident before any platform package arrives.
-BOOTSTRAP=(base sudo btrfs-progs dosfstools e2fsprogs archlinuxarm-keyring asahi-alarm-keyring
+BOOTSTRAP=(base sudo btrfs-progs dosfstools e2fsprogs archlinuxarm-keyring
   networkmanager iwd curl gnupg jq gum)
 # The Apple boot chain beside the set's packages. The Mac boots Limine only:
 # GRUB is not installed, and /etc/default/grub, which the finalizer writes, is
 # just the file the Limine command line is derived from.
-PLATFORM_PACKAGES=(mkinitcpio limine limine-snapper-sync asahi-scripts asahi-fwextract)
+PLATFORM_PACKAGES=(mkinitcpio limine limine-snapper-sync aurora-scripts aurora-fwextract)
 # The speaker stack's model profiles and DSP chain. Without alsa-ucm-conf-asahi
 # the default sink is stereo-fallback, not the model's convolver; the runtime's
 # audio leaf, deferred to first boot, may find no network to fetch them.
@@ -197,9 +201,11 @@ import_channel_set() {
   shift
   mkdir "$host_work/channel-packages"
   "$BASH" "$ROOT/bin/mac-image-inputs" packages "$inputs" "$host_work/channel-packages" "$@"
+  local tag
+  tag=$(record_field release_tag "$inputs")
   python3 "$ROOT/builder/channel_set.py" import --db "$host_work/dbs/omarchy.db" \
     --db-sha256 "$(record_field omarchy_db_sha256 "$inputs")" --lane "$(record_field omarchy_channel "$inputs")" \
-    --packages "$host_work/channel-packages" --output "$host_work/candidates" >"$host_work/import.txt" ||
+    ${tag:+--release-tag "$tag"} --packages "$host_work/channel-packages" --output "$host_work/candidates" >"$host_work/import.txt" ||
     fail "the channel set does not verify against the inputs record"
   rm -rf "$host_work/channel-packages"
   for key in set signer manifest_sha256; do
@@ -239,6 +245,10 @@ host_main() {
     command -v "$tool" >/dev/null 2>&1 || fail "missing command: $tool"
   done
   "$BASH" "$ROOT/bin/mac-image-inputs" check "$inputs" >/dev/null
+  # A format 2 record pins asahi-alarm, which this builder no longer reads: the
+  # builder that resolved it (its image's builder_commit) replays it.
+  [[ $(record_field format "$inputs") == 3 ]] ||
+    fail "$inputs is a format 2 inputs record, which pins asahi-alarm: build it with the builder that resolved it (its IMAGE's builder_commit, or mac-image.yml's builder-ref), or resolve a new record"
   inputs=$(cd -- "$(dirname -- "$inputs")" && pwd)/$(basename -- "$inputs")
   kind=$(record_kind "$inputs")
   if [[ $kind == channel ]]; then
@@ -430,9 +440,9 @@ verify_database() {
 }
 
 # The pinned repositories behind the candidate set, in the order transactions
-# search them. A candidate set keeps the Apple profile's order, [omarchy] last;
-# a channel set takes its runtime's (read_repository_order).
-repository_order=(asahi-alarm core extra alarm aur omarchy)
+# search them, [omarchy] first as the channel templates name them. Both kinds
+# of set take their runtime's template order instead (read_repository_order).
+repository_order=(omarchy core extra alarm aur)
 
 # Every repository a transaction reads, in repository_order behind the
 # candidate set: name, pinned sha256 (none for the set) and remote server.
@@ -442,10 +452,22 @@ repositories() {
   for repository in "${repository_order[@]}"; do
     case $repository in
       omarchy) printf 'omarchy %s %s\n' "$(field omarchy_db_sha256)" "$(field omarchy_server)" ;;
-      asahi-alarm) printf 'asahi-alarm %s %s\n' "$(field asahi_alarm_db_sha256)" "$(field asahi_alarm_server)" ;;
       *) printf '%s %s %s\n' "$repository" "$(field "alarm_${repository}_db_sha256")" "$(field alarm_server)" ;;
     esac
   done
+}
+
+# Whether the set's omarchy-mac already moves Macs off [asahi-alarm] (0.2.8+):
+# if so, the channel carries the imported Apple packages and drops [asahi-alarm]
+# on boot, so a runtime template that still names [asahi-alarm] (e.g. 4.6.0-rc2)
+# builds without asahi-alarm and installs /etc/pacman.conf with [asahi-alarm]
+# stripped. Pre-import sets (4.5) lack this helper and stay refused.
+set_drops_asahi_alarm() {
+  local archive
+  archive=$(jq -r '.packages[] | select((.role // .name) == "omarchy-mac") | .filename' \
+    "$candidates/import.json" 2>/dev/null | head -n 1)
+  [[ -n $archive && -f $candidates/$archive ]] || return 1
+  [[ $(bsdtar --no-recursion -tvf "$candidates/$archive" usr/bin/omarchy-mac-drop-asahi-alarm 2>/dev/null) == -[r-][w-]x* ]]
 }
 
 # A channel image searches the repositories in the order its runtime's Apple
@@ -456,19 +478,71 @@ repositories() {
 # /etc/pacman.conf, so the installed Mac resolves every package from the
 # repository the image took it from, and its first update swaps nothing. The
 # template must name exactly the pinned repositories; its servers are not
-# used. A candidate set keeps the Apple profile's order.
+# used, and it may leave out [aur], which carries none of Omarchy's packages.
+# When the set's omarchy-mac carries omarchy-mac-drop-asahi-alarm, a retired
+# [asahi-alarm] stanza in the template is stripped here and in
+# write_installed_config.
+# A candidate set takes its order from its runtime's template too, more loosely
+# (candidate_repository_order).
 read_repository_order() {
-  [[ $(set_kind) == channel ]] || return 0
-  local archive template text order=()
+  if [[ $(set_kind) != channel ]]; then
+    candidate_repository_order
+    return 0
+  fi
+  local archive template text order=() named pinned without_aur
   archive=$candidates/$(candidate_archive omarchy-settings)
   template=usr/share/omarchy/default/pacman/aarch64-apple/pacman-$(field omarchy_channel).conf
   [[ $(bsdtar -tvf "$archive" "$template" 2>/dev/null) == -* ]] ||
     fail "the runtime ships no Apple pacman template for the channel ($template)"
   text=$(bsdtar -xOf "$archive" "$template") || fail "could not read the runtime's ${template##*/}"
+  if set_drops_asahi_alarm; then
+    text=$(python3 "$ROOT/builder/test_image_pin.py" drop-repository asahi-alarm <<<"$text") ||
+      fail "could not strip [asahi-alarm] from the runtime's ${template##*/}"
+  fi
   mapfile -t order < <(pacman_repositories <(printf '%s\n' "$text"))
-  [[ $(printf '%s\n' "${order[@]}" | LC_ALL=C sort | paste -sd' ' -) == \
-    "$(printf '%s\n' "${repository_order[@]}" | LC_ALL=C sort | paste -sd' ' -)" ]] ||
+  named=$(printf '%s\n' "${order[@]}" | LC_ALL=C sort | paste -sd' ' -)
+  pinned=$(printf '%s\n' "${repository_order[@]}" | LC_ALL=C sort | paste -sd' ' -)
+  without_aur=$(printf '%s\n' "${repository_order[@]}" | grep -vx aur | LC_ALL=C sort | paste -sd' ' -)
+  [[ $named == "$pinned" || $named == "$without_aur" ]] ||
     fail "the runtime's ${template##*/} names the repositories ${order[*]}, not the pinned ${repository_order[*]}"
+  repository_order=("${order[@]}")
+}
+
+# A candidate set builds with the order of the template its image installs as
+# /etc/pacman.conf (write_installed_config's lookup, legacy paths included), so
+# the image builds with the preference it boots with, whatever the runtime's
+# age. Pinned repositories the template leaves out keep their pinned place
+# after those it names, and names the record does not pin are ignored, but for
+# [asahi-alarm]: no record pins its database any more, which the installed
+# /etc/pacman.conf would need, so a template naming it is refused before the
+# build unless the set's omarchy-mac already ships omarchy-mac-drop-asahi-alarm.
+# A set whose archives ship no template keeps the pinned order.
+candidate_repository_order() {
+  local channel dir archive text="" repository order=() named=()
+  channel=$(field omarchy_channel)
+  for dir in usr/share/omarchy/default/pacman/aarch64-apple usr/share/omarchy-mac/pacman \
+    usr/share/omarchy/default/pacman/apple-silicon usr/share/omarchy/default/pacman/aarch64; do
+    while read -r archive; do
+      [[ $(bsdtar -tvf "$candidates/$archive" "$dir/pacman-$channel.conf" 2>/dev/null) == -* ]] || continue
+      text=$(bsdtar -xOf "$candidates/$archive" "$dir/pacman-$channel.conf") ||
+        fail "could not read $dir/pacman-$channel.conf from $archive"
+      break 2
+    done < <(jq -r '.packages[].filename' "$candidates/import.json")
+  done
+  [[ -n $text ]] || return 0
+  if set_drops_asahi_alarm; then
+    text=$(python3 "$ROOT/builder/test_image_pin.py" drop-repository asahi-alarm <<<"$text") ||
+      fail "could not strip [asahi-alarm] from $dir/pacman-$channel.conf"
+  fi
+  mapfile -t named < <(pacman_repositories <(printf '%s\n' "$text"))
+  [[ " ${named[*]} " != *" asahi-alarm "* ]] ||
+    fail "the runtime's $dir/pacman-$channel.conf names [asahi-alarm], which no inputs record pins any more"
+  for repository in "${named[@]}"; do
+    [[ " ${repository_order[*]} " == *" $repository "* && " ${order[*]} " != *" $repository "* ]] && order+=("$repository")
+  done
+  for repository in "${repository_order[@]}"; do
+    [[ " ${order[*]} " == *" $repository "* ]] || order+=("$repository")
+  done
   repository_order=("${order[@]}")
 }
 
@@ -491,15 +565,6 @@ prepare_toolchain() {
     fail "could not set up the build keyring (logs/toolchain.log)"
   pacman -Su --noconfirm --needed arch-install-scripts btrfs-progs dosfstools e2fsprogs gnupg jq python \
     >>"$logs/toolchain.log" 2>&1 || fail "could not install the build tools (logs/toolchain.log)"
-
-  curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 --retry 3 \
-    --output "$work/$ASAHI_KEYRING_FILE" "$(field asahi_alarm_server)/$ASAHI_KEYRING_FILE" ||
-    fail "could not download $ASAHI_KEYRING_FILE"
-  [[ $(sha256_of "$work/$ASAHI_KEYRING_FILE") == "$ASAHI_KEYRING_SHA256" ]] || fail "$ASAHI_KEYRING_FILE changed"
-  pacman -U --noconfirm --config <(sed 's/^LocalFileSigLevel = .*/LocalFileSigLevel = Never/' /etc/pacman.conf) \
-    "$work/$ASAHI_KEYRING_FILE" >>"$logs/toolchain.log" 2>&1 && pacman-key --populate asahi-alarm >>"$logs/toolchain.log" 2>&1 ||
-    fail "could not trust the Asahi ALARM keyring (logs/toolchain.log)"
-  pacman-key --finger "$ASAHI_KEY" >/dev/null 2>&1 || fail "the Asahi ALARM keyring does not hold $ASAHI_KEY"
 
   # The build keyring alone trusts the candidate test key: pacman checks each
   # candidate archive's signature again as it installs it. The image never
@@ -533,7 +598,7 @@ prepare_repositories() {
   while read -r archive; do
     cp "$candidates/$archive" "$candidates/$archive.sig" "$repos/omarchy-candidates/"
     archives+=("./$archive")
-  done < <(jq -r '.packages[].filename' "$candidates/import.json")
+  done < <(installed_set '.filename')
   (cd "$repos/omarchy-candidates" && repo-add -q omarchy-candidates.db.tar.gz "${archives[@]}") \
     >>"$logs/repositories.log" 2>&1 || fail "could not publish the candidate set (logs/repositories.log)"
   rm -f "$repos/omarchy-candidates/omarchy-candidates.db"
@@ -581,7 +646,7 @@ create_images() {
   mount_image "$work/boot-build.img" "$target/boot"
   mkdir -p "$target/boot/efi"
   mount_image "$work/esp-build.img" "$target/boot/efi"
-  # asahi-scripts' builder marker keeps update-m1n1 on this ESP, which needs m1n1/.
+  # aurora-scripts' builder marker keeps update-m1n1 on this ESP, which needs m1n1/.
   # /boot/omarchy holds the encryption transaction state and throwaway key.
   mkdir -p "$target/boot/efi/m1n1" "$target/boot/efi/omarchy" "$target/boot/omarchy"
   : >"$target/boot/efi/.builder"
@@ -747,6 +812,28 @@ candidate_names() {
   jq -r --arg group "$1" '.packages[] | select(.group == $group) | .name' "$candidates/import.json"
 }
 
+# FIELDS (a jq expression) of every set package the image installs: all but a
+# Stage 1 source, which the set carries for its raw Stage 1 alone.
+installed_set() {
+  jq -r ".packages[] | select(.group != \"stage1\") | $1" "$candidates/import.json"
+}
+
+# The set's boot loader (channel_set.py records the lane's): the package that
+# installs Stage 2 and the one whose raw Stage 1 the MacBook Neo enrolls. A
+# candidate set records none and takes m1n1-aurora for both.
+boot_loader() {
+  jq -r --arg part "$1" '.boot_loader[$part] // "m1n1-aurora"' "$candidates/import.json"
+}
+
+# What the image must never install: the policy's refused packages and the boot
+# loader package the set does not install, but never its own Stage 2 package
+# (candidate_set.py's refused_packages).
+refused_names() {
+  jq -r --arg stage2 "$(boot_loader stage2)" \
+    '[.refused_packages[], "m1n1-aurora", "aura"] | unique | map(select(. != $stage2)) | .[]' \
+    "$ROOT/builder/candidate-trust/policy.json"
+}
+
 # A set package's archive by its name or, for a channel set's runtime, its role
 # (omarchy-dev fills the omarchy role).
 candidate_archive() {
@@ -797,7 +884,8 @@ qualified() {
   for name in "$@"; do
     replacement=$name
     case $name in
-      m1n1-aurora) replacement=aura ;;
+      asahi-scripts) name=aurora-scripts replacement=aurora-scripts ;;
+      asahi-fwextract) name=aurora-fwextract replacement=aurora-fwextract ;;
       uboot-asahi) replacement=uboot-aurora ;;
       mesa) replacement=mesa-aurora ;;
       vulkan-asahi) replacement=vulkan-aurora ;;
@@ -854,8 +942,8 @@ precheck_transaction() {
   printf '%s\n' "$resolved" >"$logs/precheck.log"
   while read -r name; do
     grep -Eq "^omarchy-candidates $name " <<<"$resolved" || fail "$name does not resolve from the candidate set"
-  done < <(jq -r '.packages[].name' "$candidates/import.json")
-  for refused in $(jq -r '.refused_packages[]' "$ROOT/builder/candidate-trust/policy.json"); do
+  done < <(installed_set '.name')
+  for refused in $(refused_names); do
     ! grep -Eq "^[^ ]+ $refused " <<<"$resolved" || fail "the package set pulls in the refused $refused"
   done
 }
@@ -941,6 +1029,33 @@ write_build_identity() {
   built=$time
 }
 
+# A release lane's install receipt: what a Mac installed from this image came
+# from, read by support and omarchy-m-test. The image, its release tag and Mac
+# revision, its lane and catalog channel, the lane's install contract
+# (channel_set.py lane, the x86 ISO's OMARCHY_* inputs) and the build identity,
+# in @ before @factory is sealed so a factory reset keeps it. An edge image
+# carries none. The payload's digest and what only an install knows (the
+# catalog sequence, the app and engine versions) are the installer's to add.
+write_install_receipt() {
+  local tag label revision release_lane contract date receipt=$target/var/lib/omarchy/install-receipt
+  tag=$(field release_tag) revision=$(field mac_revision) release_lane=$(field omarchy_channel)
+  [[ -n $tag ]] || return 0
+  require_build_identity
+  contract=$(python3 "$ROOT/builder/channel_set.py" lane --lane "$release_lane" --release-tag "$tag") ||
+    fail "the inputs name no $release_lane release for the install receipt"
+  date=$(field resolved_at | cut -c1-10 | tr - .)
+  label=$(python3 "$ROOT/builder/channel_set.py" label --lane "$release_lane" --release-tag "$tag") ||
+    fail "the inputs name no $release_lane release for the install receipt"
+  {
+    printf 'format=1\nimage=omarchy-mac-%s-r%s-%s-%s\n' "$label" "$revision" "$date" "${package_set_digest:0:12}"
+    printf 'release_tag=%s\nmac_revision=%s\nlane=%s\ncatalog_channel=%s\n' "$tag" "$revision" "$release_lane" "$release_lane"
+    awk -F= '{ printf "omarchy_%s=%s\n", tolower(substr($1, 9)), substr($0, index($0, "=") + 1) }' <<<"$contract"
+    printf 'package_set_sha256=%s\nbuilt=%s\n' "$package_set_digest" "$built"
+  } >"$receipt"
+  chmod 0644 "$receipt"
+  chown root:root "$receipt"
+}
+
 # IMAGE and PROVENANCE carry the identity the manifest recorded, or none is written.
 require_build_identity() {
   [[ $package_set_digest =~ ^[0123456789abcdef]{64}$ && -n $built ]] ||
@@ -968,7 +1083,10 @@ install_apple_set() {
   installed=$(pacman --dbpath "$target/var/lib/pacman" -Q)
   while read -r name version; do
     grep -Fxq "$name $version" <<<"$installed" || fail "$name $version from the candidate set is not installed"
-  done < <(jq -r '.packages[] | "\(.name) \(.version)"' "$candidates/import.json")
+  done < <(installed_set '"\(.name) \(.version)"')
+  while read -r name; do
+    ! grep -Eq "^$name " <<<"$installed" || fail "$name is installed, but the set carries it only for its raw Stage 1"
+  done < <(candidate_names stage1)
   ! grep -Eq '^linux-asahi ' <<<"$installed" || fail "linux-asahi is installed beside $KERNEL"
 }
 
@@ -1011,7 +1129,7 @@ release_build_pacman_config() {
 # source commit, which keeps a pacman -Syu from replacing them
 # (builder/test_image_pin.py).
 write_installed_config() {
-  local channel templates=$target/usr/share/omarchy/default/pacman repositories mirrorlist
+  local channel templates=$target/usr/share/omarchy/default/pacman repositories mirrorlist drop_args=()
   channel=$(field omarchy_channel)
   repositories=$templates/aarch64-apple
   [[ -f $repositories/pacman-$channel.conf ]] || repositories=$target/usr/share/omarchy-mac/pacman
@@ -1022,7 +1140,12 @@ write_installed_config() {
   [[ -f $mirrorlist ]] || mirrorlist=$templates/mirrorlist-aarch64
   [[ -f $repositories/pacman-$channel.conf ]] || fail "the image ships no Apple Silicon pacman configuration for $channel"
   [[ -f $mirrorlist ]] || fail "the runtime ships no aarch64 mirror list for $channel"
-  python3 "$ROOT/builder/test_image_pin.py" render "$repositories/pacman-$channel.conf" "$candidates/import.json" \
+  if set_drops_asahi_alarm &&
+    [[ -f $target/usr/bin/omarchy-mac-drop-asahi-alarm && -x $target/usr/bin/omarchy-mac-drop-asahi-alarm && ! -L $target/usr/bin/omarchy-mac-drop-asahi-alarm ]]; then
+    drop_args=(--drop-repository asahi-alarm)
+  fi
+  python3 "$ROOT/builder/test_image_pin.py" render ${drop_args[@]+"${drop_args[@]}"} \
+    "$repositories/pacman-$channel.conf" "$candidates/import.json" \
     >"$work/pacman.conf" || fail "could not write the test image's pacman configuration"
   install -m 0644 "$work/pacman.conf" "$target/etc/pacman.conf"
   mkdir -p "$target/etc/pacman.d"
@@ -1033,7 +1156,7 @@ write_installed_config() {
 # The image keyring for the runtime's own transactions during setup; removed
 # before @factory is sealed, and made anew on each Mac's first boot.
 prepare_target_keyring() {
-  local key=$target/var/tmp/omarchy-repository.gpg keyrings=(archlinuxarm asahi-alarm)
+  local key=$target/var/tmp/omarchy-repository.gpg keyrings=(archlinuxarm)
   rm -rf "$target/etc/pacman.d/gnupg"
   isolated_chroot "$target" pacman-key --init >>"$logs/keyring.log" 2>&1 ||
     fail "could not initialise the image's pacman keyring (logs/keyring.log)"
@@ -1098,6 +1221,14 @@ apply_presets() {
     fail "could not enable omarchy-mac-first-boot (logs/presets.log)"
 }
 
+# fstab mounts /boot and /boot/efi by IDs every image shares; the generator
+# mounts them from the ESP the Mac booted, and leaves fstab in charge when it
+# can't tell (builder/omarchy-esp-generator, #219).
+install_esp_generator() {
+  install -D -m 0755 "$ROOT/builder/omarchy-esp-generator" \
+    "$target/usr/local/lib/systemd/system-generators/omarchy-esp-generator"
+}
+
 finalize_root() {
   bash "$ROOT/builder/finalize-root" --root "$target" >>"$logs/finalize.log" 2>&1 ||
     fail "could not finalize the image root (logs/finalize.log)"
@@ -1129,12 +1260,20 @@ load_node_pin() {
   node_sha256=$sha256
 }
 
+# nodejs.org has reset HTTP/2 streams mid-transfer, which --retry alone does not
+# retry; a stalled transfer otherwise waits for the job timeout.
+fetch() {
+  curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 --http1.1 \
+    --connect-timeout 30 --speed-limit 10240 --speed-time 60 \
+    --retry 5 --retry-delay 5 --retry-all-errors "$@"
+}
+
 stage_node() {
   load_node_pin
   local tarball=$target/var/lib/omarchy/provisioning/packages/$node_filename cached=/cache/$node_filename
   install -d -m 0755 "$target/var/lib/omarchy/provisioning/packages"
   if [[ ! -f $cached || $(sha256_of "$cached") != "$node_sha256" ]]; then
-    curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 --retry 3 \
+    fetch \
       --output "$cached.partial" "$node_url" || fail "could not download Node.js for owner provisioning"
     mv -f "$cached.partial" "$cached"
   fi
@@ -1235,6 +1374,7 @@ seal_factory() {
 
 configure_image() {
   write_fstab
+  install_esp_generator
   finalize_root
   # System setup expects a bootable system: a kernel in /boot (the Apple set's
   # initcpio hook built it). It is regenerated below once every package is in
@@ -1263,11 +1403,13 @@ configure_image() {
     fail "update-m1n1 failed (logs/update-m1n1.log)"
   activate_limine
   stage_board_boot_payloads
+  stage_confined_boot_payloads
   stage_recovery_app
   arm_first_boot
   # Recorded once the boot setup, which could change packages, is done.
   record_packages
   write_build_identity
+  write_install_receipt
   [[ -s $target/boot/efi/m1n1/boot.bin && -s $target/boot/efi/EFI/BOOT/BOOTAA64.EFI ]] ||
     fail "the boot chain is incomplete"
   [[ -d $target/boot/efi/omarchy && -z $(ls -A "$target/boot/efi/omarchy") ]] ||
@@ -1292,19 +1434,105 @@ stage_recovery_app() {
     fail "could not stage the pinned Recovery app"
 }
 
-# Board payloads come from the same authenticated Aura package as Stage 2.
-# The engine's per-board contract (BOARD_STAGE1, BOARD_STAGE2): the MacBook
-# Neo boots Aura's raw Stage 1 as esp/aurora/stage1-j700.bin and takes
-# esp/m1n1/boot-j700.bin, the same bundle as m1n1/boot.bin, in its place.
-# Every other Mac drops boot-j700.bin.
+# Board payloads come from the set's authenticated boot loader packages.
+# The MacBook Neo's raw pair: esp/aurora/stage1-j700.bin and
+# esp/m1n1/boot-j700.bin, the same bundle as m1n1/boot.bin, which takes its
+# place on a Neo that boots the raw Stage 1. The engine enrolls the pair only
+# from an image without aura's Mach-O Stage 1 (PRE_MACHO_STAGE1,
+# PRE_MACHO_STAGE2), and otherwise boots the Neo through the Mach-O Stage 1
+# like an M4; every image still carries the pair for older engines, which
+# always enroll it. Every other Mac drops boot-j700.bin. The raw Stage 1 is
+# the installed boot loader's, or, when the lane names a Stage 1 source apart
+# from it (edge, rc and stable: aura installs Stage 2, m1n1-aurora supplies the
+# Neo's raw Stage 1), that source's, read from its frozen archive, since it
+# conflicts with the installed loader.
 stage_board_boot_payloads() {
-  local stage1="$target/usr/share/aura/stage1/aura-raw.bin"
+  local source path archive stage1
   local stage2="$target/boot/efi/m1n1/boot.bin"
-  [[ -s $stage1 && ! -L $stage1 && -s $stage2 && ! -L $stage2 ]] ||
-    fail "the image lacks matched Aura Stage 1 and Stage 2 payloads for the MacBook Neo"
+  source=$(boot_loader stage1)
+  case $source in
+    m1n1-aurora) path=usr/share/m1n1-aurora/stage1/m1n1-raw.bin ;;
+    aura) path=usr/share/aura/stage1/aura-raw.bin ;;
+    *) fail "the set names an unknown Stage 1 source: $source" ;;
+  esac
   mkdir -p "$target/boot/efi/aurora" "$target/boot/efi/m1n1"
+  if [[ $source == "$(boot_loader stage2)" ]]; then
+    stage1="$target/$path"
+  else
+    archive=$(jq -r --arg name "$source" \
+      'first(.packages[] | select(.name == $name and .group == "stage1") | .filename) // empty' "$candidates/import.json")
+    [[ -n $archive ]] || fail "the set does not carry $source for its raw Stage 1"
+    stage1="$work/stage1-j700.bin"
+    bsdtar -xOf "$candidates/$archive" "$path" >"$stage1" || fail "could not read $source's raw Stage 1"
+  fi
+  [[ -s $stage1 && ! -L $stage1 && -s $stage2 && ! -L $stage2 ]] ||
+    fail "the image lacks matched $source Stage 1 and Stage 2 payloads for the MacBook Neo"
   install -m 0644 "$stage1" "$target/boot/efi/aurora/stage1-j700.bin"
   install -m 0644 "$stage2" "$target/boot/efi/m1n1/boot-j700.bin"
+}
+
+# Execute-window chips (M4, A18 Pro, M5 and later; scripts/stage1-execute-window.json)
+# boot aura's Mach-O Stage 1, which loads the confined Stage 2 m1n1/boot-ctxr.bin
+# (the engine's confined_stage1). Only an image whose Stage 2 is aura carries
+# them: aura ships the Mach-O beside its raw Stage 1, and the confined Stage 2 is
+# the same assembled bundle as m1n1/boot.bin, inside the 16 MiB slot aura keeps
+# for it. Only a monitor-free aura runs the kernel in that window (it needs a
+# linux-aurora built with CONFIG_ARM64_CTXR_EXECMEM), as aurora-silicon/
+# alarm-aurora's prepare-ctxr-stage2.py requires. Any other image carries
+# neither file, and the engine refuses an M4 on it.
+CONFINED_STAGE2_MAX_BYTES=$(( 16 << 20 ))
+# aura 1.0.0b7 is the first without the EL2 monitor (aura#77).
+MONITOR_FREE_AURA=1.0.0b7
+
+# Whether the image's aura is monitor-free: Aurora's packages say so with
+# /usr/share/aura/monitor-free; omarchy-pkgs' aura (whose policy minimum is
+# 1.0.0b18.r20261203-2) by its version in the image's package database.
+monitor_free_aura() {
+  [[ -f $target/usr/share/aura/monitor-free ]] && return 0
+  command -v vercmp >/dev/null 2>&1 || return 1
+  local desc version
+  for desc in "$target"/var/lib/pacman/local/aura-[0-9]*/desc; do
+    [[ -f $desc ]] || continue
+    version=$(sed -n '/^%VERSION%$/{n;p;q;}' "$desc")
+    [[ -n $version ]] && (( $(vercmp "$version" "$MONITOR_FREE_AURA") >= 0 )) && return 0
+  done
+  return 1
+}
+# The kernel an execute-window Mac runs inside the CTXR window: linux-aurora 7.3
+# or later (CONFIG_ARM64_CTXR_EXECMEM, omacom/omarchy-pkgs#3025). Its pkgver's
+# major.minor, without epoch or pkgrel, as the edge kernel guard compares it.
+ctxr_kernel() {
+  local desc version
+  for desc in "$target"/var/lib/pacman/local/linux-aurora-[0-9]*/desc; do
+    [[ -f $desc ]] || continue
+    version=$(sed -n '/^%VERSION%$/{n;p;q;}' "$desc")
+    version=${version#*:}
+    [[ $version =~ ^([0-9]+)\.([0-9]+) ]] || return 1
+    (( BASH_REMATCH[1] > 7 || (BASH_REMATCH[1] == 7 && BASH_REMATCH[2] >= 3) ))
+    return
+  done
+  return 1
+}
+# aura's Mach-O Stage 1 is its fileset boot object, build/aura-boot.macho
+# (tools/macho_boot_object.py: build/aura.bin in __TEXT_EXEC, the segments
+# kmutil requires), which an aura package installs here. Its build/aura.macho,
+# also packaged as usr/share/aura/stage1/aura.macho, is the linker's Mach-O for
+# chainloading: no __TEXT or __TEXT_EXEC, so neither kmutil nor the engine
+# takes it as a boot object.
+stage_confined_boot_payloads() {
+  local stage1="$target/usr/share/aura/stage1/aura-boot.macho"
+  local stage2="$target/boot/efi/m1n1/boot.bin"
+  [[ -e $stage1 || -L $stage1 ]] || return 0
+  monitor_free_aura || return 0
+  ctxr_kernel ||
+    fail "the image's aura boots M4 and later Macs, but its linux-aurora is not 7.3 or later, the kernel they run inside the CTXR window"
+  [[ -s $stage1 && ! -L $stage1 && -s $stage2 && ! -L $stage2 ]] ||
+    fail "the image lacks matched aura Mach-O Stage 1 and Stage 2 payloads for M4 and later Macs"
+  (( $(wc -c <"$stage2") <= CONFINED_STAGE2_MAX_BYTES )) ||
+    fail "m1n1/boot.bin is over the 16 MiB slot aura keeps for the confined Stage 2"
+  mkdir -p "$target/boot/efi/aurora" "$target/boot/efi/m1n1"
+  install -m 0644 "$stage1" "$target/boot/efi/aurora/stage1.macho"
+  install -m 0644 "$stage2" "$target/boot/efi/m1n1/boot-ctxr.bin"
 }
 
 # Repository names in pacman configuration FILE, in its order.
@@ -1579,11 +1807,19 @@ payload_name() {
 }
 
 write_installer_data() {
+  local -a fw=()
+  local target_lane=${3:-${lane:-}} line=""
+  if [[ -z $target_lane && $1 =~ -mac-(edge|rc|stable)(-lab)?-os-package\.zip$ ]]; then
+    target_lane=${BASH_REMATCH[1]}
+  fi
+  while IFS= read -r line; do
+    [[ -n $line ]] && fw+=("$line")
+  done < <(supported_fw_for_lane "$target_lane")
   jq -S -n --arg package "$1" --argjson esp "$ESP_SIZE" --argjson boot "$BOOT_SIZE" --argjson root "$ROOT_SIZE" \
     --arg volume_id "$ESP_VOLUME_ID" \
     --arg recovery_app_manifest "$(field recovery_app_manifest_sha256)" \
     --args '{os_list: [{
-      name: "Omarchy MX Mac", default_os_name: "Omarchy", omarchy_target: "apple-silicon-full-os",
+      name: "Omarchy", default_os_name: "Omarchy", omarchy_target: "apple-silicon-full-os",
       boot_object: "m1n1.bin", next_object: "m1n1/boot.bin", package: $package, icon: "omarchy-volume.icns",
       supported_fw: $ARGS.positional,
       partitions: [
@@ -1592,7 +1828,7 @@ write_installer_data() {
         {name: "Boot", type: "Linux", size: "\($boot)B", image: "boot.img"},
         {name: "Root", type: "Linux", size: "\($root)B", expand: true, image: "root.img"}]}
       + (if $recovery_app_manifest != "" then {recovery_gui: "omarchy-native-v1"} else {} end)]}' \
-    "${SUPPORTED_FW[@]}" >"$2"
+    "${fw[@]}" >"$2"
 }
 
 # The key a reproduced build must match: every installed package's name,
@@ -1615,7 +1851,9 @@ write_provenance() {
     for name in "${TOOLCHAIN[@]}"; do
       printf 'toolchain=%s\n' "$(pacman -Q "$name" | tr ' ' '|')"
     done
-    jq -r '.packages[] | "candidate=\(.name)|\(.version)|\(.filename)|\(.sha256)"' "$candidates/import.json"
+    installed_set '"candidate=\(.name)|\(.version)|\(.filename)|\(.sha256)"'
+    jq -r '.packages[] | select(.group == "stage1") | "stage1_source=\(.name)|\(.version)|\(.filename)|\(.sha256)"' \
+      "$candidates/import.json"
     jq -r '.packages[] | select(.group == "runtime" and .source_commit != null) | "candidate_source=\(.name)|\(.source_commit)"' \
       "$candidates/import.json"
     printf 'hardware_setup=%s\n' "$hardware_setup"
@@ -1649,6 +1887,9 @@ image_inputs() {
   else
     echo candidate_set candidate_source_commit candidate_signer candidate_receipt_sha256 \
       candidate_manifest_sha256 omarchy_channel
+  fi
+  if [[ -n $(field release_tag) ]]; then
+    echo release_tag mac_revision
   fi
   if [[ -n $(field recovery_app_manifest_sha256) ]]; then
     echo recovery_app_manifest_sha256
@@ -1707,7 +1948,6 @@ interrupted() {
 
 container_main() {
   (($# == 0)) || usage_error "--in-container takes no arguments"
-  bash "$ROOT/bin/mac-image-inputs" check /inputs >/dev/null
   lane=$(field omarchy_channel)
   if [[ -d $lab_access_dir ]]; then
     [[ $lane == edge ]] || fail "a lab image is built for the edge lane only"
@@ -1727,6 +1967,11 @@ build_payload() {
   step() { printf '[%4ds] %s\n' "$((SECONDS - started))" "$1"; }
   step "preparing the toolchain from Arch Linux ARM"
   prepare_toolchain
+  # The host checked /inputs before starting the container; checking again needs
+  # the toolchain's python3 (channel_set.py lane), so it waits for it.
+  bash "$ROOT/bin/mac-image-inputs" check /inputs >/dev/null || fail "/inputs is not the checked inputs record"
+  [[ $(field format) == 3 ]] ||
+    fail "/inputs is a format 2 inputs record, which pins asahi-alarm: build it with the builder that resolved it (its IMAGE's builder_commit, or mac-image.yml's builder-ref), or resolve a new record"
   step "publishing $(set_name) as [omarchy-candidates]"
   read_repository_order
   step "repository order: omarchy-candidates ${repository_order[*]}"

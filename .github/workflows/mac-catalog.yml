@@ -14,7 +14,7 @@ name: Mac catalog
 #            and publishes to a scratch directory only.
 #
 # Inputs and the evidence record are documented in docs/catalog-release.md.
-# A caller (the edge publish trigger) must grant contents: write.
+# A caller (the release pipeline) must grant contents: write.
 
 on:
   workflow_call:
@@ -44,18 +44,38 @@ on:
         type: string
         required: true
       channel:
-        description: Channel to publish (edge only until promotion is unparked)
+        description: Channel to publish, edge, rc or stable, the lane the image was built for
         type: string
         default: edge
+      allow-engine-digest:
+        description: rc or stable only - sha256:<hex> of an engine other than Engine/source-lock.json's to keep (an owner-approved rollback or lane hold, docs/catalog-release.md)
+        type: string
+        default: ''
       dry-run:
         description: Sign and publish to a scratch directory only
         type: boolean
         default: true
+      catalog-hosts:
+        description: Where the signed catalog goes, in order (mac-catalog-sign.yml)
+        type: string
+        default: github-release
+      sequence:
+        description: Optional UTC unix timestamp sequence bound to the image's build order (empty uses current UTC time)
+        type: string
+        default: ''
     secrets:
       # The sign job reads the catalog-release environment's secret, which a
       # caller must still pass: call with `secrets: inherit`. Callers must be
       # workflows of this repository; catalog_release.py refuses others.
       CATALOG_SIGNING_KEY:
+        required: false
+      # The publish environment's R2 key, read only by the publish job when
+      # catalog-hosts names r2. Passed on the same way.
+      R2_ENDPOINT:
+        required: false
+      R2_ACCESS_KEY_ID:
+        required: false
+      R2_SECRET_ACCESS_KEY:
         required: false
     outputs:
       catalog-sha256:
@@ -90,12 +110,25 @@ on:
       channel:
         description: Channel to publish
         type: choice
-        options: [edge]
+        options: [edge, rc, stable]
         default: edge
+      allow-engine-digest:
+        description: rc or stable only - sha256:<hex> of an engine other than Engine/source-lock.json's to keep (an owner-approved rollback or lane hold, docs/catalog-release.md)
+        type: string
+        default: ''
       dry-run:
         description: Sign and publish to a scratch directory only
         type: boolean
         default: true
+      catalog-hosts:
+        description: Where the signed catalog goes, in order
+        type: choice
+        options: [github-release, 'r2,github-release']
+        default: github-release
+      sequence:
+        description: Optional UTC unix timestamp sequence bound to the image's build order (empty uses current UTC time)
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -113,6 +146,9 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    concurrency:
+      group: mac-catalog-prepare-${{ inputs.channel }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
+      cancel-in-progress: false
     outputs:
       catalog-sha256: ${{ steps.build.outputs.catalog-sha256 }}
     steps:
@@ -130,6 +166,7 @@ jobs:
           INSTALLER: ${{ inputs.installer }}
           CHANNEL: ${{ inputs.channel }}
           DRY_RUN: ${{ inputs.dry-run }}
+          SEQUENCE: ${{ inputs.sequence }}
         run: |
           set -euo pipefail
           inputs=$RUNNER_TEMP/catalog-inputs
@@ -141,6 +178,7 @@ jobs:
           printf '%s\n' "$INSTALLER_DATA" >"$inputs/installer-data.json"
           printf '%s\n' "$EVIDENCE" >"$inputs/evidence.json"
           printf '%s\n' "$INSTALLER" >"$inputs/installer.json"
+          printf '%s' "$SEQUENCE" >"$inputs/sequence"
           {
             git rev-parse HEAD
             openssl version
@@ -149,18 +187,22 @@ jobs:
           } | tee "$inputs/toolchain.txt"
 
       - name: Run the catalog checks
-        run: python3 -m unittest discover -s scripts/tests -p 'test_catalog_release.py'
+        run: |
+          python3 -m unittest discover -s scripts/tests -p 'test_catalog_release.py'
+          python3 -m unittest discover -s scripts/tests -p 'test_supported_models.py'
 
       - name: Build the catalog
         id: build
         run: |
           set -euo pipefail
           inputs=$RUNNER_TEMP/catalog-inputs
+          sequence=$(<"$inputs/sequence")
           python3 scripts/catalog_release.py prepare \
             --channel "$(<"$inputs/channel")" --image "$(<"$inputs/image")" \
             --payload "$inputs/payload.json" --engine "$inputs/engine.json" \
             --installer-data "$inputs/installer-data.json" --evidence "$inputs/evidence.json" \
             --installer "$inputs/installer.json" --verify-remote --check-live --host github-release \
+            ${sequence:+--sequence "$sequence"} \
             --out "$inputs" | tee "$inputs/prepare.log"
           echo "catalog-sha256=$(sed -n 's/^catalog_sha256=//p' "$inputs/prepare.log")" >>"$GITHUB_OUTPUT"
           {
@@ -168,6 +210,25 @@ jobs:
             echo '```'
             cat "$inputs/prepare.log"
             echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Check the engine
+        env:
+          ALLOW_ENGINE_DIGEST: ${{ inputs.allow-engine-digest }}
+          CATALOG_SHA256: ${{ steps.build.outputs.catalog-sha256 }}
+        run: |
+          set -euo pipefail
+          inputs=$RUNNER_TEMP/catalog-inputs
+          # rc and stable run the locked engine unless the owner allows this
+          # exact digest; shown here, before anyone is asked to approve.
+          gate=$(python3 scripts/catalog_release.py check-engine --catalog "$inputs/catalog-$(<"$inputs/channel").json" \
+            --allow-engine-digest "$ALLOW_ENGINE_DIGEST")
+          echo "$gate"
+          {
+            echo "### Engine gate"
+            echo "\`$gate\`"
+            echo
+            echo "catalog sha256 \`$CATALOG_SHA256\`, run commit \`$GITHUB_SHA\`, allow-engine-digest \`${ALLOW_ENGINE_DIGEST:-none}\`"
           } >>"$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -187,5 +248,7 @@ jobs:
       channel: ${{ inputs.channel }}
       catalog-sha256: ${{ needs.prepare.outputs.catalog-sha256 }}
       gate: evidence
+      allow-engine-digest: ${{ inputs.allow-engine-digest }}
       dry-run: ${{ inputs.dry-run }}
+      catalog-hosts: ${{ inputs.catalog-hosts }}
     secrets: inherit

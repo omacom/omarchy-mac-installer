@@ -328,6 +328,128 @@
       XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty)
     }
 
+    func testDirectArtifactDescriptorsImportViaHardenedCloneAndRejectRepairMismatch() throws {
+      let fixture = try makeFixture(repair: true)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      // Move the 4 artifact files out of `fixture.source` into a separate staging
+      // directory so `controlDirectory` only contains manifest/request/identity/restore-image.
+      let separateStaging = fixture.root.appendingPathComponent("staging", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: separateStaging,
+        withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700]
+      )
+      let names = ["engine.tar.gz", "installer-data.json", "omarchy.img.zst", "repair.json"]
+      var moved = [String: URL]()
+      for name in names {
+        let src = fixture.source.appendingPathComponent(name)
+        let dst = separateStaging.appendingPathComponent(name)
+        try FileManager.default.moveItem(at: src, to: dst)
+        moved[name] = dst
+      }
+
+      func openReadOnly(_ url: URL) throws -> FileHandle {
+        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+      }
+
+      let controlDir = try openDirectory(fixture.source)
+      defer { try? controlDir.close() }
+
+      // Missing repairManifest FD when manifest declares one -> bindingMismatch.
+      let incomplete = DirectHandoffArtifactDescriptors(
+        engine: try openReadOnly(moved["engine.tar.gz"]!),
+        metadata: try openReadOnly(moved["installer-data.json"]!),
+        payload: try openReadOnly(moved["omarchy.img.zst"]!),
+        repairManifest: nil
+      )
+      defer { incomplete.closeAll() }
+      XCTAssertThrowsError(
+        try EngineHandoffPackageImporter().prepare(
+          controlDirectory: controlDir,
+          artifactDescriptors: incomplete,
+          in: fixture.destination
+        )
+      ) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .bindingMismatch)
+      }
+      XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty)
+
+      // Complete direct FDs import into private 0400 clones on distinct inodes.
+      let descriptors = DirectHandoffArtifactDescriptors(
+        engine: try openReadOnly(moved["engine.tar.gz"]!),
+        metadata: try openReadOnly(moved["installer-data.json"]!),
+        payload: try openReadOnly(moved["omarchy.img.zst"]!),
+        repairManifest: try openReadOnly(moved["repair.json"]!)
+      )
+      defer { descriptors.closeAll() }
+
+      let imported = try EngineHandoffPackageImporter().prepare(
+        controlDirectory: controlDir,
+        artifactDescriptors: descriptors,
+        in: fixture.destination
+      )
+      defer { try? FileManager.default.removeItem(at: imported.packageURL) }
+
+      XCTAssertEqual(try mode(imported.engineURL), 0o400)
+      XCTAssertEqual(try mode(imported.payloadURL), 0o400)
+      XCTAssertEqual(try Data(contentsOf: imported.payloadURL), fixture.payload)
+      XCTAssertEqual(
+        try Data(contentsOf: try XCTUnwrap(imported.repairManifestURL)),
+        try XCTUnwrap(fixture.repairManifest)
+      )
+      XCTAssertEqual(imported.verifiedArtifacts?.payload.digest, digest(fixture.payload))
+      XCTAssertEqual(imported.parsedRequest?.operation, "repair-installed-system")
+      XCTAssertNotNil(imported.parsedIdentity)
+    }
+
+    func testDirectArtifactImportMapsENOSPCToInsufficientDiskSpaceAndCleansUp() throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+
+      let enospcPayloadImporter = HardenedPayloadImporter(
+        cloneFile: { _, _, _, _ in ENOSPC }
+      )
+      let importer = EngineHandoffPackageImporter(payloadImporter: enospcPayloadImporter)
+      XCTAssertThrowsError(try importer.prepare(from: source, in: fixture.destination)) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .insufficientDiskSpace("engine"))
+      }
+      XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty)
+    }
+
+    func testPrepareWithPrecheckedControlDoesNotReReadMutatedControlFilesFromDisk() throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+
+      let importer = EngineHandoffPackageImporter()
+      let prechecked = try importer.parseControlPackage(from: source)
+      let originalRequestBytes = try Data(contentsOf: fixture.requestURL)
+
+      // Mutate request.json on disk AFTER precheck: `prepare(precheckedControl:...)`
+      // must publish the exact prechecked snapshot without re-reading disk.
+      try FileManager.default.removeItem(at: fixture.requestURL)
+      try writePrivate(Data("{\"tampered\":true}".utf8), to: fixture.requestURL)
+
+      let imported = try importer.prepare(
+        precheckedControl: prechecked,
+        controlDirectory: source,
+        in: fixture.destination
+      )
+      defer {
+        imported.verifiedArtifactHandles?.closeAll()
+        try? FileManager.default.removeItem(at: imported.packageURL)
+      }
+      XCTAssertEqual(try Data(contentsOf: imported.requestURL), originalRequestBytes)
+      XCTAssertEqual(imported.parsedRequest, prechecked.parsedRequest)
+      XCTAssertEqual(imported.parsedIdentity, prechecked.parsedIdentity)
+    }
+
     func testChangedRequestExtentIsRejectedBeforeImport() throws {
       let fixture = try makeFixture()
       defer { try? FileManager.default.removeItem(at: fixture.root) }

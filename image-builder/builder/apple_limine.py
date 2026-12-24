@@ -180,6 +180,14 @@ def composed_cmdline(root: Path, kernel: str) -> str:
     return compose_cmdline(cmdline_sources(root, kernel) + defaults)
 
 
+def embedded_cmdline(cmdline: str) -> str:
+    """CMDLINE as mkinitcpio's build_uki() embeds it (without the trailing
+    space, newline and NUL): `grep -ha -- '^[^#]' | tr -s '\\n' ' '` turns the
+    newline into a space and squeezes every run of ASCII spaces to one, while
+    keeping repeated words and non-space characters."""
+    return re.sub(r" +", " ", cmdline).rstrip(" ")
+
+
 def menu_cmdline(cmdline: str) -> str:
     """CMDLINE as limine-entry-tool writes it into a menu entry's cmdline:
     split on whitespace, each word's first occurrence, single spaces."""
@@ -210,9 +218,11 @@ def safe_words(cmdline: str) -> list[str]:
 
 
 def kernel_cmdline(root: Path, kernel: str, verified: str) -> str:
-    """VERIFIED, the UKI's command line, if limine-entry-tool composes exactly
-    it from the finalized defaults and drop-ins and it boots the fstab's root."""
-    if verified != composed_cmdline(root, kernel):
+    """VERIFIED, the UKI's command line, if it is what mkinitcpio embeds from
+    the line limine-entry-tool composes for the finalized defaults and drop-ins
+    and it boots the fstab's root."""
+    expected = composed_cmdline(root, kernel)
+    if expected.startswith("#") or verified != embedded_cmdline(expected):
         raise ContractError("UKI command line differs from finalized defaults and drop-ins")
     roots = [word for word in safe_words(verified) if word.startswith("root=")]
     rows = [line.split() for line in regular(root / "etc/fstab").decode().splitlines()
@@ -236,10 +246,11 @@ def uki_cmdline(sections: dict[str, bytes]) -> str:
 
 
 def check_built_cmdline(uki: Path, expected: str) -> None:
-    """At build time: the UKI embeds what the image's limine-entry-tool composes."""
-    if not expected or "\n" in expected:
+    """At build time: the UKI embeds what mkinitcpio writes from the image's
+    limine-entry-tool --get-cmdline."""
+    if not expected.strip() or any(char in expected for char in "\n\r\0") or expected.startswith("#"):
         raise ContractError("limine-entry-tool gave no single command line")
-    if pe_sections(uki).get(".cmdline") != expected.encode() + UKI_CMDLINE_END:
+    if pe_sections(uki).get(".cmdline") != embedded_cmdline(expected).encode() + UKI_CMDLINE_END:
         raise ContractError(f"UKI command line is not limine-entry-tool's: {expected}")
 
 
@@ -281,8 +292,9 @@ def validate_artifacts(root: Path, kernel: str) -> dict[str, bytes]:
         if not line.startswith(b"VERSION_ID="))
     if sections.get(".osrel") != expected_release:
         raise ContractError("UKI os-release differs from installed release")
-    # mkinitcpio translates the single input line's newline to a space, then
-    # appends its own newline and NUL. Do not discard arbitrary whitespace.
+    # mkinitcpio runs `grep -ha -- '^[^#]' | tr -s '\n' ' '` and appends
+    # `\n\0`, squeezing runs of ASCII spaces to one without dropping repeats
+    # or other whitespace.
     expected_cmdline = kernel_cmdline(root, kernel, uki_cmdline(sections))
     menu = regular(esp / "limine.conf").decode()
     entry = re.search(r"^\s*//" + re.escape(kernel) + r"\s*\n((?:(?!\s*/).*(?:\n|$))*)", menu, re.M)
@@ -454,6 +466,6 @@ if __name__ == "__main__":
     if len(sys.argv) != 4 or sys.argv[1] != "built-cmdline":
         sys.exit("usage: apple_limine.py built-cmdline UKI FILE")
     try:
-        check_built_cmdline(Path(sys.argv[2]), Path(sys.argv[3]).read_text().removesuffix("\n"))
+        check_built_cmdline(Path(sys.argv[2]), Path(sys.argv[3]).read_bytes().decode().removesuffix("\n"))
     except (ContractError, OSError, UnicodeDecodeError) as error:
         sys.exit(f"apple_limine: {error}")

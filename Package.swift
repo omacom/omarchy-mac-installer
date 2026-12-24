@@ -43,6 +43,10 @@ let package = Package(
       path: "Sources/OmarchyInstallerSystem",
       publicHeadersPath: "include"
     ),
+    .target(
+      name: "RestoreImageCore",
+      path: "Engine/RestoreImage/Sources/RestoreImageCore"
+    ),
     .executableTarget(
       name: "RecoveryAccountQualification",
       dependencies: ["RecoveryAccountCore"],
@@ -71,11 +75,24 @@ let package = Package(
       capability: .buildTool(),
       dependencies: ["OmarchyEnginePinGenerator"]
     ),
+    .executableTarget(
+      name: "OmarchyFirmwareRecipeGenerator",
+      path: "Sources/OmarchyFirmwareRecipeGenerator"
+    ),
+    .plugin(
+      name: "OmarchyFirmwareRecipePlugin",
+      capability: .buildTool(),
+      dependencies: ["OmarchyFirmwareRecipeGenerator"]
+    ),
     .target(
       name: "OmarchyAppleInstallerTrustCore",
-      dependencies: ["OmarchyInstallerSystem", "RecoveryAccountCore"],
+      dependencies: ["OmarchyInstallerSystem", "RecoveryAccountCore", "RestoreImageCore"],
       path: "Sources/OmarchyAppleInstaller",
-      plugins: ["OmarchyInstallerIdentityPlugin", "OmarchyEnginePinPlugin"]
+      plugins: [
+        "OmarchyInstallerIdentityPlugin",
+        "OmarchyEnginePinPlugin",
+        "OmarchyFirmwareRecipePlugin",
+      ]
     ),
     .target(
       name: "OmarchyInstallerUXCore",

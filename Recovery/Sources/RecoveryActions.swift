@@ -33,13 +33,6 @@ enum RecoveryActions {
   static var allowsCustomBootArguments: Bool {
     (try? configuration.get().allowCustomBootArguments) == true
   }
-  static var supportsMachO: Bool {
-    #if OMARCHY_STEP2_PREVIEW
-      return true
-    #else
-      return false
-    #endif
-  }
   static var inRecovery: Bool {
     #if OMARCHY_STEP2_RECOVERY
       return FileManager.default.fileExists(atPath: "/System/Installation/CDIS")
@@ -55,6 +48,9 @@ enum RecoveryActions {
       return false
     #endif
   }
+  static var hasVerifiedSetupLauncher: Bool {
+    EnrollmentGate.hasVerifiedSetupLauncher(at: volume)
+  }
   static func requireEnrollmentEnvironment() throws {
     // Check cheap prerequisites before querying a target policy.
     if !inRecovery { throw EnrollmentGateIssue.notRecovery }
@@ -64,11 +60,24 @@ enum RecoveryActions {
     do { report = try run("/usr/bin/bputil", ["-d", "-v", groupUUID]) } catch {
       throw EnrollmentGateIssue.cannotVerify
     }
-    if let issue = EnrollmentGate.issue(
-      isRecovery: true, isRoot: true,
-      policy: String(decoding: report, as: UTF8.self))
-    {
-      InstallerLog.shared.append("Recovery environment rejected: \(issue.title). \(issue.message)")
+    let policy = String(decoding: report, as: UTF8.self)
+    if var issue = EnrollmentGate.issue(isRecovery: true, isRoot: true, policy: policy) {
+      let targetIsDefault: Bool?
+      if issue.canRepairStartupSelection {
+        targetIsDefault = try? targetIsDefaultBoot()
+        issue =
+          EnrollmentGate.issue(
+            isRecovery: true, isRoot: true, policy: policy, targetIsDefault: targetIsDefault)
+          ?? issue
+      } else {
+        targetIsDefault = nil
+      }
+      InstallerLog.shared.append(
+        EnrollmentGate.diagnosticLogLine(
+          policy: policy, targetIsDefault: targetIsDefault, issue: issue,
+          volumePath: volume.path, volumeName: volumeName, systemUUID: systemUUID,
+          hasSetupLauncher: hasVerifiedSetupLauncher)
+      )
       throw issue
     }
   }
@@ -88,6 +97,49 @@ enum RecoveryActions {
   }
   static func hash(_ bytes: Data) -> String {
     RecoveryDigest.sha256(bytes)
+  }
+  /// Bytes this volume's APFS container can still give to a file, or to kmutil in Preboot.
+  static func freeBytes(_ path: URL) throws -> UInt64 {
+    var status = statfs()
+    guard statfs(path.path, &status) == 0 else {
+      throw RecoveryFailure(message: "Could not read this volume's free space.")
+    }
+    return UInt64(status.f_bavail) * UInt64(status.f_bsize)
+  }
+  /// Stages an unpadded Mach-O Stage 1 and checks what kmutil derives from it.
+  static func stagePlainStage1(_ stage1: Data, at path: URL) throws {
+    let expected = try MachOBootObject.readOnlySize(stage1)
+    try RecoveryFileTransaction.write(stage1, to: path)
+    try inspectStagedStage1(at: path, readOnlySize: expected, staged: "checked")
+  }
+  /// Pads the Mach-O Stage 1 for the execute window and checks what kmutil
+  /// derives from the file it will enroll: kcbz 0, so iBoot doesn't start SPTM,
+  /// and the kcrz the window needs. From aurora-installer 7be5339 (MIT).
+  static func stageExpandedStage1(_ stage1: Data, window: UInt64, at path: URL) throws {
+    let usage = try run("/usr/bin/kmutil", ["configure-boot", "--help"])
+    try check(
+      String(decoding: usage, as: UTF8.self).contains("--compress"),
+      "This Recovery's kmutil cannot compress startup software, which this Mac needs.")
+    let expanded = try MachOBootObject.expandExecuteWindow(stage1, window: window)
+    try expanded.requireSpace(freeBytes: freeBytes(path.deletingLastPathComponent()))
+    try expanded.write(to: path)
+    try inspectStagedStage1(
+      at: path, readOnlySize: expanded.readOnlySize, staged: "padded and checked")
+  }
+  static func inspectStagedStage1(at path: URL, readOnlySize: UInt64, staged: String) throws {
+    let output: Data
+    do {
+      output = try run(
+        "/usr/bin/kmutil", ["inspect", "-z", "-B", path.path, "--show-mach-boot-properties"])
+    } catch {
+      throw RecoveryFailure(
+        message:
+          "This Recovery's kmutil could not check the startup software, so it was not enrolled. Choose Utilities → Show Details for its output."
+      )
+    }
+    let used = try MachOBootObject.checkInspection(
+      String(decoding: output, as: UTF8.self), readOnlySize: readOnlySize)
+    InstallerLog.shared.append("Startup software \(staged) by kmutil: \(used).")
   }
   @discardableResult static func run(_ path: String, _ args: [String]) throws -> Data {
     let logged = path != "/usr/sbin/nvram"
@@ -297,17 +349,19 @@ enum RecoveryActions {
     let context = Unmanaged.passUnretained(log).toOpaque()
     let argv = ([executable] + arguments).map { strdup($0) } + [nil]
     defer { for p in argv { if let p { free(p) } } }
-    let result = argv.withUnsafeBufferPointer { pointers in
-      executable.withCString { command in
-        owner.username.withCString { user in
-          password.withCString { secret in
-            aurora_authorized_command_logged(
-              command, pointers.baseAddress, user, secret,
-              { text, context in
-                guard let text, let context else { return }
-                Unmanaged<CommandLog>.fromOpaque(context).takeUnretainedValue().output(
-                  String(cString: text))
-              }, context)
+    let result = withExtendedLifetime(log) {
+      argv.withUnsafeBufferPointer { pointers in
+        executable.withCString { command in
+          owner.username.withCString { user in
+            password.withCString { secret in
+              aurora_authorized_command_logged(
+                command, pointers.baseAddress, user, secret,
+                { text, context in
+                  guard let text, let context else { return }
+                  Unmanaged<CommandLog>.fromOpaque(context).takeUnretainedValue().output(
+                    String(cString: text))
+                }, context)
+            }
           }
         }
       }
@@ -316,7 +370,13 @@ enum RecoveryActions {
     let reason =
       result < 0 ? String(cString: aurora_authorization_failure(result)) : "exit status \(result)"
     InstallerLog.shared.append("\(name): \(result == 0 ? "completed" : reason)")
-    try check(result == 0, "\(name) failed: \(reason). Open Show details for the command output.")
+    // The helper recognizes a refusal in the raw output, before redaction.
+    if aurora_authorization_password_rejected(result) != 0 {
+      throw RecoveryPasswordRejected(username: owner.username)
+    }
+    try check(
+      result == 0,
+      "\(name) failed: \(reason). Choose Utilities → Show Details for the command output.")
   }
   static func install(
     selection: BootSelection, owner: RecoveryOwner, password: String,
@@ -330,8 +390,13 @@ enum RecoveryActions {
       if owner.uuid.uuidString == selected.generatedUID {
         InstallerLog.shared.append(
           "Verifying the recovery account and completing its ownership metadata.")
-        let final = try RecoveryAccountInstaller.finalize(
-          selected.target, password: Data(password.utf8), installationPending: true)
+        let final: RecoveryAccountRecord
+        do {
+          final = try RecoveryAccountInstaller.finalize(
+            selected.target, password: Data(password.utf8), installationPending: true)
+        } catch is RecoveryAccountPasswordRejected {
+          throw RecoveryPasswordRejected(username: owner.username)
+        }
         try RecoveryAccountInstaller.requireOwnership(final)
         InstallerLog.shared.append("Recovery account ownership verified.")
       } else {
@@ -344,19 +409,32 @@ enum RecoveryActions {
       }
     }
     let config = try configuration.get()
+    // The engine chose the boot mode by chip and recorded it; the selection
+    // can only confirm it.
+    let mode = config.mode
     try check(
-      selection.mode == .raw && !selection.nestedVirtualization,
-      "This installation includes raw boot mode only.")
+      selection.mode == mode && !selection.nestedVirtualization,
+      "This installation's boot mode is \(mode.rawValue) only.")
     try RecoveryOwnerResolver.verify(owner, current: resolveOwner())
     progress(0.05, "Verifying the installation files")
     let m = try manifest()
-    let stage1 = try asset(selection.mode.stage1Path, manifest: m)
-    let stage2 = try asset(selection.mode.stage2Path, manifest: m)
+    let stage1 = try asset(mode.stage1Path, manifest: m)
+    let stage2 = try asset(mode.stage2Path, manifest: m)
+    if mode.isMachO {
+      // Before anything changes: aura's boot object, its configuration
+      // naming this ESP and the expected Stage 2.
+      try MachOBootObject.check(stage1)
+      let filled = try Stage1Configuration.read(stage1)
+      try check(
+        filled.espUUID.uppercased() == config.espUUID.uppercased()
+          && filled.stage2Path == config.stage2Path,
+        "The startup software does not name this installation's startup partition.")
+    }
     // A successful setup must retain a usable per-device repair baseline.
     _ = try RecoveryBaseline.firmware(
       manifest: m, root: payloadRoot())
     let modes = m["modes"] as? [String: [String: Any]]
-    guard let entry = modes?[selection.mode.rawValue],
+    guard let entry = modes?[mode.rawValue],
       let destination = entry["espPath"] as? String, destination == config.stage2Path
     else {
       throw RecoveryFailure(
@@ -418,7 +496,13 @@ enum RecoveryActions {
     try record(journal.phase)
     InstallerLog.shared.persist(to: operation.appendingPathComponent("installer.log"))
     let stage1Path = operation.appendingPathComponent("stage1")
-    try RecoveryFileTransaction.write(stage1, to: stage1Path)
+    if let window = mode.executeWindowSize {
+      try stageExpandedStage1(stage1, window: window, at: stage1Path)
+    } else if mode.isMachO {
+      try stagePlainStage1(stage1, at: stage1Path)
+    } else {
+      try RecoveryFileTransaction.write(stage1, to: stage1Path)
+    }
     do {
       try RecoveryInstallationCoordinator.run(
         phase: journal.phase, persist: record,
@@ -456,27 +540,29 @@ enum RecoveryActions {
           progress(0.55, "Installing the startup software")
           try authorized(
             "/usr/bin/kmutil",
-            selection.mode.enrollmentArguments(stage1: stage1Path.path, volume: volume.path),
+            mode.enrollmentArguments(stage1: stage1Path.path, volume: volume.path),
             owner: owner, password: password)
         },
         finalize: {
           progress(0.85, "Finishing installation")
-          // Keep autolaunch until both version metadata and receipt are durable.
-          try RecoveryVersionMetadata.showForStartupDisk(system: volume)
+          // Keep autolaunch and VolBootable cleared until both version metadata
+          // and the installation receipt are durable and `.IAPhysicalMedia` is gone.
+          try RecoveryVersionMetadata.showForStartupDisk(system: volume, updateBootable: false)
           try RecoveryFileTransaction.flushDirectory(core)
           try RecoveryFileTransaction.write(
             try JSONSerialization.data(
               withJSONObject: [
-                "schema": 1, "mode": selection.mode.rawValue, "stage2Path": destination,
+                "schema": 1, "mode": mode.rawValue, "stage2Path": destination,
                 "stage1SHA256": hash(stage1), "stage2SHA256": hash(stage2),
                 "nestedVirtualization": selection.nestedVirtualization, "status": "installed",
                 "recoveryAccountRequired": true, "operation": operation.path,
               ], options: [.prettyPrinted, .sortedKeys]), to: receipt)
-          if fm.fileExists(atPath: marker.path) {
+          if try RecoveryVersionMetadata.regularFilePresence(at: marker) {
             try RecoveryFileTransaction.write(Data(contentsOf: marker), to: disabledMarker)
             try fm.removeItem(at: marker)
             try RecoveryFileTransaction.flushDirectory(volume)
           }
+          try RecoveryVersionMetadata.setVolumeBootable(system: volume, bootable: true)
         },
         commit: {
           try transaction.commit(relocated: [
@@ -543,7 +629,16 @@ enum RecoveryActions {
       throw RecoveryFailure(
         message: "Couldn’t read the default startup volume. The Mac has not been shut down.")
     }
-    return (try disk(boot)["APFSVolumeGroupID"] as? String)?.uppercased() == groupUUID
+    guard
+      let expectedGroup = UUID(uuidString: groupUUID)?.uuidString,
+      let rawGroup = try disk(boot)["APFSVolumeGroupID"] as? String,
+      let parsedGroup = UUID(uuidString: rawGroup)
+    else {
+      throw RecoveryFailure(
+        message: "Couldn’t verify the default startup volume group. The Mac has not been shut down."
+      )
+    }
+    return parsedGroup.uuidString == expectedGroup
   }
 
   // Returns false when owner authorization is needed. This repair deliberately
@@ -569,6 +664,21 @@ enum RecoveryActions {
             owner: owner, password: password)
         },
         shutDown: {
+          try RecoveryShutdownGuard.prepareInitialRecoveryBeforeShutdown(
+            volume: volume,
+            getBootable: { target in
+              var isBootable: Int32 = 0
+              guard omarchy_recovery_get_apfs_volume_bootable(target.path, &isBootable) == 0 else {
+                return nil
+              }
+              return isBootable != 0
+            },
+            remountWritable: { target in
+              try run("/sbin/mount", ["-u", "-w", target.path])
+            },
+            hideForInitialRecovery: { target in
+              try RecoveryVersionMetadata.hideForInitialRecovery(system: target)
+            })
           try run("/sbin/shutdown", ["-h", "now"])
         })
     } catch RecoveryBootRepair.Failure.selectionNotVerified {
@@ -646,6 +756,27 @@ enum RecoveryActions {
 
   static func accountCreationRequired() throws -> Bool {
     try installed()["recoveryAccountRequired"] as? Bool == true
+  }
+
+  static func restartCompletedSetup() throws {
+    try recoveryOnly()
+    let record = try installed()
+    try RecoveryDirectRestart.perform(
+      receipt: record,
+      hasPendingInstallation: FileManager.default.fileExists(atPath: pendingInstallation.path),
+      verifyBundle: {
+        let config = try configuration.get()
+        let expected = try asset("raw/boot.bin", manifest: manifest())
+        let target = try esp().appendingPathComponent(config.stage2Path)
+        try check(
+          try Data(contentsOf: target) == expected,
+          "The installed startup bundle changed. Restore it before restarting.")
+      },
+      isTargetDefault: targetIsDefaultBoot,
+      restart: {
+        InstallerLog.shared.append("Setup complete. Restarting now.")
+        _ = try run("/sbin/shutdown", ["-r", "now"])
+      })
   }
 
   static func skipRecoveryAccountAndRestart() throws {
@@ -732,7 +863,7 @@ extension RecoveryActions {
       let record = try installed()
       guard let name = record["mode"] as? String, let mode = AuraBootMode(rawValue: name),
         let path = record["stage2Path"] as? String,
-        path == RecoveryBaseline.stage2Path, path == (try configuration.get()).stage2Path
+        path == mode.espStage2Path, path == (try configuration.get()).stage2Path
       else {
         throw RecoveryFailure(message: "The installed boot mode is not recorded.")
       }
@@ -746,7 +877,9 @@ extension RecoveryActions {
       files[path] = bytes
       let destination = try esp()
       let backup = state.appendingPathComponent("recover-" + UUID().uuidString + ".before")
-      try RecoveryBaseline.restore(files: files, root: destination, backup: backup) {
+      try RecoveryBaseline.restore(
+        files: files, root: destination, backup: backup, stage2Path: path
+      ) {
         try atomic($0, to: $1)
       }
       print("Stage 2 and device firmware restored.")
@@ -792,8 +925,8 @@ extension RecoveryActions {
     guard let executable = Bundle.main.executableURL else {
       throw InstallConfigurationError.invalid
     }
-    // Single-quote the runtime path; volume names may contain shell metacharacters.
-    let command = "'" + executable.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    // Quote the runtime path at scalar granularity; volume names may contain shell metacharacters.
+    let command = EnrollmentGate.shellQuote(executable.path)
     let script =
       "#!/bin/sh\nif [ \"$#\" -eq 0 ]; then\n  exec \(command)\nfi\nexec \(command) --aura-command \"$@\"\n"
     let persistent = volume.appendingPathComponent("aura")

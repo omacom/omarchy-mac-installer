@@ -1,22 +1,29 @@
 #if os(macOS)
   import CryptoKit
+  import Darwin
   import Foundation
   import RecoveryAccountCore
+  import Security
 
   public struct RecoveryAccountReply: Codable, Equatable, Sendable {
     public let ticket: String?
     public let target: RecoveryAccountTarget?
     public let record: RecoveryAccountRecord?
     public let message: String?
+    /// Recovery finished the installation and only the optional recovery
+    /// account was skipped, so the handoff offers that account alone.
+    public let accountDeferred: Bool?
 
     public init(
       ticket: String? = nil, target: RecoveryAccountTarget? = nil,
-      record: RecoveryAccountRecord? = nil, message: String? = nil
+      record: RecoveryAccountRecord? = nil, message: String? = nil,
+      accountDeferred: Bool? = nil
     ) {
       self.ticket = ticket
       self.target = target
       self.record = record
       self.message = message
+      self.accountDeferred = accountDeferred
     }
   }
 
@@ -24,6 +31,12 @@
     let binding: String
     let target: RecoveryAccountTarget
     let espUUID: String
+    var accountDeferred = false
+
+    /// The same installation, whatever its receipt said when it was read.
+    func isSameInstallation(as other: CompletedRecoveryInstallation) -> Bool {
+      binding == other.binding && target == other.target && espUUID == other.espUUID
+    }
   }
 
   /// The code identity the helper holds the native Recovery template to
@@ -38,20 +51,17 @@
     static let identifier = "org.aurorasilicon.omarchy.recovery.recovery"
 
     static func developerIDRequirement(team: String) -> String {
-      "anchor apple generic and identifier \"\(identifier)\""
-        + " and certificate 1[field.1.2.840.113635.100.6.2.6]"
-        + " and certificate leaf[field.1.2.840.113635.100.6.1.13]"
-        + " and certificate leaf[subject.OU] = \"\(team)\""
+      HelperCodeSigningIdentity.developerIDRequirement(identifier: identifier, team: team)
     }
 
     static func requirement(environment: [String: String]) -> String? {
       if let pinned = environment[requirementEnvironmentVariable] {
-        return pinned.range(of: "\\Acdhash H\"[0-9a-f]{40,64}\"\\z", options: .regularExpression)
-          != nil ? pinned : nil
+        return HelperCodeSigningIdentity.isValidRecoveryPinnedCDHashRequirement(pinned)
+          ? pinned : nil
       }
       guard
         let client = environment[InstallerProductIdentity.clientRequirementEnvironmentVariable],
-        let team = RestoreImageHelper.teamIdentifier(inClientRequirement: client)
+        let team = HelperCodeSigningIdentity.teamIdentifier(inClientRequirement: client)
       else {
         return nil
       }
@@ -81,7 +91,7 @@
 
     private struct AppUpdateJournal: Codable {
       let target: RecoveryAccountTarget
-      let backup: String
+      let backup: String?
       let snapshot: String
       let originalFiles: [String]
     }
@@ -92,17 +102,39 @@
       } + [system.appendingPathComponent(".IAPhysicalMedia")]
     }
 
-    private static func resumeAppUpdate(system: URL, target: RecoveryAccountTarget) throws {
+    private static func finishAppUpdateTransaction(
+      pending: URL,
+      snapshot: URL,
+      state: URL
+    ) throws {
+      let fm = FileManager.default
+      try fm.removeItem(at: pending)
+      try RecoveryFileTransaction.flushDirectory(state)
+      try? fm.removeItem(at: snapshot)
+      try? RecoveryFileTransaction.flushDirectory(state)
+    }
+
+    private static func resumeAppUpdate(
+      system: URL,
+      target: RecoveryAccountTarget,
+      protectedRead: (URL, Int) throws -> Data = RecoveryAccountInstaller.protectedRead,
+      reconcileVolumeBootable: (URL) throws -> Void = {
+        try RecoveryVersionMetadata.reconcileVolumeBootable(system: $0)
+      }
+    ) throws {
       let fm = FileManager.default
       let state = system.appendingPathComponent("Aurora/Recovery/State")
       let pending = state.appendingPathComponent("app-update.pending.json")
       guard fm.fileExists(atPath: pending.path) else { return }
       let journal = try JSONDecoder().decode(
         AppUpdateJournal.self,
-        from: RecoveryAccountInstaller.protectedRead(pending, limit: 65536))
+        from: protectedRead(pending, 65536))
+      let validBackup =
+        journal.backup.map {
+          $0.hasSuffix(".app") && UUID(uuidString: String($0.dropLast(4))) != nil
+        } ?? true
       guard journal.target == target,
-        UUID(uuidString: String(journal.backup.dropLast(4))) != nil,
-        journal.backup.hasSuffix(".app"), journal.snapshot.hasPrefix("app-update-"),
+        validBackup, journal.snapshot.hasPrefix("app-update-"),
         UUID(uuidString: String(journal.snapshot.dropFirst("app-update-".count))) != nil,
         [2, 3].contains(journal.originalFiles.count)
       else {
@@ -116,76 +148,482 @@
       let status = try? Data(contentsOf: snapshot.appendingPathComponent("status"))
       if status != Data("committed\n".utf8) {
         try transaction.restore()
-        let backup = system.appendingPathComponent("Aurora/Recovery/AppBackups/" + journal.backup)
-        let destination = system.appendingPathComponent(
-          InstallerProductIdentity.recoveryAppBundleName)
-        if fm.fileExists(atPath: backup.path) {
-          if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
-          try fm.moveItem(at: backup, to: destination)
-          try RecoveryFileTransaction.flushDirectory(system)
-          try RecoveryFileTransaction.flushDirectory(backup.deletingLastPathComponent())
+        try reconcileVolumeBootable(system)
+        if let backupName = journal.backup {
+          let backup = system.appendingPathComponent("Aurora/Recovery/AppBackups/" + backupName)
+          let destination = system.appendingPathComponent(
+            InstallerProductIdentity.recoveryAppBundleName)
+          if fm.fileExists(atPath: backup.path) {
+            if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
+            try fm.moveItem(at: backup, to: destination)
+            try RecoveryFileTransaction.flushDirectory(system)
+            try RecoveryFileTransaction.flushDirectory(backup.deletingLastPathComponent())
+          }
+          let identity = backup.appendingPathExtension("json")
+          if fm.fileExists(atPath: identity.path) { try fm.removeItem(at: identity) }
         }
-        let identity = backup.appendingPathExtension("json")
-        if fm.fileExists(atPath: identity.path) { try fm.removeItem(at: identity) }
       }
-      try fm.removeItem(at: pending)
-      try RecoveryFileTransaction.flushDirectory(state)
+      try finishAppUpdateTransaction(pending: pending, snapshot: snapshot, state: state)
     }
 
-    static func updateRecoveryApp(for target: RecoveryAccountTarget) throws {
-      // The helper's own copy first: an app run from its disk image installs
-      // one with the helper, while the package leaves the app in /Applications.
+    /// Where to take the Recovery app from, best first: the template inside
+    /// the installer that asked for the handoff, wherever it runs from, then
+    /// the copy an ad hoc helper install keeps. Never another installer's
+    /// copy, such as an older one left in /Applications.
+    static func recoveryTemplateCandidates(clientBundle: URL?) -> [URL] {
+      let name = InstallerProductIdentity.recoveryAppBundleName
+      return [
+        clientBundle?.appendingPathComponent(
+          "Contents/Resources/RecoveryTemplate/" + name, isDirectory: true),
+        URL(
+          fileURLWithPath: InstallerProductIdentity.installedRecoveryTemplateDirectory + "/" + name,
+          isDirectory: true),
+      ].compactMap { $0 }
+    }
+
+    /// The bundle of the running process `pid`, only while that process
+    /// satisfies `requirement`, the helper's client requirement. The connection
+    /// checked whoever connected; this checks whoever owns the PID now, so a
+    /// reused PID can only name another correctly signed installer.
+    static func clientBundle(pid: pid_t, requirement: String) -> URL? {
+      var code: SecCode?
+      guard
+        SecCodeCopyGuestWithAttributes(
+          nil, [kSecGuestAttributePid: pid] as CFDictionary, [], &code) == errSecSuccess,
+        let code
+      else { return nil }
+      var compiled: SecRequirement?
+      guard SecRequirementCreateWithString(requirement as CFString, [], &compiled) == errSecSuccess,
+        let compiled, SecCodeCheckValidity(code, [], compiled) == errSecSuccess
+      else { return nil }
+      var staticCode: SecStaticCode?
+      guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else {
+        return nil
+      }
+      var path: CFURL?
+      guard SecCodeCopyPath(staticCode, [], &path) == errSecSuccess, let path else { return nil }
+      return path as URL
+    }
+
+    static let manualSetupLauncherName = "setup"
+    static let manualSetupLauncherScript =
+      """
+      #!/bin/sh
+      set -eu
+      root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+      exec "$root/\(InstallerProductIdentity.recoveryAppBundleName)/Contents/MacOS/OmarchyRecovery" "$@"
+      """ + "\n"
+
+    /// Stages a short executable `/Volumes/<stub>/setup` launcher so users who
+    /// enter paired 1TR via Startup Options → Options → Utilities → Terminal
+    /// only have to run `/Volumes/Omarchy/setup`.
+    private static func stripQuarantineXattr(recursivelyAt root: URL) {
+      let attr = "com.apple.quarantine"
+      _ = removexattr(root.path, attr, XATTR_NOFOLLOW)
+      guard
+        let enumerator = FileManager.default.enumerator(
+          at: root,
+          includingPropertiesForKeys: nil,
+          options: []
+        )
+      else {
+        return
+      }
+      for case let itemURL as URL in enumerator {
+        _ = removexattr(itemURL.path, attr, XATTR_NOFOLLOW)
+      }
+    }
+
+    static func writeManualSetupLauncher(in system: URL) throws {
+      let target = system.appendingPathComponent(manualSetupLauncherName)
+      let bytes = Data(manualSetupLauncherScript.utf8)
+      let temp = system.appendingPathComponent(".omarchy-setup-\(UUID().uuidString)")
+      let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o755)
+      guard fd >= 0 else {
+        throw AccountSetupFailure("Cannot create the Recovery Terminal launcher.")
+      }
+      var closed = false
+      defer {
+        if !closed { close(fd) }
+        try? FileManager.default.removeItem(at: temp)
+      }
+      try bytes.withUnsafeBytes { raw in
+        var remaining = raw.count
+        var offset = 0
+        while remaining > 0 {
+          let written = Darwin.write(fd, raw.baseAddress!.advanced(by: offset), remaining)
+          if written <= 0 {
+            if errno == EINTR { continue }
+            throw AccountSetupFailure("Cannot write the Recovery Terminal launcher.")
+          }
+          offset += written
+          remaining -= written
+        }
+      }
+      guard fchmod(fd, 0o755) == 0, fsync(fd) == 0 else {
+        throw AccountSetupFailure("Cannot flush the Recovery Terminal launcher.")
+      }
+      guard close(fd) == 0 else {
+        closed = true
+        throw AccountSetupFailure("Cannot close the Recovery Terminal launcher.")
+      }
+      closed = true
+      guard rename(temp.path, target.path) == 0 else {
+        throw AccountSetupFailure("Cannot publish the Recovery Terminal launcher.")
+      }
+      try RecoveryFileTransaction.flushDirectory(system)
+    }
+
+    /// Returns true only when `<system>/setup` is an executable, non-group/world-
+    /// writable regular file owned by root or the current user containing the
+    /// exact convenience launcher script.
+    static func hasVerifiedManualSetupLauncher(in system: URL) -> Bool {
+      let path = system.appendingPathComponent(manualSetupLauncherName).path
+      let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+      guard fd >= 0 else { return false }
+      defer { close(fd) }
+      let expected = Data(manualSetupLauncherScript.utf8)
+      var fdInfo = stat()
+      guard fstat(fd, &fdInfo) == 0,
+        (fdInfo.st_mode & S_IFMT) == S_IFREG,
+        (fdInfo.st_mode & 0o111) != 0,
+        (fdInfo.st_mode & 0o022) == 0,
+        fdInfo.st_uid == 0 || fdInfo.st_uid == geteuid(),
+        fdInfo.st_size == off_t(expected.count)
+      else {
+        return false
+      }
+      var data = Data()
+      var buffer = [UInt8](repeating: 0, count: expected.count + 1)
+      while data.count <= expected.count {
+        let count = Darwin.read(fd, &buffer, buffer.count - data.count)
+        if count < 0 {
+          if errno == EINTR { continue }
+          return false
+        }
+        if count == 0 { break }
+        data.append(buffer, count: count)
+      }
+      return data == expected
+    }
+
+    /// Normalizes either a `"sha256:<64hex>"` binding digest or a bare 64-char
+    /// lowercase hex journal stem to the bare hex filename stem used under
+    /// `execution-journals/<hex>.jsonl`.
+    static func journalBindingStem(for binding: String) -> String? {
+      if let digest = SHA256Digest(rawValue: binding) {
+        return digest.hexadecimal
+      }
+      if let digest = SHA256Digest(hexadecimal: binding) {
+        return digest.hexadecimal
+      }
+      return nil
+    }
+
+    /// Best-effort staging of `/Volumes/<stub>/setup` immediately after Stage 1
+    /// finishes so users who shut down via Apple menu instead of the installer's
+    /// Shut Down button still have the convenience Terminal launcher ready.
+    static func stageManualSetupLauncherIfNeeded(
+      in workingDirectory: URL,
+      binding: String,
+      discoverTarget: (URL, String) throws -> CompletedRecoveryInstallation? = { dir, stem in
+        try discover(in: dir, binding: stem)
+      },
+      operations: RecoveryAppUpdateOperations = .live
+    ) {
+      guard let stem = journalBindingStem(for: binding),
+        let observed = try? discoverTarget(workingDirectory, stem)
+      else {
+        return
+      }
+      stageManualSetupLauncherIfNeeded(for: observed.target, operations: operations)
+    }
+
+    static func stageManualSetupLauncherIfNeeded(
+      for target: RecoveryAccountTarget,
+      operations: RecoveryAppUpdateOperations = .live
+    ) {
+      guard let info = try? operations.diskInfo(target.systemUUID),
+        (info["VolumeUUID"] as? String)?.uppercased() == target.systemUUID,
+        let mount = info["MountPoint"] as? String,
+        !mount.isEmpty,
+        !operations.requireVolumesMountPrefix || mount.hasPrefix("/Volumes/")
+      else {
+        return
+      }
+      let system = URL(fileURLWithPath: mount, isDirectory: true)
+      if hasVerifiedManualSetupLauncher(in: system) {
+        return
+      }
+      guard (try? operations.remountWritable(mount)) != nil else {
+        return
+      }
+      try? writeManualSetupLauncher(in: system)
+    }
+
+    enum RecoveryAppUpdateOutcome: Equatable, Sendable {
+      case skippedExactMatch
+      case replaced(reason: RecoveryStagedBundleMismatchReason)
+    }
+
+    struct RecoveryAppUpdateOperations: @unchecked Sendable {
+      var diskInfo: (String) throws -> [String: Any]
+      var remountWritable: (String) throws -> Void
+      var refreshMountedGroup: (RecoveryAccountTarget) throws -> Void
+      var signatureVerifier: any BundleCodeSigningVerifying
+      var protectedRead: (URL, Int) throws -> Data
+      var hideForInitialRecovery: (URL) throws -> Void
+      var reconcileVolumeBootable: (URL) throws -> Void
+      var hostFirmwareIdentity: () -> (deviceIdentifier: String, chipID: UInt64)?
+      var walkOptions: RecoveryBundleInventory.WalkOptions
+      var requireVolumesMountPrefix: Bool
+
+      static let live = RecoveryAppUpdateOperations(
+        diskInfo: { try AccountNativeCommand.disk($0) },
+        remountWritable: { _ = try AccountNativeCommand.checked("/sbin/mount", ["-u", "-w", $0]) },
+        refreshMountedGroup: { try RecoveryAccountInstaller.refreshMountedGroup($0) },
+        signatureVerifier: LiveCodesignBundleVerifier(),
+        protectedRead: { try RecoveryAccountInstaller.protectedRead($0, limit: $1) },
+        hideForInitialRecovery: { try RecoveryVersionMetadata.hideForInitialRecovery(system: $0) },
+        reconcileVolumeBootable: {
+          try RecoveryVersionMetadata.reconcileVolumeBootable(system: $0)
+        },
+        hostFirmwareIdentity: {
+          guard let profile = try? IOKitHostFirmwareReader().read(),
+            let deviceID = try? profile.normalizedDeviceIdentifier()
+          else { return nil }
+          return (deviceID, UInt64(profile.chipID))
+        },
+        walkOptions: .init(
+          requiredOwner: 0,
+          rejectGroupOrWorldWritable: true,
+          requireExecutableBit: true,
+          ignoreAppleDoubleSidecars: false,
+          requireLocalizedLaunchName: false
+        ),
+        requireVolumesMountPrefix: true
+      )
+    }
+
+    static func updateRecoveryApp(for target: RecoveryAccountTarget, clientBundle: URL?) throws {
+      _ = try updateRecoveryApp(
+        for: target,
+        clientBundle: clientBundle,
+        expectedDeviceIdentifier: nil,
+        expectedChipID: nil,
+        environment: ProcessInfo.processInfo.environment,
+        operations: .live
+      )
+    }
+
+    @discardableResult
+    static func updateRecoveryApp(
+      for target: RecoveryAccountTarget,
+      clientBundle: URL?,
+      expectedDeviceIdentifier: String? = nil,
+      expectedChipID: UInt64? = nil,
+      environment: [String: String] = ProcessInfo.processInfo.environment,
+      operations: RecoveryAppUpdateOperations = .live
+    ) throws -> RecoveryAppUpdateOutcome {
       let fm = FileManager.default
-      let found = [
-        InstallerProductIdentity.installedRecoveryTemplateDirectory + "/"
-          + InstallerProductIdentity.recoveryAppBundleName,
-        "/Applications/\(InstallerProductIdentity.appName).app/Contents/Resources/RecoveryTemplate/\(InstallerProductIdentity.recoveryAppBundleName)",
-      ].map { URL(fileURLWithPath: $0) }.first { fm.fileExists(atPath: $0.path) }
+      let found = recoveryTemplateCandidates(clientBundle: clientBundle)
+        .first { fm.fileExists(atPath: $0.path) }
       guard let source = found else {
         throw AccountSetupFailure(
-          "This installer is missing its native Recovery app. Reinstall the updated installer package."
+          clientBundle == nil
+            ? "Couldn’t confirm which installer asked to update Recovery. Quit the installer, open it again, and retry."
+            : "This installer is missing its native Recovery app. Download the installer again."
         )
       }
       guard
-        let requirement = RecoveryTemplateIdentity.requirement(
-          environment: ProcessInfo.processInfo.environment)
+        let requirement = RecoveryTemplateIdentity.requirement(environment: environment),
+        HelperCodeSigningIdentity.isAcceptedRecoveryRequirement(requirement)
       else {
         throw AccountSetupFailure(
           "The helper has no verified Recovery-template identity. Reinstall this build’s helper.")
       }
-      _ = try AccountNativeCommand.checked(
-        "/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=" + requirement, source.path])
-      guard
-        let templateInfo = try PropertyListSerialization.propertyList(
-          from: Data(contentsOf: source.appendingPathComponent("Contents/Info.plist")), format: nil)
-          as? [String: Any],
-        templateInfo["OmarchyRecoveryDataLayout"] as? String == "external-install-data-v1"
-      else { throw AccountSetupFailure("The Recovery template uses an incompatible data layout.") }
-      let info = try AccountNativeCommand.disk(target.systemUUID)
+      do {
+        try operations.signatureVerifier.verifyBundle(at: source, requirement: requirement)
+      } catch {
+        // An ad hoc helper pins one build's template by cdhash.
+        let pinned = environment[RecoveryTemplateIdentity.requirementEnvironmentVariable] != nil
+        throw AccountSetupFailure(
+          pinned
+            ? "This installer’s Recovery app doesn’t match the helper installed with it. Reinstall the helper from this build, then retry."
+            : "This installer’s Recovery app failed its signature check. Download the installer again."
+        )
+      }
+      // Client bundle templates may be user-owned and carry Safari's
+      // com.apple.quarantine marker when unpacked from a downloaded ZIP,
+      // whereas the staged copy on the stub volume is root-owned and clean.
+      let sourceWalkOptions = RecoveryBundleInventory.WalkOptions(
+        requiredOwner: nil,
+        rejectGroupOrWorldWritable: operations.walkOptions.rejectGroupOrWorldWritable,
+        requireExecutableBit: operations.walkOptions.requireExecutableBit,
+        ignoreAppleDoubleSidecars: operations.walkOptions.ignoreAppleDoubleSidecars,
+        requireLocalizedLaunchName: operations.walkOptions.requireLocalizedLaunchName,
+        rejectHardlinks: operations.walkOptions.rejectHardlinks,
+        rejectExtendedAttributesAndACLs: operations.walkOptions.rejectExtendedAttributesAndACLs,
+        allowMacOSProvenanceXattr: operations.walkOptions.allowMacOSProvenanceXattr,
+        allowMacOSQuarantineXattr: true,
+        rejectBSDFlags: operations.walkOptions.rejectBSDFlags
+      )
+      let sourceAudit: RecoveryBundleAudit
+      do {
+        sourceAudit = try RecoveryBundleInventory.computeAudit(
+          for: source,
+          options: sourceWalkOptions
+        )
+      } catch {
+        throw AccountSetupFailure("The Recovery template uses an incompatible data layout.")
+      }
+      let info = try operations.diskInfo(target.systemUUID)
       guard (info["VolumeUUID"] as? String)?.uppercased() == target.systemUUID,
-        let mount = info["MountPoint"] as? String, mount.hasPrefix("/Volumes/")
+        let mount = info["MountPoint"] as? String,
+        !mount.isEmpty,
+        !operations.requireVolumesMountPrefix || mount.hasPrefix("/Volumes/")
       else {
         throw AccountSetupFailure(
           "The completed installation moved before Recovery could be updated.")
       }
-      _ = try AccountNativeCommand.checked("/sbin/mount", ["-u", "-w", mount])
+      try operations.remountWritable(mount)
       let system = URL(fileURLWithPath: mount, isDirectory: true)
       let destination = system.appendingPathComponent(
         InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
-      try resumeAppUpdate(system: system, target: target)
-      let configuration = try RecoveryAccountInstaller.protectedRead(
+      try resumeAppUpdate(
+        system: system, target: target, protectedRead: operations.protectedRead,
+        reconcileVolumeBootable: operations.reconcileVolumeBootable)
+      let configuration = try operations.protectedRead(
         RecoveryInstallData.configuration(
-          system: system, appName: InstallerProductIdentity.recoveryAppBundleName), limit: 65536)
+          system: system, appName: InstallerProductIdentity.recoveryAppBundleName), 65536)
       guard let config = try JSONSerialization.jsonObject(with: configuration) as? [String: Any],
         config["systemUUID"] as? String == target.systemUUID,
         config["groupUUID"] as? String == target.groupUUID,
         config["prebootUUID"] as? String == target.prebootUUID
       else { throw AccountSetupFailure("The Recovery app does not match this installation.") }
-      try RecoveryAccountInstaller.refreshMountedGroup(target)
-      // Complete a verified legacy-data migration before swapping the app. If
-      // an app update rolls back, the old bundle and this baseline both survive.
+      if let rawBootMode = config["bootMode"] as? String,
+        let configuredBootMode = RecoveryBootMode(rawValue: rawBootMode),
+        !sourceAudit.supportedBootModes.contains(configuredBootMode)
+      {
+        throw AccountSetupFailure(
+          "This installer’s Recovery app does not support the target volume’s boot mode (\(configuredBootMode.rawValue)). Update the installer and retry."
+        )
+      }
+      try operations.refreshMountedGroup(target)
+      // Complete a verified legacy-data migration before evaluating skip or
+      // swapping the app. If an app update rolls back, both survive.
       try RecoveryInstallData.migrateLegacy(
-        system: system, appName: InstallerProductIdentity.recoveryAppBundleName, target: target)
+        system: system, appName: InstallerProductIdentity.recoveryAppBundleName, target: target,
+        read: operations.protectedRead)
+
+      let liveHost = operations.hostFirmwareIdentity()
+      let resolvedDeviceIdentifier = expectedDeviceIdentifier ?? liveHost?.deviceIdentifier
+      let resolvedChipID = expectedChipID ?? liveHost?.chipID
+      // Fail closed if install-config.json requests custom bputil boot
+      // arguments on a board outside CompiledHardwareCapabilityCeiling.
+      if let rawCustomArgs = config["allowCustomBootArguments"] {
+        guard let flag = rawCustomArgs as? NSNumber,
+          CFGetTypeID(flag as CFTypeRef) == CFBooleanGetTypeID()
+        else {
+          throw AccountSetupFailure("The Recovery installation configuration is invalid.")
+        }
+        if flag.boolValue {
+          guard let hostDevice = resolvedDeviceIdentifier,
+            CompiledHardwareCapabilityCeiling.allowsCustomBootArguments(for: hostDevice)
+          else {
+            throw AccountSetupFailure(
+              "The Recovery installation configuration requests disallowed boot arguments for this Mac."
+            )
+          }
+        }
+      }
+
+      let evaluation = RecoveryStagedBundleEvaluator.evaluate(
+        stagedAppURL: destination,
+        approvedSourceAudit: sourceAudit,
+        systemURL: system,
+        target: target,
+        signingRequirement: requirement,
+        expectedDeviceIdentifier: resolvedDeviceIdentifier,
+        expectedChipID: resolvedChipID,
+        walkOptions: operations.walkOptions,
+        signatureVerifier: operations.signatureVerifier,
+        protectedRead: operations.protectedRead
+      )
+
+      let state = system.appendingPathComponent("Aurora/Recovery/State")
+      try fm.createDirectory(
+        at: state, withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
+      let files = appUpdateFiles(system)
+
+      if case .exactMatchSkipAllowed = evaluation {
+        // Staged bundle already satisfies exact file inventory, POSIX modes,
+        // ACL/xattr/owner/nlink/st_dev invariants, signing identity, and target
+        // compatibility: skip the redundant second copy while preserving the
+        // crash-recoverable app-update.pending.json journal, deferred Set Up
+        // Recovery Password... re-arming, unconditional hideForInitialRecovery
+        // version metadata validation, and the convenience /setup launcher.
+        let snapshot = state.appendingPathComponent("app-update-" + UUID().uuidString)
+        let transaction = try RecoveryFileTransaction(directory: snapshot, files: files)
+        let pending = state.appendingPathComponent("app-update.pending.json")
+        try RecoveryFileTransaction.write(
+          try JSONEncoder().encode(
+            AppUpdateJournal(
+              target: target,
+              backup: nil,
+              snapshot: snapshot.lastPathComponent,
+              originalFiles: files.map(\.path)
+            )
+          ),
+          to: pending
+        )
+        do {
+          try applyDeferredLaunchAndHideVersion(
+            system: system,
+            files: files,
+            transaction: transaction,
+            operations: operations
+          )
+          try finishAppUpdateTransaction(pending: pending, snapshot: snapshot, state: state)
+        } catch {
+          let original = error
+          try resumeAppUpdate(
+            system: system,
+            target: target,
+            protectedRead: operations.protectedRead,
+            reconcileVolumeBootable: operations.reconcileVolumeBootable
+          )
+          throw original
+        }
+        try? writeManualSetupLauncher(in: system)
+        return .skippedExactMatch
+      }
+
+      let mismatchReason: RecoveryStagedBundleMismatchReason
+      switch evaluation {
+      case .exactMatchSkipAllowed:
+        mismatchReason = .inventoryMismatch
+      case .requiresUpdate(.targetConfigMismatch):
+        throw AccountSetupFailure(
+          "The Recovery installation configuration on the target volume is invalid or incompatible."
+        )
+      case .requiresUpdate(.bootModeMismatch):
+        throw AccountSetupFailure(
+          "The Recovery boot mode on the target volume is incompatible with this Mac."
+        )
+      case .requiresUpdate(.templateUnsupportedBootMode):
+        throw AccountSetupFailure(
+          "This installer’s Recovery app does not support the target volume’s boot mode. Update the installer and retry."
+        )
+      case .requiresUpdate(.customBootArgumentsCeilingMismatch):
+        throw AccountSetupFailure(
+          "The Recovery boot-argument configuration does not match this Mac’s capability ceiling."
+        )
+      case .requiresUpdate(let reason):
+        mismatchReason = reason
+      }
+
       let scratch = system.appendingPathComponent(
         ".omarchy-recovery-update-\(UUID().uuidString)", isDirectory: true)
       try fm.createDirectory(
@@ -194,20 +632,18 @@
       let candidate = scratch.appendingPathComponent(
         InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
       try fm.copyItem(at: source, to: candidate)
-      _ = try AccountNativeCommand.checked(
-        "/usr/bin/codesign",
-        ["--verify", "--deep", "--strict", "-R=" + requirement, candidate.path])
+      stripQuarantineXattr(recursivelyAt: candidate)
+      do {
+        try operations.signatureVerifier.verifyBundle(at: candidate, requirement: requirement)
+      } catch {
+        throw AccountSetupFailure("The staged Recovery app failed its signature check.")
+      }
       let backup = system.appendingPathComponent(
         "Aurora/Recovery/AppBackups/\(UUID().uuidString).app", isDirectory: true)
       try fm.createDirectory(
         at: backup.deletingLastPathComponent(), withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o700])
-      let state = system.appendingPathComponent("Aurora/Recovery/State")
-      try fm.createDirectory(
-        at: state, withIntermediateDirectories: true,
-        attributes: [.posixPermissions: 0o700])
       let snapshot = state.appendingPathComponent("app-update-" + UUID().uuidString)
-      let files = appUpdateFiles(system)
       let transaction = try RecoveryFileTransaction(directory: snapshot, files: files)
       let pending = state.appendingPathComponent("app-update.pending.json")
       try RecoveryFileTransaction.write(
@@ -219,38 +655,40 @@
         // Keep the target binding beside the immutable backup, never inside it.
         try RecoveryFileTransaction.write(
           try JSONEncoder().encode(target), to: backup.appendingPathExtension("json"))
-        try fm.moveItem(at: destination, to: backup)
-        try RecoveryFileTransaction.flushDirectory(system)
-        try RecoveryFileTransaction.flushDirectory(backup.deletingLastPathComponent())
+        var destinationStat = stat()
+        if lstat(destination.path, &destinationStat) == 0 {
+          if (destinationStat.st_mode & S_IFMT) == S_IFLNK {
+            guard unlink(destination.path) == 0 else {
+              throw AccountSetupFailure("Cannot remove unsafe Recovery bundle symlink.")
+            }
+            try RecoveryFileTransaction.flushDirectory(system)
+          } else {
+            try fm.moveItem(at: destination, to: backup)
+            try RecoveryFileTransaction.flushDirectory(system)
+            try RecoveryFileTransaction.flushDirectory(backup.deletingLastPathComponent())
+          }
+        }
         try fm.moveItem(at: candidate, to: destination)
         try RecoveryFileTransaction.flushDirectory(system)
-        let receipt = system.appendingPathComponent(recoveryReceiptPath)
-        if let bytes = try? RecoveryAccountInstaller.protectedRead(receipt, limit: 65536),
-          let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-          value["recoveryAccountDeferred"] as? Bool == true
-        {
-          let saved = try RecoveryAccountInstaller.protectedRead(
-            system.appendingPathComponent("IAPhysicalMedia-disabled.plist"), limit: 65536)
-          guard
-            let launch = try PropertyListSerialization.propertyList(from: saved, format: nil)
-              as? [String: Any],
-            launch["AppName"] as? String == InstallerProductIdentity.recoveryAppBundleName
-          else { throw AccountSetupFailure("The deferred Recovery launcher is unavailable.") }
-          try RecoveryFileTransaction.write(
-            saved, to: system.appendingPathComponent(".IAPhysicalMedia"))
-        }
-        let movesVersion =
-          fm.fileExists(atPath: files[0].path)
-          && fm.fileExists(atPath: system.appendingPathComponent(".IAPhysicalMedia").path)
-        try RecoveryVersionMetadata.hideForInitialRecovery(system: system)
-        try transaction.commit(relocated: movesVersion ? [files[0].path: files[1]] : [:])
-        try fm.removeItem(at: pending)
-        try RecoveryFileTransaction.flushDirectory(state)
+        try applyDeferredLaunchAndHideVersion(
+          system: system,
+          files: files,
+          transaction: transaction,
+          operations: operations
+        )
+        try finishAppUpdateTransaction(pending: pending, snapshot: snapshot, state: state)
       } catch {
         let original = error
-        try resumeAppUpdate(system: system, target: target)
+        try resumeAppUpdate(
+          system: system, target: target, protectedRead: operations.protectedRead,
+          reconcileVolumeBootable: operations.reconcileVolumeBootable)
         throw original
       }
+      // Publish the convenience Terminal launcher only after the app update
+      // transaction has committed, so a rollback never leaves a stray launcher.
+      // This launcher is optional (Recovery falls back to the exact executable
+      // path), so a failure here must not abort backup pruning or block shutdown.
+      try? writeManualSetupLauncher(in: system)
       // Keep two previous GUI versions. Per-install inputs stay in InstallData.
       let backups = backup.deletingLastPathComponent()
       let versions = try fm.contentsOfDirectory(
@@ -268,7 +706,7 @@
       }
       for obsolete in ordered.dropFirst(2) {
         let identity = obsolete.appendingPathExtension("json")
-        if let bytes = try? RecoveryAccountInstaller.protectedRead(identity, limit: 65536),
+        if let bytes = try? operations.protectedRead(identity, 65536),
           let owner = try? JSONDecoder().decode(RecoveryAccountTarget.self, from: bytes),
           owner.systemUUID == target.systemUUID, owner.groupUUID == target.groupUUID,
           owner.prebootUUID == target.prebootUUID
@@ -278,8 +716,8 @@
           continue
         }
         // Older backups predate the external baseline and carry their binding.
-        let config = try? RecoveryAccountInstaller.protectedRead(
-          obsolete.appendingPathComponent("Contents/Resources/install-config.json"), limit: 65536)
+        let config = try? operations.protectedRead(
+          obsolete.appendingPathComponent("Contents/Resources/install-config.json"), 65536)
         if let config,
           let object = try? JSONSerialization.jsonObject(with: config) as? [String: Any],
           object["groupUUID"] as? String == target.groupUUID
@@ -287,6 +725,53 @@
           try? fm.removeItem(at: obsolete)
         }
       }
+      return .replaced(reason: mismatchReason)
+    }
+
+    private static func applyDeferredLaunchAndHideVersion(
+      system: URL,
+      files: [URL],
+      transaction: RecoveryFileTransaction,
+      operations: RecoveryAppUpdateOperations
+    ) throws {
+      let fm = FileManager.default
+      let receipt = system.appendingPathComponent(recoveryReceiptPath)
+      let markerURL = system.appendingPathComponent(".IAPhysicalMedia")
+      if let bytes = try? operations.protectedRead(receipt, 65536),
+        let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+        value["recoveryAccountDeferred"] as? Bool == true
+      {
+        let saved = try operations.protectedRead(
+          system.appendingPathComponent("IAPhysicalMedia-disabled.plist"), 65536)
+        guard
+          let launch = try PropertyListSerialization.propertyList(from: saved, format: nil)
+            as? [String: Any],
+          launch["AppName"] as? String == InstallerProductIdentity.recoveryAppBundleName
+        else { throw AccountSetupFailure("The deferred Recovery launcher is unavailable.") }
+        try RecoveryFileTransaction.write(saved, to: markerURL)
+      }
+      // Always normalize an active `.IAPhysicalMedia` (deferred or pre-existing) to 0644.
+      let markerFD = Darwin.open(markerURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      if markerFD >= 0 {
+        defer { _ = Darwin.close(markerFD) }
+        var markerStat = stat()
+        guard fstat(markerFD, &markerStat) == 0,
+          (markerStat.st_mode & S_IFMT) == S_IFREG
+        else {
+          throw AccountSetupFailure("The Recovery launcher is not a regular file.")
+        }
+        guard fchmod(markerFD, 0o644) == 0 else {
+          throw AccountSetupFailure("Cannot set permissions on the Recovery launcher.")
+        }
+      } else if errno != ENOENT {
+        throw AccountSetupFailure(
+          "Cannot inspect the Recovery launcher (errno \(errno)).")
+      }
+      let movesVersion =
+        fm.fileExists(atPath: files[0].path)
+        && fm.fileExists(atPath: system.appendingPathComponent(".IAPhysicalMedia").path)
+      try operations.hideForInitialRecovery(system)
+      try transaction.commit(relocated: movesVersion ? [files[0].path: files[1]] : [:])
     }
 
     static func completedEvidence(transcript: Data, evidence: [String: Data]) throws -> (
@@ -350,16 +835,25 @@
       let directory = workingDirectory.appendingPathComponent(
         "execution-journals", isDirectory: true)
       guard FileManager.default.fileExists(atPath: directory.path) else { return nil }
+      let normalizedBinding: String?
+      if let binding {
+        guard let stem = journalBindingStem(for: binding) else { return nil }
+        normalizedBinding = stem
+      } else {
+        normalizedBinding = nil
+      }
       let files = try FileManager.default.contentsOfDirectory(
         at: directory, includingPropertiesForKeys: nil
       ).filter {
         $0.lastPathComponent.range(of: "\\A[a-f0-9]{64}\\.jsonl\\z", options: .regularExpression)
           != nil
-          && (binding == nil || $0.deletingPathExtension().lastPathComponent == binding)
+          && (normalizedBinding == nil
+            || $0.deletingPathExtension().lastPathComponent == normalizedBinding)
       }
       guard files.count <= 128 else {
         throw AccountSetupFailure("Too many installation records need review.")
       }
+      guard !files.isEmpty else { return nil }
       let diskBytes = try AccountNativeCommand.checked("/usr/sbin/diskutil", ["list", "-plist"])
       guard
         let diskList = try PropertyListSerialization.propertyList(
@@ -386,11 +880,12 @@
               try requireLivePartitions(evidence: evidence, listing: diskList)
             } catch { continue }
             // Recovery already finished this one: it is installed, not waiting.
-            if recoveryFinished(current) { continue }
+            guard let deferred = handoffAccountDeferred(receipt: recoveryReceipt(current))
+            else { continue }
             found.append(
               CompletedRecoveryInstallation(
                 binding: file.deletingPathExtension().lastPathComponent, target: current,
-                espUUID: identity.esp))
+                espUUID: identity.esp, accountDeferred: deferred))
           }
         } catch {
           // A historical or incomplete record is not a current handoff.
@@ -418,26 +913,50 @@
         && receipt["recoveryAccountDeferred"] as? Bool != true
     }
 
-    /// Whether Recovery completed the installation on `target`. The System
-    /// volume is mounted read-only to look, if macOS has not mounted it.
-    static func recoveryFinished(_ target: RecoveryAccountTarget) -> Bool {
-      guard var info = try? AccountNativeCommand.disk(target.systemUUID) else { return false }
+    /// Recovery finished, but the person skipped the optional recovery
+    /// account. The installation is done; only the account remains on offer.
+    static func isAccountDeferredReceipt(_ data: Data, hasPendingOperation: Bool = false) -> Bool {
+      guard !hasPendingOperation,
+        let receipt = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+      else { return false }
+      return receipt["status"] as? String == "installed"
+        && receipt["recoveryAccountDeferred"] as? Bool == true
+    }
+
+    /// Whether an installation still has a handoff, read from Recovery's
+    /// receipt: nil when Recovery finished it, true when only the optional
+    /// recovery account was skipped, and false when Recovery has not
+    /// finished it (or its receipt is missing or unreadable).
+    static func handoffAccountDeferred(receipt: (data: Data, pending: Bool)?) -> Bool? {
+      guard let receipt else { return false }
+      if isFinishedRecoveryReceipt(receipt.data, hasPendingOperation: receipt.pending) {
+        return nil
+      }
+      return isAccountDeferredReceipt(receipt.data, hasPendingOperation: receipt.pending)
+    }
+
+    /// Recovery's receipt on `target`, and whether an operation is still
+    /// pending beside it. The System volume is mounted read-only to look, if
+    /// macOS has not mounted it.
+    static func recoveryReceipt(_ target: RecoveryAccountTarget) -> (data: Data, pending: Bool)? {
+      guard var info = try? AccountNativeCommand.disk(target.systemUUID) else { return nil }
       if (info["MountPoint"] as? String ?? "").isEmpty {
         _ = try? AccountNativeCommand.checked(
           "/usr/sbin/diskutil", ["mount", "readOnly", target.systemUUID])
-        guard let mounted = try? AccountNativeCommand.disk(target.systemUUID) else { return false }
+        guard let mounted = try? AccountNativeCommand.disk(target.systemUUID) else { return nil }
         info = mounted
       }
       guard let mount = info["MountPoint"] as? String, !mount.isEmpty,
         let receipt = try? RecoveryAccountInstaller.protectedRead(
           URL(fileURLWithPath: mount).appendingPathComponent(recoveryReceiptPath), limit: 65536)
-      else { return false }
+      else { return nil }
       let pending = URL(fileURLWithPath: mount).appendingPathComponent(
         "Aurora/Recovery/State/installation.pending.json")
-      return isFinishedRecoveryReceipt(
+      return (
         receipt,
-        hasPendingOperation: FileManager.default.fileExists(atPath: pending.path)
-          || (try? FileManager.default.destinationOfSymbolicLink(atPath: pending.path)) != nil)
+        FileManager.default.fileExists(atPath: pending.path)
+          || (try? FileManager.default.destinationOfSymbolicLink(atPath: pending.path)) != nil
+      )
     }
 
     static func requireLivePartitions(evidence: [String: Data], listing: [String: Any]) throws {

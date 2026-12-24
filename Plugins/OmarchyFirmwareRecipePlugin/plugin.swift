@@ -1,0 +1,50 @@
+import Foundation
+import PackagePlugin
+
+@main
+struct OmarchyFirmwareRecipePlugin: BuildToolPlugin {
+  func createBuildCommands(context: PluginContext, target: any Target) throws -> [Command] {
+    let resources = context.package.directoryURL.appending(
+      components: "Sources", "OmarchyFirmwareRecipes", "Resources")
+    let generator = try context.tool(named: "OmarchyFirmwareRecipeGenerator").url
+
+    let neoRecipe = resources.appending(component: "j700-26B123-ranges.json")
+    let neoOutput = context.pluginWorkDirectoryURL.appending(
+      component: "EmbeddedNeo26B123Recipe.swift")
+
+    let radioDir = resources.appending(component: "radio-firmware")
+    let radioIndex = radioDir.appending(component: "index.json")
+    let radioRecipes = try FileManager.default.contentsOfDirectory(
+      at: radioDir, includingPropertiesForKeys: nil
+    )
+    .filter { $0.pathExtension == "json" && $0.lastPathComponent != "index.json" }
+    .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    let radioOutput = context.pluginWorkDirectoryURL.appending(
+      component: "EmbeddedRadioFirmwareRecipes.swift")
+
+    return [
+      .buildCommand(
+        displayName: "Embedding sealed Neo 26B123 firmware recipe",
+        executable: generator,
+        arguments: [
+          "neo26b123",
+          neoRecipe.path(percentEncoded: false),
+          neoOutput.path(percentEncoded: false),
+        ],
+        inputFiles: [neoRecipe],
+        outputFiles: [neoOutput]
+      ),
+      .buildCommand(
+        displayName: "Embedding sealed Wi-Fi firmware restore image recipes",
+        executable: generator,
+        arguments: [
+          "radio-firmware",
+          radioIndex.path(percentEncoded: false),
+          radioOutput.path(percentEncoded: false),
+        ] + radioRecipes.map { $0.path(percentEncoded: false) },
+        inputFiles: [radioIndex] + radioRecipes,
+        outputFiles: [radioOutput]
+      ),
+    ]
+  }
+}

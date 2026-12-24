@@ -15,6 +15,8 @@ public struct PinnedInstallerRecord: Equatable, Sendable {
   public let repairManifestDigest: String?
   public let evidenceRevision: String
   public let delivery: PinnedInstallerDelivery?
+  public let minimumInstallerVersion: InstallerVersion?
+  public let previewNote: String?
 
   public init(
     deviceIdentifier: String,
@@ -29,7 +31,9 @@ public struct PinnedInstallerRecord: Equatable, Sendable {
     payloadDigest: String,
     repairManifestDigest: String? = nil,
     evidenceRevision: String,
-    delivery: PinnedInstallerDelivery?
+    delivery: PinnedInstallerDelivery?,
+    minimumInstallerVersion: InstallerVersion? = nil,
+    previewNote: String? = nil
   ) {
     self.deviceIdentifier = deviceIdentifier
     self.operation = operation
@@ -44,6 +48,8 @@ public struct PinnedInstallerRecord: Equatable, Sendable {
     self.repairManifestDigest = repairManifestDigest
     self.evidenceRevision = evidenceRevision
     self.delivery = delivery
+    self.minimumInstallerVersion = minimumInstallerVersion
+    self.previewNote = previewNote
   }
 }
 
@@ -93,18 +99,29 @@ public struct InstallerCompatibility: Equatable, Sendable {
 struct SupportCatalog: Equatable, Sendable {
   static let empty = SupportCatalog(sequence: 0, records: [:])
 
+  let schemaVersion: Int
   let sequence: UInt64
   let installerCompatibility: InstallerCompatibility?
+  /// The channel this catalog was signed for, or nil for one published before
+  /// the field existed (or a sealed developer/offline catalog).
+  let channel: String?
+  let hardwareProfiles: HardwareProfilesCatalog?
   private let records: [String: PinnedInstallerRecord]
 
   init(
+    schemaVersion: Int = 4,
     sequence: UInt64,
     records: [String: PinnedInstallerRecord],
-    installerCompatibility: InstallerCompatibility? = nil
+    installerCompatibility: InstallerCompatibility? = nil,
+    channel: String? = nil,
+    hardwareProfiles: HardwareProfilesCatalog? = nil
   ) {
+    self.schemaVersion = schemaVersion
     self.sequence = sequence
     self.records = records
     self.installerCompatibility = installerCompatibility
+    self.channel = channel
+    self.hardwareProfiles = hardwareProfiles
   }
 
   func record(for deviceIdentifier: String) -> PinnedInstallerRecord? {
@@ -121,19 +138,97 @@ public enum SupportCatalogError: Error, Equatable, Sendable {
   case invalidSignature
   case invalidPayload
   case unsupportedSchema(Int)
+  case installerOutdated(
+    current: InstallerVersion,
+    minimum: InstallerVersion,
+    downloadURL: URL
+  )
+  case installerVersionUnavailable(
+    minimum: InstallerVersion,
+    downloadURL: URL
+  )
   case invalidSequence
   case duplicateDeviceIdentifier(String)
   case invalidField(String)
   case notYetValid
   case expired
+  case channelMismatch(expected: String, found: String)
 }
 
 struct SignedSupportCatalogVerifier: Sendable {
+  static let supportedSchemas = 1...5
+
+  /// `expectedChannel` is the channel whose URL these bytes came from. The
+  /// verifier never learns which channels exist: it only refuses a catalog
+  /// whose own declared channel contradicts the one asked for (and requires
+  /// `channel` on non-sealed Schema-5+ fetched catalogs).
+  /// Authenticates a signed catalog's Ed25519 signature and frozen
+  /// `CompatibilityPreamble` channel binding WITHOUT decoding the full manifest
+  /// or rejecting future `schemaVersion`s — allowing callers to select the
+  /// right rollback store while letting full validation surface typed
+  /// `installerOutdated` errors for future schemas or breaking manifests.
+  func authenticatePreambleChannel(
+    payload: Data,
+    signature: Data,
+    publicKey: Data,
+    expectedChannel: String?,
+    isSealedCatalog: Bool = false
+  ) throws -> String? {
+    let trustRoot: Curve25519.Signing.PublicKey
+    do {
+      trustRoot = try Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
+    } catch {
+      throw SupportCatalogError.invalidPublicKey
+    }
+    guard trustRoot.isValidSignature(signature, for: payload) else {
+      throw SupportCatalogError.invalidSignature
+    }
+    let preamble = try decodeAuthenticatedPreamble(
+      payload: payload,
+      expectedChannel: expectedChannel,
+      isSealedCatalog: isSealedCatalog
+    )
+    return preamble.channel
+  }
+
+  private func decodeAuthenticatedPreamble(
+    payload: Data,
+    expectedChannel: String?,
+    isSealedCatalog: Bool
+  ) throws -> CompatibilityPreamble {
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    let preamble: CompatibilityPreamble
+    do {
+      preamble = try decoder.decode(CompatibilityPreamble.self, from: payload)
+    } catch {
+      throw SupportCatalogError.invalidPayload
+    }
+    if let declared = preamble.channel {
+      guard isChannelName(declared) else {
+        throw SupportCatalogError.invalidField("channel")
+      }
+      if let expectedChannel, declared != expectedChannel {
+        throw SupportCatalogError.channelMismatch(
+          expected: expectedChannel,
+          found: declared
+        )
+      }
+    } else if preamble.schemaVersion >= 5, expectedChannel != nil, !isSealedCatalog {
+      throw SupportCatalogError.invalidField("channel")
+    }
+    return preamble
+  }
+
   func verify(
     payload: Data,
     signature: Data,
     publicKey: Data,
-    now: Date
+    now: Date,
+    expectedChannel: String?,
+    isSealedCatalog: Bool = false,
+    currentInstallerVersion: InstallerVersion? = nil,
+    installerVersionPolicy: InstallerVersionPolicy = .skipWhenUnknown
   ) throws -> SupportCatalog {
     let trustRoot: Curve25519.Signing.PublicKey
 
@@ -147,17 +242,45 @@ struct SignedSupportCatalogVerifier: Sendable {
       throw SupportCatalogError.invalidSignature
     }
 
+    let preamble = try decodeAuthenticatedPreamble(
+      payload: payload,
+      expectedChannel: expectedChannel,
+      isSealedCatalog: isSealedCatalog
+    )
+
+    guard preamble.schemaVersion >= Self.supportedSchemas.lowerBound else {
+      throw SupportCatalogError.unsupportedSchema(preamble.schemaVersion)
+    }
+    if preamble.schemaVersion > Self.supportedSchemas.upperBound {
+      if let compatibility = try? installerCompatibility(from: preamble.installer) {
+        try enforcePreambleCompatibility(
+          compatibility,
+          currentInstallerVersion: currentInstallerVersion,
+          policy: installerVersionPolicy
+        )
+      }
+      throw SupportCatalogError.unsupportedSchema(preamble.schemaVersion)
+    }
+
     let decoder = JSONDecoder()
     decoder.dateDecodingStrategy = .iso8601
-
     let manifest: Manifest
     do {
       manifest = try decoder.decode(Manifest.self, from: payload)
+    } catch let error as SupportCatalogError {
+      throw error
     } catch {
+      if let compatibility = try? installerCompatibility(from: preamble.installer) {
+        try enforcePreambleCompatibility(
+          compatibility,
+          currentInstallerVersion: currentInstallerVersion,
+          policy: installerVersionPolicy
+        )
+      }
       throw SupportCatalogError.invalidPayload
     }
 
-    guard [1, 2, 3, 4].contains(manifest.schemaVersion) else {
+    guard Self.supportedSchemas.contains(manifest.schemaVersion) else {
       throw SupportCatalogError.unsupportedSchema(manifest.schemaVersion)
     }
     guard manifest.sequence > 0 else {
@@ -174,7 +297,7 @@ struct SignedSupportCatalogVerifier: Sendable {
         throw SupportCatalogError.expired
       }
     } else {
-      // Schema 4 catalogs never expire, so a Mac whose clock is behind — one
+      // Schema 4+ catalogs never expire, so a Mac whose clock is behind — one
       // that has not reached a time server yet — must still install. The
       // monotonic sequence is the guard that matters.
       guard manifest.schemaVersion >= 4 else {
@@ -182,11 +305,20 @@ struct SignedSupportCatalogVerifier: Sendable {
       }
     }
     let compatibility = try installerCompatibility(from: manifest.installer)
+    let hardwareProfiles: HardwareProfilesCatalog?
+    if manifest.schemaVersion >= 5, let profilesRecord = manifest.hardwareProfiles {
+      hardwareProfiles = try validateHardwareProfiles(profilesRecord)
+    } else {
+      hardwareProfiles = nil
+    }
 
     var seenDeviceIdentifiers = Set<String>()
     var records = [String: PinnedInstallerRecord]()
 
     for (index, model) in manifest.models.enumerated() {
+      if let forbidden = model.forbiddenPrivilegeKeys.first {
+        throw SupportCatalogError.invalidField("models[\(index)].\(forbidden)")
+      }
       guard seenDeviceIdentifiers.insert(model.deviceIdentifier).inserted else {
         throw SupportCatalogError.duplicateDeviceIdentifier(model.deviceIdentifier)
       }
@@ -261,6 +393,36 @@ struct SignedSupportCatalogVerifier: Sendable {
         engineVersion = nil
       }
 
+      let minimumInstallerVersion: InstallerVersion?
+      if manifest.schemaVersion >= 5, let rawMinimum = model.minimumInstallerVersion {
+        guard let parsed = InstallerVersion(rawMinimum) else {
+          throw SupportCatalogError.invalidField(
+            "models[\(index)].minimumInstallerVersion"
+          )
+        }
+        guard let compatibility else {
+          throw SupportCatalogError.invalidField("installer")
+        }
+        guard parsed <= compatibility.latestVersion else {
+          throw SupportCatalogError.invalidField(
+            "models[\(index)].minimumInstallerVersion"
+          )
+        }
+        minimumInstallerVersion = parsed
+      } else {
+        minimumInstallerVersion = nil
+      }
+
+      let previewNote: String?
+      if let rawNote = model.previewNote {
+        guard isPreviewNote(rawNote) else {
+          throw SupportCatalogError.invalidField("models[\(index)].previewNote")
+        }
+        previewNote = rawNote
+      } else {
+        previewNote = nil
+      }
+
       guard model.status == .enabled else {
         continue
       }
@@ -284,15 +446,49 @@ struct SignedSupportCatalogVerifier: Sendable {
         payloadDigest: model.payloadDigest,
         repairManifestDigest: repairManifestDigest,
         evidenceRevision: model.evidenceRevision,
-        delivery: delivery
+        delivery: delivery,
+        minimumInstallerVersion: minimumInstallerVersion,
+        previewNote: previewNote
       )
     }
 
     return SupportCatalog(
+      schemaVersion: manifest.schemaVersion,
       sequence: manifest.sequence,
       records: records,
-      installerCompatibility: compatibility
+      installerCompatibility: compatibility,
+      channel: manifest.channel,
+      hardwareProfiles: hardwareProfiles
     )
+  }
+
+  private func enforcePreambleCompatibility(
+    _ compatibility: InstallerCompatibility,
+    currentInstallerVersion: InstallerVersion?,
+    policy: InstallerVersionPolicy
+  ) throws {
+    if let current = currentInstallerVersion {
+      if !compatibility.accepts(current) {
+        throw SupportCatalogError.installerOutdated(
+          current: current,
+          minimum: compatibility.minimumVersion,
+          downloadURL: compatibility.downloadURL
+        )
+      }
+    } else if policy == .failClosed {
+      throw SupportCatalogError.installerVersionUnavailable(
+        minimum: compatibility.minimumVersion,
+        downloadURL: compatibility.downloadURL
+      )
+    }
+  }
+
+  /// A channel name is lowercase ASCII letters, which is all three of ours.
+  /// The set itself lives in `ReleaseChannel`, which this file cannot see.
+  private func isChannelName(_ value: String) -> Bool {
+    !value.isEmpty
+      && value.count <= 32
+      && value.utf8.allSatisfy { byte in byte >= 97 && byte <= 122 }
   }
 
   private func installerCompatibility(
@@ -310,8 +506,8 @@ struct SignedSupportCatalogVerifier: Sendable {
     guard minimum <= latest else {
       throw SupportCatalogError.invalidField("installer.minimumVersion")
     }
-    let url = record.downloadURL
-    guard url.scheme == "https",
+    guard let url = URL(string: record.downloadURL),
+      url.scheme == "https",
       url.host?.isEmpty == false,
       url.user == nil,
       url.password == nil,
@@ -444,6 +640,159 @@ struct SignedSupportCatalogVerifier: Sendable {
       }
   }
 
+  private func isPreviewNote(_ value: String) -> Bool {
+    guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      (1...2048).contains(value.utf8.count)
+    else {
+      return false
+    }
+    return value.utf8.allSatisfy { byte in
+      (byte >= 0x20 && byte != 0x7F) || byte == 0x09 || byte == 0x0A
+    }
+  }
+
+  private func validateHardwareProfiles(
+    _ record: HardwareProfilesCatalogRecord
+  ) throws -> HardwareProfilesCatalog {
+    var chips = [String: ChipHardwareProfile]()
+    for (chipID, chipRecord) in record.chips {
+      guard HardwareProfileValidation.isChipIdentifier(chipID) else {
+        throw SupportCatalogError.invalidField("hardwareProfiles.chips.\(chipID)")
+      }
+      guard HardwareProfileValidation.isDottedNumericVersion(chipRecord.minMacOSVersion) else {
+        throw SupportCatalogError.invalidField(
+          "hardwareProfiles.chips.\(chipID).minMacOSVersion"
+        )
+      }
+      chips[chipID] = ChipHardwareProfile(
+        chipIdentifier: chipID,
+        minMacOSVersion: chipRecord.minMacOSVersion
+      )
+    }
+
+    var boards = [String: BoardHardwareProfile]()
+    for (deviceID, boardRecord) in record.boards {
+      guard isDeviceIdentifier(deviceID) else {
+        throw SupportCatalogError.invalidField("hardwareProfiles.boards.\(deviceID)")
+      }
+      guard HardwareProfileValidation.isDisplayName(boardRecord.displayName) else {
+        throw SupportCatalogError.invalidField(
+          "hardwareProfiles.boards.\(deviceID).displayName"
+        )
+      }
+      if let chipID = boardRecord.chipIdentifier {
+        guard HardwareProfileValidation.isChipIdentifier(chipID) else {
+          throw SupportCatalogError.invalidField(
+            "hardwareProfiles.boards.\(deviceID).chipIdentifier"
+          )
+        }
+      }
+      guard HardwareProfileValidation.isDottedNumericVersion(boardRecord.minMacOSVersion) else {
+        throw SupportCatalogError.invalidField(
+          "hardwareProfiles.boards.\(deviceID).minMacOSVersion"
+        )
+      }
+      var seenDaemons = Set<String>()
+      for (daemonIndex, daemon) in boardRecord.cameraDaemons.enumerated() {
+        guard CompiledHardwareCapabilityCeiling.isAllowedCameraDaemon(daemon),
+          seenDaemons.insert(daemon).inserted
+        else {
+          throw SupportCatalogError.invalidField(
+            "hardwareProfiles.boards.\(deviceID).cameraDaemons[\(daemonIndex)]"
+          )
+        }
+      }
+      var setfiles = [ISPSetfileDescriptor]()
+      for (setfileIndex, setfile) in boardRecord.ispSetfiles.enumerated() {
+        guard setfile.sensorID > 0 else {
+          throw SupportCatalogError.invalidField(
+            "hardwareProfiles.boards.\(deviceID).ispSetfiles[\(setfileIndex)].sensorID"
+          )
+        }
+        guard HardwareProfileValidation.isISPFileNameTag(setfile.fileNameTag) else {
+          throw SupportCatalogError.invalidField(
+            "hardwareProfiles.boards.\(deviceID).ispSetfiles[\(setfileIndex)].fileNameTag"
+          )
+        }
+        guard setfile.sizeBytes > 0,
+          setfile.sizeBytes <= CompiledHardwareCapabilityCeiling.maxISPSetfileSizeBytes
+        else {
+          throw SupportCatalogError.invalidField(
+            "hardwareProfiles.boards.\(deviceID).ispSetfiles[\(setfileIndex)].sizeBytes"
+          )
+        }
+        setfiles.append(
+          ISPSetfileDescriptor(
+            sensorID: setfile.sensorID,
+            configVersion: setfile.configVersion,
+            fileNameTag: setfile.fileNameTag,
+            sizeBytes: setfile.sizeBytes
+          )
+        )
+      }
+      boards[deviceID] = BoardHardwareProfile(
+        deviceIdentifier: deviceID,
+        displayName: boardRecord.displayName,
+        chipIdentifier: boardRecord.chipIdentifier,
+        minMacOSVersion: boardRecord.minMacOSVersion,
+        cameraDaemons: boardRecord.cameraDaemons,
+        ispSetfiles: setfiles
+      )
+    }
+
+    var ipsws = [IPSWDescriptor]()
+    for (index, ipsw) in record.ipsws.enumerated() {
+      guard HardwareProfileValidation.isDottedNumericVersion(ipsw.version) else {
+        throw SupportCatalogError.invalidField("hardwareProfiles.ipsws[\(index)].version")
+      }
+      guard HardwareProfileValidation.isDottedNumericVersion(ipsw.minMacOSVersion) else {
+        throw SupportCatalogError.invalidField(
+          "hardwareProfiles.ipsws[\(index)].minMacOSVersion"
+        )
+      }
+      guard HardwareProfileValidation.isIBootVersion(ipsw.minIBootVersion) else {
+        throw SupportCatalogError.invalidField(
+          "hardwareProfiles.ipsws[\(index)].minIBootVersion"
+        )
+      }
+      guard HardwareProfileValidation.isSFRVersion(ipsw.minSFRVersion) else {
+        throw SupportCatalogError.invalidField("hardwareProfiles.ipsws[\(index)].minSFRVersion")
+      }
+      if let devices = ipsw.deviceIdentifiers {
+        var seenDevices = Set<String>()
+        for device in devices {
+          guard isDeviceIdentifier(device), seenDevices.insert(device).inserted else {
+            throw SupportCatalogError.invalidField(
+              "hardwareProfiles.ipsws[\(index)].deviceIdentifiers"
+            )
+          }
+        }
+      }
+      guard let url = URL(string: ipsw.url),
+        CompiledHardwareCapabilityCeiling.isAllowedIPSWURL(url)
+      else {
+        throw SupportCatalogError.invalidField("hardwareProfiles.ipsws[\(index)].url")
+      }
+      if let pin = ipsw.pin, !pin.isValid(for: url) {
+        throw SupportCatalogError.invalidField("hardwareProfiles.ipsws[\(index)].pin")
+      }
+      ipsws.append(
+        IPSWDescriptor(
+          version: ipsw.version,
+          minMacOSVersion: ipsw.minMacOSVersion,
+          minIBootVersion: ipsw.minIBootVersion,
+          minSFRVersion: ipsw.minSFRVersion,
+          expertOnly: ipsw.expertOnly,
+          deviceIdentifiers: ipsw.deviceIdentifiers,
+          url: url,
+          pin: ipsw.pin
+        )
+      )
+    }
+
+    return HardwareProfilesCatalog(chips: chips, boards: boards, ipsws: ipsws)
+  }
+
   private func isLowercaseHex(_ value: String, count: Int) -> Bool {
     value.count == count
       && value.allSatisfy { character in
@@ -452,19 +801,66 @@ struct SignedSupportCatalogVerifier: Sendable {
   }
 }
 
+/// Permanently frozen compatibility preamble decoded before the full `Manifest`.
+private struct CompatibilityPreamble: Decodable {
+  let schemaVersion: Int
+  let channel: String?
+  let installer: InstallerCompatibilityRecord?
+}
+
 private struct Manifest: Decodable {
   let schemaVersion: Int
+  let channel: String?
   let sequence: UInt64
   let issuedAt: Date
   let expiresAt: Date?
   let installer: InstallerCompatibilityRecord?
+  let hardwareProfiles: HardwareProfilesCatalogRecord?
   let models: [ModelRecord]
+
+  private enum CodingKeys: String, CodingKey {
+    case schemaVersion
+    case channel
+    case sequence
+    case issuedAt
+    case expiresAt
+    case installer
+    case hardwareProfiles
+    case models
+  }
+
+  init(from decoder: Decoder) throws {
+    let dynamicContainer = try decoder.container(keyedBy: AnyCodingKey.self)
+    try HardwareProfileValidation.rejectForbiddenKeys(
+      in: dynamicContainer.allKeys,
+      fieldPrefix: "manifest"
+    )
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+    channel = try container.decodeIfPresent(String.self, forKey: .channel)
+    sequence = try container.decode(UInt64.self, forKey: .sequence)
+    issuedAt = try container.decode(Date.self, forKey: .issuedAt)
+    expiresAt = try container.decodeIfPresent(Date.self, forKey: .expiresAt)
+    installer = try container.decodeIfPresent(
+      InstallerCompatibilityRecord.self,
+      forKey: .installer
+    )
+    if schemaVersion >= 5 {
+      hardwareProfiles = try container.decodeIfPresent(
+        HardwareProfilesCatalogRecord.self,
+        forKey: .hardwareProfiles
+      )
+    } else {
+      hardwareProfiles = nil
+    }
+    models = try container.decode([ModelRecord].self, forKey: .models)
+  }
 }
 
 private struct InstallerCompatibilityRecord: Decodable {
   let minimumVersion: String
   let latestVersion: String
-  let downloadURL: URL
+  let downloadURL: String
 }
 
 private struct ModelRecord: Decodable {
@@ -485,6 +881,226 @@ private struct ModelRecord: Decodable {
   let metadataArtifact: ModelArtifactRecord?
   let payloadArtifact: ModelArtifactRecord?
   let repairManifestArtifact: ModelArtifactRecord?
+  let minimumInstallerVersion: String?
+  let previewNote: String?
+  let forbiddenPrivilegeKeys: [String]
+
+  private enum CodingKeys: String, CodingKey {
+    case deviceIdentifier
+    case status
+    case operation
+    case asahiInstallerTag
+    case asahiInstallerRevision
+    case asahiInstallerDataRevision
+    case downstreamRevision
+    case engineVersion
+    case engineDigest
+    case metadataDigest
+    case payloadDigest
+    case repairManifestDigest
+    case evidenceRevision
+    case engineArtifact
+    case metadataArtifact
+    case payloadArtifact
+    case repairManifestArtifact
+    case minimumInstallerVersion
+    case previewNote
+  }
+
+  init(from decoder: Decoder) throws {
+    let dynamicContainer = try decoder.container(keyedBy: AnyCodingKey.self)
+    forbiddenPrivilegeKeys = dynamicContainer.allKeys
+      .map(\.stringValue)
+      .filter { CompiledHardwareCapabilityCeiling.forbiddenPrivilegeKeys.contains($0) }
+      .sorted()
+
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    deviceIdentifier = try container.decode(String.self, forKey: .deviceIdentifier)
+    status = try container.decode(ModelStatus.self, forKey: .status)
+    operation = try container.decodeIfPresent(String.self, forKey: .operation)
+    asahiInstallerTag = try container.decode(String.self, forKey: .asahiInstallerTag)
+    asahiInstallerRevision = try container.decode(String.self, forKey: .asahiInstallerRevision)
+    asahiInstallerDataRevision = try container.decode(
+      String.self,
+      forKey: .asahiInstallerDataRevision
+    )
+    downstreamRevision = try container.decode(String.self, forKey: .downstreamRevision)
+    engineVersion = try container.decodeIfPresent(String.self, forKey: .engineVersion)
+    engineDigest = try container.decode(String.self, forKey: .engineDigest)
+    metadataDigest = try container.decode(String.self, forKey: .metadataDigest)
+    payloadDigest = try container.decode(String.self, forKey: .payloadDigest)
+    repairManifestDigest = try container.decodeIfPresent(
+      String.self,
+      forKey: .repairManifestDigest
+    )
+    evidenceRevision = try container.decode(String.self, forKey: .evidenceRevision)
+    engineArtifact = try container.decodeIfPresent(
+      ModelArtifactRecord.self,
+      forKey: .engineArtifact
+    )
+    metadataArtifact = try container.decodeIfPresent(
+      ModelArtifactRecord.self,
+      forKey: .metadataArtifact
+    )
+    payloadArtifact = try container.decodeIfPresent(
+      ModelArtifactRecord.self,
+      forKey: .payloadArtifact
+    )
+    repairManifestArtifact = try container.decodeIfPresent(
+      ModelArtifactRecord.self,
+      forKey: .repairManifestArtifact
+    )
+    minimumInstallerVersion = try container.decodeIfPresent(
+      String.self,
+      forKey: .minimumInstallerVersion
+    )
+    previewNote = try container.decodeIfPresent(String.self, forKey: .previewNote)
+  }
+}
+
+private struct HardwareProfilesCatalogRecord: Decodable {
+  let chips: [String: ChipHardwareProfileRecord]
+  let boards: [String: BoardHardwareProfileRecord]
+  let ipsws: [IPSWDescriptorRecord]
+
+  private enum CodingKeys: String, CodingKey {
+    case chips
+    case boards
+    case ipsws
+  }
+
+  init(from decoder: Decoder) throws {
+    let dynamicContainer = try decoder.container(keyedBy: AnyCodingKey.self)
+    try HardwareProfileValidation.rejectForbiddenKeys(
+      in: dynamicContainer.allKeys,
+      fieldPrefix: "hardwareProfiles"
+    )
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    chips =
+      try container.decodeIfPresent([String: ChipHardwareProfileRecord].self, forKey: .chips)
+      ?? [:]
+    boards =
+      try container.decodeIfPresent([String: BoardHardwareProfileRecord].self, forKey: .boards)
+      ?? [:]
+    ipsws =
+      try container.decodeIfPresent([IPSWDescriptorRecord].self, forKey: .ipsws) ?? []
+  }
+}
+
+private struct ChipHardwareProfileRecord: Decodable {
+  let minMacOSVersion: String
+
+  private enum CodingKeys: String, CodingKey {
+    case minMacOSVersion
+  }
+
+  init(from decoder: Decoder) throws {
+    let dynamicContainer = try decoder.container(keyedBy: AnyCodingKey.self)
+    try HardwareProfileValidation.rejectForbiddenKeys(
+      in: dynamicContainer.allKeys,
+      fieldPrefix: "hardwareProfiles.chips"
+    )
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    minMacOSVersion = try container.decode(String.self, forKey: .minMacOSVersion)
+  }
+}
+
+private struct BoardHardwareProfileRecord: Decodable {
+  let displayName: String
+  let chipIdentifier: String?
+  let minMacOSVersion: String
+  let cameraDaemons: [String]
+  let ispSetfiles: [ISPSetfileDescriptorRecord]
+
+  private enum CodingKeys: String, CodingKey {
+    case displayName
+    case chipIdentifier
+    case minMacOSVersion
+    case cameraDaemons
+    case ispSetfiles
+  }
+
+  init(from decoder: Decoder) throws {
+    let dynamicContainer = try decoder.container(keyedBy: AnyCodingKey.self)
+    try HardwareProfileValidation.rejectForbiddenKeys(
+      in: dynamicContainer.allKeys,
+      fieldPrefix: "hardwareProfiles.boards"
+    )
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    displayName = try container.decode(String.self, forKey: .displayName)
+    chipIdentifier = try container.decodeIfPresent(String.self, forKey: .chipIdentifier)
+    minMacOSVersion = try container.decode(String.self, forKey: .minMacOSVersion)
+    cameraDaemons = try container.decodeIfPresent([String].self, forKey: .cameraDaemons) ?? []
+    ispSetfiles =
+      try container.decodeIfPresent([ISPSetfileDescriptorRecord].self, forKey: .ispSetfiles)
+      ?? []
+  }
+}
+
+private struct ISPSetfileDescriptorRecord: Decodable {
+  let sensorID: UInt32
+  let configVersion: UInt32
+  let fileNameTag: String
+  let sizeBytes: UInt32
+
+  private enum CodingKeys: String, CodingKey {
+    case sensorID
+    case configVersion
+    case fileNameTag
+    case sizeBytes
+  }
+
+  init(from decoder: Decoder) throws {
+    let dynamicContainer = try decoder.container(keyedBy: AnyCodingKey.self)
+    try HardwareProfileValidation.rejectForbiddenKeys(
+      in: dynamicContainer.allKeys,
+      fieldPrefix: "hardwareProfiles.boards.ispSetfiles"
+    )
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    sensorID = try container.decode(UInt32.self, forKey: .sensorID)
+    configVersion = try container.decode(UInt32.self, forKey: .configVersion)
+    fileNameTag = try container.decode(String.self, forKey: .fileNameTag)
+    sizeBytes = try container.decode(UInt32.self, forKey: .sizeBytes)
+  }
+}
+
+private struct IPSWDescriptorRecord: Decodable {
+  let version: String
+  let minMacOSVersion: String
+  let minIBootVersion: String
+  let minSFRVersion: String
+  let expertOnly: Bool
+  let deviceIdentifiers: [String]?
+  let url: String
+  let pin: FirmwarePin?
+
+  private enum CodingKeys: String, CodingKey {
+    case version
+    case minMacOSVersion
+    case minIBootVersion
+    case minSFRVersion
+    case expertOnly
+    case deviceIdentifiers
+    case url
+    case pin
+  }
+
+  init(from decoder: Decoder) throws {
+    let dynamicContainer = try decoder.container(keyedBy: AnyCodingKey.self)
+    try HardwareProfileValidation.rejectForbiddenKeys(
+      in: dynamicContainer.allKeys,
+      fieldPrefix: "hardwareProfiles.ipsws"
+    )
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    version = try container.decode(String.self, forKey: .version)
+    minMacOSVersion = try container.decode(String.self, forKey: .minMacOSVersion)
+    minIBootVersion = try container.decode(String.self, forKey: .minIBootVersion)
+    minSFRVersion = try container.decode(String.self, forKey: .minSFRVersion)
+    expertOnly = try container.decodeIfPresent(Bool.self, forKey: .expertOnly) ?? false
+    deviceIdentifiers = try container.decodeIfPresent([String].self, forKey: .deviceIdentifiers)
+    url = try container.decode(String.self, forKey: .url)
+    pin = try container.decodeIfPresent(FirmwarePin.self, forKey: .pin)
+  }
 }
 
 private struct ModelArtifactRecord: Decodable {

@@ -1,11 +1,17 @@
 name: Mac release pipeline
 
-# Carries one edge image from build to a signed edge catalog:
+# Carries one image from build to a signed catalog of its lane: an edge image
+# to catalog-edge, or, given a release tag, an image built from that tag's
+# channel to its catalog: v4.5.0-rc2 from rc to catalog-rc, v4.5.0 from stable
+# to catalog-stable:
 #
 #   plan        refuses any run off main (the image builds only from main, so
 #               a dry run elsewhere would skip every job and pass) or for a
-#               pull request
-#   build       mac-image.yml: builds and attests the image (no secrets)
+#               pull request, and names the lane: rc or stable for a release
+#               tag (with its Mac revision, default 1), else edge; a
+#               builder-ref is a full sha, for an rc or stable run only
+#   build       mac-image.yml: builds and attests the image for the lane (no
+#               secrets)
 #   acceptance  mac-acceptance.yml: the VM harness's fresh-install scenarios
 #               on that exact sha256, on the VM runner (the `runner` input;
 #               Namespace's Apple-backed Linux ARM64 runner).
@@ -18,10 +24,11 @@ name: Mac release pipeline
 #   upload      mac-upload.yml, only after passing evidence: in the publish
 #               environment (main only) it re-checks the evidence, the
 #               evidence's attestation by mac-acceptance.yml and the image's
-#               build attestation, uploads, publishes the draft as a
-#               prerelease and outputs the catalog's payload, installer-data
-#               and evidence inputs. A dry run uploads to a scratch release
-#               and deletes it.
+#               build attestation, uploads to the `host` input's destination
+#               (a GitHub draft it then publishes as a prerelease, or R2,
+#               public as written) and outputs the catalog's payload,
+#               installer-data and evidence inputs. A dry run uploads to a
+#               scratch release and deletes it.
 #   catalog     mac-catalog.yml, real runs only: re-checks the evidence for the
 #               payload's digest, checks every URL serves its pinned bytes,
 #               and signs in catalog-release, which waits for the owner's
@@ -32,7 +39,9 @@ name: Mac release pipeline
 # record), which the called workflows read by name. Every gate stays in the called workflow it
 # belongs to; this file only adds ordering and the skip conditions.
 #
-# Secrets: only the catalog's signing key, passed by name to mac-catalog.yml.
+# Secrets: the R2 credentials, passed by name to mac-upload.yml, which reads
+# them in the publish environment, and the catalog's signing key, passed by
+# name to mac-catalog.yml.
 # It exists only in the catalog-release environment, so here it resolves to
 # empty; only the job that runs in the catalog-release environment (the sign
 # job, also when mac-catalog.yml forwards the key to a nested signing
@@ -40,9 +49,10 @@ name: Mac release pipeline
 # workflow only when every caller on the way passes it (by name or inherit);
 # this file never uses `secrets: inherit`.
 #
-# Started by edge-dispatch.yml (gh workflow run, dry-run=false) when an edge
-# publish changes a package the image installs, or by hand (dry run by
-# default). Never for pull requests.
+# Started by edge-dispatch.yml (gh workflow run, dry-run=false, no release
+# tag: an edge run) when an edge publish changes a package the image installs,
+# or by hand (dry run by default). An rc or stable run is started by hand with
+# its release tag. Never for pull requests.
 
 on:
   workflow_dispatch:
@@ -55,15 +65,35 @@ on:
         description: The VM acceptance job's runs-on as JSON; empty for mac-acceptance.yml's default (Namespace's Apple-backed Linux ARM64 runner)
         type: string
         default: ''
+      host:
+        description: Where the image goes (mac-upload.yml); the catalog then points at it there
+        type: choice
+        options: [r2, github-release]
+        default: r2
+      release-tag:
+        description: The omacom/omarchy tag to build an image for, rc (v4.5.0-rc2) or stable (v4.5.0); empty for an edge image
+        type: string
+        default: ''
+      mac-revision:
+        description: The rc or stable image's Mac revision under its tag (1 to 999); empty for 1
+        type: string
+        default: ''
+      final-tag-on-rc:
+        description: Build a final tag (v4.5.0) from the rc channel for catalog-rc, before rc is promoted to stable
+        type: boolean
+        default: false
+      builder-ref:
+        description: An rc or stable respin's main commit (full sha) whose image-builder builds the image (mac-image.yml); empty for this run's
+        type: string
+        default: ''
 
 permissions: {}
 
-# One pipeline at a time. A newer queued run replaces an older queued one,
-# which loses nothing: each build takes the edge channel as it is when it
-# starts.
-concurrency:
-  group: mac-release-pipeline
-  cancel-in-progress: false
+# No workflow-level concurrency: a run parked in catalog-release waiting for
+# owner approval must not block newer runs on the same lane from building,
+# running acceptance and uploading. Each stage serializes its own shared work:
+# build per lane below, acceptance on mac-acceptance-vm, upload per image, and
+# catalog sign/publish per channel.
 
 defaults:
   run:
@@ -75,11 +105,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
+    outputs:
+      lane: ${{ steps.plan.outputs.lane }}
+      release-tag: ${{ steps.plan.outputs.release-tag }}
+      mac-revision: ${{ steps.plan.outputs.mac-revision }}
     steps:
       - name: Refuse a run off main
+        id: plan
         env:
           DRY_RUN: ${{ inputs.dry-run }}
           EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          MAC_REVISION: ${{ inputs.mac-revision }}
+          FINAL_TAG_ON_RC: ${{ inputs.final-tag-on-rc }}
+          BUILDER_REF: ${{ inputs.builder-ref }}
         run: |
           set -euo pipefail
           if [[ $EVENT == pull_request || $EVENT == pull_request_target ]]; then
@@ -93,16 +132,67 @@ jobs:
             echo "::error::the pipeline runs only from main, dry runs included, not $GITHUB_REF"
             exit 1
           fi
+          # A release tag makes an rc or stable run; the builder checks the tag
+          # again against that channel's runtime (builder/channel_set.py).
+          lane=edge
+          if [[ ${FINAL_TAG_ON_RC:-} == true && ! $RELEASE_TAG =~ ^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$ ]]; then
+            echo "::error::final-tag-on-rc takes a final tag like v4.5.0"
+            exit 1
+          fi
+          if [[ -n $RELEASE_TAG ]]; then
+            if [[ $RELEASE_TAG =~ ^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})-rc[1-9][0-9]{0,3}$ ]]; then
+              lane=rc
+            elif [[ $RELEASE_TAG =~ ^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$ ]]; then
+              lane=stable
+              [[ ${FINAL_TAG_ON_RC:-} != true ]] || lane=rc
+            else
+              echo "::error::the release tag must be an rc tag like v4.5.0-rc2 or a final tag like v4.5.0"
+              exit 1
+            fi
+            MAC_REVISION=${MAC_REVISION:-1}
+            if [[ ! $MAC_REVISION =~ ^[1-9][0-9]{0,2}$ ]]; then
+              echo "::error::the Mac revision must be 1 to 999"
+              exit 1
+            fi
+          elif [[ -n $MAC_REVISION ]]; then
+            echo "::error::a Mac revision needs a release tag"
+            exit 1
+          fi
+          # mac-image.yml checks builder-ref is on main; these fail before its macOS job.
+          if [[ -n $BUILDER_REF && ! $BUILDER_REF =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::builder-ref must be a full commit sha, not $BUILDER_REF"
+            exit 1
+          fi
+          if [[ -n $BUILDER_REF && $lane == edge ]]; then
+            echo "::error::builder-ref builds an rc or stable respin only; an edge image builds with main's builder"
+            exit 1
+          fi
+          {
+            echo "lane=$lane"
+            echo "release-tag=$RELEASE_TAG"
+            echo "mac-revision=$MAC_REVISION"
+          } | tee -a "$GITHUB_OUTPUT"
           echo "dry_run=$DRY_RUN ref=$GITHUB_REF event=$EVENT"
 
   build:
     name: Build
     needs: plan
+    # One real build per lane at a time; dry runs never contend with real runs.
+    # A run waiting in catalog-release no longer holds the build lock.
+    concurrency:
+      group: mac-release-pipeline-build-${{ needs.plan.outputs.lane }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
+      cancel-in-progress: false
     uses: ./.github/workflows/mac-image.yml
     permissions:
       contents: read
       id-token: write # the image's build attestation
       attestations: write
+    with:
+      lane: ${{ needs.plan.outputs.lane }}
+      release-tag: ${{ needs.plan.outputs.release-tag }}
+      mac-revision: ${{ needs.plan.outputs.mac-revision }}
+      builder-ref: ${{ inputs.builder-ref }}
+      dry-run: ${{ inputs.dry-run }}
 
   acceptance:
     name: Acceptance
@@ -117,10 +207,11 @@ jobs:
       image-artifact: ${{ needs.build.outputs.name }}
       image-sha256: ${{ needs.build.outputs.sha256 }}
       runner: ${{ inputs.runner }}
+      dry-run: ${{ inputs.dry-run }}
 
   catalog-inputs:
     name: Catalog inputs
-    needs: acceptance
+    needs: [plan, acceptance]
     if: needs.acceptance.outputs.result == 'pass'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -137,6 +228,7 @@ jobs:
         id: read
         env:
           DRY_RUN: ${{ inputs.dry-run }}
+          LANE: ${{ needs.plan.outputs.lane }}
         run: |
           set -euo pipefail
           config=${PIPELINE_CONFIG:-.github/mac-release-pipeline.json}
@@ -151,7 +243,7 @@ jobs:
           # The engine is the one Engine/source-lock.json pins; the config adds
           # only its downstreamRevision. The catalog's own checks run on both
           # blocks, so a malformed one stops here too.
-          engine=$(python3 -I - "$config" <<'PY'
+          engine=$(python3 -I - "$config" "$LANE" <<'PY'
           import importlib.util, json, sys
           spec = importlib.util.spec_from_file_location("catalog_release", "scripts/catalog_release.py")
           release = importlib.util.module_from_spec(spec)
@@ -161,6 +253,8 @@ jobs:
               engine = release.pipeline_engine(config["engine"])
               if config["installer"] is not None:
                   release.check_installer(config["installer"], engine)
+                  # A Mac this lane offers needs its app floor before the upload, not at signing.
+                  release.check_app_floor(config["installer"], sys.argv[2])
           except (release.Refusal, KeyError, TypeError) as error:
               sys.exit(f"::error::{sys.argv[1]}: {error}")
           print(json.dumps(engine, separators=(",", ":")))
@@ -171,8 +265,11 @@ jobs:
 
   upload:
     name: Upload
-    needs: [build, acceptance, catalog-inputs]
+    needs: [plan, build, acceptance, catalog-inputs]
     if: needs.acceptance.outputs.result == 'pass'
+    concurrency:
+      group: mac-release-pipeline-upload-${{ needs.plan.outputs.lane }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
+      cancel-in-progress: false
     uses: ./.github/workflows/mac-upload.yml
     permissions:
       contents: write # the image's release
@@ -185,10 +282,15 @@ jobs:
       evidence-artifact: ${{ needs.acceptance.outputs.evidence-artifact }}
       evidence-run-id: ${{ needs.acceptance.outputs.evidence-run-id }}
       make-public: ${{ !inputs.dry-run }}
+      host: ${{ inputs.host }}
+    secrets:
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   catalog:
     name: Catalog
-    needs: [build, acceptance, upload, catalog-inputs]
+    needs: [plan, build, acceptance, upload, catalog-inputs]
     if: needs.acceptance.outputs.result == 'pass' && !inputs.dry-run
     uses: ./.github/workflows/mac-catalog.yml
     permissions:
@@ -200,7 +302,11 @@ jobs:
       evidence: ${{ needs.upload.outputs.evidence }}
       engine: ${{ needs.catalog-inputs.outputs.engine }}
       installer: ${{ needs.catalog-inputs.outputs.installer }}
-      channel: edge
+      channel: ${{ needs.plan.outputs.lane }}
+      sequence: ${{ needs.build.outputs.built-at }}
       dry-run: false
     secrets:
       CATALOG_SIGNING_KEY: ${{ secrets.CATALOG_SIGNING_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
