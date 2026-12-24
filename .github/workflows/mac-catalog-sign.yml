@@ -8,17 +8,24 @@ name: Mac catalog sign
 #   mac-promote.yml  an rc or stable catalog re-signing a published catalog's
 #                    exact pins (gate: promotion; parked)
 #
-# Two jobs, so the catalog key and a write token never share a job:
+# Three jobs, so the catalog key and a write token never share a job, and
+# manual overrides/promotions stay behind an explicit owner approval gate:
 #
-#   sign     the catalog-release environment (main only, the owner approves
-#            each run): checks the catalog is the one the caller prepared,
-#            re-runs the caller's gate, signs with CATALOG_SIGNING_KEY and
-#            verifies the envelope against Release/trust-root.ed25519.pub. A
-#            dry run then publishes to a scratch directory and stops.
-#   publish  contents: write, no key: replaces the catalog on each host in
-#            catalog-hosts (R2, the catalog base, first; then the GitHub
-#            stopgap that released apps read) and reads each back. With r2 it
-#            runs in the publish environment, for the R2 key.
+#   override-approval  the catalog-override environment (main only, owner
+#                      approval, no secrets): runs ONLY when allow-engine-digest
+#                      is set (lane hold / rollback) or gate == promotion.
+#                      Normal evidence-gated releases skip this job.
+#   sign               the catalog-release environment (main only): checks the
+#                      catalog is the one the caller prepared, verifies the
+#                      cryptographic Sigstore attestation of the uploaded
+#                      acceptance-evidence.json (mac-acceptance.yml on main,
+#                      GitHub-hosted), verifies GitHub holds a mac-image.yml
+#                      attestation for payloadDigest, re-runs check-evidence
+#                      and check-engine (plus live pkgs.omarchy.org currency
+#                      for rc/stable), signs with CATALOG_SIGNING_KEY and
+#                      verifies the envelope against Release/trust-root.ed25519.pub.
+#   publish            contents: write, no key: replaces the catalog on each
+#                      host in catalog-hosts and reads each back.
 #
 # The caller uploads the artifact catalog-unsigned holding `channel`,
 # catalog-<channel>.json and its gate's inputs (evidence.json, or
@@ -77,16 +84,43 @@ defaults:
     shell: bash
 
 jobs:
+  override-approval:
+    name: Approve override or promotion
+    if: >-
+      github.repository == 'omacom/omarchy-mac-installer' &&
+      github.ref == 'refs/heads/main' &&
+      (inputs.allow-engine-digest != '' || inputs.gate == 'promotion')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: catalog-override
+    permissions: {}
+    steps:
+      - name: Record approved override
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          GATE: ${{ inputs.gate }}
+          ALLOW_ENGINE_DIGEST: ${{ inputs.allow-engine-digest }}
+          CATALOG_SHA256: ${{ inputs.catalog-sha256 }}
+        run: |
+          set -euo pipefail
+          echo "approved $GATE for $CHANNEL (allow-engine-digest=${ALLOW_ENGINE_DIGEST:-none}, catalog=$CATALOG_SHA256)" | tee -a "$GITHUB_STEP_SUMMARY"
+
   sign:
     name: Sign the catalog
+    needs: override-approval
     # This repository's main only; the environment's branch rule says the
     # same, this keeps it if that rule is ever loosened.
-    if: ${{ github.repository == 'omacom/omarchy-mac-installer' && github.ref == 'refs/heads/main' }}
+    if: >-
+      !failure() && !cancelled() &&
+      github.repository == 'omacom/omarchy-mac-installer' &&
+      github.ref == 'refs/heads/main' &&
+      ((inputs.allow-engine-digest == '' && inputs.gate != 'promotion') || needs.override-approval.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: catalog-release
     permissions:
       contents: read
+      attestations: read
     concurrency:
       group: mac-catalog-sign-${{ inputs.channel }}
       cancel-in-progress: false
@@ -102,6 +136,7 @@ jobs:
 
       - name: Check the catalog is the one prepared and its gate passes
         env:
+          GH_TOKEN: ${{ github.token }}
           CHANNEL: ${{ inputs.channel }}
           EXPECTED: ${{ inputs.catalog-sha256 }}
           GATE: ${{ inputs.gate }}
@@ -118,10 +153,34 @@ jobs:
           # commands refuse others too).
           case "$GATE:$CHANNEL" in
             evidence:edge | evidence:rc | evidence:stable)
-              python3 scripts/catalog_release.py check-evidence --catalog "$catalog" --evidence "$inputs/evidence.json"
+              # Never trust caller-supplied evidence JSON alone: fetch the raw
+              # acceptance-evidence.json uploaded beside the payload, verify its
+              # Sigstore attestation from mac-acceptance.yml on main, verify the
+              # image's mac-image.yml attestation is recorded in GitHub, and bind
+              # the catalog to that attested evidence record.
+              python3 -I scripts/catalog_release.py fetch-evidence --catalog "$catalog" \
+                --out "$inputs/attested-evidence.json" | tee "$inputs/fetch-evidence.log"
+              payload_sha256=$(sed -n 's/^payload_sha256=//p' "$inputs/fetch-evidence.log")
+              [[ $payload_sha256 =~ ^[0-9a-f]{64}$ ]]
+              gh attestation verify "$inputs/attested-evidence.json" \
+                --repo "$GITHUB_REPOSITORY" \
+                --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/mac-acceptance.yml" \
+                --source-ref refs/heads/main \
+                --deny-self-hosted-runners
+              python3 -I scripts/catalog_release.py check-evidence --catalog "$catalog" \
+                --evidence "$inputs/attested-evidence.json"
+              gh api "repos/$GITHUB_REPOSITORY/attestations/sha256:$payload_sha256" >"$inputs/image-attestations.json"
+              python3 -I scripts/catalog_release.py check-image-attestation \
+                --response "$inputs/image-attestations.json" \
+                --repo "$GITHUB_REPOSITORY" \
+                --sha256 "$payload_sha256"
+              if [[ ($CHANNEL == rc || $CHANNEL == stable) && -z $ALLOW_ENGINE_DIGEST ]]; then
+                python3 -I scripts/reconcile_releases.py verify-catalog-current \
+                  --channel "$CHANNEL" --catalog "$catalog"
+              fi
               ;;
             promotion:rc | promotion:stable)
-              python3 scripts/catalog_release.py check-promotion --channel "$CHANNEL" \
+              python3 -I scripts/catalog_release.py check-promotion --channel "$CHANNEL" \
                 --source-channel "$(<"$inputs/source-channel")" --catalog "$catalog" \
                 --source "$inputs/source.signed.json" --source-sha256 "$SOURCE_SHA256"
               ;;

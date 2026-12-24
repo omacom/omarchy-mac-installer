@@ -116,6 +116,7 @@ class Triggers(unittest.TestCase):
         "mac-catalog.yml": {"workflow_call", "workflow_dispatch"},
         "edge-dispatch.yml": {"repository_dispatch"},
         "release-dispatch.yml": {"repository_dispatch"},
+        "mac-release-reconcile.yml": {"schedule", "workflow_dispatch"},
         "mac-mirror.yml": {"workflow_dispatch"},
         "mac-pipeline-pins.yml": {"release", "workflow_dispatch"},
     }
@@ -204,11 +205,12 @@ class Ordering(unittest.TestCase):
             build_job,
         )
         self.assertIn("dry-run: ${{ inputs.dry-run }}", build_job)
-        self.assertIn("cancel-in-progress: false", build_job)
+        self.assertIn("cancel-in-progress: ${{ needs.plan.outputs.lane == 'edge' && !inputs.dry-run }}", build_job)
         self.assertIn(
             "group: mac-image-${{ inputs.lane || 'edge' }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
             text(IMAGE),
         )
+        self.assertIn("cancel-in-progress: ${{ (inputs.lane || 'edge') == 'edge' && !inputs.dry-run }}", text(IMAGE))
         upload_job = self.jobs["upload"]
         self.assertIn(
             "group: mac-release-pipeline-upload-${{ needs.plan.outputs.lane }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
@@ -376,6 +378,29 @@ class Lanes(unittest.TestCase):
         sign = text(WORKFLOWS / "mac-catalog-sign.yml")
         self.assertIn("evidence:edge | evidence:rc | evidence:stable)", sign)
         self.assertIn("options: [edge, rc, stable]", text(WORKFLOWS / "mac-catalog.yml"))
+        self.assertIn("fetch-evidence --catalog", sign)
+        self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/mac-acceptance.yml"', sign)
+        self.assertIn("--source-ref refs/heads/main", sign)
+        self.assertIn("--deny-self-hosted-runners", sign)
+        self.assertIn("check-image-attestation", sign)
+        self.assertIn("verify-catalog-current", sign)
+        sign_jobs = jobs(WORKFLOWS / "mac-catalog-sign.yml")
+        self.assertEqual(list(sign_jobs), ["override-approval", "sign", "publish"])
+        self.assertEqual(field(sign_jobs["override-approval"], "environment"), "catalog-override")
+        self.assertIn("inputs.allow-engine-digest != '' || inputs.gate == 'promotion'", condition(sign_jobs["override-approval"]))
+        self.assertEqual(field(sign_jobs["sign"], "needs"), "override-approval")
+        self.assertIn("attestations: read", sign_jobs["sign"])
+
+    def test_reconcile_workflow_runs_on_main_without_secrets(self):
+        rec = WORKFLOWS / "mac-release-reconcile.yml"
+        body = text(rec)
+        self.assertIn("\npermissions: {}\n", body)
+        self.assertNotIn("secrets.", "\n".join(lines(rec)))
+        rec_jobs = jobs(rec)
+        self.assertEqual(list(rec_jobs), ["reconcile"])
+        self.assertEqual(field(rec_jobs["reconcile"], "runs-on"), "ubuntu-24.04")
+        self.assertIn("github.ref == 'refs/heads/main'", condition(rec_jobs["reconcile"]))
+        self.assertIn("scripts/reconcile_releases.py", rec_jobs["reconcile"])
 
 
 class Secrets(unittest.TestCase):
@@ -485,7 +510,8 @@ class Secrets(unittest.TestCase):
 
 class Hardening(unittest.TestCase):
     PIPELINE_FILES = ("mac-release-pipeline.yml", "mac-acceptance.yml", "mac-image.yml", "recovery-app.yml",
-                      "mac-upload.yml", "mac-catalog.yml", "edge-dispatch.yml", "release-dispatch.yml", "mac-mirror.yml")
+                      "mac-upload.yml", "mac-catalog.yml", "edge-dispatch.yml", "release-dispatch.yml",
+                      "mac-release-reconcile.yml", "mac-mirror.yml")
 
     def test_every_action_is_pinned_to_a_commit(self):
         for workflow in sorted(WORKFLOWS.glob("*.yml")):

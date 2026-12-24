@@ -151,6 +151,7 @@ jobs:
       cancel-in-progress: false
     outputs:
       catalog-sha256: ${{ steps.build.outputs.catalog-sha256 }}
+      superseded: ${{ steps.build.outputs.superseded }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -196,15 +197,25 @@ jobs:
         run: |
           set -euo pipefail
           inputs=$RUNNER_TEMP/catalog-inputs
+          channel=$(<"$inputs/channel")
           sequence=$(<"$inputs/sequence")
+          extra=()
+          [[ $channel != edge ]] || extra=(--allow-superseded)
           python3 scripts/catalog_release.py prepare \
-            --channel "$(<"$inputs/channel")" --image "$(<"$inputs/image")" \
+            --channel "$channel" --image "$(<"$inputs/image")" \
             --payload "$inputs/payload.json" --engine "$inputs/engine.json" \
             --installer-data "$inputs/installer-data.json" --evidence "$inputs/evidence.json" \
             --installer "$inputs/installer.json" --verify-remote --check-live --host github-release \
-            ${sequence:+--sequence "$sequence"} \
+            "${extra[@]}" ${sequence:+--sequence "$sequence"} \
             --out "$inputs" | tee "$inputs/prepare.log"
-          echo "catalog-sha256=$(sed -n 's/^catalog_sha256=//p' "$inputs/prepare.log")" >>"$GITHUB_OUTPUT"
+          superseded=$(sed -n 's/^superseded=//p' "$inputs/prepare.log")
+          echo "superseded=${superseded:-false}" >>"$GITHUB_OUTPUT"
+          if [[ ${superseded:-false} == true ]]; then
+            echo "::notice::edge catalog is already at a newer sequence; skipping superseded build"
+            echo "catalog-sha256=" >>"$GITHUB_OUTPUT"
+          else
+            echo "catalog-sha256=$(sed -n 's/^catalog_sha256=//p' "$inputs/prepare.log")" >>"$GITHUB_OUTPUT"
+          fi
           {
             echo "### Catalog for \`$(<"$inputs/image")\`"
             echo '```'
@@ -213,6 +224,7 @@ jobs:
           } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Check the engine
+        if: steps.build.outputs.superseded != 'true'
         env:
           ALLOW_ENGINE_DIGEST: ${{ inputs.allow-engine-digest }}
           CATALOG_SHA256: ${{ steps.build.outputs.catalog-sha256 }}
@@ -232,6 +244,7 @@ jobs:
           } >>"$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: steps.build.outputs.superseded != 'true'
         with:
           name: catalog-unsigned
           path: ${{ runner.temp }}/catalog-inputs/
@@ -241,9 +254,11 @@ jobs:
   release:
     name: Sign and publish
     needs: prepare
+    if: needs.prepare.outputs.superseded != 'true'
     uses: ./.github/workflows/mac-catalog-sign.yml
     permissions:
       contents: write # only its publish job, skipped in a dry run, uses it
+      attestations: read # verify acceptance and image attestations in sign
     with:
       channel: ${{ inputs.channel }}
       catalog-sha256: ${{ needs.prepare.outputs.catalog-sha256 }}

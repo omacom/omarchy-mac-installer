@@ -97,7 +97,7 @@ permissions:
 
 concurrency:
   group: mac-image-${{ inputs.lane || 'edge' }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ (inputs.lane || 'edge') == 'edge' && !inputs.dry-run }}
 
 defaults:
   run:

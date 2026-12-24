@@ -2331,5 +2331,92 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
         self.assertEqual(json.loads(good_empty.read_text())["sequence"], 1700000000)
 
 
+class AutoSignVerificationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = Path(tempfile.mkdtemp(prefix="omarchy-catalog-autosign-"))
+        self.addCleanup(shutil.rmtree, self.directory)
+
+    def test_catalog_evidence_url_derives_release_evidence_and_refuses_disagreement(self):
+        sha = "a" * 64
+        base = "https://mac.omarchy.org/v1/releases/omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"
+        catalog = {
+            "models": [
+                {
+                    "deviceIdentifier": "apple,j314s",
+                    "payloadDigest": f"sha256:{sha}",
+                    "payloadArtifact": {"sourceURL": f"{base}/omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip"},
+                },
+                {
+                    "deviceIdentifier": "apple,j316s",
+                    "payloadDigest": f"sha256:{sha}",
+                    "payloadArtifact": {"sourceURL": f"{base}/omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip"},
+                },
+            ]
+        }
+        url, digest = release.catalog_evidence_url(catalog)
+        self.assertEqual(url, f"{base}/acceptance-evidence.json")
+        self.assertEqual(digest, sha)
+
+        # Disagreeing payload URLs across models must refuse.
+        bad = json.loads(json.dumps(catalog))
+        bad["models"][1]["payloadArtifact"]["sourceURL"] = "https://mac.omarchy.org/v1/releases/other/x.zip"
+        with self.assertRaisesRegex(release.Refusal, "disagree on payloadArtifact.sourceURL"):
+            release.catalog_evidence_url(bad)
+
+        # Untrusted origin must refuse.
+        evil = json.loads(json.dumps(catalog))
+        for m in evil["models"]:
+            m["payloadArtifact"]["sourceURL"] = "https://evil.invalid/v1/releases/x/a.zip"
+        with self.assertRaisesRegex(release.Refusal, "allowed release location"):
+            release.catalog_evidence_url(evil)
+
+    def test_check_image_attestation_response_verifies_san_subject_and_runner(self):
+        sha = "b" * 64
+        repo = "omacom/omarchy-mac-installer"
+        openssl = release.find_openssl()
+        cert_der = self.directory / "cert.der"
+        cfg = self.directory / "san.cnf"
+        cfg.write_text(
+            "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
+            "[dn]\nCN=test\n"
+            f"[ext]\nsubjectAltName=URI:https://github.com/{repo}/.github/workflows/mac-image.yml@refs/heads/main\n"
+        )
+        subprocess.run(
+            [openssl, "req", "-x509", "-newkey", "ed25519", "-nodes",
+             "-keyout", str(self.directory / "k.pem"),
+             "-outform", "DER", "-out", str(cert_der),
+             "-days", "1", "-config", str(cfg)],
+            check=True, capture_output=True,
+        )
+        stmt = {
+            "subject": [{"name": "img.zip", "digest": {"sha256": sha}}],
+            "predicate": {"buildDefinition": {"internalParameters": {"github": {"runner_environment": "github-hosted"}}}},
+        }
+        doc = {
+            "attestations": [{
+                "bundle": {
+                    "dsseEnvelope": {"payload": base64.b64encode(json.dumps(stmt).encode()).decode()},
+                    "verificationMaterial": {"certificate": {"rawBytes": base64.b64encode(cert_der.read_bytes()).decode()}},
+                }
+            }]
+        }
+        out = release.check_image_attestation_response(doc, repo, sha, openssl=openssl)
+        self.assertIn(f"sha256:{sha}", out)
+
+        # Self-hosted runner must be refused.
+        self_hosted = json.loads(json.dumps(stmt))
+        self_hosted["predicate"]["buildDefinition"]["internalParameters"]["github"]["runner_environment"] = "self-hosted"
+        bad_doc = json.loads(json.dumps(doc))
+        bad_doc["attestations"][0]["bundle"]["dsseEnvelope"]["payload"] = base64.b64encode(
+            json.dumps(self_hosted).encode()
+        ).decode()
+        with self.assertRaisesRegex(release.Refusal, "no GitHub-hosted mac-image.yml@refs/heads/main attestation"):
+            release.check_image_attestation_response(bad_doc, repo, sha, openssl=openssl)
+
+        # Wrong sha256 must be refused.
+        with self.assertRaisesRegex(release.Refusal, "no GitHub-hosted mac-image.yml@refs/heads/main attestation"):
+            release.check_image_attestation_response(doc, repo, "c" * 64, openssl=openssl)
+
+
 if __name__ == "__main__":
     unittest.main()

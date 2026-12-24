@@ -169,6 +169,7 @@ jobs:
     uses: ./.github/workflows/mac-catalog-sign.yml
     permissions:
       contents: write # only its publish job, skipped in a dry run, uses it
+      attestations: read # mac-catalog-sign.yml declares attestations: read on sign
     with:
       channel: ${{ inputs.channel }}
       catalog-sha256: ${{ needs.prepare.outputs.catalog-sha256 }}

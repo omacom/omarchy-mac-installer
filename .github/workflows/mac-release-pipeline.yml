@@ -1,4 +1,5 @@
 name: Mac release pipeline
+run-name: "Mac release pipeline (${{ inputs.release-tag != '' && format('{0}{1}', inputs.release-tag, inputs.final-tag-on-rc && ' on rc' || '') || 'edge' }}${{ inputs.dry-run && ', dry run' || '' }})"
 
 # Carries one image from build to a signed catalog of its lane: an edge image
 # to catalog-edge, or, given a release tag, an image built from that tag's
@@ -178,10 +179,10 @@ jobs:
     name: Build
     needs: plan
     # One real build per lane at a time; dry runs never contend with real runs.
-    # A run waiting in catalog-release no longer holds the build lock.
+    # Superseded edge builds cancel cleanly; rc and stable never cancel in progress.
     concurrency:
       group: mac-release-pipeline-build-${{ needs.plan.outputs.lane }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
-      cancel-in-progress: false
+      cancel-in-progress: ${{ needs.plan.outputs.lane == 'edge' && !inputs.dry-run }}
     uses: ./.github/workflows/mac-image.yml
     permissions:
       contents: read
@@ -295,6 +296,7 @@ jobs:
     uses: ./.github/workflows/mac-catalog.yml
     permissions:
       contents: write # the catalog-edge release
+      attestations: read # verify acceptance and image attestations before signing
     with:
       image: ${{ needs.build.outputs.name }}
       payload: ${{ needs.upload.outputs.payload }}

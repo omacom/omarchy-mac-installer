@@ -1677,11 +1677,17 @@ def command_prepare(arguments) -> None:
         trust_root = read_trust_root(arguments.trust_root)
         live = live_sequence(catalog_host(arguments.host), channel, trust_root, find_openssl())
         if catalog["sequence"] <= live:
+            if arguments.allow_superseded and channel == "edge":
+                print("superseded=true")
+                print(f"sequence={catalog['sequence']}")
+                print(f"live_sequence={live}")
+                return
             raise Refusal(f"sequence {catalog['sequence']} does not follow the published {live}")
     data = catalog_bytes(catalog)
     arguments.out.mkdir(parents=True, exist_ok=True)
     output = arguments.out / f"catalog-{channel}.json"
     output.write_bytes(data)
+    print("superseded=false")
     print(f"catalog={output}")
     print(f"catalog_sha256={hashlib.sha256(data).hexdigest()}")
     print(f"sequence={catalog['sequence']}")
@@ -1998,6 +2004,127 @@ def command_tombstone(arguments) -> None:
     print(f"models={len(tombstone['models'])}")
 
 
+MAXIMUM_EVIDENCE_BYTES = 262_144
+
+
+def catalog_evidence_url(catalog: dict) -> tuple[str, str]:
+    """Derive the immutable release URL for acceptance-evidence.json from CATALOG
+    and return (evidence_url, payload_sha256)."""
+    digest = catalog_payload_digest(catalog)
+    models = catalog.get("models")
+    if not isinstance(models, list) or not models:
+        raise Refusal("catalog has no models")
+    urls: set[str] = set()
+    for model in models:
+        artifact = model.get("payloadArtifact") if isinstance(model, dict) else None
+        source_url = artifact.get("sourceURL") if isinstance(artifact, dict) else None
+        if not isinstance(source_url, str) or "/" not in source_url:
+            raise Refusal("catalog model has invalid payloadArtifact.sourceURL")
+        urls.add(source_url)
+    if len(urls) != 1:
+        raise Refusal(f"catalog models disagree on payloadArtifact.sourceURL ({len(urls)} distinct URLs)")
+    payload_url = next(iter(urls))
+    check_url(payload_url, "payloadArtifact.sourceURL", artifact_bases())
+    evidence_url = payload_url.rsplit("/", 1)[0] + "/acceptance-evidence.json"
+    check_url(evidence_url, "attested_evidence.url", artifact_bases(), "acceptance-evidence.json")
+    return evidence_url, digest
+
+
+def command_fetch_evidence(arguments) -> None:
+    check_repository()
+    catalog = load_json(arguments.catalog, "catalog")
+    if not isinstance(catalog, dict):
+        raise Refusal("catalog must be a JSON object")
+    evidence_url, payload_sha256 = catalog_evidence_url(catalog)
+    try:
+        with open_url(evidence_url, timeout=60, headers=NO_CACHE) as response:
+            data = response.read(MAXIMUM_EVIDENCE_BYTES + 1)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise Refusal(f"attested evidence at {evidence_url} answered HTTP {error.code}") from None
+    except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError, OSError) as error:
+        raise Refusal(f"could not fetch attested evidence at {evidence_url}: {type(error).__name__}") from None
+    if not data or len(data) > MAXIMUM_EVIDENCE_BYTES:
+        raise Refusal(f"attested evidence at {evidence_url} has invalid size ({len(data)} bytes)")
+    arguments.out.parent.mkdir(parents=True, exist_ok=True)
+    arguments.out.write_bytes(data)
+    print(f"evidence_url={evidence_url}")
+    print(f"payload_sha256={payload_sha256}")
+    print(f"evidence_path={arguments.out}")
+
+
+def check_image_attestation_response(
+    document: object,
+    repository: str,
+    expected_sha256: str,
+    openssl: str | None = None,
+) -> str:
+    """Confirm GitHub's attestations API response contains a GitHub-hosted
+    mac-image.yml@refs/heads/main attestation whose DSSE subject matches
+    EXPECTED_SHA256 and whose Fulcio certificate SAN matches mac-image.yml."""
+    if not isinstance(document, dict):
+        raise Refusal("GitHub attestations response is not a JSON object")
+    if not SHA256.fullmatch(expected_sha256):
+        raise Refusal(f"invalid expected sha256: {expected_sha256!r}")
+    openssl_bin = openssl or find_openssl()
+    wanted_san = f"URI:https://github.com/{repository}/.github/workflows/mac-image.yml@refs/heads/main"
+    for item in document.get("attestations") or []:
+        if not isinstance(item, dict):
+            continue
+        bundle = item.get("bundle")
+        if not isinstance(bundle, dict):
+            continue
+        envelope = bundle.get("dsseEnvelope")
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("payload"), str):
+            continue
+        try:
+            stmt = json.loads(base64.b64decode(envelope["payload"]))
+        except (ValueError, binascii.Error):
+            continue
+        subjects = stmt.get("subject") if isinstance(stmt, dict) else None
+        if not isinstance(subjects, list):
+            continue
+        if not any(
+            isinstance(subj, dict)
+            and isinstance(subj.get("digest"), dict)
+            and subj["digest"].get("sha256") == expected_sha256
+            for subj in subjects
+        ):
+            continue
+        internal = (
+            ((stmt.get("predicate") or {}).get("buildDefinition") or {}).get("internalParameters")
+            if isinstance(stmt.get("predicate"), dict)
+            else None
+        )
+        if not isinstance(internal, dict) or (internal.get("github") or {}).get("runner_environment") != "github-hosted":
+            continue
+        cert_b64 = ((bundle.get("verificationMaterial") or {}).get("certificate") or {}).get("rawBytes")
+        if not isinstance(cert_b64, str) or not cert_b64:
+            continue
+        try:
+            cert_der = base64.b64decode(cert_b64)
+        except (ValueError, binascii.Error):
+            continue
+        proc = subprocess.run(
+            [openssl_bin, "x509", "-inform", "DER", "-noout", "-text"],
+            input=cert_der,
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            continue
+        cert_text = proc.stdout.decode("utf-8", errors="replace")
+        if wanted_san in cert_text:
+            return f"image_attestation_present=sha256:{expected_sha256} ({wanted_san})"
+    raise Refusal(
+        f"no GitHub-hosted mac-image.yml@refs/heads/main attestation found for sha256:{expected_sha256}"
+    )
+
+
+def command_check_image_attestation(arguments) -> None:
+    document = load_json(arguments.response, "attestations")
+    print(check_image_attestation_response(document, arguments.repo, arguments.sha256))
+
+
 def command_public_key(arguments) -> None:
     seed = load_private_key(arguments.key_env, arguments.key_file)
     public_key = openssl_public_key(find_openssl(), seed)
@@ -2019,6 +2146,8 @@ def parse_arguments(argv: list[str]):
     prepare.add_argument("--installer", type=Path, required=True)
     prepare.add_argument("--verify-remote", action="store_true")
     prepare.add_argument("--check-live", action="store_true")
+    prepare.add_argument("--allow-superseded", action="store_true",
+                         help="On edge, exit 0 with superseded=true when a newer sequence is already live")
     prepare.add_argument("--host", default="github-release")
     prepare.add_argument("--trust-root", type=Path, default=DEFAULT_TRUST_ROOT)
     prepare.add_argument("--now", help="YYYY-MM-DDTHH:MM:SSZ (tests only)")
@@ -2071,6 +2200,15 @@ def parse_arguments(argv: list[str]):
     evidence.add_argument("--catalog", type=Path, required=True)
     evidence.add_argument("--evidence", type=Path)
 
+    fetch_ev = commands.add_parser("fetch-evidence")
+    fetch_ev.add_argument("--catalog", type=Path, required=True)
+    fetch_ev.add_argument("--out", type=Path, required=True)
+
+    img_att = commands.add_parser("check-image-attestation")
+    img_att.add_argument("--response", type=Path, required=True)
+    img_att.add_argument("--repo", required=True)
+    img_att.add_argument("--sha256", required=True)
+
     engine = commands.add_parser("check-engine")
     engine.add_argument("--catalog", type=Path, required=True)
     engine.add_argument("--allow-engine-digest", default="",
@@ -2114,6 +2252,8 @@ def main(argv: list[str]) -> int:
     handler = {
         "prepare": command_prepare,
         "check-evidence": command_check_evidence,
+        "fetch-evidence": command_fetch_evidence,
+        "check-image-attestation": command_check_image_attestation,
         "check-engine": command_check_engine,
         "promote": command_promote,
         "check-promotion": command_check_promotion,
