@@ -1648,7 +1648,7 @@ class ReadBackTests(unittest.TestCase):
         def describe(self, channel: str) -> str:
             return f"host/catalog-{channel}.signed.json"
 
-        def fetch(self, channel: str, timeout: float = 60) -> bytes | None:
+        def fetch(self, channel: str, timeout: float = 60, retry: bool = True) -> bytes | None:
             self.fetches += 1
             self.timeouts.append(timeout)
             reply = self.replies.pop(0) if self.replies else b"stale"
@@ -2593,6 +2593,14 @@ class RetryAndMirrorCheckTests(unittest.TestCase):
             host.publish("stable", env_path)
         self.assertEqual(lost_state["upload_calls"], 1)
         self.assertTrue(lost_state["patched"])
+
+        for digest in (None, "sha256:" + "0" * 64):
+            lost_state = {"assets": [], "upload_calls": 0, "patched": False}
+            env_sha = digest
+            with self.subTest(digest=digest), unittest.mock.patch("subprocess.run", side_effect=fake_lost_response):
+                with self.assertRaisesRegex(release.Refusal, "staged"):
+                    host.publish("stable", env_path)
+                self.assertFalse(lost_state["patched"])
 
 
 if __name__ == "__main__":

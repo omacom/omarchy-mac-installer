@@ -121,6 +121,20 @@ class MirrorTests(unittest.TestCase):
             self.run_mirror()
         self.assertEqual(self.store, {})
 
+    def test_a_temporary_github_failure_retries_before_writing(self) -> None:
+        pending = {"api.github.com", "github.com"}
+
+        def flaky(request, timeout=None):
+            if request.host in pending:
+                pending.remove(request.host)
+                raise urllib.error.HTTPError(request.full_url, 502, "Bad Gateway", {}, io.BytesIO())
+            return self.urlopen(request, timeout)
+
+        mirror.urllib.request.urlopen = flaky
+        _, endpoint = self.run_mirror()
+        self.assertFalse(pending)
+        self.assertEqual(endpoint.puts, [artifact().key])
+
     def test_other_bytes_already_stored_are_never_replaced(self) -> None:
         self.store[artifact().key] = b"older bytes"
         with self.assertRaisesRegex(mirror.Refusal, "already holds other bytes"):

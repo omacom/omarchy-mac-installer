@@ -29,6 +29,7 @@ bucket from R2_BUCKET (default omarchy-mac); GH_TOKEN reads the release.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -121,8 +122,12 @@ def github_json(url: str, token: str) -> dict:
     request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
                                                    "X-GitHub-Api-Version": "2022-11-28"})
     request.add_unredirected_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(request, timeout=60) as response:
-        return json.loads(response.read())
+
+    def read(timeout):
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read())
+
+    return catalog_release.retry_http(url, read)
 
 
 def find_asset(tag: str, name: str, repo: str, token: str) -> dict:
@@ -155,16 +160,25 @@ def release_asset(artifact: Artifact, repo: str, token: str) -> dict:
 
 
 def download(url: str, target: Path, artifact: Artifact) -> None:
-    value = hashlib.sha256()
-    size = 0
     request = urllib.request.Request(url, headers={"User-Agent": "omarchy-mac-mirror"})
-    with urllib.request.urlopen(request, timeout=600) as response, target.open("wb") as stream:
-        while block := response.read(READ_BLOCK_BYTES):
-            value.update(block)
-            size += len(block)
-            stream.write(block)
-    if size != artifact.size or value.hexdigest() != artifact.sha256:
-        raise Refusal(f"{url} downloaded as {value.hexdigest()} ({size} bytes), not {artifact.sha256}")
+
+    def read(timeout):
+        value = hashlib.sha256()
+        size = 0
+        with urllib.request.urlopen(request, timeout=timeout) as response, target.open("wb") as stream:
+            while block := response.read(READ_BLOCK_BYTES):
+                value.update(block)
+                size += len(block)
+                stream.write(block)
+        if size < artifact.size:
+            raise http.client.IncompleteRead(b"", artifact.size - size)
+        if size != artifact.size or value.hexdigest() != artifact.sha256:
+            raise Refusal(f"{url} downloaded as {value.hexdigest()} ({size} bytes), not {artifact.sha256}")
+
+    try:
+        catalog_release.retry_http(url, read, timeout=600)
+    except http.client.IncompleteRead:
+        raise Refusal(f"{url} downloaded as fewer than {artifact.size} bytes") from None
 
 
 def stored_sha256(endpoint: r2_s3.Endpoint, key: str) -> str | None:
