@@ -63,6 +63,10 @@ on:
         description: Optional UTC unix timestamp sequence bound to the image's build order (empty uses current UTC time)
         type: string
         default: ''
+      require-approval:
+        description: Require owner approval in catalog-override before signing (default true; only mac-release-pipeline sets false)
+        type: boolean
+        default: true
     secrets:
       # The sign job reads the catalog-release environment's secret, which a
       # caller must still pass: call with `secrets: inherit`. Callers must be
@@ -266,4 +270,5 @@ jobs:
       allow-engine-digest: ${{ inputs.allow-engine-digest }}
       dry-run: ${{ inputs.dry-run }}
       catalog-hosts: ${{ inputs.catalog-hosts }}
+      require-approval: ${{ !(github.event_name == 'workflow_call' && inputs.require-approval == false) }}
     secrets: inherit

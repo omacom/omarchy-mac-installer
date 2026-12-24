@@ -2053,76 +2053,133 @@ def command_fetch_evidence(arguments) -> None:
     print(f"evidence_path={arguments.out}")
 
 
-def check_image_attestation_response(
-    document: object,
-    repository: str,
-    expected_sha256: str,
-    openssl: str | None = None,
-) -> str:
-    """Confirm GitHub's attestations API response contains a GitHub-hosted
-    mac-image.yml@refs/heads/main attestation whose DSSE subject matches
-    EXPECTED_SHA256 and whose Fulcio certificate SAN matches mac-image.yml."""
-    if not isinstance(document, dict):
-        raise Refusal("GitHub attestations response is not a JSON object")
-    if not SHA256.fullmatch(expected_sha256):
-        raise Refusal(f"invalid expected sha256: {expected_sha256!r}")
-    openssl_bin = openssl or find_openssl()
-    wanted_san = f"URI:https://github.com/{repository}/.github/workflows/mac-image.yml@refs/heads/main"
-    for item in document.get("attestations") or []:
-        if not isinstance(item, dict):
-            continue
-        bundle = item.get("bundle")
-        if not isinstance(bundle, dict):
-            continue
-        envelope = bundle.get("dsseEnvelope")
-        if not isinstance(envelope, dict) or not isinstance(envelope.get("payload"), str):
-            continue
-        try:
-            stmt = json.loads(base64.b64decode(envelope["payload"]))
-        except (ValueError, binascii.Error):
-            continue
-        subjects = stmt.get("subject") if isinstance(stmt, dict) else None
-        if not isinstance(subjects, list):
-            continue
-        if not any(
-            isinstance(subj, dict)
-            and isinstance(subj.get("digest"), dict)
-            and subj["digest"].get("sha256") == expected_sha256
-            for subj in subjects
-        ):
-            continue
-        internal = (
-            ((stmt.get("predicate") or {}).get("buildDefinition") or {}).get("internalParameters")
-            if isinstance(stmt.get("predicate"), dict)
-            else None
-        )
-        if not isinstance(internal, dict) or (internal.get("github") or {}).get("runner_environment") != "github-hosted":
-            continue
-        cert_b64 = ((bundle.get("verificationMaterial") or {}).get("certificate") or {}).get("rawBytes")
-        if not isinstance(cert_b64, str) or not cert_b64:
-            continue
-        try:
-            cert_der = base64.b64decode(cert_b64)
-        except (ValueError, binascii.Error):
-            continue
-        proc = subprocess.run(
-            [openssl_bin, "x509", "-inform", "DER", "-noout", "-text"],
-            input=cert_der,
-            capture_output=True,
-        )
-        if proc.returncode != 0:
-            continue
-        cert_text = proc.stdout.decode("utf-8", errors="replace")
-        if wanted_san in cert_text:
-            return f"image_attestation_present=sha256:{expected_sha256} ({wanted_san})"
-    raise Refusal(
-        f"no GitHub-hosted mac-image.yml@refs/heads/main attestation found for sha256:{expected_sha256}"
+def download_catalog_payload(catalog: dict, out_path: Path) -> tuple[str, int]:
+    """Download the catalog's pinned payload (whole file or parts joined) into
+    OUT_PATH, verifying every part's and the whole payload's exact size and
+    SHA-256, so the signing job can cryptographically verify the image's build
+    provenance attestation with `gh attestation verify`."""
+    expected_sha256 = catalog_payload_digest(catalog)
+    models = catalog.get("models")
+    if not isinstance(models, list) or not models:
+        raise Refusal("catalog has no models")
+    artifacts: list[dict] = []
+    for model in models:
+        artifact = model.get("payloadArtifact") if isinstance(model, dict) else None
+        if not isinstance(artifact, dict):
+            raise Refusal("catalog model has no payloadArtifact")
+        artifacts.append(artifact)
+    first = json.dumps(artifacts[0], sort_keys=True)
+    if any(json.dumps(item, sort_keys=True) != first for item in artifacts[1:]):
+        raise Refusal("catalog models disagree on payloadArtifact")
+
+    payload = check_artifact(
+        from_catalog("payload", artifacts[0], f"sha256:{expected_sha256}", True),
+        "payload",
+        allow_parts=True,
     )
+    pieces = payload.get("parts") or [payload]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    whole = hashlib.sha256()
+    total_size = 0
+    with out_path.open("wb") as stream:
+        for piece in pieces:
+            piece_digest = hashlib.sha256()
+            piece_size = 0
+            url = piece["url"]
+            expected_piece_size = piece["sizeBytes"]
+            for attempt in range(REMOTE_READ_ATTEMPTS):
+                headers = {"Range": f"bytes={piece_size}-"} if piece_size else None
+                try:
+                    with (open_url(url, headers=headers) if headers else open_url(url)) as response:
+                        if piece_size and response.status != 206:
+                            raise Refusal(f"{url} ignored a resume request (HTTP {response.status})")
+                        while block := response.read(8 * 1024 * 1024):
+                            piece_size += len(block)
+                            if piece_size > expected_piece_size:
+                                raise Refusal(f"{url} serves more than its pinned {expected_piece_size} bytes")
+                            stream.write(block)
+                            piece_digest.update(block)
+                            whole.update(block)
+                    if piece_size < expected_piece_size:
+                        raise http.client.IncompleteRead(b"", expected_piece_size - piece_size)
+                    break
+                except urllib.error.HTTPError as error:
+                    if error.code not in (408, 429, 500, 502, 503, 504) or attempt + 1 == REMOTE_READ_ATTEMPTS:
+                        raise Refusal(f"payload download {url} answered HTTP {error.code}") from None
+                    error.close()
+                    time.sleep(5)
+                except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError) as error:
+                    if piece_size == expected_piece_size:
+                        break
+                    if attempt + 1 == REMOTE_READ_ATTEMPTS:
+                        raise Refusal(f"payload download {url} failed: {type(error).__name__}") from None
+                    time.sleep(5)
+            if (piece_digest.hexdigest(), piece_size) != (piece["sha256"], expected_piece_size):
+                raise Refusal(
+                    f"payload {url} served sha256 {piece_digest.hexdigest()} ({piece_size} bytes), "
+                    f"not pinned {piece['sha256']} ({expected_piece_size} bytes)"
+                )
+            total_size += piece_size
+    if whole.hexdigest() != expected_sha256 or total_size != payload["sizeBytes"]:
+        raise Refusal(
+            f"downloaded payload sha256 {whole.hexdigest()} ({total_size} bytes) does not match "
+            f"pinned {expected_sha256} ({payload['sizeBytes']} bytes)"
+        )
+    return expected_sha256, total_size
 
 
-def command_check_image_attestation(arguments) -> None:
-    document = load_json(arguments.response, "attestations")
-    print(check_image_attestation_response(document, arguments.repo, arguments.sha256))
+def command_download_payload(arguments) -> None:
+    check_repository()
+    catalog = load_json(arguments.catalog, "catalog")
+    if not isinstance(catalog, dict):
+        raise Refusal("catalog must be a JSON object")
+    digest, size = download_catalog_payload(catalog, arguments.out)
+    print(f"payload_sha256={digest}")
+    print(f"payload_size={size}")
+    print(f"payload_path={arguments.out}")
+
+
+def check_catalog_pipeline_pins(catalog: dict, config_path: Path) -> str:
+    """Verify CATALOG's installer block and every model's engine pin match
+    main's .github/mac-release-pipeline.json and Engine/source-lock.json.
+    Enforced for automated (non-override) signing so edge, rc, and stable
+    catalogs cannot be signed with arbitrary engine or installer blocks."""
+    config = load_json(config_path, str(config_path))
+    if not isinstance(config, dict) or "engine" not in config or not isinstance(config.get("installer"), dict):
+        raise Refusal(f"{config_path} must declare engine and installer blocks")
+    expected_engine = check_engine(pipeline_engine(config["engine"]))
+    expected_installer = check_installer(config["installer"], expected_engine)
+    if catalog.get("installer") != expected_installer:
+        raise Refusal("catalog installer block does not match main's .github/mac-release-pipeline.json")
+    expected_artifact = {
+        "sourceURL": expected_engine["artifact"]["url"],
+        "fileName": expected_engine["artifact"]["fileName"],
+        "sizeBytes": expected_engine["artifact"]["sizeBytes"],
+    }
+    expected_digest = f"sha256:{expected_engine['artifact']['sha256']}"
+    models = catalog.get("models")
+    if not isinstance(models, list) or not models:
+        raise Refusal("catalog has no models")
+    for model in models:
+        ident = model.get("deviceIdentifier")
+        if (
+            model.get("engineVersion") != expected_engine["version"]
+            or model.get("engineDigest") != expected_digest
+            or model.get("downstreamRevision") != expected_engine["downstreamRevision"]
+            or model.get("asahiInstallerTag") != expected_engine["asahiInstallerTag"]
+            or model.get("asahiInstallerRevision") != expected_engine["asahiInstallerRevision"]
+            or model.get("asahiInstallerDataRevision") != expected_engine["asahiInstallerDataRevision"]
+            or model.get("engineArtifact") != expected_artifact
+        ):
+            raise Refusal(f"model {ident} engine pin does not match main's Engine/source-lock.json and pipeline config")
+    return f"pipeline_pins=verified engine={expected_engine['version']} installer={expected_installer['latestVersion']}"
+
+
+def command_check_pipeline_pins(arguments) -> None:
+    catalog = load_json(arguments.catalog, "catalog")
+    if not isinstance(catalog, dict):
+        raise Refusal("catalog must be a JSON object")
+    print(check_catalog_pipeline_pins(catalog, arguments.config))
 
 
 def command_public_key(arguments) -> None:
@@ -2204,10 +2261,13 @@ def parse_arguments(argv: list[str]):
     fetch_ev.add_argument("--catalog", type=Path, required=True)
     fetch_ev.add_argument("--out", type=Path, required=True)
 
-    img_att = commands.add_parser("check-image-attestation")
-    img_att.add_argument("--response", type=Path, required=True)
-    img_att.add_argument("--repo", required=True)
-    img_att.add_argument("--sha256", required=True)
+    dl_payload = commands.add_parser("download-payload")
+    dl_payload.add_argument("--catalog", type=Path, required=True)
+    dl_payload.add_argument("--out", type=Path, required=True)
+
+    check_pins = commands.add_parser("check-pipeline-pins")
+    check_pins.add_argument("--catalog", type=Path, required=True)
+    check_pins.add_argument("--config", type=Path, default=ROOT / ".github" / "mac-release-pipeline.json")
 
     engine = commands.add_parser("check-engine")
     engine.add_argument("--catalog", type=Path, required=True)
@@ -2253,7 +2313,8 @@ def main(argv: list[str]) -> int:
         "prepare": command_prepare,
         "check-evidence": command_check_evidence,
         "fetch-evidence": command_fetch_evidence,
-        "check-image-attestation": command_check_image_attestation,
+        "download-payload": command_download_payload,
+        "check-pipeline-pins": command_check_pipeline_pins,
         "check-engine": command_check_engine,
         "promote": command_promote,
         "check-promotion": command_check_promotion,

@@ -379,17 +379,27 @@ class Lanes(unittest.TestCase):
         self.assertIn("evidence:edge | evidence:rc | evidence:stable)", sign)
         self.assertIn("options: [edge, rc, stable]", text(WORKFLOWS / "mac-catalog.yml"))
         self.assertIn("fetch-evidence --catalog", sign)
+        self.assertIn("download-payload --catalog", sign)
         self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/mac-acceptance.yml"', sign)
+        self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/mac-image.yml"', sign)
         self.assertIn("--source-ref refs/heads/main", sign)
         self.assertIn("--deny-self-hosted-runners", sign)
-        self.assertIn("check-image-attestation", sign)
+        self.assertIn("check-pipeline-pins", sign)
         self.assertIn("verify-catalog-current", sign)
+        # Live package currency check must NOT be waived by ALLOW_ENGINE_DIGEST and must run in both sign and publish.
+        self.assertNotIn("&& -z $ALLOW_ENGINE_DIGEST", sign.split("verify-catalog-current")[0].splitlines()[-1])
         sign_jobs = jobs(WORKFLOWS / "mac-catalog-sign.yml")
         self.assertEqual(list(sign_jobs), ["override-approval", "sign", "publish"])
         self.assertEqual(field(sign_jobs["override-approval"], "environment"), "catalog-override")
-        self.assertIn("inputs.allow-engine-digest != '' || inputs.gate == 'promotion'", condition(sign_jobs["override-approval"]))
+        self.assertIn("inputs.require-approval || inputs.allow-engine-digest != '' || inputs.gate == 'promotion'",
+                      condition(sign_jobs["override-approval"]))
         self.assertEqual(field(sign_jobs["sign"], "needs"), "override-approval")
         self.assertIn("attestations: read", sign_jobs["sign"])
+        self.assertIn("verify-catalog-current", sign_jobs["publish"])
+        # Direct workflow_dispatch on mac-catalog.yml always requires approval.
+        cat_text = text(WORKFLOWS / "mac-catalog.yml")
+        self.assertIn("require-approval: ${{ !(github.event_name == 'workflow_call' && inputs.require-approval == false) }}", cat_text)
+        self.assertIn("require-approval: false", jobs(PIPELINE)["catalog"])
 
     def test_reconcile_workflow_runs_on_main_without_secrets(self):
         rec = WORKFLOWS / "mac-release-reconcile.yml"

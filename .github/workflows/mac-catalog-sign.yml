@@ -63,6 +63,10 @@ on:
         description: github-release, or r2,github-release (the catalog base, then the stopgap apps read)
         type: string
         default: github-release
+      require-approval:
+        description: Require owner approval in catalog-override before signing (default true; only mac-release-pipeline sets false)
+        type: boolean
+        default: true
     secrets:
       # An environment secret of catalog-release. GitHub still needs the
       # caller to pass it (`secrets: inherit`); otherwise it resolves to empty
@@ -89,7 +93,7 @@ jobs:
     if: >-
       github.repository == 'omacom/omarchy-mac-installer' &&
       github.ref == 'refs/heads/main' &&
-      (inputs.allow-engine-digest != '' || inputs.gate == 'promotion')
+      (inputs.require-approval || inputs.allow-engine-digest != '' || inputs.gate == 'promotion')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: catalog-override
@@ -100,10 +104,11 @@ jobs:
           CHANNEL: ${{ inputs.channel }}
           GATE: ${{ inputs.gate }}
           ALLOW_ENGINE_DIGEST: ${{ inputs.allow-engine-digest }}
+          REQUIRE_APPROVAL: ${{ inputs.require-approval }}
           CATALOG_SHA256: ${{ inputs.catalog-sha256 }}
         run: |
           set -euo pipefail
-          echo "approved $GATE for $CHANNEL (allow-engine-digest=${ALLOW_ENGINE_DIGEST:-none}, catalog=$CATALOG_SHA256)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "approved $GATE for $CHANNEL (require-approval=$REQUIRE_APPROVAL, allow-engine-digest=${ALLOW_ENGINE_DIGEST:-none}, catalog=$CATALOG_SHA256)" | tee -a "$GITHUB_STEP_SUMMARY"
 
   sign:
     name: Sign the catalog
@@ -114,9 +119,9 @@ jobs:
       !failure() && !cancelled() &&
       github.repository == 'omacom/omarchy-mac-installer' &&
       github.ref == 'refs/heads/main' &&
-      ((inputs.allow-engine-digest == '' && inputs.gate != 'promotion') || needs.override-approval.result == 'success')
+      ((!inputs.require-approval && inputs.allow-engine-digest == '' && inputs.gate != 'promotion') || needs.override-approval.result == 'success')
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     environment: catalog-release
     permissions:
       contents: read
@@ -142,6 +147,7 @@ jobs:
           GATE: ${{ inputs.gate }}
           SOURCE_SHA256: ${{ inputs.source-sha256 }}
           ALLOW_ENGINE_DIGEST: ${{ inputs.allow-engine-digest }}
+          REQUIRE_APPROVAL: ${{ inputs.require-approval }}
         run: |
           set -euo pipefail
           inputs=$RUNNER_TEMP/catalog-inputs
@@ -153,15 +159,14 @@ jobs:
           # commands refuse others too).
           case "$GATE:$CHANNEL" in
             evidence:edge | evidence:rc | evidence:stable)
-              # Never trust caller-supplied evidence JSON alone: fetch the raw
-              # acceptance-evidence.json uploaded beside the payload, verify its
-              # Sigstore attestation from mac-acceptance.yml on main, verify the
-              # image's mac-image.yml attestation is recorded in GitHub, and bind
-              # the catalog to that attested evidence record.
+              # Never trust caller-supplied evidence JSON or prepare's hash check
+              # alone: independently download acceptance-evidence.json AND the
+              # payload zip, cryptographically verify BOTH Sigstore attestations
+              # via `gh attestation verify --deny-self-hosted-runners`, bind the
+              # catalog to the attested evidence, verify main's pipeline pins for
+              # automated runs, and check live package currency for rc/stable.
               python3 -I scripts/catalog_release.py fetch-evidence --catalog "$catalog" \
-                --out "$inputs/attested-evidence.json" | tee "$inputs/fetch-evidence.log"
-              payload_sha256=$(sed -n 's/^payload_sha256=//p' "$inputs/fetch-evidence.log")
-              [[ $payload_sha256 =~ ^[0-9a-f]{64}$ ]]
+                --out "$inputs/attested-evidence.json"
               gh attestation verify "$inputs/attested-evidence.json" \
                 --repo "$GITHUB_REPOSITORY" \
                 --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/mac-acceptance.yml" \
@@ -169,12 +174,20 @@ jobs:
                 --deny-self-hosted-runners
               python3 -I scripts/catalog_release.py check-evidence --catalog "$catalog" \
                 --evidence "$inputs/attested-evidence.json"
-              gh api "repos/$GITHUB_REPOSITORY/attestations/sha256:$payload_sha256" >"$inputs/image-attestations.json"
-              python3 -I scripts/catalog_release.py check-image-attestation \
-                --response "$inputs/image-attestations.json" \
+              trap 'rm -f "$inputs/payload.zip"' EXIT
+              python3 -I scripts/catalog_release.py download-payload --catalog "$catalog" \
+                --out "$inputs/payload.zip"
+              gh attestation verify "$inputs/payload.zip" \
                 --repo "$GITHUB_REPOSITORY" \
-                --sha256 "$payload_sha256"
-              if [[ ($CHANNEL == rc || $CHANNEL == stable) && -z $ALLOW_ENGINE_DIGEST ]]; then
+                --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/mac-image.yml" \
+                --source-ref refs/heads/main \
+                --deny-self-hosted-runners
+              rm -f "$inputs/payload.zip"
+              if [[ $REQUIRE_APPROVAL != true && -z $ALLOW_ENGINE_DIGEST ]]; then
+                python3 -I scripts/catalog_release.py check-pipeline-pins \
+                  --catalog "$catalog" --config .github/mac-release-pipeline.json
+              fi
+              if [[ $CHANNEL == rc || $CHANNEL == stable ]]; then
                 python3 -I scripts/reconcile_releases.py verify-catalog-current \
                   --channel "$CHANNEL" --catalog "$catalog"
               fi
@@ -279,6 +292,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CHANNEL: ${{ inputs.channel }}
+          GATE: ${{ inputs.gate }}
           EXPECTED: ${{ inputs.catalog-sha256 }}
           HOSTS: ${{ inputs.catalog-hosts }}
           R2_ENDPOINT: ${{ contains(inputs.catalog-hosts, 'r2') && secrets.R2_ENDPOINT || '' }}
@@ -293,6 +307,10 @@ jobs:
           esac
           envelope=$RUNNER_TEMP/catalog-signed/catalog-$CHANNEL.signed.json
           python3 scripts/catalog_release.py verify-envelope --envelope "$envelope" --expect-sha256 "$EXPECTED"
+          if [[ $GATE == evidence && ($CHANNEL == rc || $CHANNEL == stable) ]]; then
+            python3 -I scripts/reconcile_releases.py verify-catalog-current \
+              --channel "$CHANNEL" --envelope "$envelope"
+          fi
           python3 scripts/catalog_release.py publish --channel "$CHANNEL" --envelope "$envelope" \
             --host "$HOSTS" | tee "$RUNNER_TEMP/publish.log"
           {

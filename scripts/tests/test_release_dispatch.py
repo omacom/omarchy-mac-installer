@@ -358,9 +358,9 @@ class WorkflowTests(unittest.TestCase):
         for job_name in ("verify", "start"):
             self.assertIn("github.repository == 'omacom/omarchy-mac-installer'", wf_jobs[job_name])
 
-        # Downstream mac-release-pipeline.yml scopes build concurrency per lane (rather than
-        # holding a workflow-level lock while waiting on catalog-release approval) so rc, stable
-        # and edge never block or cancel each other's pending runs.
+        # Downstream mac-release-pipeline.yml scopes build concurrency per lane so rc, stable
+        # and edge never block each other, and cancels superseded runs only for real edge builds
+        # (never rc, stable, or dry runs).
         pipeline_path = ROOT / ".github" / "workflows" / "mac-release-pipeline.yml"
         self.assertNotRegex("\n".join(pipeline_tests.lines(pipeline_path)), r"""(?m)^["']?concurrency["']?\s*:""")
         build_job = pipeline_tests.jobs(pipeline_path)["build"]
@@ -368,7 +368,7 @@ class WorkflowTests(unittest.TestCase):
             "group: mac-release-pipeline-build-${{ needs.plan.outputs.lane }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
             build_job,
         )
-        self.assertIn("cancel-in-progress: false", build_job)
+        self.assertIn("cancel-in-progress: ${{ needs.plan.outputs.lane == 'edge' && !inputs.dry-run }}", build_job)
 
 
 if __name__ == "__main__":

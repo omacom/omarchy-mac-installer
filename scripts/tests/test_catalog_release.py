@@ -2338,7 +2338,8 @@ class AutoSignVerificationTests(unittest.TestCase):
 
     def test_catalog_evidence_url_derives_release_evidence_and_refuses_disagreement(self):
         sha = "a" * 64
-        base = "https://mac.omarchy.org/v1/releases/omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"
+        catalog_base = release.identity()["INSTALLER_CATALOG_BASE"]
+        base = f"{catalog_base}/releases/omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"
         catalog = {
             "models": [
                 {
@@ -2359,7 +2360,7 @@ class AutoSignVerificationTests(unittest.TestCase):
 
         # Disagreeing payload URLs across models must refuse.
         bad = json.loads(json.dumps(catalog))
-        bad["models"][1]["payloadArtifact"]["sourceURL"] = "https://mac.omarchy.org/v1/releases/other/x.zip"
+        bad["models"][1]["payloadArtifact"]["sourceURL"] = f"{catalog_base}/releases/other/x.zip"
         with self.assertRaisesRegex(release.Refusal, "disagree on payloadArtifact.sourceURL"):
             release.catalog_evidence_url(bad)
 
@@ -2370,52 +2371,187 @@ class AutoSignVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(release.Refusal, "allowed release location"):
             release.catalog_evidence_url(evil)
 
-    def test_check_image_attestation_response_verifies_san_subject_and_runner(self):
-        sha = "b" * 64
-        repo = "omacom/omarchy-mac-installer"
-        openssl = release.find_openssl()
-        cert_der = self.directory / "cert.der"
-        cfg = self.directory / "san.cnf"
-        cfg.write_text(
-            "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
-            "[dn]\nCN=test\n"
-            f"[ext]\nsubjectAltName=URI:https://github.com/{repo}/.github/workflows/mac-image.yml@refs/heads/main\n"
+    def test_download_catalog_payload_joins_parts_and_verifies_digest(self):
+        part0 = b"first-part-bytes"
+        part1 = b"second-part-bytes"
+        whole = part0 + part1
+        whole_sha = hashlib.sha256(whole).hexdigest()
+        catalog_base = release.identity()["INSTALLER_CATALOG_BASE"]
+        base = f"{catalog_base}/releases/omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"
+        artifact = {
+            "sourceURL": f"{base}/omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip",
+            "fileName": "omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip",
+            "sizeBytes": len(whole),
+            "parts": [
+                {
+                    "sourceURL": f"{base}/omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip.part00",
+                    "fileName": "omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip.part00",
+                    "sizeBytes": len(part0),
+                    "sha256": f"sha256:{hashlib.sha256(part0).hexdigest()}",
+                },
+                {
+                    "sourceURL": f"{base}/omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip.part01",
+                    "fileName": "omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip.part01",
+                    "sizeBytes": len(part1),
+                    "sha256": f"sha256:{hashlib.sha256(part1).hexdigest()}",
+                },
+            ],
+        }
+        catalog = {"models": [{"deviceIdentifier": "apple,j314s", "payloadDigest": f"sha256:{whole_sha}", "payloadArtifact": artifact}]}
+        served = {
+            artifact["parts"][0]["sourceURL"]: part0,
+            artifact["parts"][1]["sourceURL"]: part1,
+        }
+        saved_open = release.open_url
+        release.open_url = lambda url, timeout=60, headers=None: contextlib.closing(io.BytesIO(served[url]))
+        self.addCleanup(setattr, release, "open_url", saved_open)
+        out_file = self.directory / "downloaded.zip"
+        digest, size = release.download_catalog_payload(catalog, out_file)
+        self.assertEqual((digest, size), (whole_sha, len(whole)))
+        self.assertEqual(out_file.read_bytes(), whole)
+
+        # Tampered remote bytes must refuse.
+        served[artifact["parts"][1]["sourceURL"]] = b"X" * len(part1)
+        with self.assertRaisesRegex(release.Refusal, "served sha256"):
+            release.download_catalog_payload(catalog, out_file)
+
+    def test_check_catalog_pipeline_pins_enforces_main_engine_and_installer(self):
+        cfg_path = release.ROOT / ".github" / "mac-release-pipeline.json"
+        cfg = json.loads(cfg_path.read_text())
+        eng = release.check_engine(release.pipeline_engine(cfg["engine"]))
+        good_catalog = {
+            "installer": cfg["installer"],
+            "models": [{
+                "deviceIdentifier": "apple,j314s",
+                "engineVersion": eng["version"],
+                "engineDigest": f"sha256:{eng['artifact']['sha256']}",
+                "downstreamRevision": eng["downstreamRevision"],
+                "asahiInstallerTag": eng["asahiInstallerTag"],
+                "asahiInstallerRevision": eng["asahiInstallerRevision"],
+                "asahiInstallerDataRevision": eng["asahiInstallerDataRevision"],
+                "engineArtifact": {
+                    "sourceURL": eng["artifact"]["url"],
+                    "fileName": eng["artifact"]["fileName"],
+                    "sizeBytes": eng["artifact"]["sizeBytes"],
+                },
+            }],
+        }
+        out = release.check_catalog_pipeline_pins(good_catalog, cfg_path)
+        self.assertIn("pipeline_pins=verified", out)
+
+        bad_installer = json.loads(json.dumps(good_catalog))
+        bad_installer["installer"]["minimumVersion"] = "2.1.0"
+        with self.assertRaisesRegex(release.Refusal, "installer block does not match"):
+            release.check_catalog_pipeline_pins(bad_installer, cfg_path)
+
+        bad_engine = json.loads(json.dumps(good_catalog))
+        bad_engine["models"][0]["engineVersion"] = "v0.9.2-omarchy.other"
+        with self.assertRaisesRegex(release.Refusal, "engine pin does not match"):
+            release.check_catalog_pipeline_pins(bad_engine, cfg_path)
+
+    def test_allow_superseded_succeeds_only_on_edge_and_refuses_rc_or_stable(self):
+        key, trust_root = generate_key(self.directory)
+        scratch = self.directory / "scratch-superseded"
+        p_file = self.directory / "p.json"
+        e_file = self.directory / "e.json"
+        m_file = self.directory / "m.json"
+        ev_file = self.directory / "ev.json"
+        i_file = self.directory / "i.json"
+        p_file.write_text(json.dumps(payload_document()))
+        e_file.write_text(json.dumps(engine_document()))
+        m_file.write_text(json.dumps(artifact(IMAGE, "installer_data.json", METADATA)))
+        ev_file.write_text(json.dumps(evidence_document()))
+        i_file.write_text(json.dumps(installer_document()))
+        # Publish sequence SEQUENCE to edge scratch host.
+        res_new = subprocess.run(
+            [sys.executable, str(SCRIPT), "prepare", "--channel", "edge",
+             "--image", IMAGE,
+             "--payload", str(p_file),
+             "--engine", str(e_file),
+             "--installer-data", str(m_file),
+             "--evidence", str(ev_file),
+             "--installer", str(i_file),
+             "--now", NOW, "--sequence", str(SEQUENCE), "--out", str(self.directory / "new")],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn("superseded=false", res_new.stdout)
+        sign_env = {**os.environ, "CATALOG_SIGNING_KEY": key}
+        subprocess.run(
+            [sys.executable, str(SCRIPT), "sign", "--key-env", "CATALOG_SIGNING_KEY",
+             "--catalog", str(self.directory / "new" / "catalog-edge.json"),
+             "--trust-root", str(trust_root), "--out", str(self.directory / "signed")],
+            check=True, capture_output=True, env=sign_env,
         )
         subprocess.run(
-            [openssl, "req", "-x509", "-newkey", "ed25519", "-nodes",
-             "-keyout", str(self.directory / "k.pem"),
-             "-outform", "DER", "-out", str(cert_der),
-             "-days", "1", "-config", str(cfg)],
+            [sys.executable, str(SCRIPT), "publish", "--channel", "edge",
+             "--envelope", str(self.directory / "signed" / "catalog-edge.signed.json"),
+             "--host", f"scratch:{scratch}", "--trust-root", str(trust_root)],
             check=True, capture_output=True,
         )
-        stmt = {
-            "subject": [{"name": "img.zip", "digest": {"sha256": sha}}],
-            "predicate": {"buildDefinition": {"internalParameters": {"github": {"runner_environment": "github-hosted"}}}},
-        }
-        doc = {
-            "attestations": [{
-                "bundle": {
-                    "dsseEnvelope": {"payload": base64.b64encode(json.dumps(stmt).encode()).decode()},
-                    "verificationMaterial": {"certificate": {"rawBytes": base64.b64encode(cert_der.read_bytes()).decode()}},
-                }
-            }]
-        }
-        out = release.check_image_attestation_response(doc, repo, sha, openssl=openssl)
-        self.assertIn(f"sha256:{sha}", out)
+        # Equal or older sequence with --allow-superseded on edge exits 0 with superseded=true.
+        for seq in (SEQUENCE, SEQUENCE - 10):
+            sup = subprocess.run(
+                [sys.executable, str(SCRIPT), "prepare", "--channel", "edge",
+                 "--image", IMAGE,
+                 "--payload", str(p_file),
+                 "--engine", str(e_file),
+                 "--installer-data", str(m_file),
+                 "--evidence", str(ev_file),
+                 "--installer", str(i_file),
+                 "--now", NOW, "--sequence", str(seq), "--check-live", "--allow-superseded",
+                 "--host", f"scratch:{scratch}", "--trust-root", str(trust_root),
+                 "--out", str(self.directory / f"sup-{seq}")],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(sup.returncode, 0, sup.stderr)
+            self.assertIn("superseded=true", sup.stdout)
+            self.assertFalse((self.directory / f"sup-{seq}" / "catalog-edge.json").exists())
 
-        # Self-hosted runner must be refused.
-        self_hosted = json.loads(json.dumps(stmt))
-        self_hosted["predicate"]["buildDefinition"]["internalParameters"]["github"]["runner_environment"] = "self-hosted"
-        bad_doc = json.loads(json.dumps(doc))
-        bad_doc["attestations"][0]["bundle"]["dsseEnvelope"]["payload"] = base64.b64encode(
-            json.dumps(self_hosted).encode()
-        ).decode()
-        with self.assertRaisesRegex(release.Refusal, "no GitHub-hosted mac-image.yml@refs/heads/main attestation"):
-            release.check_image_attestation_response(bad_doc, repo, sha, openssl=openssl)
-
-        # Wrong sha256 must be refused.
-        with self.assertRaisesRegex(release.Refusal, "no GitHub-hosted mac-image.yml@refs/heads/main attestation"):
-            release.check_image_attestation_response(doc, repo, "c" * 64, openssl=openssl)
+        # On rc and stable, --allow-superseded must still refuse a non-advancing sequence.
+        for ch, img, zip_name in (("rc", RC_IMAGE, RC_ZIP), ("stable", STABLE_IMAGE, STABLE_ZIP)):
+            ch_payload = artifact(img, zip_name, PAYLOAD)
+            ch_payload["parts"] = [
+                artifact(img, f"{zip_name}.part{i:02d}", part) for i, part in enumerate(PAYLOAD_PARTS)
+            ]
+            ch_p = self.directory / f"p-{ch}.json"
+            ch_m = self.directory / f"m-{ch}.json"
+            ch_ev = self.directory / f"ev-{ch}.json"
+            ch_p.write_text(json.dumps(ch_payload))
+            ch_m.write_text(json.dumps(artifact(img, "installer_data.json", METADATA)))
+            ch_ev.write_text(json.dumps({**evidence_document(), "image": img}))
+            prep = subprocess.run(
+                [sys.executable, str(SCRIPT), "prepare", "--channel", ch,
+                 "--image", img, "--payload", str(ch_p), "--engine", str(e_file),
+                 "--installer-data", str(ch_m), "--evidence", str(ch_ev),
+                 "--installer", str(i_file), "--now", NOW, "--sequence", str(SEQUENCE),
+                 "--out", str(self.directory / f"new-{ch}")],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stderr)
+            subprocess.run(
+                [sys.executable, str(SCRIPT), "sign", "--key-env", "CATALOG_SIGNING_KEY",
+                 "--catalog", str(self.directory / f"new-{ch}" / f"catalog-{ch}.json"),
+                 "--trust-root", str(trust_root), "--out", str(self.directory / f"signed-{ch}")],
+                check=True, capture_output=True, env=sign_env,
+            )
+            subprocess.run(
+                [sys.executable, str(SCRIPT), "publish", "--channel", ch,
+                 "--envelope", str(self.directory / f"signed-{ch}" / f"catalog-{ch}.signed.json"),
+                 "--host", f"scratch:{scratch}", "--trust-root", str(trust_root)],
+                check=True, capture_output=True,
+            )
+            refused = subprocess.run(
+                [sys.executable, str(SCRIPT), "prepare", "--channel", ch,
+                 "--image", img, "--payload", str(ch_p), "--engine", str(e_file),
+                 "--installer-data", str(ch_m), "--evidence", str(ch_ev),
+                 "--installer", str(i_file), "--now", NOW, "--sequence", str(SEQUENCE),
+                 "--check-live", "--allow-superseded",
+                 "--host", f"scratch:{scratch}", "--trust-root", str(trust_root),
+                 "--out", str(self.directory / f"refused-{ch}")],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("does not follow the published", refused.stderr)
 
 
 if __name__ == "__main__":

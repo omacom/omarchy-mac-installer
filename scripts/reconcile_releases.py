@@ -4,18 +4,19 @@
 Runs on a schedule (`.github/workflows/mac-release-reconcile.yml`) to detect
 when `pkgs.omarchy.org/{rc,stable}/aarch64/omarchy.db` has moved ahead of the
 signed `catalog-{rc,stable}.signed.json`, automatically retry transient
-pipeline failures, recover from dropped `repository_dispatch` events, and
-open/close a `release-blocked` issue if automatic retries are exhausted.
+pipeline failures, recover from dropped `repository_dispatch` events, refuse
+automatic downgrades, and open/close a `release-blocked` issue (without comment
+spam) if automatic retries are exhausted.
 
-Also provides `verify-catalog-current` so `mac-catalog-sign.yml` refuses to
-auto-sign a stale `rc` or `stable` catalog after the channel has already moved
-to a newer version.
+Also provides `verify-catalog-current` so `mac-catalog-sign.yml` (in both
+`sign` and `publish`) refuses to sign or publish a stale `rc` or `stable`
+catalog after the channel has already moved to a newer version.
 """
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-import importlib.util
+import datetime
 import json
 from pathlib import Path
 import re
@@ -35,6 +36,18 @@ CHANNELS = ("rc", "stable")
 ACTIVE_STATUSES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
 DEFAULT_MAX_ATTEMPTS = 3
 ALERT_LABEL = "release-blocked"
+MAX_RERUN_AGE_DAYS = 29
+MAX_RUN_PAGES = 5
+
+# Strict per-channel image revision regexes (never allowing `-rc-r` to match stable's `-r<N>-`).
+STABLE_IMAGE_RE = re.compile(
+    r"^omarchy-mac-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-r([1-9][0-9]{0,2})-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{12}\Z"
+)
+RC_IMAGE_RE = re.compile(
+    r"^omarchy-mac-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc([1-9][0-9]*)?-r([1-9][0-9]{0,2})-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{12}\Z"
+)
+
+VersionKey = tuple[int, int, int, int, int]  # (major, minor, patch, is_final, rc_num)
 
 
 @dataclass(frozen=True)
@@ -44,7 +57,7 @@ class LiveRelease:
     final_tag_on_rc: bool
     omarchy_version: str
     omarchy_settings_version: str
-    image_prefix: str
+    version_key: VersionKey
     expected_run_title: str
 
 
@@ -53,16 +66,32 @@ def expected_run_title(release_tag: str, final_tag_on_rc: bool) -> str:
     return f"Mac release pipeline ({release_tag}{suffix})"
 
 
-def image_prefix_for(channel: str, release_tag: str, final_tag_on_rc: bool) -> str:
-    version = release_tag.removeprefix("v")
-    if channel == "rc" and final_tag_on_rc:
-        return f"omarchy-mac-{version}-rc-r"
-    return f"omarchy-mac-{version}-r"
+def parse_image_revision(channel: str, revision: str | None) -> VersionKey | None:
+    """Parse an rc or stable evidenceRevision into a comparable version tuple
+    (major, minor, patch, is_final, rc_num), returning None if it does not
+    strictly belong to CHANNEL."""
+    if not isinstance(revision, str):
+        return None
+    if channel == "stable":
+        match = STABLE_IMAGE_RE.fullmatch(revision)
+        if match is None:
+            return None
+        return (int(match.group(1)), int(match.group(2)), int(match.group(3)), 1, 0)
+    if channel == "rc":
+        match = RC_IMAGE_RE.fullmatch(revision)
+        if match is None:
+            return None
+        rc_str = match.group(4)
+        if rc_str is None:
+            return (int(match.group(1)), int(match.group(2)), int(match.group(3)), 1, 0)
+        return (int(match.group(1)), int(match.group(2)), int(match.group(3)), 0, int(rc_str))
+    return None
 
 
 def live_channel_release(channel: str, db_path: Path) -> LiveRelease | None:
     """Return the current release pair in CHANNEL's omarchy.db, or None if
-    omarchy and omarchy-settings do not form a matching release pair."""
+    omarchy and omarchy-settings do not form a matching release pair (including
+    exact epoch equality, matching release_dispatch.py)."""
     if channel not in CHANNELS:
         raise ValueError(f"unsupported channel: {channel}")
     _, entries = release_dispatch.read_database_safe(db_path)
@@ -72,22 +101,29 @@ def live_channel_release(channel: str, db_path: Path) -> LiveRelease | None:
         return None
     omarchy_ver = omarchy["VERSION"][0]
     settings_ver = settings["VERSION"][0]
-    omarchy_pkgver = release_dispatch.pkgver_of(omarchy_ver)
-    settings_pkgver = release_dispatch.pkgver_of(settings_ver)
-    if omarchy_pkgver != settings_pkgver:
+    # Preserve epoch when comparing the pair (matching release_dispatch.py / candidate_set.py).
+    if (
+        release_dispatch.channel_set.candidate_set.package_version(omarchy_ver)
+        != release_dispatch.channel_set.candidate_set.package_version(settings_ver)
+    ):
         return None
 
+    omarchy_pkgver = release_dispatch.pkgver_of(omarchy_ver)
     num = r"(0|[1-9][0-9]{0,3})"
     rc_match = re.fullmatch(rf"{num}\.{num}\.{num}rc([1-9][0-9]{{0,3}})", omarchy_pkgver)
     final_match = re.fullmatch(rf"{num}\.{num}\.{num}", omarchy_pkgver)
     if rc_match is not None:
         if channel != "rc":
             return None
-        release_tag = f"v{rc_match.group(1)}.{rc_match.group(2)}.{rc_match.group(3)}-rc{rc_match.group(4)}"
+        major, minor, patch, rc_num = (int(rc_match.group(i)) for i in (1, 2, 3, 4))
+        release_tag = f"v{major}.{minor}.{patch}-rc{rc_num}"
         final_tag_on_rc = False
+        version_key: VersionKey = (major, minor, patch, 0, rc_num)
     elif final_match is not None:
-        release_tag = f"v{omarchy_pkgver}"
+        major, minor, patch = (int(final_match.group(i)) for i in (1, 2, 3))
+        release_tag = f"v{major}.{minor}.{patch}"
         final_tag_on_rc = channel == "rc"
+        version_key = (major, minor, patch, 1, 0)
     else:
         return None
 
@@ -97,46 +133,92 @@ def live_channel_release(channel: str, db_path: Path) -> LiveRelease | None:
         final_tag_on_rc=final_tag_on_rc,
         omarchy_version=omarchy_ver,
         omarchy_settings_version=settings_ver,
-        image_prefix=image_prefix_for(channel, release_tag, final_tag_on_rc),
+        version_key=version_key,
         expected_run_title=expected_run_title(release_tag, final_tag_on_rc),
     )
 
 
-def verify_catalog_matches_live(channel: str, catalog_path: Path, db_path: Path) -> str:
-    """Refuse if CATALOG_PATH's evidenceRevision does not match the live
-    omarchy + omarchy-settings release pair in DB_PATH."""
-    live = live_channel_release(channel, db_path)
-    if live is None:
-        raise catalog_release.Refusal(
-            f"live {channel}/aarch64/omarchy.db does not currently serve a matching omarchy + omarchy-settings release pair"
-        )
-    catalog = catalog_release.load_json(catalog_path, "catalog")
+def _extract_catalog_revision(catalog: object) -> str:
     if not isinstance(catalog, dict) or not catalog.get("models"):
         raise catalog_release.Refusal("catalog has no models")
     revisions = {model.get("evidenceRevision") for model in catalog["models"]}
     if len(revisions) != 1:
         raise catalog_release.Refusal(f"catalog pins multiple evidence revisions: {sorted(map(str, revisions))}")
     revision = next(iter(revisions))
-    if not isinstance(revision, str) or not revision.startswith(live.image_prefix):
+    if not isinstance(revision, str):
+        raise catalog_release.Refusal("catalog evidenceRevision is not a string")
+    return revision
+
+
+def verify_catalog_matches_live(
+    channel: str,
+    *,
+    catalog_path: Path | None = None,
+    envelope_path: Path | None = None,
+    trust_root: Path = catalog_release.DEFAULT_TRUST_ROOT,
+    db_path: Path,
+) -> str:
+    """Refuse if the unsigned catalog or signed envelope's evidenceRevision
+    does not strictly match the live omarchy + omarchy-settings release pair
+    for CHANNEL in DB_PATH."""
+    if (catalog_path is None) == (envelope_path is None):
+        raise catalog_release.Refusal("pass exactly one of --catalog or --envelope")
+    live = live_channel_release(channel, db_path)
+    if live is None:
         raise catalog_release.Refusal(
-            f"catalog evidenceRevision {revision!r} does not match live {channel} release "
-            f"{live.release_tag} (expected prefix {live.image_prefix!r})"
+            f"live {channel}/aarch64/omarchy.db does not currently serve a matching omarchy + omarchy-settings release pair"
+        )
+    if envelope_path is not None:
+        if not envelope_path.is_file() or envelope_path.is_symlink():
+            raise catalog_release.Refusal(f"missing or unsafe envelope: {envelope_path}")
+        document = catalog_release.verify_envelope(
+            envelope_path.read_bytes(), catalog_release.read_trust_root(trust_root)
+        )
+        if document.get("channel") != channel:
+            raise catalog_release.Refusal(
+                f"envelope declares channel {document.get('channel')!r}, not {channel!r}"
+            )
+    else:
+        assert catalog_path is not None
+        document = catalog_release.load_json(catalog_path, "catalog")
+    revision = _extract_catalog_revision(document)
+    parsed = parse_image_revision(channel, revision)
+    if parsed is None or parsed != live.version_key:
+        raise catalog_release.Refusal(
+            f"catalog evidenceRevision {revision!r} does not match live {channel} release {live.release_tag}"
         )
     return f"channel_current={channel} {live.release_tag} ({revision})"
 
 
 def catalog_evidence_revision(channel: str, host_spec: str, trust_root: Path) -> str | None:
-    """The evidenceRevision served by the live signed catalog for CHANNEL, or None."""
+    """The evidenceRevision served by the live signed catalog for CHANNEL, or None.
+    Refuses an envelope whose declared channel disagrees with CHANNEL."""
     host = catalog_release.catalog_host(host_spec)
     data = host.fetch(channel)
     if data is None:
         return None
     document = catalog_release.verify_envelope(data, catalog_release.read_trust_root(trust_root))
+    declared = document.get("channel")
+    if declared != channel:
+        raise catalog_release.Refusal(
+            f"live catalog at {host.describe(channel)} declares channel {declared!r}, not {channel!r}"
+        )
     revisions = {model.get("evidenceRevision") for model in document.get("models", [])}
     if len(revisions) != 1:
         return None
     revision = next(iter(revisions))
     return revision if isinstance(revision, str) else None
+
+
+def _run_within_rerun_window(run: dict, now: datetime.datetime) -> bool:
+    created = run.get("created_at")
+    if not isinstance(created, str):
+        return True
+    try:
+        ts = datetime.datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return False
+    return (now - ts) <= datetime.timedelta(days=MAX_RERUN_AGE_DAYS)
 
 
 def decide_action(
@@ -146,21 +228,37 @@ def decide_action(
     *,
     dispatch_active: bool = False,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    now: datetime.datetime | None = None,
 ) -> dict:
     """Pure reconciliation policy for one channel.
 
     `pipeline_runs` is ordered newest-first (as GitHub Actions API returns it)
     and contains runs of `mac-release-pipeline.yml` on `main`.
     """
-    if live_catalog_revision is not None and live_catalog_revision.startswith(live.image_prefix):
-        return {
-            "channel": live.channel,
-            "release_tag": live.release_tag,
-            "final_tag_on_rc": live.final_tag_on_rc,
-            "action": "up-to-date",
-            "live_catalog_revision": live_catalog_revision,
-            "reason": f"catalog-{live.channel} already serves {live_catalog_revision}",
-        }
+    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    catalog_key = parse_image_revision(live.channel, live_catalog_revision)
+    if catalog_key is not None:
+        if catalog_key == live.version_key:
+            return {
+                "channel": live.channel,
+                "release_tag": live.release_tag,
+                "final_tag_on_rc": live.final_tag_on_rc,
+                "action": "up-to-date",
+                "live_catalog_revision": live_catalog_revision,
+                "reason": f"catalog-{live.channel} already serves {live_catalog_revision}",
+            }
+        if live.version_key < catalog_key:
+            return {
+                "channel": live.channel,
+                "release_tag": live.release_tag,
+                "final_tag_on_rc": live.final_tag_on_rc,
+                "action": "alert",
+                "live_catalog_revision": live_catalog_revision,
+                "reason": (
+                    f"live {live.channel} packages ({live.release_tag}) are older than published "
+                    f"catalog-{live.channel} ({live_catalog_revision}); refusing automatic downgrade"
+                ),
+            }
 
     matching = [
         run for run in pipeline_runs
@@ -204,8 +302,6 @@ def decide_action(
     latest_url = latest.get("html_url")
 
     if latest_conclusion == "success":
-        # A matching run succeeded, yet live catalog still doesn't serve this release
-        # (e.g., manual rollback or stale host state): surface an alert instead of looping.
         return {
             "channel": live.channel,
             "release_tag": live.release_tag,
@@ -233,7 +329,7 @@ def decide_action(
             ),
         }
 
-    if latest_conclusion in ("failure", "timed_out") and latest_id is not None:
+    if latest_conclusion in ("failure", "timed_out") and latest_id is not None and _run_within_rerun_window(latest, current_time):
         return {
             "channel": live.channel,
             "release_tag": live.release_tag,
@@ -273,35 +369,59 @@ def download_channel_db(channel: str, target: Path) -> None:
 
 
 def gh_json(*args: str) -> object:
-    proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+    proc = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
     if proc.returncode != 0:
         raise RuntimeError(f"gh {' '.join(args[:3])} failed: {proc.stderr.strip()}")
     return json.loads(proc.stdout)
 
 
 def gh_run(*args: str) -> str:
-    proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+    proc = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
     if proc.returncode != 0:
         raise RuntimeError(f"gh {' '.join(args[:3])} failed: {proc.stderr.strip()}")
     return proc.stdout.strip()
+
+
+def fetch_pipeline_runs(repo: str, max_pages: int = MAX_RUN_PAGES) -> list[dict]:
+    """Paginate mac-release-pipeline.yml runs on main so unrelated edge runs
+    cannot push release attempt history out of the lookup window."""
+    runs: list[dict] = []
+    for page in range(1, max_pages + 1):
+        resp = gh_json(
+            "api",
+            f"repos/{repo}/actions/workflows/mac-release-pipeline.yml/runs?branch=main&per_page=100&page={page}",
+        )
+        batch = resp.get("workflow_runs", []) if isinstance(resp, dict) else []
+        runs.extend(batch)
+        if len(batch) < 100:
+            break
+    return runs
 
 
 def alert_issue_title(channel: str) -> str:
     return f"Release blocked: Mac {channel} catalog behind pkgs.omarchy.org"
 
 
-def ensure_label(repo: str) -> None:
-    subprocess.run(
+def alert_marker(decision: dict) -> str:
+    return f"<!-- reconcile-key: {decision['channel']}:{decision.get('release_tag', '')}:{decision.get('run_id', 'none')}:{decision.get('reason', '')} -->"
+
+
+def ensure_label(repo: str) -> bool:
+    proc = subprocess.run(
         ["gh", "label", "create", ALERT_LABEL, "--repo", repo, "--color", "B60205",
          "--description", "Automated Mac release reconciliation exhausted retries", "--force"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, timeout=60,
     )
+    if proc.returncode != 0:
+        print(f"reconcile_releases: warning: could not ensure label {ALERT_LABEL}: {proc.stderr.strip()}", file=sys.stderr)
+        return False
+    return True
 
 
 def find_open_alert(repo: str, channel: str) -> dict | None:
     issues = gh_json(
         "issue", "list", "--repo", repo, "--state", "open",
-        "--label", ALERT_LABEL, "--json", "number,title,url",
+        "--label", ALERT_LABEL, "--json", "number,title,url,body,comments",
     )
     wanted = alert_issue_title(channel)
     for issue in issues:
@@ -310,23 +430,39 @@ def find_open_alert(repo: str, channel: str) -> dict | None:
     return None
 
 
+def alert_already_recorded(issue: dict, marker: str) -> bool:
+    if marker in (issue.get("body") or ""):
+        return True
+    for comment in issue.get("comments") or []:
+        if marker in (comment.get("body") or ""):
+            return True
+    return False
+
+
 def open_or_update_alert(repo: str, decision: dict) -> None:
     channel = decision["channel"]
     title = alert_issue_title(channel)
+    marker = alert_marker(decision)
     body = (
         f"Automated reconciliation could not bring `catalog-{channel}.signed.json` up to "
         f"`{decision['release_tag']}`.\n\n"
         f"- **Channel:** `{channel}`\n"
         f"- **Live packages release:** `{decision['release_tag']}` (`final_tag_on_rc={decision['final_tag_on_rc']}`)\n"
         f"- **Reason:** {decision['reason']}\n"
-        f"- **Latest run:** {decision.get('run_url') or 'none'}\n"
+        f"- **Latest run:** {decision.get('run_url') or 'none'}\n\n"
+        f"{marker}\n"
     )
-    ensure_label(repo)
+    has_label = ensure_label(repo)
     existing = find_open_alert(repo, channel)
     if existing is not None:
+        if alert_already_recorded(existing, marker):
+            return
         gh_run("issue", "comment", str(existing["number"]), "--repo", repo, "--body", body)
     else:
-        gh_run("issue", "create", "--repo", repo, "--label", ALERT_LABEL, "--title", title, "--body", body)
+        cmd = ["issue", "create", "--repo", repo, "--title", title, "--body", body]
+        if has_label:
+            cmd += ["--label", ALERT_LABEL]
+        gh_run(*cmd)
 
 
 def close_resolved_alert(repo: str, decision: dict) -> None:
@@ -340,11 +476,10 @@ def close_resolved_alert(repo: str, decision: dict) -> None:
     gh_run("issue", "close", str(existing["number"]), "--repo", repo, "--comment", comment)
 
 
-def execute_reconcile(repo: str, host_spec: str, trust_root: Path, *, dry_run: bool, max_attempts: int) -> list[dict]:
-    runs_resp = gh_json(
-        "api", f"repos/{repo}/actions/workflows/mac-release-pipeline.yml/runs?branch=main&per_page=30"
-    )
-    pipeline_runs = runs_resp.get("workflow_runs", [])
+def execute_reconcile(repo: str, host_spec: str, trust_root: Path, *, dry_run: bool, max_attempts: int) -> tuple[list[dict], bool]:
+    """Reconcile rc and stable independently so a failure on one channel never
+    prevents reconciling the other. Returns (decisions, had_errors)."""
+    pipeline_runs = fetch_pipeline_runs(repo)
     dispatch_resp = gh_json(
         "api", f"repos/{repo}/actions/workflows/release-dispatch.yml/runs?per_page=10"
     )
@@ -353,47 +488,72 @@ def execute_reconcile(repo: str, host_spec: str, trust_root: Path, *, dry_run: b
     )
 
     decisions: list[dict] = []
+    had_errors = False
     with tempfile.TemporaryDirectory(prefix="omarchy-reconcile-") as tmp:
         for channel in CHANNELS:
-            db_path = Path(tmp) / f"{channel}-omarchy.db"
-            download_channel_db(channel, db_path)
-            live = live_channel_release(channel, db_path)
-            if live is None:
+            try:
+                db_path = Path(tmp) / f"{channel}-omarchy.db"
+                download_channel_db(channel, db_path)
+                live = live_channel_release(channel, db_path)
+                if live is None:
+                    decisions.append({
+                        "channel": channel,
+                        "action": "skip",
+                        "reason": f"live {channel}/aarch64/omarchy.db has no matching release pair",
+                    })
+                    continue
+                live_rev = catalog_evidence_revision(channel, host_spec, trust_root)
+                decision = decide_action(
+                    live,
+                    live_rev,
+                    pipeline_runs,
+                    dispatch_active=dispatch_active,
+                    max_attempts=max_attempts,
+                )
+                # Durable check: if an open release-blocked issue already records
+                # exhausted attempts for this exact release_tag even after runs
+                # aged out of the 500-run window, do not re-dispatch endlessly.
+                if not dry_run and decision["action"] == "dispatch":
+                    existing = find_open_alert(repo, channel)
+                    if existing is not None and f"<!-- reconcile-key: {channel}:{live.release_tag}:" in (
+                        (existing.get("body") or "") + "\n".join(c.get("body") or "" for c in (existing.get("comments") or []))
+                    ):
+                        decision = {
+                            "channel": channel,
+                            "release_tag": live.release_tag,
+                            "final_tag_on_rc": live.final_tag_on_rc,
+                            "action": "alert",
+                            "reason": f"open release-blocked issue #{existing['number']} already tracks exhausted attempts for {live.release_tag}",
+                        }
+                decisions.append(decision)
+                if dry_run:
+                    continue
+                action = decision["action"]
+                if action == "up-to-date":
+                    close_resolved_alert(repo, decision)
+                elif action == "rerun-failed":
+                    gh_run("run", "rerun", str(decision["run_id"]), "--failed", "--repo", repo)
+                elif action == "dispatch":
+                    args = [
+                        "workflow", "run", "mac-release-pipeline.yml",
+                        "--repo", repo, "--ref", "main",
+                        "-f", "dry-run=false",
+                        "-f", f"release-tag={decision['release_tag']}",
+                    ]
+                    if decision["final_tag_on_rc"]:
+                        args += ["-f", "final-tag-on-rc=true"]
+                    gh_run(*args)
+                elif action == "alert":
+                    open_or_update_alert(repo, decision)
+            except Exception as error:
+                had_errors = True
                 decisions.append({
                     "channel": channel,
-                    "action": "skip",
-                    "reason": f"live {channel}/aarch64/omarchy.db has no matching release pair",
+                    "action": "error",
+                    "reason": str(error),
                 })
-                continue
-            live_rev = catalog_evidence_revision(channel, host_spec, trust_root)
-            decision = decide_action(
-                live,
-                live_rev,
-                pipeline_runs,
-                dispatch_active=dispatch_active,
-                max_attempts=max_attempts,
-            )
-            decisions.append(decision)
-            if dry_run:
-                continue
-            action = decision["action"]
-            if action == "up-to-date":
-                close_resolved_alert(repo, decision)
-            elif action == "rerun-failed":
-                gh_run("run", "rerun", str(decision["run_id"]), "--failed", "--repo", repo)
-            elif action == "dispatch":
-                args = [
-                    "workflow", "run", "mac-release-pipeline.yml",
-                    "--repo", repo, "--ref", "main",
-                    "-f", "dry-run=false",
-                    "-f", f"release-tag={decision['release_tag']}",
-                ]
-                if decision["final_tag_on_rc"]:
-                    args += ["-f", "final-tag-on-rc=true"]
-                gh_run(*args)
-            elif action == "alert":
-                open_or_update_alert(repo, decision)
-    return decisions
+                print(f"reconcile_releases: {channel} failed: {error}", file=sys.stderr)
+    return decisions, had_errors
 
 
 def main(argv: list[str]) -> int:
@@ -402,7 +562,10 @@ def main(argv: list[str]) -> int:
 
     verify = sub.add_parser("verify-catalog-current")
     verify.add_argument("--channel", required=True, choices=CHANNELS)
-    verify.add_argument("--catalog", type=Path, required=True)
+    group = verify.add_mutually_exclusive_group(required=True)
+    group.add_argument("--catalog", type=Path)
+    group.add_argument("--envelope", type=Path)
+    verify.add_argument("--trust-root", type=Path, default=catalog_release.DEFAULT_TRUST_ROOT)
     verify.add_argument("--db", type=Path, default=None, help="Local omarchy.db (tests); fetches live if omitted")
 
     rec = sub.add_parser("reconcile")
@@ -416,17 +579,25 @@ def main(argv: list[str]) -> int:
     try:
         if args.command == "verify-catalog-current":
             if args.db is not None:
-                print(verify_catalog_matches_live(args.channel, args.catalog, args.db))
+                print(verify_catalog_matches_live(
+                    args.channel, catalog_path=args.catalog, envelope_path=args.envelope,
+                    trust_root=args.trust_root, db_path=args.db,
+                ))
             else:
                 with tempfile.TemporaryDirectory(prefix="omarchy-verify-current-") as tmp:
                     db_path = Path(tmp) / f"{args.channel}-omarchy.db"
                     download_channel_db(args.channel, db_path)
-                    print(verify_catalog_matches_live(args.channel, args.catalog, db_path))
+                    print(verify_catalog_matches_live(
+                        args.channel, catalog_path=args.catalog, envelope_path=args.envelope,
+                        trust_root=args.trust_root, db_path=db_path,
+                    ))
         elif args.command == "reconcile":
-            decisions = execute_reconcile(
+            decisions, had_errors = execute_reconcile(
                 args.repo, args.host, args.trust_root, dry_run=args.dry_run, max_attempts=args.max_attempts
             )
             print(json.dumps(decisions, indent=2))
+            if had_errors:
+                return 1
     except (catalog_release.Refusal, release_dispatch.Refusal, RuntimeError) as error:
         print(f"reconcile_releases: {error}", file=sys.stderr)
         return 1
