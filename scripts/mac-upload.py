@@ -545,15 +545,13 @@ class R2Destination:
                  headers: dict[str, str] | None = None, body: BinaryIO | None = None, size: int = 0,
                  payload_sha256: str = EMPTY_SHA256, max_retries: int | None = None):
         self._last_request_retried = False
-        kwargs: dict = dict(
-            query=query, headers=headers, body=body, size=size,
-            payload_sha256=payload_sha256, on_retry=self._mark_retried,
-        )
-        if max_retries is not None:
-            kwargs["max_retries"] = max_retries
         try:
-            return self.endpoint.request(method, key, **kwargs)
+            return self.endpoint.request(method, key, query=query, headers=headers, body=body, size=size,
+                                         payload_sha256=payload_sha256, on_retry=self._mark_retried,
+                                         max_retries=max_retries)
         except r2_s3.R2Error as error:
+            if max_retries == 0:
+                raise
             raise Refusal(str(error)) from None
 
     def _refusal(self, action: str, error: urllib.error.HTTPError) -> Refusal:
@@ -621,14 +619,8 @@ class R2Destination:
         for attempt in range(FETCH_ATTEMPTS):
             headers = {"Range": f"bytes={offset}-"} if offset else None
             try:
-                # Single bounded retry loop across both open and stream readbacks:
-                # max_retries=0 prevents multiplying FETCH_ATTEMPTS by r2_s3 retries.
-                response = (
-                    self._request("GET", self.prefix + name, headers=headers, max_retries=0)
-                    if headers is not None
-                    else self._request("GET", self.prefix + name, max_retries=0)
-                )
-                with response:
+                # Opening and reading share one attempt budget, including range resumes.
+                with self._request("GET", self.prefix + name, headers=headers, max_retries=0) as response:
                     if offset and getattr(response, "status", 206) != 206:
                         raise Refusal(
                             f"R2 ignored a resume request for {name} (HTTP {getattr(response, 'status', 'unknown')})"
@@ -657,7 +649,7 @@ class R2Destination:
                     time.sleep(r2_s3._retry_delay(attempt, retry_after))
                     continue
                 raise self._refusal(f"read {name} back", error) from error
-            except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError, OSError) as error:
+            except (r2_s3.R2Error, http.client.HTTPException, OSError) as error:
                 if attempt + 1 == FETCH_ATTEMPTS:
                     raise Refusal(
                         f"R2 read of {name} stopped at {offset} bytes ({type(error).__name__})"

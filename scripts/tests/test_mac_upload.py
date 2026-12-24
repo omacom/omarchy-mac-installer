@@ -928,6 +928,8 @@ class R2DestinationTests(unittest.TestCase):
         def flaky_get(request, timeout=None):
             rng = request.get_header("Range")
             ranges.append(rng)
+            if len(ranges) in (1, 3):
+                raise urllib.error.URLError(ConnectionResetError())
             if rng is None:
                 return PartialStream()
             offset = int(rng.removeprefix("bytes=").removesuffix("-"))
@@ -937,7 +939,7 @@ class R2DestinationTests(unittest.TestCase):
         sink = upload.HashSink()
         with contextlib.redirect_stderr(io.StringIO()):
             destination.fetch("IMAGE", sink)
-        self.assertEqual(ranges, [None, "bytes=32-"])
+        self.assertEqual(ranges, [None, None, "bytes=32-", "bytes=32-"])
         self.assertEqual(sink.size, len(data))
         self.assertEqual(sink.hash.hexdigest(), hashlib.sha256(data).hexdigest())
 
