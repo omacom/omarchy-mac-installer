@@ -2360,9 +2360,10 @@ class RetryAndMirrorCheckTests(unittest.TestCase):
             offset = int(headers["Range"].removeprefix("bytes=").removesuffix("-"))
             return Response(data[offset:], 206)
 
+        catalog_base = release.identity()["INSTALLER_CATALOG_BASE"]
         with unittest.mock.patch.object(release, "open_url", side_effect=fake_open), \
                 unittest.mock.patch("sys.stderr", io.StringIO()):
-            digest, size = release.remote_digest("https://mac.omarchy.org/v1/releases/x/a.zip", len(data))
+            digest, size = release.remote_digest(f"{catalog_base}/releases/x/a.zip", len(data))
         self.assertEqual((digest, size), (hashlib.sha256(data).hexdigest(), len(data)))
         self.assertEqual(len(calls), 4)
 
@@ -2375,7 +2376,7 @@ class RetryAndMirrorCheckTests(unittest.TestCase):
 
         with unittest.mock.patch.object(release, "open_url", side_effect=fail_404):
             with self.assertRaises(urllib.error.HTTPError):
-                release.remote_digest("https://mac.omarchy.org/v1/releases/x/missing.zip", 10)
+                release.remote_digest(f"{catalog_base}/releases/x/missing.zip", 10)
         self.assertEqual(not_found_calls, 1)
 
     def test_check_mirrored_config_validates_engine_and_installer_urls(self):
