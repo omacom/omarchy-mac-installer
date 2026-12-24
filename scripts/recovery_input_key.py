@@ -28,15 +28,28 @@ INPUT_PATHS = (
     "Packaging/identity.conf",
     "Development/RecoveryAccountQualification",
     "Package.swift",
+    "scripts/stage1-execute-window.json",
+    ".github/workflows/recovery-app.yml",
 )
 
 DEVELOPER_DIR_RE = re.compile(r"^\s*DEVELOPER_DIR:\s*(\S+)\s*$", re.M)
 
 
-def default_developer_dir(workflow_path: Path = RECOVERY_WORKFLOW) -> str:
-    match = DEVELOPER_DIR_RE.search(workflow_path.read_text())
+def workflow_text_at_ref(repo: Path, ref: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(repo), "show", f"{ref}:.github/workflows/recovery-app.yml"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"git show {ref}:.github/workflows/recovery-app.yml failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def default_developer_dir(repo: Path = ROOT, ref: str = "HEAD") -> str:
+    match = DEVELOPER_DIR_RE.search(workflow_text_at_ref(repo, ref))
     if match is None:
-        raise RuntimeError(f"could not find DEVELOPER_DIR in {workflow_path}")
+        raise RuntimeError(f"could not find DEVELOPER_DIR in {ref}:.github/workflows/recovery-app.yml")
     return match.group(1)
 
 
@@ -55,7 +68,7 @@ def git_object_id(repo: Path, ref: str, path: str) -> str:
 
 
 def compute_key(repo: Path = ROOT, ref: str = "HEAD", developer_dir: str | None = None) -> tuple[str, dict[str, str]]:
-    dev_dir = developer_dir if developer_dir is not None else default_developer_dir(repo / ".github" / "workflows" / "recovery-app.yml")
+    dev_dir = developer_dir if developer_dir is not None else default_developer_dir(repo, ref)
     if not dev_dir or any(ch.isspace() for ch in dev_dir):
         raise RuntimeError(f"invalid DEVELOPER_DIR: {dev_dir!r}")
     entries: dict[str, str] = {"developer_dir": dev_dir}

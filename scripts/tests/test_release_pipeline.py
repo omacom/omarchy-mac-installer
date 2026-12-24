@@ -1032,6 +1032,10 @@ class NativeRecovery(unittest.TestCase):
         self.assertIn("needs.recovery-cache.result == 'success'", condition(self.jobs["build"]))
         self.assertIn("(needs.recovery-cache.outputs.hit == 'true' || needs.recovery.result == 'success')",
                       condition(self.jobs["build"]))
+        # Attest job must explicitly handle skipped `recovery` ancestor on cache hits.
+        attest_cond = condition(self.jobs["attest"])
+        self.assertIn("!failure() && !cancelled() && needs.build.result == 'success'", attest_cond)
+        self.assertRegex(self.jobs["recovery-cache"], r"(?m)^    permissions:\n      contents: read\n      attestations: read$")
         self.assertRegex(self.jobs["recovery"], r"(?m)^    permissions:\n      contents: read$")
         cache_script = step_script(IMAGE, "Download and verify pre-built Recovery app")
         self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/recovery-app-publish.yml"', cache_script)
@@ -1043,15 +1047,40 @@ class NativeRecovery(unittest.TestCase):
         publish_wf = WORKFLOWS / "recovery-app-publish.yml"
         body = text(publish_wf)
         self.assertIn("\npermissions: {}\n", body)
-        self.assertNotIn("secrets.", body)
+        self.assertNotIn("secrets.", "\n".join(lines(publish_wf)))
+        self.assertIn("scripts/stage1-execute-window.json", body)
         wf_jobs = jobs(publish_wf)
         self.assertEqual(list(wf_jobs), ["check", "build", "publish"])
         self.assertEqual(field(wf_jobs["build"], "uses"), "./.github/workflows/recovery-app.yml")
+        self.assertRegex(wf_jobs["check"], r"(?m)^    permissions:\n      contents: read$")
+        self.assertRegex(wf_jobs["build"], r"(?m)^    permissions:\n      contents: read$")
+        self.assertIn("contents: write", wf_jobs["publish"])
+        self.assertIn("id-token: write", wf_jobs["publish"])
+        self.assertIn("attestations: write", wf_jobs["publish"])
         for job_name in ("check", "build", "publish"):
             self.assertIn("github.ref == 'refs/heads/main'", condition(wf_jobs[job_name]))
         self.assertIn("uses: actions/attest-build-provenance@", wf_jobs["publish"])
         self.assertIn("subject-path: ${{ runner.temp }}/native-recovery/native-recovery.tar", wf_jobs["publish"])
         self.assertIn("subject-path: ${{ runner.temp }}/native-recovery/source.txt", wf_jobs["publish"])
+        # Execute Publish immutable prerelease against complete vs incomplete existing release.
+        pub_script = step_script(publish_wf, "Publish immutable prerelease")
+        for existing_json, expect_rc in (
+            ('{"draft":false,"assets":[{"name":"native-recovery.tar","state":"uploaded"},{"name":"source.txt","state":"uploaded"}]}', 0),
+            ('{"draft":false,"assets":[{"name":"native-recovery.tar","state":"uploaded"}]}', 1),
+            ('{"draft":true,"assets":[{"name":"native-recovery.tar","state":"uploaded"},{"name":"source.txt","state":"uploaded"}]}', 1),
+        ):
+            stub_dir = Path(tempfile.mkdtemp(prefix="omarchy-pub-stub-"))
+            self.addCleanup(shutil.rmtree, stub_dir)
+            gh_stub = stub_dir / "gh"
+            gh_stub.write_text(f"#!/bin/bash\nif [[ $1 == api ]]; then printf '%s\\n' '{existing_json}'; exit 0; fi\nexit 99\n")
+            gh_stub.chmod(0o755)
+            env = {"PATH": f"{stub_dir}:{os.environ['PATH']}", "RUNNER_TEMP": str(stub_dir),
+                   "GITHUB_REPOSITORY": "omacom/omarchy-mac-installer", "GITHUB_SHA": "a" * 40,
+                   "TAG": "recovery-0123456789abcdef", "KEY": "a" * 64, "MANIFEST": "b" * 64,
+                   "GITHUB_STEP_SUMMARY": str(stub_dir / "summary")}
+            res = subprocess.run(["bash", "--noprofile", "--norc", "-c", pub_script], env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual(res.returncode, expect_rc, (existing_json, res.stdout, res.stderr))
 
     def test_the_resolver_and_the_builder_both_take_the_recovery_app(self):
         workflow = text(IMAGE)
@@ -1093,7 +1122,9 @@ class NativeRecovery(unittest.TestCase):
         download.mkdir()
         subprocess.run(["tar", "-cf", str(download / "native-recovery.tar"), "-C", str(template),
                         image_fixtures.recovery_app.APP, "omarchy-recovery-app.json"], check=True)
-        (download / "source.txt").write_text(f"source_commit={'a' * 40}\nrecovery_app_manifest_sha256={digest}\n")
+        (download / "source.txt").write_text(
+            f"source_commit={'a' * 40}\nrecovery_input_key={'c' * 64}\nrecovery_app_manifest_sha256={digest}\n"
+        )
         return digest
 
     def run_step(self, name: str, digest: str, cwd: Path = ROOT, path: str = "",

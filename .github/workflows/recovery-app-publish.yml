@@ -18,6 +18,7 @@ on:
       - 'Packaging/identity.conf'
       - 'Development/RecoveryAccountQualification/**'
       - 'Package.swift'
+      - 'scripts/stage1-execute-window.json'
       - '.github/workflows/recovery-app.yml'
       - '.github/workflows/recovery-app-publish.yml'
       - 'scripts/recovery_input_key.py'
@@ -63,8 +64,11 @@ jobs:
           TAG: ${{ steps.key.outputs.tag }}
         run: |
           set -euo pipefail
-          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq 'select(.draft == false) | [.assets[].name] | index("native-recovery.tar") != null and index("source.txt") != null' 2>/dev/null | grep -qx true; then
-            echo "::notice::$TAG is already published with native-recovery.tar and source.txt"
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '
+            select(.draft == false)
+            | ([.assets[] | select(.state == "uploaded") | .name] | index("native-recovery.tar") != null and index("source.txt") != null)
+          ' 2>/dev/null | grep -qx true; then
+            echo "::notice::$TAG is already published with uploaded native-recovery.tar and source.txt"
             echo "exists=true" >>"$GITHUB_OUTPUT"
           else
             echo "exists=false" >>"$GITHUB_OUTPUT"
@@ -136,9 +140,13 @@ jobs:
         run: |
           set -euo pipefail
           work=$RUNNER_TEMP/native-recovery
-          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" >/dev/null 2>&1; then
-            echo "::notice::$TAG was published concurrently; leaving immutable release untouched"
-            exit 0
+          if existing=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>/dev/null); then
+            if jq -e 'select(.draft == false) | ([.assets[] | select(.state == "uploaded") | .name] | index("native-recovery.tar") != null and index("source.txt") != null)' <<<"$existing" >/dev/null; then
+              echo "::notice::$TAG was published concurrently with complete assets; leaving immutable release untouched"
+              exit 0
+            fi
+            echo "::error::$TAG already exists on GitHub but is a draft or missing uploaded native-recovery.tar / source.txt; resolve it by hand"
+            exit 1
           fi
           gh release create "$TAG" "$work/native-recovery.tar" "$work/source.txt" \
             --repo "$GITHUB_REPOSITORY" \

@@ -48,9 +48,12 @@ class RecoveryInputKeyTests(unittest.TestCase):
         (tmp / ".github" / "workflows" / "recovery-app.yml").write_text(
             "    env:\n      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer\n"
         )
+        (tmp / "scripts").mkdir()
+        (tmp / "scripts" / "stage1-execute-window.json").write_text('{"chips": []}\n')
         (tmp / "README.md").write_text("unrelated\n")
         git("add", ".")
         git("-c", "user.name=t", "-c", "user.email=t@invalid", "commit", "-q", "-m", "init")
+        first_commit = git("rev-parse", "HEAD")
 
         base_key, _ = rik.compute_key(tmp)
 
@@ -63,20 +66,28 @@ class RecoveryInputKeyTests(unittest.TestCase):
         dev_key, _ = rik.compute_key(tmp, developer_dir="/Applications/Xcode_26.3.app/Contents/Developer")
         self.assertNotEqual(dev_key, base_key)
 
-        # Changing each tracked input path must produce a distinct key.
+        # Changing each tracked input path (including execute window and build workflow recipe) must produce a distinct key.
         seen = {base_key, dev_key}
-        for rel in (
-            "Recovery/main.swift",
-            "Packaging/identity.conf",
-            "Development/RecoveryAccountQualification/main.swift",
-            "Package.swift",
+        for rel, addition in (
+            ("Recovery/main.swift", "// mutated\n"),
+            ("Packaging/identity.conf", "# mutated\n"),
+            ("Development/RecoveryAccountQualification/main.swift", "// mutated\n"),
+            ("Package.swift", "// mutated\n"),
+            ("scripts/stage1-execute-window.json", "\n"),
+            (".github/workflows/recovery-app.yml", "# recipe change\n"),
         ):
             target = tmp / rel
-            target.write_text(target.read_text() + "// mutated\n")
+            target.write_text(target.read_text() + addition)
             git("-c", "user.name=t", "-c", "user.email=t@invalid", "commit", "-q", "-am", f"change {rel}")
             new_key, _ = rik.compute_key(tmp)
             self.assertNotIn(new_key, seen, rel)
             seen.add(new_key)
+
+        # Historical --ref must read DEVELOPER_DIR from that ref, not from working tree.
+        (tmp / ".github" / "workflows" / "recovery-app.yml").write_text(
+            "    env:\n      DEVELOPER_DIR: /Applications/Xcode_99.0.app/Contents/Developer\n"
+        )
+        self.assertEqual(rik.compute_key(tmp, ref=first_commit)[0], base_key)
 
     def test_cli_outputs_github_output_lines(self):
         proc = subprocess.run(
