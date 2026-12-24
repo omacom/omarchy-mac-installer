@@ -190,6 +190,27 @@ class ReleaseGuardTest(unittest.TestCase):
         helper.write_bytes(blessed_helper({**client, "OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT": "anchor apple"}))
         self.assertRefused("Recovery-template requirement 'anchor apple' is malformed")
 
+    def test_the_signed_template_must_also_satisfy_an_embedded_pin(self):
+        template = self.recovery_template()
+        helper = self.app / f"Contents/Library/LaunchServices/{HELPER_ID}"
+        pin = 'cdhash H"' + "a" * 40 + '"'
+        helper.write_bytes(blessed_helper({
+            "OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": team_requirement(APP_ID),
+            "OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT": pin,
+        }))
+
+        def codesign(args, **kwargs):
+            if "-R=" + pin in args:
+                self.assertEqual(args[-1], str(template))
+                return subprocess.CompletedProcess(args, mismatch)
+            return subprocess.CompletedProcess(args, 0, stdout=b"")
+
+        with patch.object(guard.Guard, "developer_id_signed", return_value=True), patch.object(subprocess, "run", codesign):
+            mismatch = 0
+            self.assertEqual(self.findings(), [])
+            mismatch = 1
+            self.assertRefused("embedded Recovery-template pin")
+
     def test_a_fat_helper_is_read_slice_by_slice(self):
         import struct
         thin = blessed_helper({"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": team_requirement(APP_ID)})

@@ -363,13 +363,14 @@ class Guard:
         if b"get-task-allow" in result.stdout:
             self.find(where, "a get-task-allow entitlement in its signature")
 
+    def recovery_template(self, outer: Path) -> Path:
+        return outer / "Contents/Resources/RecoveryTemplate" / (self.values["INSTALLER_RECOVERY_APP_NAME"] + ".app")
+
     def is_recovery_template(self, app: Path) -> bool:
         if len(app.parents) < 4:
             return False
         outer = app.parents[3]
-        expected = outer / "Contents/Resources/RecoveryTemplate" / (
-            self.values["INSTALLER_RECOVERY_APP_NAME"] + ".app")
-        return outer.name.endswith(".app") and app == expected
+        return outer.name.endswith(".app") and app == self.recovery_template(outer)
 
     def check_recovery_template(self, app: Path, label: str) -> None:
         if app.is_symlink():
@@ -507,8 +508,16 @@ class Guard:
             if environment.get("OMARCHY_RESTORE_IMAGE_REQUIREMENT", decoder_requirement) != decoder_requirement:
                 self.find(label, "the helper's embedded decoder requirement is not the Developer ID team's")
             pinned = environment.get("OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT")
-            if pinned is not None and not (isinstance(pinned, str) and re.fullmatch(r'cdhash H"[0-9a-f]{40,64}"', pinned)):
+            if pinned is None:
+                continue
+            if not isinstance(pinned, str) or not re.fullmatch(r'cdhash H"[0-9a-f]{40,64}"', pinned):
                 self.find(label, f"the helper's embedded Recovery-template requirement {pinned!r} is malformed")
+            elif self.developer_id_signed(app):
+                template = self.recovery_template(app)
+                if template.is_symlink() or not template.is_dir():
+                    self.find(label, "the embedded Recovery-template pin has no bundled template")
+                else:
+                    self.check_signed_requirement(template, label, "the Recovery template", pinned)
 
     def developer_id_signed(self, path: Path) -> bool:
         """Whether codesign reports a Developer ID signature (False without codesign)."""
@@ -521,7 +530,8 @@ class Guard:
         result = subprocess.run(["codesign", "--verify", "--deep", "--strict", f"-R={requirement}", str(path)],
                                 capture_output=True, text=True)
         if result.returncode != 0:
-            self.find(label, f"{what} does not satisfy the requirement the helper derives from the Developer ID team")
+            source = "embedded Recovery-template pin" if requirement.startswith("cdhash ") else "Developer ID requirement"
+            self.find(label, f"{what} does not satisfy the helper's {source}")
 
     def check_native_code(self, app: Path, label: str, decoder_requirement: str) -> None:
         helpers = app / "Contents/Helpers"
