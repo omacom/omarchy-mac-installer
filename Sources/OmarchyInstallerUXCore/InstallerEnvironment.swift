@@ -760,6 +760,14 @@
     /// What each release channel's verified catalog offers this Mac. Read
     /// only: it never records a catalog or starts a download.
     func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability]
+    /// Looks for Try Omarchy migration exports and checks each one's layout,
+    /// receipt, size and header. Never reads past the ciphertext's header.
+    @MainActor func tryOmarchyExports() async -> TryOmarchyExportsDisplay
+    /// Hashes the chosen export's ciphertext against its receipt. Returns
+    /// `.verified` or `.failed`; the passphrase is never involved.
+    @MainActor func verifyTryOmarchyExport(id: String) async -> TryOmarchyExportCheck
+    /// Stops a check still hashing, once nothing waits for its answer.
+    @MainActor func cancelTryOmarchyExportCheck()
   }
 
   extension InstallerEnvironment {
@@ -811,5 +819,10 @@
     public func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability] {
       [:]
     }
+    public func tryOmarchyExports() async -> TryOmarchyExportsDisplay { .none }
+    public func verifyTryOmarchyExport(id: String) async -> TryOmarchyExportCheck {
+      .failed(PlainLanguage.tryExportMissing)
+    }
+    public func cancelTryOmarchyExportCheck() {}
   }
 #endif

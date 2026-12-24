@@ -127,14 +127,26 @@ struct OnePageInstallerView: View {
     }
     .sheet(isPresented: migrationNoticeBinding) {
       if let trial {
-        ConfirmationSheet(
-          title: PlainLanguage.trialMigrationNoticeTitle,
-          message: PlainLanguage.trialMigrationNoticeMessage,
-          action: PlainLanguage.trialInstallWithoutMigrating,
-          cancelIsDefault: true,
-          onConfirm: { trial.installWithoutMigrating() },
-          onCancel: { trial.dismissMigrationNotice() }
+        let request = trial.migrationRequest
+        let offer = migrationOffer(trial)
+        MigrationSheet(
+          offer: offer,
+          onPrimary: { migrate(offer, trial) },
+          onInstallWithoutMigrating: {
+            session.declineTryExport()
+            trial.continueToInstall()
+          },
+          onCancel: cancelMigration
         )
+        .task(id: request) {
+          guard let request, trial.migrationRequest == request, !trial.exportWaitsInOutbox else {
+            return
+          }
+          await session.offerNewestTryExport(request: request)
+        }
+        .onDisappear {
+          if trial.migrationRequest == request { cancelMigration() }
+        }
       }
     }
     .sheet(isPresented: $showsRecoveryRetryConfirmation) {
@@ -194,7 +206,8 @@ struct OnePageInstallerView: View {
   private func recheck() async {
     await session.inspect()
     let channelRefresh = Task { await session.refreshChannelAvailability() }
-    if case .welcome = session.phase, trial?.isAvailable != true {
+    await session.refreshTryExports()
+    if case .welcome = session.phase, trial?.isAvailable != true, session.tryExports == .none {
       await session.continueToPlan()
     }
     await channelRefresh.value
@@ -295,6 +308,13 @@ struct OnePageInstallerView: View {
         .frame(maxWidth: 480)
         .frame(maxWidth: .infinity)
         .fixedSize(horizontal: false, vertical: true)
+      TryExportPanel(
+        exports: session.tryExports,
+        chosenID: session.chosenTryExportID,
+        check: session.tryExportCheck,
+        enabled: session.canChooseTryExport,
+        onChoose: { id in Task { await session.chooseTryExport(id) } }
+      )
 
     case .existingInstallRefused:
       if let handoff = pendingRecoveryHandoff {
@@ -339,6 +359,15 @@ struct OnePageInstallerView: View {
           .font(OmarchyTheme.body)
           .foregroundStyle(OmarchyTheme.secondaryText)
           .fixedSize(horizontal: false, vertical: true)
+      }
+      if let export = session.chosenTryExport {
+        VStack(alignment: .leading, spacing: 4) {
+          Text(PlainLanguage.tryExportPlanLine(export))
+            .font(OmarchyTheme.body)
+            .foregroundStyle(OmarchyTheme.secondaryText)
+          Text(PlainLanguage.tryExportNotYet).omarchyHelpText()
+        }
+        .fixedSize(horizontal: false, vertical: true)
       }
       acknowledgement(acknowledged, resizesMacOS: plan.fixedMacOSBytes == nil)
         .padding(.top, Space.xs)
@@ -527,11 +556,40 @@ struct OnePageInstallerView: View {
     Task { await session.continueToPlan() }
   }
 
+  private func migrationOffer(_ trial: TrialSession) -> TrialMigrationOffer {
+    TrialMigrationOffer(
+      exports: session.tryExportOfferRequest == trial.migrationRequest
+        ? session.tryExports : .notChecked,
+      chosenID: session.chosenTryExportID,
+      check: session.tryExportCheck, exportWaitsInOutbox: trial.exportWaitsInOutbox,
+      phase: trial.phase, offersNativeExports: trial.offersNativeExports)
+  }
+
+  /// Install with These Files keeps the chosen export for the install; Shut
+  /// Down Omarchy publishes the export it holds, then offers it.
+  private func migrate(_ offer: TrialMigrationOffer, _ trial: TrialSession) {
+    guard offer == migrationOffer(trial) else { return }
+    switch offer.primary {
+    case .installWithExport(enabled: true):
+      trial.continueToInstall()
+    case .shutDownToPublish(enabled: true):
+      trial.shutDownToPublishExport()
+    case .installWithExport, .shutDownToPublish, nil:
+      break
+    }
+  }
+
+  private func cancelMigration() {
+    guard let trial, trial.showsMigrationNotice else { return }
+    session.declineTryExport()
+    trial.dismissMigrationNotice()
+  }
+
   private var migrationNoticeBinding: Binding<Bool> {
     Binding(
       get: { trial?.showsMigrationNotice == true },
       set: { presented in
-        if !presented { trial?.dismissMigrationNotice() }
+        if !presented { cancelMigration() }
       }
     )
   }
@@ -923,6 +981,96 @@ private struct PrefetchStrip: View {
       "100%"
     default:
       nil
+    }
+  }
+}
+
+// MARK: - Try Omarchy export
+
+/// Offers the newest Try Omarchy export (or any other one found) and shows
+/// its check. Nothing here ever asks for the transfer passphrase.
+private struct TryExportPanel: View {
+  let exports: TryOmarchyExportsDisplay
+  let chosenID: String?
+  let check: TryOmarchyExportCheck
+  let enabled: Bool
+  let onChoose: (String?) -> Void
+
+  var body: some View {
+    switch exports {
+    case .notChecked:
+      EmptyView()
+    case .unavailable:
+      Text(PlainLanguage.tryExportUnavailable).omarchyHelpText()
+    case .found(let found, let unusable):
+      if let newest = found.first {
+        Panel {
+          VStack(alignment: .leading, spacing: 8) {
+            Text(PlainLanguage.tryExportHeading)
+              .font(OmarchyTheme.eyebrow)
+              .textCase(.uppercase)
+              .foregroundStyle(OmarchyTheme.accent)
+            Toggle(
+              PlainLanguage.tryExportChoice,
+              isOn: Binding(
+                get: { chosenID != nil },
+                set: { onChoose($0 ? (chosenID ?? newest.id) : nil) }
+              )
+            )
+            .toggleStyle(.checkbox)
+            .controlSize(.large)
+            .tint(OmarchyTheme.accent)
+            .disabled(!enabled)
+            if found.count > 1 {
+              Picker(
+                "Export",
+                selection: Binding(
+                  get: { chosenID ?? newest.id },
+                  set: { onChoose($0) }
+                )
+              ) {
+                ForEach(found) { export in
+                  Text(PlainLanguage.tryExportSummary(export)).tag(export.id)
+                }
+              }
+              .labelsHidden()
+              .disabled(!enabled || chosenID == nil)
+            } else {
+              Text(PlainLanguage.tryExportSummary(newest)).omarchyHelpText()
+            }
+            if chosenID != nil {
+              status
+              Text(PlainLanguage.tryExportNotYet).omarchyHelpText()
+            }
+            if let note = PlainLanguage.tryExportUnusable(unusable) {
+              Text(note).omarchyHelpText()
+            }
+          }
+        }
+      } else if let note = PlainLanguage.tryExportUnusable(unusable) {
+        Text(note).omarchyHelpText()
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var status: some View {
+    switch check {
+    case .idle:
+      EmptyView()
+    case .checking:
+      HStack(spacing: 8) {
+        ProgressView().controlSize(.small)
+        Text(PlainLanguage.tryExportChecking).omarchyHelpText()
+      }
+    case .verified:
+      Text(PlainLanguage.tryExportVerified)
+        .font(OmarchyTheme.body)
+        .foregroundStyle(OmarchyTheme.secondaryText)
+    case .failed(let message):
+      Text(message)
+        .font(OmarchyTheme.body)
+        .foregroundStyle(OmarchyTheme.caution)
     }
   }
 }

@@ -78,6 +78,101 @@
       channelAvailability = availability
     }
 
+    // MARK: Try Omarchy export
+
+    /// Exports found in Try Omarchy's folder. Checked apart from `inspect()`
+    /// so a slow disk never holds up the page.
+    public private(set) var tryExports: TryOmarchyExportsDisplay = .notChecked
+    /// The export the person chose to bring across, by its export id.
+    public private(set) var chosenTryExportID: String?
+    public private(set) var tryExportCheck: TryOmarchyExportCheck = .idle
+    private var tryExportDiscoveryRequest = 0
+    private var tryExportCheckRequest = 0
+    public private(set) var tryExportOfferRequest: UUID?
+
+    /// An export is chosen on the first page, before any plan exists.
+    public var canChooseTryExport: Bool {
+      guard canInspect, case .welcome = phase else { return false }
+      return true
+    }
+
+    /// Keep the selection only for the same export. If it changes during
+    /// verification, keep the failure visible so the person knows why it stopped.
+    public func refreshTryExports() async {
+      tryExportDiscoveryRequest += 1
+      let request = tryExportDiscoveryRequest
+      let found = await environment.tryOmarchyExports()
+      guard request == tryExportDiscoveryRequest else { return }
+      let before = tryExports.exports.first { $0.id == chosenTryExportID }
+      tryExports = found
+      guard let chosen = chosenTryExportID else { return }
+      guard let after = found.exports.first(where: { $0.id == chosen }) else {
+        clearTryExport()
+        return
+      }
+      guard after != before else { return }
+      if tryExportCheck == .checking {
+        tryExportCheckRequest += 1
+        environment.cancelTryOmarchyExportCheck()
+        tryExportCheck = .failed(PlainLanguage.tryExportFailure(.changedDuringVerification))
+      } else {
+        clearTryExport()
+      }
+    }
+
+    /// The chosen export once its check passed, for the plan review.
+    public var chosenTryExport: TryOmarchyExportDisplay? {
+      guard tryExportCheck == .verified, let id = chosenTryExportID else { return nil }
+      return tryExports.exports.first { $0.id == id }
+    }
+
+    /// Migrate to Native: looks again, then chooses the newest export and
+    /// checks it, every time, since its files may have changed since.
+    public func offerNewestTryExport(request: UUID = UUID()) async {
+      guard !Task.isCancelled else { return }
+      tryExportOfferRequest = request
+      if chosenTryExportID != nil { clearTryExport() }
+      tryExports = .notChecked
+      await refreshTryExports()
+      guard !Task.isCancelled, request == tryExportOfferRequest,
+        let newest = tryExports.exports.first
+      else { return }
+      await chooseTryExport(newest.id)
+    }
+
+    /// Dismissal and Install Without Migrating must invalidate the offer
+    /// before the sheet closes, even if discovery or hashing is still running.
+    public func declineTryExport() {
+      tryExportOfferRequest = nil
+      clearTryExport()
+    }
+
+    private func clearTryExport() {
+      tryExportCheckRequest += 1
+      environment.cancelTryOmarchyExportCheck()
+      chosenTryExportID = nil
+      tryExportCheck = .idle
+    }
+
+    /// Chooses an export (or none) and checks its ciphertext against the
+    /// receipt. Only the latest choice's answer is kept.
+    public func chooseTryExport(_ id: String?) async {
+      guard canChooseTryExport,
+        id.map({ id in tryExports.exports.contains(where: { $0.id == id }) }) ?? true
+      else { return }
+      guard let id else {
+        declineTryExport()
+        return
+      }
+      tryExportCheckRequest += 1
+      let request = tryExportCheckRequest
+      chosenTryExportID = id
+      tryExportCheck = .checking
+      let check = await environment.verifyTryOmarchyExport(id: id)
+      guard request == tryExportCheckRequest, chosenTryExportID == id else { return }
+      tryExportCheck = check
+    }
+
     public var isSimulation: Bool { environment.isSimulation }
 
     /// A resize found on relaunch needs the installer's live activity monitor.
