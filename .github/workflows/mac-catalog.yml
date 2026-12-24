@@ -8,10 +8,14 @@ name: Mac catalog
 #            bytes, and builds catalog-<channel>.json enabling every supported
 #            Mac (M1, M2, M3 and the MacBook Neo)
 #   release  mac-catalog-sign.yml, shared with the promote workflow: signs in
-#            the catalog-release environment (main only, the owner approves
-#            each run) after re-checking the evidence, then publishes from a
-#            separate job holding a write token and no key. A dry run signs
-#            and publishes to a scratch directory only.
+#            the catalog-release environment (main only) after independently
+#            verifying the uploaded evidence and payload Sigstore attestations,
+#            pipeline pins, and live release-tag currency, then publishes from a
+#            separate job holding a write token and no key. Automated runs
+#            called from mac-release-pipeline.yml on main skip manual approval;
+#            direct workflow_dispatch runs, engine overrides and promotions
+#            require owner approval in catalog-override. A dry run signs and
+#            publishes to a scratch directory only.
 #
 # Inputs and the evidence record are documented in docs/catalog-release.md.
 # A caller (the release pipeline) must grant contents: write.
@@ -270,5 +274,5 @@ jobs:
       allow-engine-digest: ${{ inputs.allow-engine-digest }}
       dry-run: ${{ inputs.dry-run }}
       catalog-hosts: ${{ inputs.catalog-hosts }}
-      require-approval: ${{ !(github.event_name == 'workflow_call' && inputs.require-approval == false) }}
+      require-approval: ${{ !(format('{0}', inputs.require-approval) == 'false' && github.workflow_ref == format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository)) }}
     secrets: inherit

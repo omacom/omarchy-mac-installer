@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Reconcile live pkgs.omarchy.org rc/stable releases against live Mac catalogs.
+"""Reconcile live pkgs.omarchy.org rc/stable release tags against live Mac catalogs.
 
 Runs on a schedule (`.github/workflows/mac-release-reconcile.yml`) to detect
-when `pkgs.omarchy.org/{rc,stable}/aarch64/omarchy.db` has moved ahead of the
+when `pkgs.omarchy.org/{rc,stable}/aarch64/omarchy.db`'s matching `omarchy` +
+`omarchy-settings` release pair has moved to a newer release tag than the
 signed `catalog-{rc,stable}.signed.json`, automatically retry transient
 pipeline failures, recover from dropped `repository_dispatch` events, refuse
-automatic downgrades, and open/close a `release-blocked` issue (without comment
-spam) if automatic retries are exhausted.
+automatic downgrades or unrecognized published revisions, and open/close a
+`release-blocked` issue (without comment spam) if automatic retries are
+exhausted.
 
 Also provides `verify-catalog-current` so `mac-catalog-sign.yml` (in both
-`sign` and `publish`) refuses to sign or publish a stale `rc` or `stable`
-catalog after the channel has already moved to a newer version.
+`sign` and `publish` for `gate: evidence`) enforces live package-pair agreement
+(`omarchy` and `omarchy-settings` share the exact Arch version including epoch)
+and release-tag currency (the catalog's `evidenceRevision` strictly belongs to
+that channel and matches the live pair's release tag, e.g. `v4.6.3` or
+`v4.6.3-rc2`). Same-tag package rebuilds (`pkgrel` bumps or `-r2` respins)
+share one release tag and are not distinguished by `evidenceRevision` alone.
 """
 from __future__ import annotations
 
@@ -36,7 +42,9 @@ CHANNELS = ("rc", "stable")
 ACTIVE_STATUSES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
 DEFAULT_MAX_ATTEMPTS = 3
 ALERT_LABEL = "release-blocked"
-MAX_RERUN_AGE_DAYS = 29
+# Strictly below the 14-day artifact retention of mac-image.yml and mac-catalog.yml
+# so rerun-failed never targets a run whose required upstream artifacts expired.
+MAX_RERUN_AGE_DAYS = 13
 MAX_RUN_PAGES = 5
 
 # Strict per-channel image revision regexes (never allowing `-rc-r` to match stable's `-r<N>-`).
@@ -213,12 +221,13 @@ def catalog_evidence_revision(channel: str, host_spec: str, trust_root: Path) ->
 def _run_within_rerun_window(run: dict, now: datetime.datetime) -> bool:
     created = run.get("created_at")
     if not isinstance(created, str):
-        return True
+        return False
     try:
         ts = datetime.datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
     except ValueError:
         return False
-    return (now - ts) <= datetime.timedelta(days=MAX_RERUN_AGE_DAYS)
+    age = now - ts
+    return datetime.timedelta(0) <= age <= datetime.timedelta(days=MAX_RERUN_AGE_DAYS)
 
 
 def decide_action(
@@ -236,8 +245,21 @@ def decide_action(
     and contains runs of `mac-release-pipeline.yml` on `main`.
     """
     current_time = now or datetime.datetime.now(datetime.timezone.utc)
-    catalog_key = parse_image_revision(live.channel, live_catalog_revision)
-    if catalog_key is not None:
+    if live_catalog_revision is not None:
+        catalog_key = parse_image_revision(live.channel, live_catalog_revision)
+        if catalog_key is None:
+            return {
+                "channel": live.channel,
+                "release_tag": live.release_tag,
+                "final_tag_on_rc": live.final_tag_on_rc,
+                "action": "alert",
+                "alert_kind": "unrecognized-revision",
+                "live_catalog_revision": live_catalog_revision,
+                "reason": (
+                    f"published catalog-{live.channel} has unrecognized evidenceRevision "
+                    f"{live_catalog_revision!r}; refusing automatic overwrite"
+                ),
+            }
         if catalog_key == live.version_key:
             return {
                 "channel": live.channel,
@@ -253,6 +275,7 @@ def decide_action(
                 "release_tag": live.release_tag,
                 "final_tag_on_rc": live.final_tag_on_rc,
                 "action": "alert",
+                "alert_kind": "downgrade",
                 "live_catalog_revision": live_catalog_revision,
                 "reason": (
                     f"live {live.channel} packages ({live.release_tag}) are older than published "
@@ -307,6 +330,7 @@ def decide_action(
             "release_tag": live.release_tag,
             "final_tag_on_rc": live.final_tag_on_rc,
             "action": "alert",
+            "alert_kind": "succeeded-without-publishing",
             "run_id": latest_id,
             "run_url": latest_url,
             "reason": (
@@ -321,6 +345,7 @@ def decide_action(
             "release_tag": live.release_tag,
             "final_tag_on_rc": live.final_tag_on_rc,
             "action": "alert",
+            "alert_kind": "exhausted",
             "run_id": latest_id,
             "run_url": latest_url,
             "reason": (
@@ -402,8 +427,16 @@ def alert_issue_title(channel: str) -> str:
     return f"Release blocked: Mac {channel} catalog behind pkgs.omarchy.org"
 
 
+def exhaustion_marker(channel: str, release_tag: str) -> str:
+    return f"<!-- reconcile-exhausted: {channel}:{release_tag} -->"
+
+
 def alert_marker(decision: dict) -> str:
-    return f"<!-- reconcile-key: {decision['channel']}:{decision.get('release_tag', '')}:{decision.get('run_id', 'none')}:{decision.get('reason', '')} -->"
+    kind = decision.get("alert_kind") or "blocked"
+    return (
+        f"<!-- reconcile-key: {decision['channel']}:{decision.get('release_tag', '')}:"
+        f"{kind}:{decision.get('run_id', 'none')}:{decision.get('reason', '')} -->"
+    )
 
 
 def ensure_label(repo: str) -> bool:
@@ -419,9 +452,11 @@ def ensure_label(repo: str) -> bool:
 
 
 def find_open_alert(repo: str, channel: str) -> dict | None:
+    """Locate the open reconciliation alert for CHANNEL regardless of whether
+    label creation succeeded when it was opened."""
     issues = gh_json(
         "issue", "list", "--repo", repo, "--state", "open",
-        "--label", ALERT_LABEL, "--json", "number,title,url,body,comments",
+        "--limit", "100", "--json", "number,title,url,body,comments,labels",
     )
     wanted = alert_issue_title(channel)
     for issue in issues:
@@ -430,31 +465,47 @@ def find_open_alert(repo: str, channel: str) -> dict | None:
     return None
 
 
+def _issue_all_text(issue: dict) -> str:
+    parts = [issue.get("body") or ""]
+    parts.extend(comment.get("body") or "" for comment in (issue.get("comments") or []))
+    return "\n".join(parts)
+
+
 def alert_already_recorded(issue: dict, marker: str) -> bool:
-    if marker in (issue.get("body") or ""):
-        return True
-    for comment in issue.get("comments") or []:
-        if marker in (comment.get("body") or ""):
-            return True
-    return False
+    return marker in _issue_all_text(issue)
+
+
+def issue_records_exhaustion(issue: dict, channel: str, release_tag: str) -> bool:
+    return exhaustion_marker(channel, release_tag) in _issue_all_text(issue)
 
 
 def open_or_update_alert(repo: str, decision: dict) -> None:
     channel = decision["channel"]
     title = alert_issue_title(channel)
     marker = alert_marker(decision)
+    extra_markers = [marker]
+    if decision.get("alert_kind") == "exhausted" and decision.get("release_tag"):
+        extra_markers.append(exhaustion_marker(channel, decision["release_tag"]))
     body = (
         f"Automated reconciliation could not bring `catalog-{channel}.signed.json` up to "
         f"`{decision['release_tag']}`.\n\n"
         f"- **Channel:** `{channel}`\n"
         f"- **Live packages release:** `{decision['release_tag']}` (`final_tag_on_rc={decision['final_tag_on_rc']}`)\n"
+        f"- **Alert kind:** `{decision.get('alert_kind') or 'blocked'}`\n"
         f"- **Reason:** {decision['reason']}\n"
         f"- **Latest run:** {decision.get('run_url') or 'none'}\n\n"
-        f"{marker}\n"
+        + "\n".join(extra_markers) + "\n"
     )
     has_label = ensure_label(repo)
     existing = find_open_alert(repo, channel)
     if existing is not None:
+        if has_label:
+            existing_labels = {lbl.get("name") for lbl in (existing.get("labels") or []) if isinstance(lbl, dict)}
+            if ALERT_LABEL not in existing_labels:
+                try:
+                    gh_run("issue", "edit", str(existing["number"]), "--repo", repo, "--add-label", ALERT_LABEL)
+                except RuntimeError as error:
+                    print(f"reconcile_releases: warning: could not attach label to #{existing['number']}: {error}", file=sys.stderr)
         if alert_already_recorded(existing, marker):
             return
         gh_run("issue", "comment", str(existing["number"]), "--repo", repo, "--body", body)
@@ -476,16 +527,30 @@ def close_resolved_alert(repo: str, decision: dict) -> None:
     gh_run("issue", "close", str(existing["number"]), "--repo", repo, "--comment", comment)
 
 
+def _dispatch_pipeline(repo: str, decision: dict) -> None:
+    args = [
+        "workflow", "run", "mac-release-pipeline.yml",
+        "--repo", repo, "--ref", "main",
+        "-f", "dry-run=false",
+        "-f", f"release-tag={decision['release_tag']}",
+    ]
+    if decision["final_tag_on_rc"]:
+        args += ["-f", "final-tag-on-rc=true"]
+    gh_run(*args)
+
+
 def execute_reconcile(repo: str, host_spec: str, trust_root: Path, *, dry_run: bool, max_attempts: int) -> tuple[list[dict], bool]:
     """Reconcile rc and stable independently so a failure on one channel never
     prevents reconciling the other. Returns (decisions, had_errors)."""
-    pipeline_runs = fetch_pipeline_runs(repo)
+    # Query release-dispatch.yml BEFORE mac-release-pipeline.yml so a dispatch
+    # that completes between snapshots is guaranteed to appear in pipeline_runs.
     dispatch_resp = gh_json(
         "api", f"repos/{repo}/actions/workflows/release-dispatch.yml/runs?per_page=10"
     )
     dispatch_active = any(
         run.get("status") in ACTIVE_STATUSES for run in dispatch_resp.get("workflow_runs", [])
     )
+    pipeline_runs = fetch_pipeline_runs(repo)
 
     decisions: list[dict] = []
     had_errors = False
@@ -499,7 +564,7 @@ def execute_reconcile(repo: str, host_spec: str, trust_root: Path, *, dry_run: b
                     decisions.append({
                         "channel": channel,
                         "action": "skip",
-                        "reason": f"live {channel}/aarch64/omarchy.db has no matching release pair",
+                        "reason": f"live {channel}/aarch64/omarchy.db has no matching omarchy + omarchy-settings release pair",
                     })
                     continue
                 live_rev = catalog_evidence_revision(channel, host_spec, trust_root)
@@ -510,20 +575,26 @@ def execute_reconcile(repo: str, host_spec: str, trust_root: Path, *, dry_run: b
                     dispatch_active=dispatch_active,
                     max_attempts=max_attempts,
                 )
-                # Durable check: if an open release-blocked issue already records
-                # exhausted attempts for this exact release_tag even after runs
-                # aged out of the 500-run window, do not re-dispatch endlessly.
-                if not dry_run and decision["action"] == "dispatch":
+                # Durable retry cap (read-only lookup, evaluated in BOTH dry-run
+                # and live mode so dry-run mirrors live decisions): if an open
+                # alert already records exhausted retries for this exact
+                # release_tag, refuse BOTH dispatch and rerun-failed even if
+                # earlier runs aged out of the 500-run history window.
+                if decision["action"] in ("dispatch", "rerun-failed"):
                     existing = find_open_alert(repo, channel)
-                    if existing is not None and f"<!-- reconcile-key: {channel}:{live.release_tag}:" in (
-                        (existing.get("body") or "") + "\n".join(c.get("body") or "" for c in (existing.get("comments") or []))
-                    ):
+                    if existing is not None and issue_records_exhaustion(existing, channel, live.release_tag):
                         decision = {
                             "channel": channel,
                             "release_tag": live.release_tag,
                             "final_tag_on_rc": live.final_tag_on_rc,
                             "action": "alert",
-                            "reason": f"open release-blocked issue #{existing['number']} already tracks exhausted attempts for {live.release_tag}",
+                            "alert_kind": "exhausted",
+                            "run_id": decision.get("run_id"),
+                            "run_url": decision.get("run_url"),
+                            "reason": (
+                                f"open release-blocked issue #{existing['number']} already records "
+                                f"exhausted retries for {live.release_tag}"
+                            ),
                         }
                 decisions.append(decision)
                 if dry_run:
@@ -532,17 +603,20 @@ def execute_reconcile(repo: str, host_spec: str, trust_root: Path, *, dry_run: b
                 if action == "up-to-date":
                     close_resolved_alert(repo, decision)
                 elif action == "rerun-failed":
-                    gh_run("run", "rerun", str(decision["run_id"]), "--failed", "--repo", repo)
+                    try:
+                        gh_run("run", "rerun", str(decision["run_id"]), "--failed", "--repo", repo)
+                    except RuntimeError as rerun_error:
+                        # A rejected rerun (e.g. expired artifacts or workflow state)
+                        # does not increment run_attempt; fall back to a fresh
+                        # dispatch so attempts still advance toward max_attempts.
+                        print(
+                            f"reconcile_releases: {channel} rerun of {decision['run_id']} failed "
+                            f"({rerun_error}); falling back to fresh dispatch",
+                            file=sys.stderr,
+                        )
+                        _dispatch_pipeline(repo, decision)
                 elif action == "dispatch":
-                    args = [
-                        "workflow", "run", "mac-release-pipeline.yml",
-                        "--repo", repo, "--ref", "main",
-                        "-f", "dry-run=false",
-                        "-f", f"release-tag={decision['release_tag']}",
-                    ]
-                    if decision["final_tag_on_rc"]:
-                        args += ["-f", "final-tag-on-rc=true"]
-                    gh_run(*args)
+                    _dispatch_pipeline(repo, decision)
                 elif action == "alert":
                     open_or_update_alert(repo, decision)
             except Exception as error:

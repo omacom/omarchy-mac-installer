@@ -280,14 +280,14 @@ def check_artifact(document: object, field: str, allow_parts: bool = False) -> d
     return document
 
 
-def check_engine(document: object) -> dict:
+def check_engine(document: object, source_lock: Path = SOURCE_LOCK) -> dict:
     fields = {"version", "downstreamRevision"}
     asahi = {"asahiInstallerTag", "asahiInstallerRevision", "asahiInstallerDataRevision"}
     document = check_keys(document, "engine", {"url", "fileName", "sizeBytes", "sha256"} | fields, asahi)
     artifact = check_artifact({key: document[key] for key in ("url", "fileName", "sizeBytes", "sha256")}, "engine")
     if not isinstance(document["version"], str) or not ENGINE_VERSION.fullmatch(document["version"]):
         raise Refusal(f"engine.version is not an engine version: {document['version']}")
-    lock = json.loads(SOURCE_LOCK.read_text())
+    lock = json.loads(source_lock.read_text())
     resolved = {
         "version": document["version"],
         "downstreamRevision": document["downstreamRevision"],
@@ -306,7 +306,7 @@ def check_engine(document: object) -> dict:
     return resolved
 
 
-def pipeline_engine(document: object) -> dict:
+def pipeline_engine(document: object, source_lock: Path = SOURCE_LOCK) -> dict:
     """The engine block for .github/mac-release-pipeline.json's run: the pin
     from Engine/source-lock.json, the only place the engine is pinned, plus the
     config's downstreamRevision. The archive is served from the catalog base's
@@ -314,7 +314,7 @@ def pipeline_engine(document: object) -> dict:
     engine-<version> release; --verify-remote refuses a catalog whose engine
     was never mirrored."""
     document = check_keys(document, "engine", {"downstreamRevision"})
-    lock = json.loads(SOURCE_LOCK.read_text())
+    lock = json.loads(source_lock.read_text())
     version = lock["downstream_overlay"]["version"]
     artifact = lock["validation_artifact"]
     engine = {
@@ -325,7 +325,7 @@ def pipeline_engine(document: object) -> dict:
         "sha256": artifact["sha256"],
         "downstreamRevision": document["downstreamRevision"],
     }
-    check_engine(engine)
+    check_engine(engine, source_lock=source_lock)
     return engine
 
 
@@ -333,13 +333,13 @@ def version_tuple(value: str) -> tuple[int, ...]:
     return tuple(int(part) for part in value.split("."))
 
 
-def engine_app_floor(engine: dict | None) -> tuple[int, ...]:
+def engine_app_floor(engine: dict | None, source_lock: Path = SOURCE_LOCK) -> tuple[int, ...]:
     """The oldest app ENGINE runs under. Engine/source-lock.json records it for
     the engine it pins (downstream_overlay.minimum_app_version), matched by the
     archive's digest, not its name: engines from that pin on carry no decoder
     and run the app's signed Contents/Helpers copy, which older apps lack.
     Every other engine needs app 2.1.0, the floor of every catalog."""
-    lock = json.loads(SOURCE_LOCK.read_text())
+    lock = json.loads(source_lock.read_text())
     # A raw engine block carries its digest at the top; check_engine moves it under artifact.
     digest = None if engine is None else engine.get("sha256", engine.get("artifact", {}).get("sha256"))
     if digest == lock["validation_artifact"]["sha256"]:
@@ -347,7 +347,7 @@ def engine_app_floor(engine: dict | None) -> tuple[int, ...]:
     return (2, 1, 0)
 
 
-def check_installer(document: object, engine: dict | None = None) -> dict:
+def check_installer(document: object, engine: dict | None = None, source_lock: Path = SOURCE_LOCK) -> dict:
     document = check_keys(document, "installer", {"minimumVersion", "latestVersion", "downloadURL"})
     for key in ("minimumVersion", "latestVersion"):
         if not supported_models.is_valid_installer_version(document[key]):
@@ -358,7 +358,7 @@ def check_installer(document: object, engine: dict | None = None) -> dict:
     # and later decode, so every catalog turns older apps away.
     if version_tuple(document["minimumVersion"]) < (2, 1, 0):
         raise Refusal("every catalog needs app 2.1.0 or later: installer.minimumVersion must be at least 2.1.0")
-    floor = engine_app_floor(engine)
+    floor = engine_app_floor(engine, source_lock=source_lock)
     if version_tuple(document["minimumVersion"]) < floor:
         wanted = ".".join(map(str, floor))
         raise Refusal(f"this engine needs app {wanted} or later: installer.minimumVersion must be at least {wanted}")
@@ -2139,16 +2139,18 @@ def command_download_payload(arguments) -> None:
     print(f"payload_path={arguments.out}")
 
 
-def check_catalog_pipeline_pins(catalog: dict, config_path: Path) -> str:
+def check_catalog_pipeline_pins(
+    catalog: dict, config_path: Path, engine_lock_path: Path = SOURCE_LOCK
+) -> str:
     """Verify CATALOG's installer block and every model's engine pin match
     main's .github/mac-release-pipeline.json and Engine/source-lock.json.
     Enforced for automated (non-override) signing so edge, rc, and stable
-    catalogs cannot be signed with arbitrary engine or installer blocks."""
+    catalogs cannot be signed with arbitrary or stale engine/installer pins."""
     config = load_json(config_path, str(config_path))
     if not isinstance(config, dict) or "engine" not in config or not isinstance(config.get("installer"), dict):
         raise Refusal(f"{config_path} must declare engine and installer blocks")
-    expected_engine = check_engine(pipeline_engine(config["engine"]))
-    expected_installer = check_installer(config["installer"], expected_engine)
+    expected_engine = check_engine(pipeline_engine(config["engine"], source_lock=engine_lock_path), source_lock=engine_lock_path)
+    expected_installer = check_installer(config["installer"], expected_engine, source_lock=engine_lock_path)
     if catalog.get("installer") != expected_installer:
         raise Refusal("catalog installer block does not match main's .github/mac-release-pipeline.json")
     expected_artifact = {
@@ -2179,7 +2181,7 @@ def command_check_pipeline_pins(arguments) -> None:
     catalog = load_json(arguments.catalog, "catalog")
     if not isinstance(catalog, dict):
         raise Refusal("catalog must be a JSON object")
-    print(check_catalog_pipeline_pins(catalog, arguments.config))
+    print(check_catalog_pipeline_pins(catalog, arguments.config, arguments.engine_lock))
 
 
 def command_public_key(arguments) -> None:
@@ -2268,6 +2270,7 @@ def parse_arguments(argv: list[str]):
     check_pins = commands.add_parser("check-pipeline-pins")
     check_pins.add_argument("--catalog", type=Path, required=True)
     check_pins.add_argument("--config", type=Path, default=ROOT / ".github" / "mac-release-pipeline.json")
+    check_pins.add_argument("--engine-lock", type=Path, default=SOURCE_LOCK)
 
     engine = commands.add_parser("check-engine")
     engine.add_argument("--catalog", type=Path, required=True)

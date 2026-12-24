@@ -31,9 +31,11 @@ run-name: "Mac release pipeline (${{ inputs.release-tag != '' && format('{0}{1}'
 #               installer-data and evidence inputs. A dry run uploads to a
 #               scratch release and deletes it.
 #   catalog     mac-catalog.yml, real runs only: re-checks the evidence for the
-#               payload's digest, checks every URL serves its pinned bytes,
-#               and signs in catalog-release, which waits for the owner's
-#               approval: the pipeline's only manual step.
+#               payload's digest, checks every URL serves its pinned bytes, and
+#               signs in catalog-release (automated once cryptographic
+#               attestations, live main pipeline pins, and rc/stable release-tag
+#               currency pass; manual overrides and promotions still wait in
+#               catalog-override).
 #
 # Data passes as job outputs (image name, sha256, evidence artifact and run,
 # catalog inputs) and as artifacts of this run (the image, the evidence
@@ -90,11 +92,12 @@ on:
 
 permissions: {}
 
-# No workflow-level concurrency: a run parked in catalog-release waiting for
-# owner approval must not block newer runs on the same lane from building,
-# running acceptance and uploading. Each stage serializes its own shared work:
-# build per lane below, acceptance on mac-acceptance-vm, upload per image, and
-# catalog sign/publish per channel.
+# No workflow-level concurrency: different lanes (edge, rc, stable) and runs
+# across pipeline stages must not block each other. Each stage serializes its
+# own shared work: build per lane below (edge cancels in-progress, rc/stable
+# keep running builds intact while GitHub replaces superseded pending jobs in
+# the group), acceptance on mac-acceptance-vm, upload per image, and catalog
+# sign/publish per channel.
 
 defaults:
   run:

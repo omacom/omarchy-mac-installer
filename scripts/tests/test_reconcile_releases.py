@@ -128,6 +128,21 @@ class LiveChannelReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(catalog.Refusal, "does not match live stable release v4.6.3"):
                 reconcile.verify_catalog_matches_live("stable", catalog_path=bad, db_path=db)
 
+        # Signed envelope path: verifies declared channel matches requested channel and revision matches live tag.
+        env_path = self.tmp / "catalog-stable.signed.json"
+        env_path.write_bytes(b"{}")
+        good_doc = {"channel": "stable", "models": [{"evidenceRevision": "omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"}]}
+        with unittest.mock.patch.object(catalog, "read_trust_root", return_value=b"k" * 32), \
+                unittest.mock.patch.object(catalog, "verify_envelope", return_value=good_doc):
+            out_env = reconcile.verify_catalog_matches_live("stable", envelope_path=env_path, db_path=db)
+        self.assertIn("channel_current=stable v4.6.3", out_env)
+
+        wrong_channel_doc = {"channel": "rc", "models": [{"evidenceRevision": "omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"}]}
+        with unittest.mock.patch.object(catalog, "read_trust_root", return_value=b"k" * 32), \
+                unittest.mock.patch.object(catalog, "verify_envelope", return_value=wrong_channel_doc):
+            with self.assertRaisesRegex(catalog.Refusal, "declares channel 'rc', not 'stable'"):
+                reconcile.verify_catalog_matches_live("stable", envelope_path=env_path, db_path=db)
+
 
 class DecideActionTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -146,10 +161,20 @@ class DecideActionTests(unittest.TestCase):
         decision = reconcile.decide_action(self.live, "omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201", [], now=self.now)
         self.assertEqual(decision["action"], "up-to-date")
 
-    def test_alerts_and_refuses_downgrade_when_catalog_is_newer(self):
+    def test_alerts_and_refuses_downgrade_or_unrecognized_revision(self):
         decision = reconcile.decide_action(self.live, "omarchy-mac-4.6.4-r1-2026.12.25-561ddf31a201", [], now=self.now)
         self.assertEqual(decision["action"], "alert")
+        self.assertEqual(decision["alert_kind"], "downgrade")
         self.assertIn("refusing automatic downgrade", decision["reason"])
+
+        # An RC-shaped or corrupt revision on stable must alert rather than dispatching.
+        corrupt = reconcile.decide_action(self.live, "omarchy-mac-4.6.3-rc-r1-2026.12.24-561ddf31a201", [], now=self.now)
+        self.assertEqual(corrupt["action"], "alert")
+        self.assertEqual(corrupt["alert_kind"], "unrecognized-revision")
+
+        # Only an absent live catalog (None) dispatches an initial release.
+        initial = reconcile.decide_action(self.live, None, [], now=self.now)
+        self.assertEqual(initial["action"], "dispatch")
 
     def test_waits_when_matching_pipeline_run_or_dispatch_is_active(self):
         runs = [{"id": 100, "head_branch": "main", "display_title": "Mac release pipeline (v4.6.3)",
@@ -172,11 +197,18 @@ class DecideActionTests(unittest.TestCase):
         self.assertEqual(decision["action"], "dispatch")
         self.assertEqual(decision["release_tag"], "v4.6.3")
 
+        # 15-day-old run exceeds the 13-day rerun window (14-day artifact retention) -> fresh dispatch.
         old_run = [{"id": 101, "head_branch": "main", "display_title": "Mac release pipeline (v4.6.3)",
                     "status": "completed", "conclusion": "failure", "run_attempt": 1,
-                    "created_at": "2026-11-01T00:00:00Z"}]
+                    "created_at": "2026-12-10T00:00:00Z"}]
         old_decision = reconcile.decide_action(self.live, "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215", old_run, now=self.now)
         self.assertEqual(old_decision["action"], "dispatch")
+
+        # Missing created_at fails closed to fresh dispatch instead of blindly rerunning.
+        missing_ts = [{"id": 102, "head_branch": "main", "display_title": "Mac release pipeline (v4.6.3)",
+                       "status": "completed", "conclusion": "failure", "run_attempt": 1}]
+        missing_decision = reconcile.decide_action(self.live, "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215", missing_ts, now=self.now)
+        self.assertEqual(missing_decision["action"], "dispatch")
 
     def test_reruns_failed_jobs_until_max_attempts_then_alerts(self):
         runs = [{"id": 51560778392, "head_branch": "main", "display_title": "Mac release pipeline (v4.6.3)",
@@ -202,29 +234,55 @@ class DecideActionTests(unittest.TestCase):
         decision = reconcile.decide_action(self.live, "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215", runs, now=self.now)
         self.assertEqual(decision["action"], "alert")
 
-    def test_alert_deduplication_and_per_channel_isolation(self):
+    def test_alert_deduplication_label_fallback_and_per_channel_isolation(self):
         decision = {
             "channel": "stable", "release_tag": "v4.6.3", "final_tag_on_rc": False,
-            "action": "alert", "run_id": 123, "run_url": "https://example.invalid/123",
-            "reason": "exhausted 3 pipeline attempts",
+            "action": "alert", "alert_kind": "exhausted", "run_id": 123,
+            "run_url": "https://example.invalid/123", "reason": "exhausted 3 pipeline attempts",
         }
         marker = reconcile.alert_marker(decision)
-        existing = {"number": 5, "title": reconcile.alert_issue_title("stable"), "body": f"header\n{marker}\n", "comments": []}
+        ex_marker = reconcile.exhaustion_marker("stable", "v4.6.3")
+        existing = {
+            "number": 5, "title": reconcile.alert_issue_title("stable"),
+            "body": f"header\n{marker}\n{ex_marker}\n", "comments": [], "labels": [],
+        }
         self.assertTrue(reconcile.alert_already_recorded(existing, marker))
-        with unittest.mock.patch.object(reconcile, "ensure_label", return_value=True), \
-                unittest.mock.patch.object(reconcile, "find_open_alert", return_value=existing), \
+        self.assertTrue(reconcile.issue_records_exhaustion(existing, "stable", "v4.6.3"))
+        self.assertFalse(reconcile.issue_records_exhaustion(existing, "stable", "v4.6.4"))
+
+        # Even if label creation fails (False), open_or_update_alert finds the existing
+        # unlabeled issue by title and does NOT create a duplicate issue or comment.
+        with unittest.mock.patch.object(reconcile, "ensure_label", return_value=False), \
+                unittest.mock.patch.object(reconcile, "gh_json", return_value=[existing]), \
                 unittest.mock.patch.object(reconcile, "gh_run") as mock_gh:
             reconcile.open_or_update_alert("omacom/omarchy-mac-installer", decision)
         mock_gh.assert_not_called()
 
-        # RC error must not stop stable reconciliation.
+        # close_resolved_alert also finds and closes an unlabeled issue by title.
+        with unittest.mock.patch.object(reconcile, "gh_json", return_value=[existing]), \
+                unittest.mock.patch.object(reconcile, "gh_run") as mock_close:
+            reconcile.close_resolved_alert("omacom/omarchy-mac-installer", {
+                "channel": "stable", "release_tag": "v4.6.3",
+                "live_catalog_revision": "omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201",
+            })
+        mock_close.assert_called_once()
+        self.assertEqual(mock_close.call_args[0][:3], ("issue", "close", "5"))
+
+        # RC error must not stop stable reconciliation, and release-dispatch.yml is queried BEFORE mac-release-pipeline.yml.
+        api_order = []
+
+        def fake_gh_json(*args):
+            api_order.append(args)
+            if args[:1] == ("api",):
+                return {"workflow_runs": []}
+            return []
+
         def download_side_effect(channel, target):
             if channel == "rc":
                 raise catalog.Refusal("rc db unreachable")
             make_db(target, {"omarchy": "4.6.3-1", "omarchy-settings": "4.6.3-1"})
 
-        with unittest.mock.patch.object(reconcile, "fetch_pipeline_runs", return_value=[]), \
-                unittest.mock.patch.object(reconcile, "gh_json", return_value={"workflow_runs": []}), \
+        with unittest.mock.patch.object(reconcile, "gh_json", side_effect=fake_gh_json), \
                 unittest.mock.patch.object(reconcile, "download_channel_db", side_effect=download_side_effect), \
                 unittest.mock.patch.object(
                     reconcile, "catalog_evidence_revision", return_value="omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"
@@ -237,6 +295,120 @@ class DecideActionTests(unittest.TestCase):
         self.assertTrue(had_errors)
         by_channel = {d["channel"]: d["action"] for d in decisions}
         self.assertEqual(by_channel, {"rc": "error", "stable": "up-to-date"})
+        self.assertIn("release-dispatch.yml", api_order[0][1])
+        self.assertIn("mac-release-pipeline.yml", api_order[1][1])
+
+    def test_durable_exhaustion_caps_both_dispatch_and_rerun_in_dry_run_and_live(self):
+        ex_issue = {
+            "number": 42,
+            "title": reconcile.alert_issue_title("stable"),
+            "body": f"exhausted\n{reconcile.exhaustion_marker('stable', 'v4.6.3')}\n",
+            "comments": [],
+            "labels": [{"name": reconcile.ALERT_LABEL}],
+        }
+        non_ex_issue = {
+            "number": 43,
+            "title": reconcile.alert_issue_title("stable"),
+            "body": "downgrade\n<!-- reconcile-key: stable:v4.6.3:downgrade:none:old -->\n",
+            "comments": [],
+            "labels": [{"name": reconcile.ALERT_LABEL}],
+        }
+        recent_failed_run = [{
+            "id": 999, "head_branch": "main", "display_title": "Mac release pipeline (v4.6.3)",
+            "status": "completed", "conclusion": "failure", "run_attempt": 1,
+            "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "html_url": "https://example.invalid/999",
+        }]
+
+        def make_channel_db(channel, target):
+            make_db(target, {"omarchy": "4.6.3-1", "omarchy-settings": "4.6.3-1"})
+
+        # Both empty history (would dispatch) and partial history (1 failed run -> would rerun-failed)
+        # MUST be capped to alert in BOTH dry_run=True and dry_run=False when exhaustion issue is open.
+        for runs in ([], recent_failed_run):
+            for dry_run in (True, False):
+                with unittest.mock.patch.object(reconcile, "fetch_pipeline_runs", return_value=runs), \
+                        unittest.mock.patch.object(reconcile, "gh_json", side_effect=lambda *a: {"workflow_runs": []} if a[0] == "api" else [ex_issue]), \
+                        unittest.mock.patch.object(reconcile, "download_channel_db", side_effect=make_channel_db), \
+                        unittest.mock.patch.object(
+                            reconcile, "catalog_evidence_revision",
+                            side_effect=lambda ch, *_: "omarchy-mac-4.6.3-rc-r1-2026.12.24-561ddf31a201" if ch == "rc" else "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215",
+                        ), \
+                        unittest.mock.patch.object(reconcile, "open_or_update_alert") as mock_alert, \
+                        unittest.mock.patch.object(reconcile, "gh_run") as mock_gh:
+                    decisions, had_errors = reconcile.execute_reconcile(
+                        "omacom/omarchy-mac-installer", "github-release", catalog.DEFAULT_TRUST_ROOT,
+                        dry_run=dry_run, max_attempts=3,
+                    )
+                self.assertFalse(had_errors)
+                stable_dec = [d for d in decisions if d["channel"] == "stable"][0]
+                self.assertEqual(stable_dec["action"], "alert")
+                self.assertEqual(stable_dec["alert_kind"], "exhausted")
+                mock_gh.assert_not_called()
+                if dry_run:
+                    mock_alert.assert_not_called()
+                else:
+                    mock_alert.assert_called_once()
+
+        # A non-exhaustion issue (e.g. downgrade) must NOT suppress retries for a legitimate dispatch/rerun.
+        with unittest.mock.patch.object(reconcile, "fetch_pipeline_runs", return_value=recent_failed_run), \
+                unittest.mock.patch.object(reconcile, "gh_json", side_effect=lambda *a: {"workflow_runs": []} if a[0] == "api" else [non_ex_issue]), \
+                unittest.mock.patch.object(reconcile, "download_channel_db", side_effect=make_channel_db), \
+                unittest.mock.patch.object(
+                    reconcile, "catalog_evidence_revision",
+                    side_effect=lambda ch, *_: "omarchy-mac-4.6.3-rc-r1-2026.12.24-561ddf31a201" if ch == "rc" else "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215",
+                ):
+            decisions, had_errors = reconcile.execute_reconcile(
+                "omacom/omarchy-mac-installer", "github-release", catalog.DEFAULT_TRUST_ROOT,
+                dry_run=True, max_attempts=3,
+            )
+        self.assertFalse(had_errors)
+        stable_dec = [d for d in decisions if d["channel"] == "stable"][0]
+        self.assertEqual(stable_dec["action"], "rerun-failed")
+
+    def test_fetch_pipeline_runs_caps_at_max_pages_and_rerun_failure_falls_back_to_dispatch(self):
+        pages = []
+
+        def fake_page(*args):
+            pages.append(args[1])
+            return {"workflow_runs": [{"id": i} for i in range(100)]}
+
+        with unittest.mock.patch.object(reconcile, "gh_json", side_effect=fake_page):
+            runs = reconcile.fetch_pipeline_runs("omacom/omarchy-mac-installer", max_pages=5)
+        self.assertEqual(len(pages), 5)
+        self.assertEqual(len(runs), 500)
+
+        # If `gh run rerun --failed` is rejected by GitHub API, fall back to a fresh dispatch.
+        recent_failed_run = [{
+            "id": 999, "head_branch": "main", "display_title": "Mac release pipeline (v4.6.3)",
+            "status": "completed", "conclusion": "failure", "run_attempt": 1,
+            "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "html_url": "https://example.invalid/999",
+        }]
+        gh_calls = []
+
+        def fake_gh_run(*args):
+            gh_calls.append(args)
+            if args[:2] == ("run", "rerun"):
+                raise RuntimeError("403 cannot rerun expired artifact")
+            return ""
+
+        with unittest.mock.patch.object(reconcile, "fetch_pipeline_runs", return_value=recent_failed_run), \
+                unittest.mock.patch.object(reconcile, "gh_json", side_effect=lambda *a: {"workflow_runs": []} if a[0] == "api" else []), \
+                unittest.mock.patch.object(reconcile, "download_channel_db", side_effect=lambda ch, t: make_db(t, {"omarchy": "4.6.3-1", "omarchy-settings": "4.6.3-1"})), \
+                unittest.mock.patch.object(
+                    reconcile, "catalog_evidence_revision",
+                    side_effect=lambda ch, *_: "omarchy-mac-4.6.3-rc-r1-2026.12.24-561ddf31a201" if ch == "rc" else "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215",
+                ), \
+                unittest.mock.patch.object(reconcile, "gh_run", side_effect=fake_gh_run), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            _, had_errors = reconcile.execute_reconcile(
+                "omacom/omarchy-mac-installer", "github-release", catalog.DEFAULT_TRUST_ROOT,
+                dry_run=False, max_attempts=3,
+            )
+        self.assertFalse(had_errors)
+        self.assertEqual(gh_calls[0][:3], ("run", "rerun", "999"))
+        self.assertEqual(gh_calls[1][:3], ("workflow", "run", "mac-release-pipeline.yml"))
 
 
 if __name__ == "__main__":

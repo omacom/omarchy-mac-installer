@@ -2449,6 +2449,14 @@ class AutoSignVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(release.Refusal, "engine pin does not match"):
             release.check_catalog_pipeline_pins(bad_engine, cfg_path)
 
+        # Passing an updated --engine-lock (simulating live main advancing while a run was in flight) must refuse.
+        newer_lock = json.loads(release.SOURCE_LOCK.read_text())
+        newer_lock["validation_artifact"]["sha256"] = "f" * 64
+        lock_file = self.directory / "main-source-lock.json"
+        lock_file.write_text(json.dumps(newer_lock))
+        with self.assertRaisesRegex(release.Refusal, "engine pin does not match"):
+            release.check_catalog_pipeline_pins(good_catalog, cfg_path, engine_lock_path=lock_file)
+
     def test_allow_superseded_succeeds_only_on_edge_and_refuses_rc_or_stable(self):
         key, trust_root = generate_key(self.directory)
         scratch = self.directory / "scratch-superseded"
