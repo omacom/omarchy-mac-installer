@@ -1,0 +1,584 @@
+{
+  "schema": 1,
+  "source": {
+    "url": "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw",
+    "size_bytes": 25595669503,
+    "sha256": "6613b34e8589db2202a01ec37a2648afb141ece13428175183f8f3e38438534f"
+  },
+  "system_image": {
+    "member": "141-12228-170.dmg.aea",
+    "size_bytes": 11274289152,
+    "sha256": "8d37fc8f172907e304995144b3a1c1d90f9b15328951813e1ec7933b13f904e2",
+    "decoded": {
+      "size_bytes": 14289993728,
+      "sha256": "fbfcbd814642413fa2a919d8b35bfec9bddc8e5f0281c7385b3b4e633099ce4d"
+    }
+  },
+  "member_offset": 1929874981,
+  "zip_header": {
+    "offset": 1929874910,
+    "size": 71,
+    "sha256": "10e37dd0b399bd04d536464d0a95704edbea8726ab503fdd2b14762b40470695"
+  },
+  "prefix": {
+    "offset": 0,
+    "size": 2732,
+    "sha256": "530eddc118ef19de6e95731f5031d20de21311448feada0efef18553fc5475c4"
+  },
+  "headers": [
+    {
+      "offset": 188220442,
+      "size": 18464,
+      "sha256": "4555de46b18ce6c1d9d3bdd7f91df631dc5ee773aa3b22e8fd913538cfd5388b",
+      "cluster": 1,
+      "expected_mac": "b20edd199ef7b39336f4aa33e5224fa7a50291cad585e01164ed2902452baf3a"
+    },
+    {
+      "offset": 508397471,
+      "size": 18464,
+      "sha256": "80c56f0e631746fe4e9ea48fa6ee02659f956b153f51418fd3096856c43ab83e",
+      "cluster": 3,
+      "expected_mac": "523caaa67f443397dff8b374a6cdc100cde8b3dee644ef40a2dca0b156e8e418"
+    },
+    {
+      "offset": 3033153515,
+      "size": 18464,
+      "sha256": "3e7d6ff490bbdaaa6dee2adf89dd8404594fcf77d5344fcd2105b77f36b97bdc",
+      "cluster": 16,
+      "expected_mac": "19c7f83f4c610a38ae9fbe850daaaeca2e1d28bd135196e947c974dd5d3d3a90"
+    }
+  ],
+  "segments": {
+    "400": {
+      "offset": 320384065,
+      "size": 885844,
+      "sha256": "f7ede9ecd38a30f876b194f2cf965f81249d1ae9088bdcefd07e27fe07cab19e"
+    },
+    "418": {
+      "offset": 330172080,
+      "size": 171510,
+      "sha256": "d295da1cadea32a250c7e97f1cd73cbce44344ee4d02701d4adbf294ffc1559a"
+    },
+    "424": {
+      "offset": 331123020,
+      "size": 151268,
+      "sha256": "e18ddba4e5fcd1f0d964240b51cb5deab79099d8b1d0cc44ef05c25c420d1b13"
+    },
+    "431": {
+      "offset": 332234367,
+      "size": 182764,
+      "sha256": "9c29557399fea641a851a310586f174620bd56bf854461dcdb5776d7439887b3"
+    },
+    "474": {
+      "offset": 340240371,
+      "size": 197938,
+      "sha256": "3a96dc2c8457e16258a816381ebc31b66ddb73680c6c5f34196465706731244c"
+    },
+    "805": {
+      "offset": 543974616,
+      "size": 852125,
+      "sha256": "5d3358d62e28f42258ecad149f8771c328cd5d3e2eee27ae6243148ad536a395"
+    },
+    "806": {
+      "offset": 544826741,
+      "size": 928688,
+      "sha256": "91068c6c3aa96b731e42afcd7c725b3409b063b28a85cff66d840425aeaaf4f1"
+    },
+    "807": {
+      "offset": 545755429,
+      "size": 921953,
+      "sha256": "77573717e4ccbe5d25bf35699988af4f535180cdfc870582653dc4998df4b3b4"
+    },
+    "808": {
+      "offset": 546677382,
+      "size": 817451,
+      "sha256": "f6ea2317e60c0175cf28c0c7f81ad980a931c316e9c9e9c7c5f43c63a2eff3ec"
+    },
+    "809": {
+      "offset": 547494833,
+      "size": 784708,
+      "sha256": "2ebc8ce74ce4afb11145bfe75e0317d7345f27bf283d99ef288e2552df1e46fc"
+    },
+    "810": {
+      "offset": 548279541,
+      "size": 879974,
+      "sha256": "a9b225e51a2012a0f1879500abceec070b886f3f4f772930a9a95b675cb41fdd"
+    },
+    "811": {
+      "offset": 549159515,
+      "size": 938049,
+      "sha256": "f75a6f94b9f25c8745bb57681cb10b0a4913fad7111a750752dfaf387e96864a"
+    },
+    "812": {
+      "offset": 550097564,
+      "size": 741754,
+      "sha256": "0980f11d03c5c1244d262e68025291f0bc15a9c106cee46d5313e53c73c787ff"
+    },
+    "813": {
+      "offset": 550839318,
+      "size": 844371,
+      "sha256": "e1b28d48e558f5f99e671c73ebc2743c65fb413e15a5e58585a6cdb198372411"
+    },
+    "4225": {
+      "offset": 3137729597,
+      "size": 850888,
+      "sha256": "a040bda0c5eeeafd5ab14c5b764171a133710bced7b3e2aa4be203329c9654b8"
+    },
+    "4226": {
+      "offset": 3138580485,
+      "size": 89356,
+      "sha256": "b09d3e745437b75dafb918e72c6edc8600504759882f573f5157f8c199627b6d"
+    },
+    "4227": {
+      "offset": 3138669841,
+      "size": 131184,
+      "sha256": "0649be97a0a25c59f319eb6adce3cb0ea01954bfcbf6c71dc8ab832cc8236e9f"
+    },
+    "4228": {
+      "offset": 3138801025,
+      "size": 492550,
+      "sha256": "09f032da1f2028e07fde6432620225fcb8c067860fce7484441fffed4d7c34ee"
+    },
+    "4229": {
+      "offset": 3139293575,
+      "size": 944658,
+      "sha256": "3d86cd1b5d069c11628accb23eadd63a3d3b6f15b7d2d7f452f576527b4b6068"
+    }
+  },
+  "files": [
+    {
+      "source": "System/Library/DriverExtensions/com.apple.AppleSunriseWLAN.dext/IZUBA/IZUBA_W7932_2.bin",
+      "name": "sunrise/IZUBA_W7932_2.bin",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "b49f3089925ce42b916e43799e3c71d6f0b376b8c271cac642a58083ebf8d0df",
+      "sha256": "b49f3089925ce42b916e43799e3c71d6f0b376b8c271cac642a58083ebf8d0df",
+      "size": 1190852,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "1f3b1c1d20afb54937a8e3a4ce1c3822adc87894bc9bfd1b9e11b1bb990cb7cd",
+          "spans": [
+            {
+              "offset": 497192868,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 710413,
+          "sha256": "9e4ffec37bb14e63589850e935ed69ce189f0a91523e28a5c2fcfa6ae7bcacea",
+          "spans": [
+            {
+              "offset": 4434006016,
+              "size": 710413
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "System/Library/DriverExtensions/com.apple.AppleSunriseWLAN.dext/IZUBA/IZUBA_WIFI_MT7932_patch_mcu_1_2_hdr.bin",
+      "name": "sunrise/IZUBA_WIFI_MT7932_patch_mcu_1_2_hdr.bin",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "ed4ff92f104f904bb4f2b2b4bf82762b92408d8f07ac95336f6ea77aa7c7e7b9",
+      "sha256": "ed4ff92f104f904bb4f2b2b4bf82762b92408d8f07ac95336f6ea77aa7c7e7b9",
+      "size": 33568,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "386f603b741801bc7e4b2bf50f9605ab1e8647c85732af5cb7c367e632372726",
+          "spans": [
+            {
+              "offset": 497192036,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 21823,
+          "sha256": "fc8652cadb350996ddaa90e2ac15718749c206d2ebd1a3dcf737498e39ccfac9",
+          "spans": [
+            {
+              "offset": 4435116032,
+              "size": 21823
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "System/Library/DriverExtensions/com.apple.AppleSunriseWLAN.dext/IZUBA/IZUBA_PPR_MT7932.bin",
+      "name": "sunrise/IZUBA_PPR_MT7932.bin",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "5b3193034aed2b73be88dc8074699992a04c0e450d051d52af44489093b9b1e8",
+      "sha256": "5b3193034aed2b73be88dc8074699992a04c0e450d051d52af44489093b9b1e8",
+      "size": 412,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "7b50c777d06a54592cf542b7fed6e854c8bc89e3784af6d8440300b18a638064",
+          "spans": [
+            {
+              "offset": 497245086,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 231,
+          "sha256": "b5e7f59d9147fe958b28c461624541389e89304d57b4d05ccbbe592a137fd153",
+          "spans": [
+            {
+              "offset": 4431110144,
+              "size": 231
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "System/Library/DriverExtensions/com.apple.AppleSunriseWLAN.dext/IZUBA/IZUBA_wifi.cfg",
+      "name": "sunrise/IZUBA_wifi.cfg",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "a5ecba66ff85201406b762460f38ecfc29d5cc6e8a94c64db6795e2fe817842e",
+      "sha256": "a5ecba66ff85201406b762460f38ecfc29d5cc6e8a94c64db6795e2fe817842e",
+      "size": 1711,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "400e4149b2f69e8ccda1d20405fc1e9c8258e73f03a7b6484f1b24c04d0c9a4b",
+          "spans": [
+            {
+              "offset": 497191368,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 1161,
+          "sha256": "cb132e9ebca242a2307b8c45875d217b14d267c7a773829cb7928f152523cc84",
+          "spans": [
+            {
+              "offset": 4435230720,
+              "size": 1161
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "System/Library/DriverExtensions/com.apple.AppleSunriseWLAN.dext/IZUBA/IZUBA_db.dat",
+      "name": "sunrise/IZUBA_db.dat",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "a2dbccb78b5fc6c75acd94cf020e8e4323a9696fa35762c10bdc4b0492fe819f",
+      "sha256": "a2dbccb78b5fc6c75acd94cf020e8e4323a9696fa35762c10bdc4b0492fe819f",
+      "size": 140412,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "7e1de9408fceb8e472b343a6edf50a20335e9ec7805ac3649a51a1780314b91f",
+          "spans": [
+            {
+              "offset": 497191580,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 7004,
+          "sha256": "41d25dc872760f153025a8fe1bda4dafcd5e9477678499786b13235d31325273",
+          "spans": [
+            {
+              "offset": 4435222528,
+              "size": 7004
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "System/Library/DriverExtensions/com.apple.AppleSunriseWLAN.dext/IZUBA/IZUBA_TxPwrLimit6G_MT79x1.dat",
+      "name": "sunrise/IZUBA_TxPwrLimit6G_MT79x1.dat",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "e774fd68c2b4bebfce5d729e63d3ece6513ca65a7350658ea5a0c6d63859cdab",
+      "sha256": "e774fd68c2b4bebfce5d729e63d3ece6513ca65a7350658ea5a0c6d63859cdab",
+      "size": 16082295,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "a01f081ce109237dd5cd29adc1e50644ec2b7e8df6890e3bb1fe14149f7c0d42",
+          "spans": [
+            {
+              "offset": 497244858,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 1258792,
+          "sha256": "c2a756f20115cb0583b11ab9a17f775e44f777708eea970235e7e3234dc614c2",
+          "spans": [
+            {
+              "offset": 4431114240,
+              "size": 1258792
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "System/Library/DriverExtensions/com.apple.AppleSunriseWLAN.dext/IZUBA/IZUBA_TxPwrLimit_MT79x1.dat",
+      "name": "sunrise/IZUBA_TxPwrLimit_MT79x1.dat",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "03ee51df5231d131c1976f1d2ea7f81a1396988e63a132a318a9893e8ef5ec38",
+      "sha256": "03ee51df5231d131c1976f1d2ea7f81a1396988e63a132a318a9893e8ef5ec38",
+      "size": 20104839,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "eca8bddb3d86e250d53b74945a937cb106d6aa66d4bd0de91e372d01ff11e2d7",
+          "spans": [
+            {
+              "offset": 497244166,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 1609773,
+          "sha256": "296141d5eeb33274beb9df6ecc01de74000f763bdbe7a1d3e90f0aba20c8bc05",
+          "spans": [
+            {
+              "offset": 4432384000,
+              "size": 1609773
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "System/Library/DriverExtensions/com.apple.AppleSunriseWLAN.dext/IZUBA/IZUBA_TxPwrLimit_SAR.dat",
+      "name": "sunrise/IZUBA_TxPwrLimit_SAR.dat",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "d8dc9dfff2ad2d1ddf301d892e60c93f476603992f71de9e742194a395ca850d",
+      "sha256": "d8dc9dfff2ad2d1ddf301d892e60c93f476603992f71de9e742194a395ca850d",
+      "size": 153930,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "1c04fdcafdd795cf5f8a962119901adfe48cf511e9bd90861c5a9c8f0ad2da0f",
+          "spans": [
+            {
+              "offset": 497243938,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 3550,
+          "sha256": "890660984140cf6a228d4945ac8eb768c8055c8adb4f0c31032dc0464371d847",
+          "spans": [
+            {
+              "offset": 4433997824,
+              "size": 3550
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "System/Library/DriverExtensions/com.apple.AppleSunriseWLAN.dext/IZUBA/IZUBA_TxPwrLimit_2gCommonPath.dat",
+      "name": "sunrise/IZUBA_TxPwrLimit_2gCommonPath.dat",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "43185e334cb074b9c89b71aa6440d5d22cc45e9d8dc1fdc66c8a4933f2376b6c",
+      "sha256": "43185e334cb074b9c89b71aa6440d5d22cc45e9d8dc1fdc66c8a4933f2376b6c",
+      "size": 48957,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "888e1d176dafb05311e55f023fd7b6b505d12d4eea8e3e93f4af54cc71c4d912",
+          "spans": [
+            {
+              "offset": 497244622,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 1546,
+          "sha256": "700c853d6ccc314df39af26614a3de5901a4d2011d4bcdd99b4e4af0df441920",
+          "spans": [
+            {
+              "offset": 4432375808,
+              "size": 1546
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "System/Library/DriverExtensions/com.apple.AppleSunriseWLAN.dext/IZUBA/IZUBA_TxPwrLimit_SDB.dat",
+      "name": "sunrise/IZUBA_TxPwrLimit_SDB.dat",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "042906f4b23f05d82f211549b22f195a57d3437b137009fda0a0e40935abbfd0",
+      "sha256": "042906f4b23f05d82f211549b22f195a57d3437b137009fda0a0e40935abbfd0",
+      "size": 1119,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "1491c29a1269c51be9ee1921faae4047b71439af78a68f76ac5b6c414d89d912",
+          "spans": [
+            {
+              "offset": 497243710,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 290,
+          "sha256": "7e4f4a36a9f62e9dd671eca0b4bae124129e1e4955377ec0d0116e8d8e5ab3e3",
+          "spans": [
+            {
+              "offset": 4434001920,
+              "size": 290
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "usr/share/firmware/bluetooth/MT7932B0_OS_TypeB_0.1.44.0_241001003711.bin",
+      "name": "bluetooth/MT7932B0_OS_TypeB_0.1.44.0_241001003711.bin",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "01cce2cbcdaf712d0f44472260e4cf1cf129f3abf4be60c035b26a8cf2f7f76e",
+      "sha256": "01cce2cbcdaf712d0f44472260e4cf1cf129f3abf4be60c035b26a8cf2f7f76e",
+      "size": 603360,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "f82f3b5d6047f68d156bc8e21cb0e2464403058fb71a6ef8bd733fda0f4311d8",
+          "spans": [
+            {
+              "offset": 445044658,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 453960,
+          "sha256": "7a3e3840fb56f9d3ad458cb05953c5f0dd2f1cf72727784af3062e6785f8002c",
+          "spans": [
+            {
+              "offset": 419459072,
+              "size": 453960
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "usr/share/firmware/bluetooth/MT7932B1_OS_TypeB_2.0.177.0_260706180356.bin",
+      "name": "bluetooth/MT7932B1_OS_TypeB_2.0.177.0_260706180356.bin",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "fcbb298658b7c97d6910e612cc33e41fd88967dedbdc9b1721b00124b61f9f68",
+      "sha256": "fcbb298658b7c97d6910e612cc33e41fd88967dedbdc9b1721b00124b61f9f68",
+      "size": 614432,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "c5d0aeb74596d5621d552d8ef8bfba5b4ec9266e208affd309b5184feaad3451",
+          "spans": [
+            {
+              "offset": 445044414,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 447339,
+          "sha256": "b2ca2a700b36b5368b3832e2ef00e063dfa3453c1a430de978e5e9edd24d027c",
+          "spans": [
+            {
+              "offset": 419913728,
+              "size": 447339
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "usr/share/firmware/bluetooth/MT7932_PTB_IzubaA_0.1.0.0_20251021141303.ptx",
+      "name": "bluetooth/MT7932_PTB_IzubaA_0.1.0.0_20251021141303.ptx",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "2d50c3e4f703f9705c39d050808f33232a5fe3b616e0f3b1444c8b30851656e7",
+      "sha256": "2d50c3e4f703f9705c39d050808f33232a5fe3b616e0f3b1444c8b30851656e7",
+      "size": 198,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "b5e7716a95fadd2245abd62c47a7b1f3e866857fa4ebe453e4200f8091ef3623",
+          "spans": [
+            {
+              "offset": 445044170,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 158,
+          "sha256": "62fa07fe131b17b6b327f0cfb34e4f5b45dc6028beba64ac7f1e8305e00752c9",
+          "spans": [
+            {
+              "offset": 452349952,
+              "size": 158
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "usr/libexec/appleh16camerad",
+      "name": "camera/appleh16camerad",
+      "transform": "identity",
+      "compressed": true,
+      "raw_sha256": "bbdc490ed1f14bfeef26a519d0e2af2b1ba8858c8c02f9b1887189c341178c70",
+      "sha256": "bbdc490ed1f14bfeef26a519d0e2af2b1ba8858c8c02f9b1887189c341178c70",
+      "size": 13981024,
+      "storage": [
+        {
+          "size": 16,
+          "sha256": "c9737697f81a66965a80f639f4731703d90efc55bf184eebea149dc2755625e7",
+          "spans": [
+            {
+              "offset": 438376328,
+              "size": 16
+            }
+          ]
+        },
+        {
+          "size": 8371688,
+          "sha256": "a0760f574aae23d8876384effff761df9f65f722611eb398db28b5e11b3ce70a",
+          "spans": [
+            {
+              "offset": 845115392,
+              "size": 8371688
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

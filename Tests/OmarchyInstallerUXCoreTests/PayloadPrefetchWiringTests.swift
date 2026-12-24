@@ -13,9 +13,9 @@
       let preparation = try XCTUnwrap(source.range(of: "func preparePlan("))
       let body = source[preparation.upperBound...]
       let begin = try XCTUnwrap(body.range(of: "beginPayloadPrefetch(release.assets.payload)"))
-      let inspection = try XCTUnwrap(body.range(of: "EngineInspectionRunner().inspect("))
+      let inspection = try XCTUnwrap(body.range(of: "EngineInspectionRunner().inspectNative("))
       let store = try XCTUnwrap(
-        body.range(of: "try catalogStore.store(release.assets.catalogIdentity)"))
+        body.range(of: "onCatalogValidated: { try catalogStore.store($0) }"))
       let sample = try XCTUnwrap(
         body.range(of: "prefetch.bytesOnDisk(for: release.assets.payload)"))
       XCTAssertLessThan(store.lowerBound, begin.lowerBound)
@@ -23,7 +23,7 @@
       XCTAssertLessThan(sample.lowerBound, inspection.lowerBound)
       let reserve = try XCTUnwrap(
         body.range(of: "let planningReserve = release.assets.planningReserveBytes"))
-      let freshProbe = try XCTUnwrap(body.range(of: "try AppleSiliconHostInspector().inspect()"))
+      let freshProbe = try XCTUnwrap(body.range(of: "try StorageTopologyProbe().probe()"))
       XCTAssertLessThan(sample.lowerBound, reserve.lowerBound)
       XCTAssertLessThan(reserve.lowerBound, freshProbe.lowerBound)
       XCTAssertLessThan(freshProbe.lowerBound, inspection.lowerBound)

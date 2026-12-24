@@ -3,6 +3,17 @@
   import Darwin
   import Foundation
 
+  public enum HandoffArtifactTransferMode: Equatable, Sendable {
+    /// Passes open read-only descriptors directly to the staged artifacts so
+    /// the privileged helper performs a single cross-UID APFS `fclonefileat`
+    /// and SHA-256 verification without duplicating or re-hashing the ~3.5 GB
+    /// payload on the app side.
+    case directFileDescriptors
+    /// Legacy self-contained directory handoff copying/cloning artifacts into
+    /// `handoffDirectory` for backward compatibility with older helpers.
+    case packagedDirectory
+  }
+
   public struct PreparedEngineHandoff: Sendable {
     public let packageURL: URL
     public let manifestURL: URL
@@ -13,6 +24,37 @@
     public let payloadURL: URL
     public let repairManifestURL: URL?
     public let restoreImageURL: URL
+    public let artifactDescriptors: DirectHandoffArtifactDescriptors?
+    public let catalogEnvelope: HelperCatalogEnvelope?
+    public let transferMode: HandoffArtifactTransferMode
+
+    public init(
+      packageURL: URL,
+      manifestURL: URL,
+      requestURL: URL,
+      identityURL: URL,
+      engineURL: URL,
+      metadataURL: URL,
+      payloadURL: URL,
+      repairManifestURL: URL?,
+      restoreImageURL: URL,
+      artifactDescriptors: DirectHandoffArtifactDescriptors? = nil,
+      catalogEnvelope: HelperCatalogEnvelope? = nil,
+      transferMode: HandoffArtifactTransferMode = .packagedDirectory
+    ) {
+      self.packageURL = packageURL
+      self.manifestURL = manifestURL
+      self.requestURL = requestURL
+      self.identityURL = identityURL
+      self.engineURL = engineURL
+      self.metadataURL = metadataURL
+      self.payloadURL = payloadURL
+      self.repairManifestURL = repairManifestURL
+      self.restoreImageURL = restoreImageURL
+      self.artifactDescriptors = artifactDescriptors
+      self.catalogEnvelope = catalogEnvelope
+      self.transferMode = transferMode
+    }
   }
 
   public protocol EngineHandoffSubmitting: Sendable {
@@ -41,6 +83,8 @@
     private let operation: EngineHandoffOperation
     private let restoreImage: URL
     private let recoveryTemplate: URL?
+    private let catalogEnvelope: HelperCatalogEnvelope?
+    private let transferMode: HandoffArtifactTransferMode
 
     /// `restoreImage` is the app's signed decoder in its sealed
     /// Contents/Helpers; the helper receives a copy with the package.
@@ -52,7 +96,9 @@
       operation: EngineHandoffOperation = .install,
       restoreImage: URL = RestoreImageHelper.bundledURL(),
       recoveryTemplate: URL? = Bundle.main.bundleURL.appendingPathComponent(
-        "Contents/Resources/RecoveryTemplate/" + InstallerProductIdentity.recoveryAppBundleName)
+        "Contents/Resources/RecoveryTemplate/" + InstallerProductIdentity.recoveryAppBundleName),
+      catalogEnvelope: HelperCatalogEnvelope? = nil,
+      transferMode: HandoffArtifactTransferMode? = nil
     ) {
       self.assets = assets
       self.handoffDirectory = handoffDirectory
@@ -61,6 +107,9 @@
       self.operation = operation
       self.restoreImage = restoreImage
       self.recoveryTemplate = recoveryTemplate
+      self.catalogEnvelope = catalogEnvelope
+      self.transferMode =
+        transferMode ?? (catalogEnvelope != nil ? .directFileDescriptors : .packagedDirectory)
     }
 
     public func execute(_ invocation: ClosedEngineInvocation) async throws -> Data {
@@ -72,13 +121,18 @@
             assets: assets,
             restoreImage: restoreImage,
             recoveryTemplate: recoveryTemplate,
+            catalogEnvelope: catalogEnvelope,
+            transferMode: transferMode,
             in: handoffDirectory
           )
         }
       } catch {
         throw InstallerPreSubmissionFailure(error)
       }
-      defer { try? FileManager.default.removeItem(at: handoff.packageURL) }
+      defer {
+        handoff.artifactDescriptors?.closeAll()
+        try? FileManager.default.removeItem(at: handoff.packageURL)
+      }
       return try await submitter.submit(
         handoff,
         authorization: authorization,
@@ -101,6 +155,8 @@
       assets: PreparedInstallerAssets,
       restoreImage: URL,
       recoveryTemplate: URL?,
+      catalogEnvelope: HelperCatalogEnvelope?,
+      transferMode: HandoffArtifactTransferMode,
       in handoffDirectory: URL
     ) throws -> PreparedEngineHandoff {
       try validateBindings(invocation: invocation, assets: assets)
@@ -135,24 +191,19 @@
         attributes: [.posixPermissions: 0o700]
       )
       var shouldRemovePending = true
+      var openedHandles = [FileHandle]()
+      var keepOpenedHandles = false
       defer {
+        if !keepOpenedHandles {
+          for handle in openedHandles {
+            try? handle.close()
+          }
+        }
         if shouldRemovePending {
           try? FileManager.default.removeItem(at: pending)
         }
       }
 
-      let engineURL = pending.appendingPathComponent(
-        assets.engine.artifact.fileName
-      )
-      let metadataURL = pending.appendingPathComponent(
-        assets.metadata.artifact.fileName
-      )
-      let payloadURL = pending.appendingPathComponent(
-        assets.payload.artifact.fileName
-      )
-      let repairManifestURL = assets.repairManifest.map {
-        pending.appendingPathComponent($0.artifact.fileName)
-      }
       let restoreImageURL = pending.appendingPathComponent(RestoreImageHelper.fileName)
       let restoreImageArtifact = try copyRestoreImage(restoreImage, to: restoreImageURL)
       let recoveryArtifact: EngineHandoffArtifact?
@@ -170,15 +221,73 @@
       } else {
         recoveryArtifact = nil
       }
-      try copyVerified(assets.engine, role: "engine", to: engineURL)
-      try copyVerified(assets.metadata, role: "metadata", to: metadataURL)
-      try copyVerified(assets.payload, role: "payload", to: payloadURL)
-      if let staged = assets.repairManifest, let repairManifestURL {
-        try copyVerified(
-          staged,
-          role: "repair-manifest",
-          to: repairManifestURL
+
+      let directDescriptors: DirectHandoffArtifactDescriptors?
+      let finalEngineURL: URL
+      let finalMetadataURL: URL
+      let finalPayloadURL: URL
+      let finalRepairManifestURL: URL?
+
+      switch transferMode {
+      case .directFileDescriptors:
+        // Zero app-side artifact duplication and zero redundant 3.5 GB re-hash:
+        // open read-only non-symlink regular descriptors directly on the staged
+        // artifacts and let the helper clone & hash them once privately.
+        let engineHandle = try openValidatedStagedDescriptor(assets.engine, role: "engine")
+        openedHandles.append(engineHandle)
+        let metadataHandle = try openValidatedStagedDescriptor(assets.metadata, role: "metadata")
+        openedHandles.append(metadataHandle)
+        let payloadHandle = try openValidatedStagedDescriptor(assets.payload, role: "payload")
+        openedHandles.append(payloadHandle)
+        let repairHandle: FileHandle?
+        if let stagedRepair = assets.repairManifest {
+          let handle = try openValidatedStagedDescriptor(stagedRepair, role: "repair-manifest")
+          openedHandles.append(handle)
+          repairHandle = handle
+        } else {
+          repairHandle = nil
+        }
+        directDescriptors = DirectHandoffArtifactDescriptors(
+          engine: engineHandle,
+          metadata: metadataHandle,
+          payload: payloadHandle,
+          repairManifest: repairHandle
         )
+        finalEngineURL = assets.engine.fileURL
+        finalMetadataURL = assets.metadata.fileURL
+        finalPayloadURL = assets.payload.fileURL
+        finalRepairManifestURL = assets.repairManifest?.fileURL
+
+      case .packagedDirectory:
+        let engineURL = pending.appendingPathComponent(
+          assets.engine.artifact.fileName
+        )
+        let metadataURL = pending.appendingPathComponent(
+          assets.metadata.artifact.fileName
+        )
+        let payloadURL = pending.appendingPathComponent(
+          assets.payload.artifact.fileName
+        )
+        let repairManifestURL = assets.repairManifest.map {
+          pending.appendingPathComponent($0.artifact.fileName)
+        }
+        try copyVerified(assets.engine, role: "engine", to: engineURL)
+        try copyVerified(assets.metadata, role: "metadata", to: metadataURL)
+        try copyVerified(assets.payload, role: "payload", to: payloadURL)
+        if let staged = assets.repairManifest, let repairManifestURL {
+          try copyVerified(
+            staged,
+            role: "repair-manifest",
+            to: repairManifestURL
+          )
+        }
+        directDescriptors = nil
+        finalEngineURL = package.appendingPathComponent(assets.engine.artifact.fileName)
+        finalMetadataURL = package.appendingPathComponent(assets.metadata.artifact.fileName)
+        finalPayloadURL = package.appendingPathComponent(assets.payload.artifact.fileName)
+        finalRepairManifestURL = assets.repairManifest.map {
+          package.appendingPathComponent($0.artifact.fileName)
+        }
       }
 
       let requestURL = pending.appendingPathComponent("request.json")
@@ -204,25 +313,53 @@
 
       try FileManager.default.moveItem(at: pending, to: package)
       shouldRemovePending = false
+      keepOpenedHandles = true
       return PreparedEngineHandoff(
         packageURL: package,
         manifestURL: package.appendingPathComponent("manifest.json"),
         requestURL: package.appendingPathComponent("request.json"),
         identityURL: package.appendingPathComponent("identity.json"),
-        engineURL: package.appendingPathComponent(
-          assets.engine.artifact.fileName
-        ),
-        metadataURL: package.appendingPathComponent(
-          assets.metadata.artifact.fileName
-        ),
-        payloadURL: package.appendingPathComponent(
-          assets.payload.artifact.fileName
-        ),
-        repairManifestURL: assets.repairManifest.map {
-          package.appendingPathComponent($0.artifact.fileName)
-        },
-        restoreImageURL: package.appendingPathComponent(RestoreImageHelper.fileName)
+        engineURL: finalEngineURL,
+        metadataURL: finalMetadataURL,
+        payloadURL: finalPayloadURL,
+        repairManifestURL: finalRepairManifestURL,
+        restoreImageURL: package.appendingPathComponent(RestoreImageHelper.fileName),
+        artifactDescriptors: directDescriptors,
+        catalogEnvelope: catalogEnvelope,
+        transferMode: transferMode
       )
+    }
+
+    /// Validates staged artifact safety (`S_IFREG`, `st_nlink == 1`, no
+    /// group/other write bits, exact declared byte size) via `fstat` and
+    /// returns the open read-only descriptor without copying or re-hashing
+    /// bytes on the app side.
+    private func openValidatedStagedDescriptor(
+      _ staged: StagedInstallerArtifact,
+      role: String
+    ) throws -> FileHandle {
+      let descriptor = Darwin.open(
+        staged.fileURL.path,
+        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+      )
+      guard descriptor >= 0 else {
+        throw ClosedEngineHandoffError.unsafeArtifact(role)
+      }
+      var status = stat()
+      guard fstat(descriptor, &status) == 0,
+        (status.st_mode & S_IFMT) == S_IFREG,
+        status.st_nlink == 1,
+        status.st_mode & 0o022 == 0,
+        status.st_size > 0
+      else {
+        Darwin.close(descriptor)
+        throw ClosedEngineHandoffError.unsafeArtifact(role)
+      }
+      guard UInt64(status.st_size) == staged.artifact.expectedSizeBytes else {
+        Darwin.close(descriptor)
+        throw ClosedEngineHandoffError.artifactSizeMismatch(role)
+      }
+      return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
 
     /// A private, executable copy of the app's decoder and its record. The
@@ -262,7 +399,7 @@
       )
       var hasher = SHA256()
       var size: UInt64 = 0
-      while let chunk = try sourceHandle.read(upToCount: 1_048_576), !chunk.isEmpty {
+      try streamChunksAutoreleased(from: sourceHandle) { chunk in
         size += UInt64(chunk.count)
         guard size <= RestoreImageHelper.maximumBytes else {
           throw ClosedEngineHandoffError.artifactSizeMismatch("restore-image")
@@ -352,7 +489,7 @@
         defer { try? snapshot.close() }
         var hasher = SHA256()
         var size: UInt64 = 0
-        while let chunk = try snapshot.read(upToCount: 4 * 1_048_576), !chunk.isEmpty {
+        try streamChunksAutoreleased(from: snapshot, chunkBytes: 4 * 1_048_576) { chunk in
           size += UInt64(chunk.count)
           hasher.update(data: chunk)
         }
@@ -390,9 +527,7 @@
       )
       var hasher = SHA256()
       var size: UInt64 = 0
-      while let chunk = try sourceHandle.read(upToCount: 1_048_576),
-        !chunk.isEmpty
-      {
+      try streamChunksAutoreleased(from: sourceHandle) { chunk in
         try destinationHandle.write(contentsOf: chunk)
         hasher.update(data: chunk)
         let (updatedSize, overflow) = size.addingReportingOverflow(

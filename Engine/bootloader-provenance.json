@@ -1,0 +1,300 @@
+{
+  "schema_version": 1,
+  "purpose": "Standalone non-Python bootloader, Recovery native layout, and restore-image decoder provenance",
+  "m1n1": {
+    "upstream_repository": "https://github.com/AsahiLinux/m1n1.git",
+    "upstream_commit": "06a4601a351ebfd1abb6abba9a44c34e40d94776",
+    "artwork_submodules": {
+      "m1n1/artwork": {
+        "repository": "https://github.com/AsahiLinux/artwork.git",
+        "commit": "80d14f8b6f485b310e305a84b4b806361518ddd1"
+      },
+      "artwork": {
+        "repository": "https://github.com/AsahiLinux/artwork.git",
+        "commit": "634948f40aea08fafde8f5fe8f4221c248a7df46"
+      }
+    },
+    "branding_overlay": [
+      {
+        "path": "Engine/overlay/m1n1/data/bootlogo_48.bin",
+        "destination": "m1n1/data/bootlogo_48.bin",
+        "size_bytes": 9216,
+        "sha256": "6668050653645711ad7523fe2abeb4cbe85a92c875f3eec754b6db23cea2191c"
+      },
+      {
+        "path": "Engine/overlay/m1n1/data/bootlogo_128.bin",
+        "destination": "m1n1/data/bootlogo_128.bin",
+        "size_bytes": 65536,
+        "sha256": "b19cb017645c7a9068ea0be9b6bb394131d7ca11b28093cf6caa1ffca74b0a4e"
+      },
+      {
+        "path": "Engine/overlay/m1n1/data/bootlogo_256.bin",
+        "destination": "m1n1/data/bootlogo_256.bin",
+        "size_bytes": 262144,
+        "sha256": "9c659b392aacfa31c62c638003d2257abfdbe17919b5c90cde4c4e62f87addab"
+      }
+    ],
+    "uefi_source": {
+      "filename": "uefi-only-20260810-asahi-7.1.6-1.zip",
+      "url": "https://cdn.asahilinux.org/os/uefi-only-20260810-asahi-7.1.6-1.zip",
+      "size_bytes": 1005310,
+      "sha256": "80e3826665ba92380c32fbab3a0f8e4b5e738941d4baecb7a3d91b1894e4f699",
+      "contents": [
+        "esp/m1n1/boot.bin"
+      ],
+      "firmware_copy_is_installer_managed": true
+    }
+  },
+  "aura_stage1": {
+    "upstream_reference": {
+      "repository": "https://github.com/aurora-silicon/aurora-installer",
+      "commit_prefix": "7be5339",
+      "license": "MIT"
+    },
+    "config_magic": "AURORA-S1-CFG01",
+    "stage1_payloads": {
+      "raw": "raw/aura-raw.bin",
+      "macho": "macho/aura-boot.macho"
+    },
+    "stage2_paths": {
+      "standard": "m1n1/boot.bin",
+      "confined": "m1n1/boot-ctxr.bin"
+    },
+    "execute_window_spec": {
+      "path": "scripts/stage1-execute-window.json",
+      "size_bytes": 864,
+      "sha256": "a38e28f1c270c7b5da483c9c714fba2ab02d415ffae746349794f819b988a583",
+      "chip_id_ranges": [
+        {
+          "family": "T81xx",
+          "first": "0x8130",
+          "last": "0x8fff"
+        },
+        {
+          "family": "T6xxx",
+          "first": "0x6040",
+          "last": "0x6fff"
+        }
+      ]
+    },
+    "swift_implementation": {
+      "path": "Recovery/Sources/Account/AuraStage1.swift",
+      "size_bytes": 30017,
+      "sha256": "ee10a629d2fc44a46ef750df683f4e9d32291e5dc815ba1435c0a3618512d03c"
+    }
+  },
+  "recovery_native_layout": {
+    "minimum_macos": "13.0",
+    "package_manifest": {
+      "path": "Recovery/Package.swift",
+      "size_bytes": 915,
+      "sha256": "a5d9e57fbe44e33a0aad95b151e036b19bfd88eca8fbdd0a15e29fb0486eb97d"
+    },
+    "build_script": {
+      "path": "Recovery/build-app.sh",
+      "size_bytes": 6991,
+      "sha256": "0a8e5521c2fa5a8de04738959131f38c6755443c252ec03e66ac7f50ec5aed0e"
+    },
+    "install_data_inventory": {
+      "path": "Recovery/Sources/Account/RecoveryInstallData.swift",
+      "size_bytes": 29410,
+      "sha256": "fad3e742bad1d68322b0bda9bb3bb196bcbb53ad6b6479150266d6f70ce540f1"
+    },
+    "native_authorization_dir": "Recovery/Native",
+    "native_authorization_files": [
+      {
+        "path": "Recovery/Native/Authorization.c",
+        "size_bytes": 13493,
+        "sha256": "8955d3074b468fb232a3d92ad3682a2354fb854d3028b56f5e2b444764d718c3"
+      },
+      {
+        "path": "Recovery/Native/Authorization.h",
+        "size_bytes": 582,
+        "sha256": "141523fafa4bacabcc5bd13a5b47d910632c36cc2a612d9901fd60fdadcb8e01"
+      },
+      {
+        "path": "Recovery/Native/account-command.c",
+        "size_bytes": 5025,
+        "sha256": "94282d55205c0811135b5989a6251a8ff6e0660f6da1464fe02781dac22d378f"
+      },
+      {
+        "path": "Recovery/Native/account-command.h",
+        "size_bytes": 454,
+        "sha256": "456b72663e289fbf17dddbe7a77dce74fe3b80d07f8bf1146f2a1494b89b23ad"
+      },
+      {
+        "path": "Recovery/Native/volume-bootable.c",
+        "size_bytes": 2483,
+        "sha256": "f9eca95df067849710d9c057363a0feb6c90805ece5ac450a19cc07112f9a6da"
+      },
+      {
+        "path": "Recovery/Native/volume-bootable.h",
+        "size_bytes": 463,
+        "sha256": "dcc672ac52e6d0c038e5fe5818dc04f00f52a3f6ed60b15a4cddf30ae5da63ef"
+      }
+    ],
+    "forbidden_account_core_imports": [
+      "SwiftUI",
+      "Combine",
+      "CryptoKit",
+      "CryptoTokenKit"
+    ],
+    "bundle_layout": {
+      "identity_config": "Packaging/identity.conf",
+      "app_name_key": "INSTALLER_RECOVERY_APP_NAME",
+      "required_relative_files": [
+        "Contents/Info.plist",
+        "Contents/MacOS/OmarchyRecovery",
+        "Contents/Resources/en.lproj/InfoPlist.strings"
+      ]
+    }
+  },
+  "restore_image_decoder": {
+    "source": {
+      "repository": "https://github.com/aurora-silicon/omarchy-mac",
+      "commit": "711594174a95c79deb8a720857d98aea7fc05a6c",
+      "path": "Engine/RestoreImage",
+      "build_record": "RestoreImage/build-record.json"
+    },
+    "reference_repository": "https://github.com/erykwieliczko/macos-firmware-extract",
+    "reference_commit": "71b413af680edec1808a709cb7addfbde5c21cfc",
+    "target": "arm64-apple-macosx14.0",
+    "binary": {
+      "path": "Engine/RestoreImage/bin/omarchy-restore-image",
+      "size_bytes": 470648,
+      "sha256": "f443d4c4477b9d80800390d2398655c64406022754d4ab34cea577a8ffa0b64c"
+    },
+    "build_record": {
+      "path": "Engine/RestoreImage/build-record.json",
+      "size_bytes": 2018,
+      "sha256": "3b4d98cb85dd33337177c457098ecb1126b214f25054a790a3625a673adc7f00"
+    },
+    "verifier_script": {
+      "path": "Engine/verify-restore-image.py",
+      "size_bytes": 2586,
+      "sha256": "7bf10ac549a4773b0011b42e2f79b9d2181f1e0118fb3ff687f64f1c6a3e02ea"
+    },
+    "range_recipe_fixture": {
+      "path": "Engine/RestoreImage/Tests/RestoreImageCoreTests/Fixtures/j700-25G83-ranges.json",
+      "size_bytes": 40549,
+      "sha256": "595d5acf3c4bca51c5749fc45691a7873f9216e2527436be9101757aae472834"
+    },
+    "recipe_files": [
+      {
+        "path": "Engine/RestoreImage/LICENSE",
+        "size_bytes": 1108,
+        "sha256": "8e9f696e6a0191791608399c87a5c8430ae1fcdc79d66900ca6629c2177035d2"
+      },
+      {
+        "path": "Engine/RestoreImage/Package.swift",
+        "size_bytes": 522,
+        "sha256": "ba1323a131a50a5f9ed8277945925e0c7e7d06fb061aa0b995f2bd5a442a25ab"
+      },
+      {
+        "path": "Engine/RestoreImage/README.md",
+        "size_bytes": 4370,
+        "sha256": "bba7f8bc78148ca42a75669b446adc7e37444b91e9042b0d9fdfceafde6e1058"
+      },
+      {
+        "path": "Engine/RestoreImage/Reference/generate.sh",
+        "size_bytes": 536,
+        "sha256": "d85455258e4cc8d224bb3ed4e852ca17abdd9dc1bbee07cb270fc03c2d14a901"
+      },
+      {
+        "path": "Engine/RestoreImage/Reference/swift_aea_test.go",
+        "size_bytes": 4191,
+        "sha256": "dac6ea34f39695b24c2c4793f0d0b4a3753da38795fa0764aa1c0c646f55ffce"
+      },
+      {
+        "path": "Engine/RestoreImage/Reference/swift_vectors_test.go",
+        "size_bytes": 1754,
+        "sha256": "d8b9b8ff29d9e52c7515cbcf7e7c89999ca01e8d8f56624822f48024cd650445"
+      },
+      {
+        "path": "Engine/RestoreImage/Sources/RestoreImageCLI/CLI.swift",
+        "size_bytes": 1798,
+        "sha256": "7cc39d3c2f0578354a8a94fe51b35d8be364551879486893e5c2ebc5cd00fbb7"
+      },
+      {
+        "path": "Engine/RestoreImage/Sources/RestoreImageCore/Archive.swift",
+        "size_bytes": 6242,
+        "sha256": "f37788474aeec3654633a9cbb336d9c3558fd1325a4dc3ae0883257f7073449c"
+      },
+      {
+        "path": "Engine/RestoreImage/Sources/RestoreImageCore/Compression.swift",
+        "size_bytes": 8456,
+        "sha256": "b9473b3cfd034258cbbdb799117e9c3b6c8daa642e060f06703c85847660f069"
+      },
+      {
+        "path": "Engine/RestoreImage/Sources/RestoreImageCore/Ranges.swift",
+        "size_bytes": 9998,
+        "sha256": "c225fdc990ce61b40689f2e5f7661f68136b7dc7f11ae8023c09a60d83d4ed94"
+      },
+      {
+        "path": "Engine/RestoreImage/Sources/RestoreImageCore/Recipe.swift",
+        "size_bytes": 8937,
+        "sha256": "a011d4402d2bea61f2906259ae14dfdc5558ffadc1ab91ecd4316c4e0240327d"
+      },
+      {
+        "path": "Engine/RestoreImage/Sources/RestoreImageCore/Support.swift",
+        "size_bytes": 5681,
+        "sha256": "f4e0718c544c9db27388bc495bb000806d61a13d9f976fd94be619eb72241134"
+      },
+      {
+        "path": "Engine/RestoreImage/Sources/RestoreImageCore/Transport.swift",
+        "size_bytes": 4865,
+        "sha256": "fbc967ae059206b375fec4bb5ae72dec5ea8d069e67d08c2c8bc0c6682369d92"
+      },
+      {
+        "path": "Engine/RestoreImage/Sources/RestoreImageCore/WorkDirectory.swift",
+        "size_bytes": 3622,
+        "sha256": "45008e07ab13a7c03959aae7ed6ff49d4fc5068a63760f78c1de9dc8a810c6b8"
+      },
+      {
+        "path": "Engine/RestoreImage/Tests/RestoreImageCoreTests/Fixtures/go-aea.json",
+        "size_bytes": 36787,
+        "sha256": "de322e3a17ce1f08eb0827f86ef689838d6430fac93e2aa324db9bc448afadef"
+      },
+      {
+        "path": "Engine/RestoreImage/Tests/RestoreImageCoreTests/Fixtures/go-vectors.json",
+        "size_bytes": 17375,
+        "sha256": "c040d0be5eed89764837663636084ec38178cc206601210155fe9d751aa4af21"
+      },
+      {
+        "path": "Engine/RestoreImage/Tests/RestoreImageCoreTests/Fixtures/j700-25G83-ranges.json",
+        "size_bytes": 40549,
+        "sha256": "595d5acf3c4bca51c5749fc45691a7873f9216e2527436be9101757aae472834"
+      },
+      {
+        "path": "Engine/RestoreImage/Tests/RestoreImageCoreTests/RestoreImageTests.swift",
+        "size_bytes": 12054,
+        "sha256": "f5072556e2adbbdff56ed9fff434892546e6e7aa8ec2ca18d61a11eee5084cd3"
+      },
+      {
+        "path": "Engine/RestoreImage/Tests/RestoreImageCoreTests/TransportTests.swift",
+        "size_bytes": 6869,
+        "sha256": "ca4de61234555c54ec9e136e4984c98b4b2bd0c91edffe35873f9c8514f53e71"
+      },
+      {
+        "path": "Engine/RestoreImage/Tests/RestoreImageCoreTests/WorkspaceTests.swift",
+        "size_bytes": 3402,
+        "sha256": "2060926323a39822aabd33a5c14b511bda938177d02364802a1846cbe3375418"
+      },
+      {
+        "path": "Engine/RestoreImage/build-record.json",
+        "size_bytes": 2018,
+        "sha256": "3b4d98cb85dd33337177c457098ecb1126b214f25054a790a3625a673adc7f00"
+      },
+      {
+        "path": "Engine/RestoreImage/build.sh",
+        "size_bytes": 3730,
+        "sha256": "de28517738c69512dc066699ea24ea040b0e020f26204a847f6077b8a767f823"
+      },
+      {
+        "path": "Engine/verify-restore-image.py",
+        "size_bytes": 2586,
+        "sha256": "7bf10ac549a4773b0011b42e2f79b9d2181f1e0118fb3ff687f64f1c6a3e02ea"
+      }
+    ]
+  }
+}

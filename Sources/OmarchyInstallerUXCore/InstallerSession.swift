@@ -56,7 +56,9 @@
     }
     public private(set) var allocationNotice: String?
     public private(set) var shutdownMessage: String?
-    public private(set) var encryptLinuxDisk = true
+    /// Whether this build encrypts the Omarchy disk. Every build does, except
+    /// the private plain-install test profile, which never does. It is not a
+    /// choice the person makes.
     public let allowsEncryption: Bool
     public private(set) var prefetchState: PayloadPrefetchState = .verified
 
@@ -83,13 +85,52 @@
     public private(set) var isExecutionInProgress = false
     public var canInspect: Bool { !isBusy && !isExecuting && !hasExecutionStarted }
     public var canChangeChannel: Bool {
-      recoveryAccount == nil && canOpenRemoval
+      recoveryAccount == nil && canInspect && !isEditingSize && credentialSheet.context == nil
     }
     /// An installation waiting for its Recovery step can still be removed:
-    /// that is the one the person may want gone.
+    /// that is the one the person may want gone. So can one whose run failed
+    /// after it changed the disk; the plan itself still can't run again.
+    /// While startup is paused for active background work or an unverified
+    /// helper/resize state, Remove Omarchy stays disabled.
     public var canOpenRemoval: Bool {
-      canInspect && !isEditingSize && credentialSheet.context == nil
+      if case .unsupported(let failure) = phase,
+        failure.device?.activeWork != nil || failure.device?.workStateUnknown == true
+      {
+        return false
+      }
+      return (canInspect || failedRunMayBeRemoved) && !isEditingSize
+        && credentialSheet.context == nil
     }
+    private var failedRunMayBeRemoved: Bool {
+      guard case .failed = phase, engineExitedAfterStarting else { return false }
+      return hasExecutionStarted && !isBusy && !isExecuting
+    }
+    /// The helper reported the engine's own failure, so it has exited. Lost
+    /// connections never set this: the engine may still be running.
+    private var engineExitedAfterStarting = false
+    /// Recovery finished this installation; only the optional recovery
+    /// account was skipped, so it is installed rather than waiting.
+    public var recoveryAccountDeferred: Bool { recoveryAccount?.accountDeferred == true }
+    /// The skipped account was started in Recovery but its ownership was never
+    /// finalized, so Recovery resumes it rather than offering a new one.
+    /// Finalizing clears the deferral, so a finalized record that is still
+    /// deferred only follows an interruption between the two; it is treated
+    /// as not started.
+    public var recoveryAccountStarted: Bool {
+      guard recoveryAccountDeferred, let record = recoveryAccount?.record else { return false }
+      return record.phase != "finalized"
+    }
+    /// The person chose Installation → Set Up Recovery Password….
+    public private(set) var showsRecoveryAccountSetup = false
+    public var canSetUpRecoveryAccount: Bool {
+      guard case .existingInstallRefused = phase else { return false }
+      return recoveryAccountDeferred && !showsRecoveryAccountSetup && canOpenRemoval
+    }
+    public func setUpRecoveryAccount() {
+      guard canSetUpRecoveryAccount else { return }
+      showsRecoveryAccountSetup = true
+    }
+    public func cancelRecoveryAccountSetup() { showsRecoveryAccountSetup = false }
     public var canEditPlan: Bool {
       guard case .awaitingInstall = phase else { return false }
       return canInspect && credentialSheet.context == nil
@@ -114,7 +155,7 @@
     private var installStartedAt = Date()
     /// The last successfully inspected host, kept so a re-plan that surfaces
     /// an existing install can still name the Mac it refused.
-    private var lastHost: HostDisplay?
+    public private(set) var lastHost: HostDisplay?
     private var lastOmarchyBytes: UInt64?
     private var lastPrepared: (plan: PlanDisplay, update: AssetProgressUpdate)?
     /// The approved plan the engine refused before changing the disk, kept so
@@ -132,10 +173,8 @@
 
     public init(environment: any InstallerEnvironment, allowsEncryption: Bool = true) {
       self.allowsEncryption = allowsEncryption
-      encryptLinuxDisk = allowsEncryption
       self.environment = environment
       prefetchState = environment.payloadPrefetchRequired ? .idle : .verified
-      environment.setEncryptLinuxDisk(allowsEncryption)
     }
 
     // MARK: Derived state
@@ -221,7 +260,16 @@
       do {
         let host = try await environment.inspect()
         recoveryAccount = nil
-        if !host.existingInstalls.isEmpty {
+        if let activeWork = host.activeWork {
+          phase = .unsupported(PlainLanguage.activeWork(activeWork).on(host))
+        } else if host.workStateUnknownReason == .resizeProbeFailed {
+          phase = .unsupported(PlainLanguage.resizeStatusUnknown.on(host))
+        } else if host.workStateUnknown {
+          phase = .unsupported(PlainLanguage.workStateUnknown.on(host))
+        } else if let trapped = host.trappedContainer {
+          lastHost = host
+          phase = .unsupported(PlainLanguage.trappedContainer(trapped).on(host))
+        } else if !host.existingInstalls.isEmpty {
           // Refuse before anything is fetched: no catalog, no download.
           lastHost = host
           phase = .existingInstallRefused(host: host)
@@ -420,18 +468,6 @@
       phase = .planReview(plan, acknowledged: value)
     }
 
-    public func setEncryptLinuxDisk(_ value: Bool) {
-      guard allowsEncryption || !value else { return }
-      guard !isBusy && !isExecuting else { return }
-      switch phase {
-      case .planReview, .awaitingInstall:
-        encryptLinuxDisk = value
-        environment.setEncryptLinuxDisk(value)
-      default:
-        break
-      }
-    }
-
     public func approve() {
       guard !isBusy && !isExecuting && !isEditingSize,
         case .planReview(let plan, let acknowledged) = phase,
@@ -573,6 +609,8 @@
           return
         }
       }
+      // Every submission starts an engine that hasn't reported exiting yet.
+      engineExitedAfterStarting = false
 
       operationID = UUID()
       let currentOperation = operationID
@@ -616,9 +654,9 @@
         let completion = try await environment.execute(
           operation: context.kind,
           authorization: authorization,
-          encryptLinuxDisk: encryptLinuxDisk,
-          journal: { [weak self] chunk in
-            receivedJournal.append(chunk)
+          encryptLinuxDisk: allowsEncryption,
+          journalUpdate: { [weak self] update in
+            receivedJournal.append(update)
             Task { @MainActor in
               guard let self, self.operationID == currentOperation else { return }
               self.drainJournal(receivedJournal)
@@ -645,7 +683,7 @@
         return
       }
       retrySheet = .hidden
-      phase = .installing(journal.display(startedAt: installStartedAt))
+      phase = .installing(installProgressDisplay())
     }
 
     private func handleExecutionFailure(
@@ -719,15 +757,35 @@
       }
 
       if context.kind == .install,
-        case .engineFailed(let notice) = error as? EngineXPCSubmissionError,
-        notice.diskUnchanged
+        let submission = error as? EngineXPCSubmissionError
       {
-        // The helper derived this from the run's root-owned journal, not from
-        // engine output: no event, checkpoint or completion was recorded, so
-        // no disk mutation began. The latch may be released, as for rejected
-        // credentials; any new attempt still needs a new reviewed plan.
-        hasExecutionStarted = false
-        refusedPlan = plan
+        switch submission {
+        case .engineFailed(let notice) where notice.diskUnchanged:
+          // The helper derived this from the run's root-owned journal, not from
+          // engine output: no event, checkpoint or completion was recorded, so
+          // no disk mutation began. The latch may be released, as for rejected
+          // credentials; any new attempt still needs a new reviewed plan.
+          hasExecutionStarted = false
+          refusedPlan = plan
+        case .typedHelperError(let payload) where payload.diskUnchanged:
+          // Typed helper pre-mutation refusal (e.g., live layout/extent drift
+          // or catalog/import precheck rejection): the helper confirmed no disk
+          // mutation began, so release the latch for a fresh plan.
+          hasExecutionStarted = false
+          refusedPlan = plan
+        default:
+          break
+        }
+      }
+      if let submission = error as? EngineXPCSubmissionError {
+        switch submission {
+        case .engineFailed:
+          engineExitedAfterStarting = true
+        case .typedHelperError(let payload) where payload.category == .engineFailed:
+          engineExitedAfterStarting = true
+        default:
+          break
+        }
       }
       beginInstallingIfNeeded()
       recoveryRetryAvailable = RecoveryAuthorizationRetryPolicy.isEligible(
@@ -742,10 +800,13 @@
     }
 
     /// Retain the handoff even when another app rejects shutdown. A successful
-    /// Apple Event dispatch is not proof that macOS has shut down.
+    /// Apple Event dispatch is not proof that macOS has shut down. The
+    /// recovery account's setup steps shut down the same way.
     @discardableResult
     public func shutDown() -> Bool {
-      guard case .awaitingRecovery = phase else { return false }
+      var showsSteps = showsRecoveryAccountSetup
+      if case .awaitingRecovery = phase { showsSteps = true }
+      guard showsSteps else { return false }
       let accepted = environment.requestShutdown()
       shutdownMessage =
         isSimulation
@@ -798,6 +859,11 @@
         throw AccountSetupFailure("The Recovery target changed. Inspect the installation again.")
       }
       recoveryAccount = reply
+      // An installation that turns out to have skipped only the account keeps
+      // its steps, and any shutdown failure, on screen.
+      if case .existingInstallRefused = phase, reply.accountDeferred == true {
+        showsRecoveryAccountSetup = true
+      }
       return environment.requestShutdown()
     }
 
@@ -844,10 +910,8 @@
     }
 
     private func drainJournal(_ buffer: SessionJournalBuffer) {
-      for chunk in buffer.takeAll() { consumeJournal(chunk) }
-    }
-
-    private func consumeJournal(_ chunk: Data) {
+      let updates = buffer.takeAll()
+      guard !updates.isEmpty else { return }
       if credentialSheet.context?.isVerifying == true {
         // The helper accepted the credentials and the engine has started.
         beginInstallingIfNeeded()
@@ -855,8 +919,28 @@
       guard case .installing = phase else {
         return
       }
-      journal.consume(chunk)
-      phase = .installing(journal.display(startedAt: installStartedAt))
+      for update in updates {
+        journal.apply(update)
+      }
+      phase = .installing(installProgressDisplay())
+    }
+
+    private func installProgressDisplay() -> InstallProgressDisplay {
+      let base = journal.display(startedAt: installStartedAt)
+      guard isSimulation, base.isShrinkingMacOS, let simulated = environment.simulatedShrinkDisplay
+      else {
+        return base
+      }
+      return InstallProgressDisplay(
+        phaseTitle: base.phaseTitle,
+        stageFractions: base.stageFractions,
+        feed: base.feed,
+        degraded: base.degraded,
+        startedAt: base.startedAt,
+        isShrinkingMacOS: base.isShrinkingMacOS,
+        shrinkStartedAt: base.shrinkStartedAt?.addingTimeInterval(-simulated.initialElapsed),
+        simulatedShrinkDisplay: simulated
+      )
     }
 
     private var approvedPlan: PlanDisplay? {
@@ -952,6 +1036,7 @@
     private func resetForInspection() {
       environment.discardApproval()
       isEditingSize = false
+      showsRecoveryAccountSetup = false
       shutdownMessage = nil
       allocationNotice = nil
       stagingProgress = [:]
@@ -962,8 +1047,6 @@
       isExecuting = false
       lastHost = nil
       refusedPlan = nil
-      encryptLinuxDisk = allowsEncryption
-      environment.setEncryptLinuxDisk(allowsEncryption)
       stopPrefetch()
     }
 
@@ -989,12 +1072,12 @@
   /// Draining at completion preserves the final checkpoint before the reply.
   private final class SessionJournalBuffer: @unchecked Sendable {
     private let lock = NSLock()
-    private var chunks: [Data] = []
-    func append(_ chunk: Data) { lock.withLock { chunks.append(chunk) } }
-    func takeAll() -> [Data] {
+    private var updates: [LiveInstallJournalUpdate] = []
+    func append(_ update: LiveInstallJournalUpdate) { lock.withLock { updates.append(update) } }
+    func takeAll() -> [LiveInstallJournalUpdate] {
       lock.withLock {
-        defer { chunks.removeAll(keepingCapacity: true) }
-        return chunks
+        defer { updates.removeAll(keepingCapacity: true) }
+        return updates
       }
     }
   }

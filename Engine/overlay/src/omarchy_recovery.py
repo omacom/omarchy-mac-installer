@@ -25,9 +25,20 @@ INSTALL_DATA_DIRECTORY = "Aurora/Recovery/InstallData"
 PAYLOAD_DIRECTORY = "aurora/recovery"
 MANIFEST_NAME = "omarchy-recovery-app.json"
 STAGE2_PATH = "m1n1/boot.bin"
+# What Recovery enrolls and which Stage 2 the enrolled Stage 1 loads, by boot
+# mode. "macho" is aura's Mach-O Stage 1 for an execute-window chip (M4 and
+# later), which Recovery pads for the window and enrolls with --compress; it
+# loads the confined Stage 2. As aurora-installer's AuraBootMode (7be5339, MIT).
+BOOT_MODES = {
+    "raw": {"stage1": "raw/aura-raw.bin", "stage2Path": STAGE2_PATH},
+    "macho": {"stage1": "macho/aura-boot.macho", "stage2Path": "m1n1/boot-ctxr.bin"},
+}
 VENDOR_FIRMWARE = ("vendorfw/firmware.tar", "vendorfw/firmware.cpio", "vendorfw/manifest.txt")
 OPTIONAL_VENDOR_FIRMWARE = "vendorfw/u-boot/asmedia/asm2214a-apple.bin"
 UUID_PATTERN = re.compile(r"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}\Z")
+# macOS stores extended attributes (e.g. com.apple.provenance, which it adds to
+# every file the engine writes) as "._<name>" AppleDouble files on FAT.
+APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
 
 
 class RecoveryError(ValueError):
@@ -71,8 +82,53 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def is_appledouble_sidecar(path):
+    """True only for a real AppleDouble file whose companion entry exists.
+
+    Any other "._" file, or one without the AppleDouble header, stays in the
+    inventory and so still fails the manifest comparison.
+    """
+    path = Path(path)
+    if not path.name.startswith("._") or len(path.name) <= 2:
+        return False
+    if path.is_symlink() or not path.is_file():
+        return False
+    # "._." holds the attributes of its own directory (FAT volume roots).
+    if path.name == "._.":
+        companion = path.parent
+    elif path.name == "._..":
+        return False
+    else:
+        companion = path.with_name(path.name[2:])
+    if not os.path.lexists(companion):
+        return False
+    try:
+        with path.open("rb") as stream:
+            return stream.read(len(APPLEDOUBLE_MAGIC)) == APPLEDOUBLE_MAGIC
+    except OSError:
+        return False
+
+
+def remove_appledouble_sidecars(root):
+    """Delete macOS's AppleDouble files from a FAT tree (os.walk never follows links).
+
+    They only carry extended attributes such as com.apple.provenance, which
+    FAT can't store; nothing that boots from the ESP reads them.
+    """
+    for directory, _, files in os.walk(root):
+        for name in files:
+            path = Path(directory) / name
+            if is_appledouble_sidecar(path):
+                path.unlink()
+
+
+def _ignore_appledouble(directory, names):
+    return {name for name in names if is_appledouble_sidecar(Path(directory) / name)}
+
+
 def app_inventory(app):
-    """Byte inventory, independent of FAT's synthesized permission bits."""
+    """Byte inventory, independent of FAT's synthesized permission bits and
+    the AppleDouble metadata files macOS writes beside each file on FAT."""
     app = Path(app)
     if not app.is_dir() or app.is_symlink():
         raise RecoveryError("native Recovery app template is missing")
@@ -80,6 +136,8 @@ def app_inventory(app):
     for path in sorted(app.rglob("*")):
         if path.is_symlink() or not (path.is_file() or path.is_dir()):
             raise RecoveryError("native Recovery app contains a non-regular entry")
+        if is_appledouble_sidecar(path):
+            continue
         if path.is_file():
             data = path.read_bytes()
             files[path.relative_to(app).as_posix()] = {
@@ -185,7 +243,10 @@ def source_bootstrap(dutil, source_os, authorized_owner=None, target_group=None)
                  "sourceGroupUUID": source_group, "ownerUUIDs": [selected]}
 
 
-def target_config(installer, esp_uuid, esp_root, source_os=None, authorized_owner=None, expected_bootstrap=None):
+def target_config(installer, esp_uuid, esp_root, source_os=None, authorized_owner=None, expected_bootstrap=None,
+                  boot_mode="raw"):
+    if boot_mode not in BOOT_MODES:
+        raise RecoveryError("unknown Recovery boot mode")
     osi = installer.osi
     system = Path(osi.system)
     info = installer.dutil.get("info", "-plist", str(system))
@@ -211,7 +272,7 @@ def target_config(installer, esp_uuid, esp_root, source_os=None, authorized_owne
     return {
         "schema": 2, "volumeName": name, "systemUUID": identifier(info.get("VolumeUUID")),
         "groupUUID": group, "prebootUUID": preboot_uuid, "espUUID": esp_uuid,
-        "bootMode": "raw", "stage2Path": STAGE2_PATH, "bootstrap": bootstrap,
+        "bootMode": boot_mode, "stage2Path": BOOT_MODES[boot_mode]["stage2Path"], "bootstrap": bootstrap,
         "allowCustomBootArguments": getattr(getattr(installer, "sysinfo", None), "device_class", "") == "j700ap",
     }
 
@@ -310,7 +371,7 @@ def _payload(path, maximum=256 << 20):
 
 def stage(installer, esp_uuid, esp_root, app_source=None,
           manifest_path=None, run=subprocess.run, source_os=None,
-          requirement=None, authorized_owner=None, expected_bootstrap=None):
+          requirement=None, authorized_owner=None, expected_bootstrap=None, boot_mode="raw"):
     """Called after OS/ESP installation and common stage-1 target patching.
 
     Preserve upstream's Finish Installation resource paths for resume checks;
@@ -321,11 +382,13 @@ def stage(installer, esp_uuid, esp_root, app_source=None,
     app_source = Path(app_source) if app_source is not None else template_root / APP_NAME
     manifest_path = Path(manifest_path) if manifest_path is not None else template_root / MANIFEST_NAME
     template = validate_source(app_source, manifest_path, run, requirement=requirement)
-    config = target_config(installer, esp_uuid, esp_root, source_os, authorized_owner, expected_bootstrap)
+    config = target_config(installer, esp_uuid, esp_root, source_os, authorized_owner, expected_bootstrap,
+                           boot_mode)
+    mode = BOOT_MODES[boot_mode]
     system = Path(installer.osi.system)
     esp_root = Path(esp_root)
     stage1 = _payload(installer.boot_obj_path)
-    stage2 = _payload(esp_root / STAGE2_PATH)
+    stage2 = _payload(esp_root / mode["stage2Path"])
     # Copy only this installation's finalized package. Never put these
     # per-device inputs in the distributable application template.
     firmware = {
@@ -354,11 +417,13 @@ def stage(installer, esp_uuid, esp_root, app_source=None,
         'resources=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
         'exec "$resources/../../../Omarchy Installer.app/Contents/MacOS/OmarchyRecovery" "$@"\n'
     )
-    files = {"raw/aura-raw.bin": stage1, "raw/boot.bin": stage2, **firmware}
+    # Recovery keeps the Stage 2 under one name in both modes; espPath says
+    # where it goes.
+    files = {mode["stage1"]: stage1, "raw/boot.bin": stage2, **firmware}
     install_data = _install_data_root(system)
     payload_manifest = {
-        "schema": 2, "defaultMode": "raw", "nestedVirtualization": False,
-        "modes": {"raw": {"espPath": STAGE2_PATH}},
+        "schema": 2, "defaultMode": boot_mode, "nestedVirtualization": False,
+        "modes": {boot_mode: {"espPath": mode["stage2Path"]}},
         "vendorFirmware": sorted(firmware),
         "files": {name: {"sha256": digest(data), "bytes": len(data)} for name, data in files.items()},
     }
@@ -389,7 +454,7 @@ def stage(installer, esp_uuid, esp_root, app_source=None,
         with tempfile.TemporaryDirectory(prefix=".omarchy-recovery-stage-", dir=system) as temporary:
             app = Path(temporary) / APP_NAME
             if not destination.exists():
-                shutil.copytree(app_source, app)
+                shutil.copytree(app_source, app, ignore=_ignore_appledouble)
                 (app / "Contents/MacOS/OmarchyRecovery").chmod(0o755)
                 _verify_staged_app(app, template, run)
                 _flush_tree(app)

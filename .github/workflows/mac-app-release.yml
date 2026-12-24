@@ -78,7 +78,6 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
-          RUN_NUMBER: ${{ github.run_number }}
           DRY_RUN: ${{ inputs.dry-run }}
           SIGNING: ${{ inputs.signing }}
           VERSION: ${{ inputs.version }}
@@ -161,6 +160,9 @@ jobs:
           if [[ $STAND_IN == true ]]; then
             # Dry run only (plan enforces it): a throwaway key nobody holds.
             head -c 32 /dev/urandom >"$release/trust-root.ed25519.pub"
+            # Keep the ephemeral checkout's Release key in sync so the compiled
+            # helper pins the exact same dry-run stand-in key as the app bundle.
+            cp "$release/trust-root.ed25519.pub" Release/trust-root.ed25519.pub
             echo "::warning::Dry run with a stand-in catalog trust root, not Release/trust-root.ed25519.pub"
           else
             cp Release/trust-root.ed25519.pub "$release/"

@@ -1,10 +1,36 @@
+import Darwin
 import Foundation
 import RecoveryAccountCore
 
-// Opt-in native-account qualification on a disposable APFS image. This tool
-// is not packaged in either installer. Refuse real/internal physical stores.
+// Opt-in native-account qualification on a disposable APFS image, plus the
+// native Swift Recovery app inventory generator used by Recovery/build-app.sh.
+// This tool is not packaged in either installer. Refuse real/internal physical stores.
 @main struct Qualification {
   static func main() throws {
+    if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "--app-inventory" {
+      guard CommandLine.arguments.count == 4 else {
+        fputs(
+          "usage: RecoveryAccountQualification --app-inventory <app-path> <output-json>\n",
+          stderr
+        )
+        exit(2)
+      }
+      do {
+        let appArg = CommandLine.arguments[2]
+        let outputArg = CommandLine.arguments[3]
+        guard !appArg.isEmpty, !outputArg.isEmpty, !outputArg.hasSuffix("/") else {
+          throw AccountSetupFailure("Recovery inventory CLI paths are invalid")
+        }
+        try RecoveryInstallData.writeAppInventory(
+          appURL: URL(fileURLWithPath: appArg, isDirectory: true),
+          outputURL: URL(fileURLWithPath: outputArg, isDirectory: false)
+        )
+        return
+      } catch {
+        fputs("RecoveryAccountQualification: \(error)\n", stderr)
+        exit(1)
+      }
+    }
     guard CommandLine.arguments.count == 5 else {
       fatalError("systemUUID dataUUID groupUUID prebootUUID")
     }

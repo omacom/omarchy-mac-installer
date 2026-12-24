@@ -5,9 +5,99 @@ MODE="${1:?preview or recovery}"
 OUT="${2:-build}"
 [[ "$MODE" == "preview" || "$MODE" == "recovery" ]] || exit 2
 export OMARCHY_RECOVERY_BUILD="$MODE"
+
+# Validate $OUT, its ancestors, $APP, and pre-existing build outputs BEFORE any write, mkdir, or codesign.
+script_dir_x="$(pwd -P && printf x)" || exit 1
+script_dir=${script_dir_x%$'\nx'}
+if [[ -z "$OUT" || "$OUT" == *$'\n'* ]]; then
+  echo 'Recovery output path is invalid' >&2
+  exit 1
+fi
+if [[ "$OUT" == /* ]]; then
+  logical_out="$OUT"
+else
+  logical_out="$script_dir/$OUT"
+fi
+
+check_no_non_system_symlinks() {
+  local target="$1"
+  local cur=""
+  local part=""
+  local -a parts=()
+  IFS='/' read -r -a parts <<< "${target#/}"
+  for part in "${parts[@]}"; do
+    if [[ -z "$part" || "$part" == "." ]]; then
+      continue
+    fi
+    if [[ "$part" == ".." ]]; then
+      echo "Recovery output path must not contain .. segments: $target" >&2
+      exit 1
+    fi
+    cur="$cur/$part"
+    if [[ -L "$cur" ]]; then
+      case "$cur" in
+        /tmp | /var | /etc)
+          ;;
+        *)
+          echo "Recovery build path must not traverse a symbolic link: $cur" >&2
+          exit 1
+          ;;
+      esac
+    elif [[ -e "$cur" && ! -d "$cur" ]]; then
+      echo "Recovery build directory component is not a directory: $cur" >&2
+      exit 1
+    fi
+  done
+}
+
+check_directory_slot() {
+  local path="$1"
+  if [[ -L "$path" ]]; then
+    echo "Recovery build directory must not be a symbolic link: $path" >&2
+    exit 1
+  fi
+  if [[ -e "$path" && ! -d "$path" ]]; then
+    echo "Recovery build directory path is not a directory: $path" >&2
+    exit 1
+  fi
+}
+
+check_regular_file_slot() {
+  local path="$1"
+  if [[ -L "$path" ]]; then
+    echo "Recovery build output file must not be a symbolic link: $path" >&2
+    exit 1
+  fi
+  if [[ -e "$path" && ! -f "$path" ]]; then
+    echo "Recovery build output path is not a regular file: $path" >&2
+    exit 1
+  fi
+}
+
+check_no_non_system_symlinks "$logical_out"
+check_directory_slot "$OUT"
 APP="$OUT/Omarchy Installer.app"
+logical_app="$logical_out/Omarchy Installer.app"
+for dir_slot in \
+  "$logical_out" \
+  "$logical_app" \
+  "$logical_app/Contents" \
+  "$logical_app/Contents/MacOS" \
+  "$logical_app/Contents/Resources" \
+  "$logical_app/Contents/Resources/en.lproj" \
+  "$logical_out/checks"; do
+  check_directory_slot "$dir_slot"
+done
+for file_slot in \
+  "$logical_app/Contents/Info.plist" \
+  "$logical_app/Contents/MacOS/OmarchyRecovery" \
+  "$logical_app/Contents/Resources/en.lproj/InfoPlist.strings" \
+  "$logical_out/bundle-lookup-check" \
+  "$logical_out/omarchy-recovery-app.json"; do
+  check_regular_file_slot "$file_slot"
+done
+
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp Resources/OmarchyVolumeIcon.png "$APP/Contents/Resources/OmarchyVolumeIcon.png"
 mkdir -p "$APP/Contents/Resources/en.lproj"
 cp Resources/en.lproj/InfoPlist.strings "$APP/Contents/Resources/en.lproj/InfoPlist.strings"
 # Build the standalone Recovery target with XcodeBuildMCP before packaging.
@@ -53,6 +143,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>org.aurorasilicon.omarchy.recovery.$MODE</string>
 <key>OmarchyRecoveryBuildMode</key><string>$MODE</string>
 <key>OmarchyRecoveryDataLayout</key><string>external-install-data-v1</string>
+<key>OmarchyRecoveryBootModes</key><array><string>raw</string><string>macho-standard</string><string>macho</string></array>
 <key>CFBundleName</key><string>Omarchy Installer</string>
 <key>CFBundleDisplayName</key><string>Omarchy Installer</string>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
@@ -67,12 +158,28 @@ codesign --verify --deep --strict "$APP"
 xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation Tests/BundleLookupCheck.m -o "$OUT/bundle-lookup-check"
 "$OUT/bundle-lookup-check" "$(cd "$APP" && pwd)"
 if [[ "$MODE" == "recovery" ]]; then
-  PYTHONPATH=../Engine/overlay/src python3 - "$APP" "$OUT/omarchy-recovery-app.json" <<'PY'
-import json
-from pathlib import Path
-import sys
-from omarchy_recovery import app_inventory
-Path(sys.argv[2]).write_text(json.dumps(app_inventory(Path(sys.argv[1])), sort_keys=True, indent=2) + "\n")
-PY
+  if [[ -L "$OUT" || ! -d "$OUT" || -L "$APP" || ! -d "$APP" ]]; then
+    echo 'Recovery app bundle or output directory is missing or a symbolic link' >&2
+    exit 1
+  fi
+  abs_out_dir_x="$(cd -- "$OUT" && pwd -P && printf x)" || exit 1
+  abs_out_dir=${abs_out_dir_x%$'\nx'}
+  abs_app="$abs_out_dir/Omarchy Installer.app"
+  abs_out="$abs_out_dir/omarchy-recovery-app.json"
+  if [[ -L "$abs_app" || ! -d "$abs_app" ]]; then
+    echo 'Recovery app bundle must not be a symbolic link' >&2
+    exit 1
+  fi
+  check_regular_file_slot "$abs_out"
+  if [[ -e "$abs_out" ]]; then
+    rm -f -- "$abs_out"
+  fi
+  build_jobs="${OMARCHY_BUILD_JOBS:-10}"
+  xcrun swift run --package-path .. --jobs "$build_jobs" RecoveryAccountQualification \
+    --app-inventory "$abs_app" "$abs_out"
+  if [[ -L "$abs_out" || ! -f "$abs_out" || ! -s "$abs_out" ]]; then
+    echo 'Recovery app inventory output is missing or empty' >&2
+    exit 1
+  fi
 fi
 printf 'Built %s\n' "$APP"

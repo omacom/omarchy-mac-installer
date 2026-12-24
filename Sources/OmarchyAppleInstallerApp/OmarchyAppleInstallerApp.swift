@@ -154,16 +154,27 @@ struct OmarchyAppleInstallerApp: App {
           }, onClose: { showsRemoval = false }, onRequiresReview: { removalNeedsReview = true },
           simulationScenario: previewRemovalScenario)
       }
+      #if DEBUG
+        .task {
+          guard isSimulation,
+            ProcessInfo.processInfo.arguments.contains("--simulate-removal")
+          else { return }
+          try? await Task.sleep(for: .milliseconds(350))
+          showsRemoval = true
+        }
+      #endif
       .preferredColorScheme(previewColorScheme)
-      .frame(minWidth: 640)
+      .frame(minWidth: 700, maxWidth: .infinity, minHeight: 450, maxHeight: .infinity)
+      .ignoresSafeArea(.container, edges: .top)
       .omarchyTypography()
       .tint(OmarchyTheme.accent)
       // The window itself takes the theme colour, title bar included, so the
       // translucent system title bar never tints from the wallpaper behind.
       .containerBackground(OmarchyTheme.window, for: .window)
     }
-    .defaultSize(width: 780, height: 600)
-    .windowResizability(.contentSize)
+    .defaultSize(width: 760, height: 500)
+    .restorationBehavior(.disabled)
+    .windowResizability(.contentMinSize)
     .windowStyle(.hiddenTitleBar)
     .commands {
       #if DEBUG
@@ -202,6 +213,14 @@ struct OmarchyAppleInstallerApp: App {
       CommandMenu("Installation") {
         Button("Remove Omarchy…") { showsRemoval = true }
           .disabled(removalNeedsReview || showsRemoval || liveSession?.canOpenRemoval != true)
+        if liveSession?.recoveryAccountDeferred == true {
+          Button(
+            liveSession?.recoveryAccountStarted == true
+              ? PlainLanguage.finishRecoveryAccount : PlainLanguage.setUpRecoveryAccount
+          ) { liveSession?.setUpRecoveryAccount() }
+          .disabled(
+            removalNeedsReview || showsRemoval || liveSession?.canSetUpRecoveryAccount != true)
+        }
       }
       if InstallerBuildProfile.current.showsReleaseChannels {
         CommandMenu(PlainLanguage.channelMenuTitle) {

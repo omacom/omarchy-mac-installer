@@ -33,9 +33,9 @@ class FakeOSInstaller:
     def partition_disk(self, name, size):
         self.calls.append(("partition_disk", name, size))
         self.part_info = [
-            SimpleNamespace(name="disk0s5", uuid="EFI-UUID", size=500 * 1024**2),
-            SimpleNamespace(name="disk0s6", uuid="BOOT-UUID", size=2 * GIB),
-            SimpleNamespace(name="disk0s7", uuid="ROOT-UUID", size=32 * GIB),
+            SimpleNamespace(name="disk0s5", uuid="EFI-UUID", offset=10 * GIB, size=500 * 1024**2),
+            SimpleNamespace(name="disk0s6", uuid="BOOT-UUID", offset=11 * GIB, size=2 * GIB),
+            SimpleNamespace(name="disk0s7", uuid="ROOT-UUID", offset=13 * GIB, size=32 * GIB),
         ]
         self.efi_part = self.part_info[0]
 
@@ -89,6 +89,10 @@ class FakeStubInstaller:
         image.parent.mkdir(parents=True, exist_ok=True)
         image.write_bytes(b"plain recovery image")
 
+    def collect_installer_data(self, path):
+        self.calls.append(("collect_installer_data", path))
+        Path(path, "stub_info.json").write_text(json.dumps({"vgid": self.osi.vgid}))
+
     def prepare_for_bless(self):
         self.calls.append(("prepare_for_bless",))
 
@@ -110,6 +114,8 @@ sys.path.insert(
     str(Path(__file__).resolve().parents[1] / "src"),
 )
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from macho_fixture import macho_stage1  # noqa: E402
 import omarchy_apple_aea  # noqa: E402
 from omarchy_asahi import (  # noqa: E402
     _collect_neo_radios,
@@ -119,8 +125,13 @@ from omarchy_asahi import (  # noqa: E402
     AsahiInPlaceRepairAdapter,
     AsahiStage1Adapter,
     OmarchyOSInstaller,
+    MAX_CONFINED_STAGE2_BYTES,
+    ConfinedStage1,
+    board_stage1,
+    confined_stage1,
     esp_board_layout,
     fill_aurora_stage1,
+    fill_macho_stage1,
     install_board_stage1,
     install_esp_board_layout,
     stub_installer,
@@ -259,6 +270,7 @@ class AsahiStage1AdapterTests(unittest.TestCase):
             "manifest_path": adapter.recovery_manifest,
             "requirement": adapter.recovery_requirement, "authorized_owner": "mina",
             "expected_bootstrap": {"ownerUUIDs": ["original owner"]},
+            "boot_mode": "raw",
         })
 
     def test_image_native_template_wins_over_installer_template(self):
@@ -283,6 +295,95 @@ class AsahiStage1AdapterTests(unittest.TestCase):
             adapter.install_stub_and_esp(self.plan)
         self.assertIsNone(stage.call_args.kwargs["app_source"])
         self.assertIsNone(stage.call_args.kwargs["manifest_path"])
+
+    def test_removal_records_precede_recovery_staging(self):
+        import omarchy_recovery
+        metadata = self._target_metadata()
+        metadata["recovery_gui"] = "omarchy-native-v1"
+        self._write_metadata([metadata])
+        installer = FakeInstaller(FakeDiskUtil([[self.free]]))
+        adapter = self._adapter(installer)
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"):
+            adapter.preflight(self.plan)
+        adapter.prepare_target(self.plan)
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as esp_asahi:
+            adapter.osins.idata_targets = [esp_asahi]
+            previous = os.getcwd()
+            os.chdir(work)
+            try:
+                Path("installer.log").write_text("New partition: before staging\n")
+                with patch("omarchy_asahi.omarchy_recovery.stage") as stage:
+                    stage.side_effect = omarchy_recovery.RecoveryError("staging failed")
+                    with self.assertRaises(omarchy_recovery.RecoveryError):
+                        adapter.install_stub_and_esp(self.plan)
+                    self.assertEqual(
+                        json.loads(Path(esp_asahi, "stub_info.json").read_text()),
+                        {"vgid": installer.ins.osi.vgid})
+                    self.assertEqual(Path(esp_asahi, "installer.log").read_text(),
+                                     "New partition: before staging\n")
+
+                    # A successful staging refreshes the log with its own lines.
+                    stage.side_effect = None
+                    Path("installer.log").write_text("New partition: after staging\n")
+                    adapter.install_stub_and_esp(self.plan)
+                    self.assertEqual(Path(esp_asahi, "installer.log").read_text(),
+                                     "New partition: after staging\n")
+                    self.assertEqual(sorted(os.listdir(esp_asahi)),
+                                     ["installer.log", "stub_info.json"])
+            finally:
+                os.chdir(previous)
+
+    def test_partition_receipt_precedes_every_payload_write(self):
+        installer = FakeInstaller(FakeDiskUtil([[self.free]]))
+        adapter = self._adapter(installer)
+        adapter.preflight(self.plan)
+        adapter.prepare_target(self.plan)
+        receipts = []
+        adapter.bind_receipts(lambda name, data: receipts.append((name, json.loads(data))))
+        with patch.object(adapter.osins, "install", side_effect=OSError("download failed")):
+            with self.assertRaisesRegex(OSError, "download failed"):
+                adapter.install_stub_and_esp(self.plan)
+        stub = adapter.target_part
+        self.assertEqual(receipts, [("partitions", {
+            "plan_digest": self.plan.plan_digest,
+            "partitions": [
+                {"uuid": stub.uuid.upper(), "offset_bytes": stub.offset, "size_bytes": stub.size},
+                {"uuid": "EFI-UUID", "offset_bytes": 10 * GIB, "size_bytes": 500 * 1024**2},
+                {"uuid": "BOOT-UUID", "offset_bytes": 11 * GIB, "size_bytes": 2 * GIB},
+                {"uuid": "ROOT-UUID", "offset_bytes": 13 * GIB, "size_bytes": 32 * GIB},
+            ],
+        })])
+
+    def test_esp_appledouble_sidecars_are_removed_before_staging(self):
+        import omarchy_recovery
+        metadata = self._target_metadata()
+        metadata["recovery_gui"] = "omarchy-native-v1"
+        self._write_metadata([metadata])
+        installer = FakeInstaller(FakeDiskUtil([[self.free]]))
+        adapter = self._adapter(installer)
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"):
+            adapter.preflight(self.plan)
+        adapter.prepare_target(self.plan)
+        esp = Path(installer.dutil.mount("disk0s5"))
+        sidecar = omarchy_recovery.APPLEDOUBLE_MAGIC.ljust(4096, b"\0")
+        seen = []
+
+        def stage(*args, **kwargs):
+            seen.extend(p.name for p in esp.rglob("._*"))
+
+        def install(_):
+            (esp / "m1n1").mkdir(exist_ok=True)
+            (esp / "m1n1/boot.bin").write_bytes(b"m1n1")
+            (esp / "m1n1/._boot.bin").write_bytes(sidecar)
+            (esp / "._m1n1").write_bytes(sidecar)
+            (esp / "._unrelated").write_bytes(b"not appledouble")
+
+        with patch.object(adapter.osins, "install", side_effect=install), patch(
+            "omarchy_asahi.omarchy_recovery.stage", side_effect=stage
+        ), patch.object(adapter, "_installed_evidence", return_value=b"{}"):
+            adapter.install_stub_and_esp(self.plan)
+        self.assertEqual(seen, ["._unrelated"])
+        self.assertEqual(sorted(p.name for p in esp.rglob("._*")), ["._unrelated"])
 
     def test_invalid_helper_template_or_source_owner_stops_before_disk_calls(self):
         import omarchy_recovery
@@ -737,6 +838,694 @@ class AsahiStage1AdapterTests(unittest.TestCase):
         )
         self.assertEqual(dutil.add_calls[0][0], "disk0s3")
 
+    def test_preflight_stage_runs_validation_once_and_hands_off_to_prepare_target(self):
+        source = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+        )
+        resized_free = FakePart(
+            "disk0s3",
+            offset=421 * GIB,
+            size=80 * GIB,
+            free=True,
+            part_type="Free space",
+        )
+        plan = SimpleNamespace(
+            **{
+                **self.plan.__dict__,
+                "candidate_kind": "resize",
+                "source_identifier": "disk0s2",
+                "offset_bytes": resized_free.offset,
+                "minimum_container_bytes": 320 * GIB,
+            }
+        )
+        dutil = FakeDiskUtil([[source], [source], [resized_free]])
+        installer = FakeInstaller(dutil)
+        adapter = self._adapter(installer)
+
+        adapter.preflight(plan)
+        adapter.preflight_stage("prepare_target", plan)
+        # check_cur_os() can invoke `diskutil apfs updatePreboot` (a Preboot
+        # mutation), so it must NOT run before apfs_preparation_started.
+        self.assertEqual(installer.check_cur_os_calls, 0)
+        self.assertEqual(dutil.round, 1)
+        self.assertEqual(dutil.resize_calls, [])
+        self.assertEqual(dutil.add_calls, [])
+
+        adapter.prepare_target(plan)
+        self.assertEqual(installer.check_cur_os_calls, 1)
+        # Fresh live refresh right after check_cur_os() before resizeContainer,
+        # plus post-resize refresh before addPartition.
+        self.assertEqual(dutil.round, 3)
+        self.assertEqual(dutil.resize_calls, [("disk0s2", 420 * GIB)])
+        self.assertEqual(dutil.add_calls[0][0], "disk0s3")
+
+        # Missing primary macOS fails read-only inside preflight_stage.
+        missing_os_installer = FakeInstaller(FakeDiskUtil([[source]]))
+        missing_os_installer.cur_os = None
+        missing_adapter = self._adapter(missing_os_installer)
+        missing_adapter.preflight(plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "unable to determine primary macOS",
+        ):
+            missing_adapter.preflight_stage("prepare_target", plan)
+        self.assertEqual(missing_os_installer.check_cur_os_calls, 0)
+
+    def test_unconditional_double_shrink_guard_rejects_already_shrunk_source(self):
+        # Source was already shrunk by 80 GiB (500 GiB -> 420 GiB), so
+        # source.offset + source.size - plan.length_bytes != plan.offset_bytes.
+        already_shrunk = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=420 * GIB,
+            free=False,
+        )
+        plan = SimpleNamespace(
+            **{
+                **self.plan.__dict__,
+                "candidate_kind": "resize",
+                "source_identifier": "disk0s2",
+                "offset_bytes": 421 * GIB,
+                "minimum_container_bytes": 320 * GIB,
+            }
+        )
+        dutil = FakeDiskUtil([[already_shrunk]])
+        adapter = self._adapter(FakeInstaller(dutil))
+        adapter.preflight(plan)
+
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved source geometry changed",
+        ):
+            adapter.preflight_stage("prepare_target", plan)
+        self.assertEqual(dutil.resize_calls, [])
+
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved source geometry changed",
+        ):
+            adapter.prepare_target(plan)
+        self.assertEqual(dutil.resize_calls, [])
+
+        # If an external shrink completes after preflight_stage (or during
+        # check_cur_os), prepare_target's live refresh rejects it before resize.
+        original = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="ORIG-UUID",
+        )
+        dutil2 = FakeDiskUtil([[original], [already_shrunk]])
+        adapter2 = self._adapter(FakeInstaller(dutil2))
+        adapter2.preflight(plan)
+        adapter2.preflight_stage("prepare_target", plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved disk layout changed before mutation",
+        ):
+            adapter2.prepare_target(plan)
+        self.assertEqual(dutil2.resize_calls, [])
+
+        # A recreated container with identical offset/size but a new UUID is
+        # also caught by prepare_target's post-check_cur_os live refresh.
+        recreated = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="RECREATED-UUID",
+        )
+        dutil_recreated = FakeDiskUtil([[original], [recreated]])
+        adapter_recreated = self._adapter(FakeInstaller(dutil_recreated))
+        adapter_recreated.preflight(plan)
+        adapter_recreated.preflight_stage("prepare_target", plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved disk layout changed before mutation",
+        ):
+            adapter_recreated.prepare_target(plan)
+        self.assertEqual(dutil_recreated.resize_calls, [])
+
+        # A trapped APFS container (CapacityCeiling != partition size), missing
+        # APFS container metadata (container=None), OR missing APFSContainerUUID
+        # (even when ContainerReference is present) is rejected before
+        # resizeContainer and before addPartition on free plans.
+        trapped = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="11111111-1111-4111-8111-111111111111",
+            container={
+                "APFSContainerUUID": "22222222-2222-4222-8222-222222222222",
+                "CapacityCeiling": 420 * GIB,
+            },
+        )
+        dutil_trapped = FakeDiskUtil([[trapped]])
+        adapter_trapped = self._adapter(FakeInstaller(dutil_trapped))
+        adapter_trapped.preflight(plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "APFS container capacity does not match partition size",
+        ):
+            adapter_trapped.preflight_stage("prepare_target", plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "APFS container capacity does not match partition size",
+        ):
+            adapter_trapped.prepare_target(plan)
+        self.assertEqual(dutil_trapped.resize_calls, [])
+
+        missing_uuid = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="11111111-1111-4111-8111-111111111111",
+            container={
+                "ContainerReference": "disk3",
+                "CapacityCeiling": 500 * GIB,
+            },
+        )
+        dutil_missing_uuid = FakeDiskUtil([[missing_uuid]])
+        adapter_missing_uuid = self._adapter(FakeInstaller(dutil_missing_uuid))
+        adapter_missing_uuid.preflight(plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "APFS container UUID is unavailable",
+        ):
+            adapter_missing_uuid.preflight_stage("prepare_target", plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "APFS container UUID is unavailable",
+        ):
+            adapter_missing_uuid.prepare_target(plan)
+        self.assertEqual(dutil_missing_uuid.resize_calls, [])
+
+        missing_container = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="ORIG-UUID",
+            container=None,
+        )
+        for target_plan, parts_round in (
+            (plan, [missing_container]),
+            (self.plan, [missing_container, self.free]),
+        ):
+            dutil_missing = FakeDiskUtil([parts_round])
+            adapter_missing = self._adapter(FakeInstaller(dutil_missing))
+            adapter_missing.preflight(target_plan)
+            with self.assertRaisesRegex(
+                AsahiAdapterError,
+                "APFS container capacity is unavailable",
+            ):
+                adapter_missing.preflight_stage("prepare_target", target_plan)
+            with self.assertRaisesRegex(
+                AsahiAdapterError,
+                "APFS container capacity is unavailable",
+            ):
+                adapter_missing.prepare_target(target_plan)
+            self.assertEqual(dutil_missing.resize_calls, [])
+            self.assertEqual(dutil_missing.add_calls, [])
+
+        dutil_free_trapped = FakeDiskUtil([[trapped, self.free]])
+        adapter_free_trapped = self._adapter(FakeInstaller(dutil_free_trapped))
+        adapter_free_trapped.preflight(self.plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "APFS container capacity does not match partition size",
+        ):
+            adapter_free_trapped.prepare_target(self.plan)
+        self.assertEqual(dutil_free_trapped.add_calls, [])
+
+        # Free-path layout mutation between preflight_stage and prepare_target
+        # is rejected before addPartition.
+        moved_free = FakePart(
+            "disk0s3",
+            offset=self.free.offset + GIB,
+            size=self.free.size,
+            free=True,
+            part_type="Free space",
+        )
+        dutil_free_changed = FakeDiskUtil([[self.free], [moved_free]])
+        adapter_free_changed = self._adapter(FakeInstaller(dutil_free_changed))
+        adapter_free_changed.preflight(self.plan)
+        adapter_free_changed.preflight_stage("prepare_target", self.plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved disk layout changed before mutation",
+        ):
+            adapter_free_changed.prepare_target(self.plan)
+        self.assertEqual(dutil_free_changed.add_calls, [])
+
+    def test_prepare_target_clean_abort_and_live_limits_preflight(self):
+        source = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="11111111-1111-4111-8111-111111111111",
+            container={
+                "APFSContainerUUID": "22222222-2222-4222-8222-222222222222",
+                "CapacityCeiling": 500 * GIB,
+            },
+        )
+        resize_plan = SimpleNamespace(
+            **{
+                **self.plan.__dict__,
+                "candidate_kind": "resize",
+                "source_identifier": "disk0s2",
+                "offset_bytes": 421 * GIB,
+                "minimum_container_bytes": 320 * GIB,
+            }
+        )
+
+        def make_mac_installer(dutil, admin_users=("alice",), login_user="alice"):
+            installer = FakeInstaller(dutil)
+            installer.cur_os = SimpleNamespace(admin_users=list(admin_users))
+            installer.sysinfo = SimpleNamespace(
+                device_class="j613ap",
+                boot_mode="macOS",
+                login_user=login_user,
+            )
+            return installer
+
+        # 1. Read-only preflight_stage queries live APFS resize limits and
+        #    rejects snapshot/minimum-size or size mismatches BEFORE intent.
+        class LimitsDiskUtil(FakeDiskUtil):
+            def __init__(self, rounds, limits_rounds):
+                super().__init__(rounds)
+                self._limits_rounds = list(limits_rounds)
+                self.limits_calls = []
+
+            def get_resize_limits(self, name):
+                self.limits_calls.append(name)
+                index = min(len(self.limits_calls) - 1, len(self._limits_rounds) - 1)
+                value = self._limits_rounds[index]
+                if isinstance(value, BaseException):
+                    raise value
+                return value
+
+        dutil_min_pref = LimitsDiskUtil(
+            [[source]],
+            [
+                {
+                    "CurrentSize": 500 * GIB,
+                    "ContainerCurrentSize": 500 * GIB,
+                    "MinimumSizeNoGuard": 350 * GIB,
+                    "MinimumSizePreferred": 430 * GIB,
+                }
+            ],
+        )
+        adapter_min_pref = self._adapter(make_mac_installer(dutil_min_pref))
+        adapter_min_pref.preflight(resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "resize would cross the approved minimum",
+        ):
+            adapter_min_pref.preflight_stage("prepare_target", resize_plan)
+        self.assertEqual(dutil_min_pref.limits_calls, ["disk0s2"])
+        self.assertEqual(dutil_min_pref.resize_calls, [])
+
+        dutil_limits_err = LimitsDiskUtil(
+            [[source]],
+            [subprocess.CalledProcessError(1, ["diskutil"])],
+        )
+        adapter_limits_err = self._adapter(make_mac_installer(dutil_limits_err))
+        adapter_limits_err.preflight(resize_plan)
+        with self.assertRaises(subprocess.CalledProcessError):
+            adapter_limits_err.preflight_stage("prepare_target", resize_plan)
+        self.assertEqual(dutil_limits_err.resize_calls, [])
+
+        # Snapshot/minimum drift occurring between preflight_stage and
+        # resizeContainer is caught before mutation_attempted -> clean abort!
+        dutil_limits_drift = LimitsDiskUtil(
+            [[source], [source]],
+            [
+                {
+                    "CurrentSize": 500 * GIB,
+                    "ContainerCurrentSize": 500 * GIB,
+                    "MinimumSizeNoGuard": 300 * GIB,
+                    "MinimumSizePreferred": 320 * GIB,
+                },
+                {
+                    "CurrentSize": 500 * GIB,
+                    "ContainerCurrentSize": 500 * GIB,
+                    "MinimumSizeNoGuard": 425 * GIB,
+                    "MinimumSizePreferred": 420 * GIB,
+                },
+            ],
+        )
+        adapter_limits_drift = self._adapter(make_mac_installer(dutil_limits_drift))
+        adapter_limits_drift.preflight(resize_plan)
+        adapter_limits_drift.preflight_stage("prepare_target", resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "resize would cross the approved minimum",
+        ):
+            adapter_limits_drift.prepare_target(resize_plan)
+        self.assertEqual(dutil_limits_drift.resize_calls, [])
+        self.assertTrue(
+            adapter_limits_drift.consume_clean_abort("prepare_target", resize_plan)
+        )
+        self.assertFalse(
+            adapter_limits_drift.consume_clean_abort("prepare_target", resize_plan)
+        )
+
+        # Invalid second limits reading (MinimumSizePreferred == 0 or > source.size)
+        # OR a diskutil missing get_resize_limits MUST reject with zero resize calls.
+        for bad_min in (0, source.size + 1):
+            dutil_bad_min = LimitsDiskUtil(
+                [[source], [source]],
+                [
+                    {
+                        "CurrentSize": 500 * GIB,
+                        "ContainerCurrentSize": 500 * GIB,
+                        "MinimumSizeNoGuard": 300 * GIB,
+                        "MinimumSizePreferred": 320 * GIB,
+                    },
+                    {
+                        "CurrentSize": 500 * GIB,
+                        "ContainerCurrentSize": 500 * GIB,
+                        "MinimumSizePreferred": bad_min,
+                    },
+                ],
+            )
+            adapter_bad_min = self._adapter(make_mac_installer(dutil_bad_min))
+            adapter_bad_min.preflight(resize_plan)
+            adapter_bad_min.preflight_stage("prepare_target", resize_plan)
+            with self.assertRaisesRegex(
+                AsahiAdapterError,
+                "approved APFS resize limits are unavailable",
+            ):
+                adapter_bad_min.prepare_target(resize_plan)
+            self.assertEqual(dutil_bad_min.resize_calls, [])
+            self.assertTrue(
+                adapter_bad_min.consume_clean_abort("prepare_target", resize_plan)
+            )
+
+        class NoLimitsDiskUtil(FakeDiskUtil):
+            get_resize_limits = None
+
+        dutil_no_limits = NoLimitsDiskUtil([[source], [source]])
+        adapter_no_limits = self._adapter(make_mac_installer(dutil_no_limits))
+        adapter_no_limits.preflight(resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved APFS resize limits are unavailable",
+        ):
+            adapter_no_limits.preflight_stage("prepare_target", resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved APFS resize limits are unavailable",
+        ):
+            adapter_no_limits.prepare_target(resize_plan)
+        self.assertEqual(dutil_no_limits.resize_calls, [])
+
+        # 2. ANY failure once resizeContainer starts — even returncode == 1 with
+        #    identical partition geometry — MUST fail closed (never clean abort).
+        class FailingResizeDiskUtil(FakeDiskUtil):
+            def __init__(self, rounds, error):
+                super().__init__(rounds)
+                self._error = error
+
+            def resizeContainer(self, name, size):
+                self.resize_calls.append((name, size))
+                raise self._error
+
+        for returncode in (1, -9):
+            dutil_fail = FailingResizeDiskUtil(
+                [[source], [source], [source]],
+                subprocess.CalledProcessError(returncode, ["diskutil"]),
+            )
+            adapter_fail = self._adapter(make_mac_installer(dutil_fail))
+            adapter_fail.preflight(resize_plan)
+            adapter_fail.preflight_stage("prepare_target", resize_plan)
+            with self.assertRaises(subprocess.CalledProcessError):
+                adapter_fail.prepare_target(resize_plan)
+            self.assertFalse(
+                adapter_fail.consume_clean_abort("prepare_target", resize_plan)
+            )
+
+        # 3. ANY failure once addPartition starts (free, resize, or replace)
+        #    MUST fail closed.
+        class FailingAddDiskUtil(FakeDiskUtil):
+            def addPartition(self, name, fs_type, label, size):
+                self.add_calls.append((name, fs_type, label, size))
+                raise subprocess.CalledProcessError(1, ["diskutil"])
+
+        resized_free = FakePart(
+            "disk0s3",
+            offset=421 * GIB,
+            size=80 * GIB,
+            free=True,
+            part_type="Free space",
+        )
+        dutil_add_after_resize = FailingAddDiskUtil(
+            [[source], [source], [resized_free]]
+        )
+        adapter_after_resize = self._adapter(
+            make_mac_installer(dutil_add_after_resize)
+        )
+        adapter_after_resize.preflight(resize_plan)
+        adapter_after_resize.preflight_stage("prepare_target", resize_plan)
+        with self.assertRaises(subprocess.CalledProcessError):
+            adapter_after_resize.prepare_target(resize_plan)
+        self.assertFalse(
+            adapter_after_resize.consume_clean_abort("prepare_target", resize_plan)
+        )
+
+        dutil_free_fail = FailingAddDiskUtil(
+            [[source, self.free], [source, self.free], [source, self.free]]
+        )
+        adapter_free_fail = self._adapter(make_mac_installer(dutil_free_fail))
+        adapter_free_fail.preflight(self.plan)
+        adapter_free_fail.preflight_stage("prepare_target", self.plan)
+        with self.assertRaises(subprocess.CalledProcessError):
+            adapter_free_fail.prepare_target(self.plan)
+        self.assertFalse(
+            adapter_free_fail.consume_clean_abort("prepare_target", self.plan)
+        )
+
+        # 4. Layout drift or unreadable _refresh_parts() inside prepare_target
+        #    MUST fail closed (no rollback when disk state changed or could not
+        #    be re-verified against the preflight snapshot). Pre-mutation
+        #    refusals whose fresh post-failure snapshot still matches the
+        #    preflight snapshot authorize clean abort unless preboot_may_mutate
+        #    or replace applies.
+        moved = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=420 * GIB,
+            free=False,
+            uuid="11111111-1111-4111-8111-111111111111",
+        )
+        dutil_drift = FakeDiskUtil([[source], [moved], [moved]])
+        adapter_drift = self._adapter(make_mac_installer(dutil_drift))
+        adapter_drift.preflight(resize_plan)
+        adapter_drift.preflight_stage("prepare_target", resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved disk layout changed before mutation",
+        ):
+            adapter_drift.prepare_target(resize_plan)
+        self.assertEqual(dutil_drift.resize_calls, [])
+        self.assertFalse(
+            adapter_drift.consume_clean_abort("prepare_target", resize_plan)
+        )
+
+        # Transient A -> B -> A partition-list flicker MUST ALSO fail closed
+        # once prepare_target positively observed conflicting disk geometry.
+        dutil_aba_drift = FakeDiskUtil([[source], [moved], [source]])
+        adapter_aba_drift = self._adapter(make_mac_installer(dutil_aba_drift))
+        adapter_aba_drift.preflight(resize_plan)
+        adapter_aba_drift.preflight_stage("prepare_target", resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved disk layout changed before mutation",
+        ):
+            adapter_aba_drift.prepare_target(resize_plan)
+        self.assertEqual(dutil_aba_drift.resize_calls, [])
+        self.assertFalse(
+            adapter_aba_drift.consume_clean_abort("prepare_target", resize_plan)
+        )
+
+        # Conflicting ContainerCurrentSize from get_resize_limits MUST fail
+        # closed even when get_partitions() still reports the original 500 GiB.
+        dutil_container_mismatch = LimitsDiskUtil(
+            [[source], [source], [source]],
+            [
+                {
+                    "CurrentSize": 500 * GIB,
+                    "ContainerCurrentSize": 500 * GIB,
+                    "MinimumSizeNoGuard": 300 * GIB,
+                    "MinimumSizePreferred": 320 * GIB,
+                },
+                {
+                    "CurrentSize": 500 * GIB,
+                    "ContainerCurrentSize": 420 * GIB,
+                    "MinimumSizeNoGuard": 300 * GIB,
+                    "MinimumSizePreferred": 320 * GIB,
+                },
+            ],
+        )
+        adapter_container_mismatch = self._adapter(
+            make_mac_installer(dutil_container_mismatch)
+        )
+        adapter_container_mismatch.preflight(resize_plan)
+        adapter_container_mismatch.preflight_stage("prepare_target", resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved APFS container capacity does not match partition size",
+        ):
+            adapter_container_mismatch.prepare_target(resize_plan)
+        self.assertEqual(dutil_container_mismatch.resize_calls, [])
+        self.assertFalse(
+            adapter_container_mismatch.consume_clean_abort(
+                "prepare_target", resize_plan
+            )
+        )
+
+        # A non-int float CapacityCeiling on the post-failure verification
+        # refresh MUST be rejected (not treated as equal to the int ceiling).
+        float_ceiling_source = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="11111111-1111-4111-8111-111111111111",
+            container={
+                "APFSContainerUUID": "22222222-2222-4222-8222-222222222222",
+                "CapacityCeiling": float(500 * GIB),
+            },
+        )
+        dutil_float_ceiling = LimitsDiskUtil(
+            [[source], [source], [float_ceiling_source]],
+            [
+                {
+                    "CurrentSize": 500 * GIB,
+                    "ContainerCurrentSize": 500 * GIB,
+                    "MinimumSizeNoGuard": 300 * GIB,
+                    "MinimumSizePreferred": 320 * GIB,
+                },
+                {
+                    "CurrentSize": 500 * GIB,
+                    "ContainerCurrentSize": 500 * GIB,
+                    "MinimumSizeNoGuard": 425 * GIB,
+                    "MinimumSizePreferred": 420 * GIB,
+                },
+            ],
+        )
+        adapter_float_ceiling = self._adapter(
+            make_mac_installer(dutil_float_ceiling)
+        )
+        adapter_float_ceiling.preflight(resize_plan)
+        adapter_float_ceiling.preflight_stage("prepare_target", resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "resize would cross the approved minimum",
+        ):
+            adapter_float_ceiling.prepare_target(resize_plan)
+        self.assertEqual(dutil_float_ceiling.resize_calls, [])
+        self.assertFalse(
+            adapter_float_ceiling.consume_clean_abort("prepare_target", resize_plan)
+        )
+
+        class FailingSecondRefreshDiskUtil(FakeDiskUtil):
+            def __init__(self, rounds):
+                super().__init__(rounds)
+                self._calls = 0
+
+            def get_partitions(self, *args, **kwargs):
+                self._calls += 1
+                if self._calls >= 2:
+                    raise RuntimeError("diskutil list failed")
+                return super().get_partitions(*args, **kwargs)
+
+        dutil_refresh_fail = FailingSecondRefreshDiskUtil([[source]])
+        adapter_refresh_fail = self._adapter(make_mac_installer(dutil_refresh_fail))
+        adapter_refresh_fail.preflight(resize_plan)
+        adapter_refresh_fail.preflight_stage("prepare_target", resize_plan)
+        with self.assertRaisesRegex(RuntimeError, "diskutil list failed"):
+            adapter_refresh_fail.prepare_target(resize_plan)
+        self.assertEqual(dutil_refresh_fail.resize_calls, [])
+        self.assertFalse(
+            adapter_refresh_fail.consume_clean_abort("prepare_target", resize_plan)
+        )
+
+        class TightOnSecondLimitsDiskUtil(FakeDiskUtil):
+            def __init__(self, rounds):
+                super().__init__(rounds)
+                self._limit_calls = 0
+
+            def get_resize_limits(self, name):
+                self._limit_calls += 1
+                if self._limit_calls >= 2:
+                    return {"MinimumSizePreferred": 450 * GIB}
+                return {"MinimumSizePreferred": 200 * GIB}
+
+        dutil_verified_clean = TightOnSecondLimitsDiskUtil(
+            [[source], [source], [source]]
+        )
+        adapter_verified_clean = self._adapter(make_mac_installer(dutil_verified_clean))
+        adapter_verified_clean.preflight(resize_plan)
+        adapter_verified_clean.preflight_stage("prepare_target", resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "resize would cross the approved minimum",
+        ):
+            adapter_verified_clean.prepare_target(resize_plan)
+        self.assertEqual(dutil_verified_clean.resize_calls, [])
+        self.assertTrue(
+            adapter_verified_clean.consume_clean_abort("prepare_target", resize_plan)
+        )
+
+        dutil_preboot = TightOnSecondLimitsDiskUtil([[source], [source], [source]])
+        adapter_preboot = self._adapter(
+            make_mac_installer(dutil_preboot, admin_users=("alice",), login_user="bob")
+        )
+        adapter_preboot.preflight(resize_plan)
+        adapter_preboot.preflight_stage("prepare_target", resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "resize would cross the approved minimum",
+        ):
+            adapter_preboot.prepare_target(resize_plan)
+        self.assertFalse(
+            adapter_preboot.consume_clean_abort("prepare_target", resize_plan)
+        )
+
+        replace_plan = SimpleNamespace(
+            **{**self.plan.__dict__, "candidate_kind": "replace"}
+        )
+        moved_free = FakePart(
+            "disk0s3",
+            offset=self.free.offset + GIB,
+            size=self.free.size,
+            free=True,
+            part_type="Free space",
+        )
+        dutil_replace_drift = FakeDiskUtil(
+            [[source, self.free], [source, moved_free], [source, moved_free]]
+        )
+        adapter_replace_drift = self._adapter(make_mac_installer(dutil_replace_drift))
+        adapter_replace_drift.preflight(replace_plan)
+        adapter_replace_drift.preflight_stage("prepare_target", replace_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved disk layout changed before mutation",
+        ):
+            adapter_replace_drift.prepare_target(replace_plan)
+        self.assertFalse(
+            adapter_replace_drift.consume_clean_abort("prepare_target", replace_plan)
+        )
+
     def test_changed_free_extent_is_rejected_before_partition_creation(self):
         changed = FakePart(
             "disk0s3",
@@ -1042,6 +1831,215 @@ class AsahiStage1AdapterTests(unittest.TestCase):
         self.metadata.chmod(0o400)
 
 
+    # M4 and later: Stage 1 and Stage 2 by chip (omarchy_chip), not by board.
+
+    def _m4_payload(self, *, stage1=True, shared=b"m1n1 ctxr", own=None):
+        with zipfile.ZipFile(self.payload, "a") as archive:
+            if stage1:
+                archive.writestr("esp/aurora/stage1.macho", macho_stage1(j700_stage1()))
+            if shared is not None:
+                archive.writestr("esp/m1n1/boot-ctxr.bin", shared)
+            if own is not None:
+                archive.writestr("esp/m1n1/boot-ctxr-j713.bin", own)
+        # As extract_tree leaves the ESP: every payload member under its own name.
+        (self.installed_esp / "aurora").mkdir(exist_ok=True)
+        if stage1:
+            (self.installed_esp / "aurora/stage1.macho").write_bytes(macho_stage1(j700_stage1()))
+        if shared is not None:
+            (self.installed_esp / "m1n1/boot-ctxr.bin").write_bytes(shared)
+        if own is not None:
+            (self.installed_esp / "m1n1/boot-ctxr-j713.bin").write_bytes(own)
+
+    def _native_recovery_metadata(self):
+        metadata = self._target_metadata()
+        metadata["recovery_gui"] = "omarchy-native-v1"
+        self._write_metadata([metadata])
+
+    def _on_chip(self, device_class, chip_id):
+        installer = FakeInstaller(FakeDiskUtil([[self.free]]))
+        installer.sysinfo.device_class = device_class
+        installer.sysinfo.chip_id = chip_id
+        return installer, self._adapter(installer)
+
+    def _install_m4(self, device_class="j713ap", chip_id=0x8132):
+        installer, adapter = self._on_chip(device_class, chip_id)
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"):
+            adapter.preflight(self.plan)
+        target = adapter.prepare_target(self.plan)
+        partition_disk = adapter.osins.partition_disk
+        def with_a_real_esp_uuid(name, size):
+            partition_disk(name, size)
+            adapter.osins.efi_part.uuid = "180190F8-0000-4000-8000-000000000000"
+        adapter.osins.partition_disk = with_a_real_esp_uuid
+        with patch("omarchy_asahi.omarchy_recovery.stage") as stage:
+            evidence = adapter.install_stub_and_esp(self.plan)
+        return installer, adapter, stage, target, evidence
+
+    def _esp_files(self):
+        return sorted(str(path.relative_to(self.installed_esp))
+                      for path in self.installed_esp.rglob("*") if path.is_file())
+
+    def test_an_m4_enrolls_the_filled_macho_stage1_that_loads_the_confined_stage2(self):
+        for device_class, chip_id in (("j713ap", 0x8132), ("j616sap", 0x6040), ("j616cap", 0x6041)):
+            with self.subTest(device_class):
+                self.setUp()
+                self._m4_payload()
+                self._native_recovery_metadata()
+                installer, adapter, stage, target, evidence = self._install_m4(device_class, chip_id)
+                boot_object = Path(installer.ins.boot_obj_path).read_bytes()
+                expected = fill_macho_stage1(
+                    macho_stage1(j700_stage1()), "180190f8-0000-4000-8000-000000000000", "m1n1/boot-ctxr.bin")
+                self.assertEqual(boot_object, expected)
+                self.assertEqual(stage.call_args.kwargs["boot_mode"], "macho")
+                self.assertEqual(self._esp_files(), ["EFI/BOOT/BOOTAA64.EFI", "m1n1/boot-ctxr.bin", "m1n1/boot.bin"])
+                self.assertEqual((self.installed_esp / "m1n1/boot-ctxr.bin").read_bytes(), b"m1n1 ctxr")
+                self.assertEqual((self.installed_esp / "m1n1/boot.bin").read_bytes(), b"m1n1")
+
+    def test_an_m4_takes_its_own_board_confined_stage2_when_the_payload_has_one(self):
+        self._m4_payload(own=b"m1n1 j713")
+        self._native_recovery_metadata()
+        self._install_m4()
+        self.assertEqual((self.installed_esp / "m1n1/boot-ctxr.bin").read_bytes(), b"m1n1 j713")
+        self.assertFalse((self.installed_esp / "m1n1/boot-ctxr-j713.bin").exists())
+
+    def test_an_m4_the_payload_cannot_boot_is_refused_before_disk_changes(self):
+        cases = {
+            "no esp/aurora/stage1.macho": dict(stage1=False),
+            "no esp/m1n1/boot-ctxr.bin": dict(shared=None),
+            "1 byte to 16 MiB": dict(shared=b""),
+        }
+        for message, payload in cases.items():
+            with self.subTest(message):
+                self.setUp()
+                self._m4_payload(**payload)
+                self._native_recovery_metadata()
+                installer, adapter = self._on_chip("j713ap", 0x8132)
+                with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                        self.assertRaisesRegex(AsahiAdapterError, message):
+                    adapter.preflight(self.plan)
+                self.assertFalse(adapter.preflight_complete)
+                self.assertEqual(installer.dutil.add_calls, [])
+
+    def test_a_confined_stage2_larger_than_aura_s_slot_is_refused(self):
+        self._m4_payload(shared=b"\0" * (MAX_CONFINED_STAGE2_BYTES + 1))
+        self._native_recovery_metadata()
+        installer, adapter = self._on_chip("j713ap", 0x8132)
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                self.assertRaisesRegex(AsahiAdapterError, "16 MiB"):
+            adapter.preflight(self.plan)
+        self.assertEqual(installer.dutil.add_calls, [])
+
+    def test_a_macho_stage1_recovery_cannot_pad_is_refused_before_any_disk_change(self):
+        # expandExecuteWindow would refuse these after partitioning.
+        for name, image in (("an 0x804 entry", macho_stage1(j700_stage1(), entry_offset=0x804)),
+                            ("no AURALOAD", macho_stage1(j700_stage1(), load_header=None))):
+            with self.subTest(name):
+                self.setUp()
+                with zipfile.ZipFile(self.payload, "a") as archive:
+                    archive.writestr("esp/aurora/stage1.macho", image)
+                    archive.writestr("esp/m1n1/boot-ctxr.bin", b"m1n1 ctxr")
+                self._native_recovery_metadata()
+                installer, adapter = self._on_chip("j713ap", 0x8132)
+                with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                        self.assertRaisesRegex(AsahiAdapterError, "Mach-O Stage 1 is invalid"):
+                    adapter.preflight(self.plan)
+                self.assertEqual(installer.dutil.add_calls, [])
+
+    def test_a_raw_stage1_in_the_macho_slot_is_refused(self):
+        with zipfile.ZipFile(self.payload, "a") as archive:
+            archive.writestr("esp/aurora/stage1.macho", j700_stage1())
+            archive.writestr("esp/m1n1/boot-ctxr.bin", b"m1n1 ctxr")
+        self._native_recovery_metadata()
+        installer, adapter = self._on_chip("j713ap", 0x8132)
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                self.assertRaisesRegex(AsahiAdapterError, "Mach-O Stage 1 is invalid"):
+            adapter.preflight(self.plan)
+
+    def test_an_m4_without_the_native_recovery_is_refused(self):
+        # step2.sh enrolls raw and cannot pad a Mach-O for the window.
+        self._m4_payload()
+        installer, adapter = self._on_chip("j713ap", 0x8132)
+        with self.assertRaisesRegex(AsahiAdapterError, "needs the native Recovery"):
+            adapter.preflight(self.plan)
+        self.assertEqual(installer.dutil.add_calls, [])
+
+    def test_m1_to_m3_never_receive_the_macho_stage1_or_the_confined_stage2(self):
+        for device_class, chip_id in (("j613ap", 0x8122), ("j314sap", 0x6000)):
+            with self.subTest(device_class):
+                self.setUp()
+                self._m4_payload(own=b"m1n1 j713")
+                self._native_recovery_metadata()
+                installer, adapter, stage, target, evidence = self._install_m4(device_class, chip_id)
+                self.assertEqual(stage.call_args.kwargs["boot_mode"], "raw")
+                self.assertEqual(Path(installer.ins.boot_obj_path).exists(), False)
+                self.assertEqual(self._esp_files(), ["EFI/BOOT/BOOTAA64.EFI", "m1n1/boot.bin"])
+
+    # The MacBook Neo (A18 Pro, T8140) has an execute window: an image with the
+    # Mach-O Stage 1 boots it like an M4, the raw pair it also carries for older
+    # engines notwithstanding.
+
+    def test_the_neo_boots_the_macho_stage1_and_the_confined_stage2(self):
+        self._neo_payload()
+        self._m4_payload()
+        self._native_recovery_metadata()
+        installer, adapter, stage, target, evidence = self._install_m4("j700ap", 0x8140)
+        boot_object = Path(installer.ins.boot_obj_path).read_bytes()
+        self.assertEqual(boot_object, fill_macho_stage1(
+            macho_stage1(j700_stage1()), "180190f8-0000-4000-8000-000000000000", "m1n1/boot-ctxr.bin"))
+        self.assertEqual(stage.call_args.kwargs["boot_mode"], "macho")
+        self.assertEqual(self._esp_files(), [
+            "EFI/BOOT/BOOTAA64.EFI", "aurora/stage1-j700.bin", "m1n1/boot-ctxr.bin", "m1n1/boot.bin"])
+        self.assertEqual((self.installed_esp / "m1n1/boot-ctxr.bin").read_bytes(), b"m1n1 ctxr")
+        self.assertEqual((self.installed_esp / "m1n1/boot.bin").read_bytes(), b"m1n1")
+
+        retry = self._retry_adapter(target, evidence)
+        retry.installer.sysinfo.device_class = "j700ap"
+        retry.installer.sysinfo.chip_id = 0x8140
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"):
+            retry.preflight(self.plan)
+        retry.validate_installed_checkpoint(self.plan, target, evidence)
+        (self.installed_esp / "m1n1/boot-j700.bin").write_bytes(b"m1n1 neo")
+        with self.assertRaisesRegex(AsahiAdapterError, "dropped member"):
+            retry.validate_installed_checkpoint(self.plan, target, evidence)
+
+    def test_a_neo_never_falls_back_to_the_raw_stage1_from_an_image_with_the_macho_one(self):
+        cases = {
+            "no esp/m1n1/boot-ctxr.bin": (dict(shared=None), True, 0x8140),
+            "1 byte to 16 MiB": (dict(shared=b""), True, 0x8140),
+            "needs the native Recovery": ({}, False, 0x8140),
+            "not read as one with an execute window": ({}, True, None),
+        }
+        for message, (payload, native, chip_id) in cases.items():
+            with self.subTest(message):
+                self.setUp()
+                self._neo_payload()
+                self._m4_payload(**payload)
+                if native:
+                    self._native_recovery_metadata()
+                installer, adapter = self._on_chip("j700ap", chip_id)
+                with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                        self.assertRaisesRegex(AsahiAdapterError, message):
+                    adapter.preflight(self.plan)
+                self.assertFalse(adapter.preflight_complete)
+                self.assertEqual(installer.dutil.add_calls, [])
+                self.assertEqual(installer.dutil.resize_calls, [])
+
+    def test_a_neo_keeps_its_raw_pair_on_an_image_without_the_macho_stage1(self):
+        # Stable's m1n1-aurora images carry no Mach-O Stage 1: the Neo installs
+        # from them as it always has, and the engine says what it gets.
+        self._neo_payload()
+        self._native_recovery_metadata()
+        with self.assertLogs(level="WARNING") as logs:
+            installer, adapter, stage, target, evidence = self._install_m4("j700ap", 0x8140)
+        self.assertIn("has not been shown to deep sleep", "\n".join(logs.output))
+        boot_object = Path(installer.ins.boot_obj_path).read_bytes()
+        self.assertTrue(boot_object.startswith(b"m1n1 j700 stage 1"))
+        self.assertIn(b";m1n1/boot.bin", boot_object)
+        self.assertEqual(stage.call_args.kwargs["boot_mode"], "raw")
+        self.assertEqual(self._esp_files(), ["EFI/BOOT/BOOTAA64.EFI", "aurora/stage1-j700.bin", "m1n1/boot.bin"])
+        self.assertEqual((self.installed_esp / "m1n1/boot.bin").read_bytes(), b"m1n1 neo")
+
+
 class AsahiInPlaceRepairAdapterTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -1161,6 +2159,9 @@ class AsahiInPlaceRepairAdapterTests(unittest.TestCase):
         return PartitionAccess(self.content[identifier], "w" in mode or "+" in mode)
 
 
+_DEFAULT_CONTAINER = object()
+
+
 class FakePart:
     def __init__(
         self,
@@ -1170,7 +2171,8 @@ class FakePart:
         size,
         free,
         part_type="Apple_APFS",
-        uuid="PART-UUID",
+        uuid="11111111-1111-4111-8111-111111111111",
+        container=_DEFAULT_CONTAINER,
     ):
         self.name = name
         self.offset = offset
@@ -1178,6 +2180,21 @@ class FakePart:
         self.free = free
         self.type = part_type
         self.uuid = uuid
+        if container is _DEFAULT_CONTAINER:
+            if not free and part_type == "Apple_APFS":
+                ctnr_uuid = (
+                    "22222222-2222-4222-8222-222222222222"
+                    if uuid == "11111111-1111-4111-8111-111111111111"
+                    else "33333333-3333-4333-8333-333333333333"
+                )
+                self.container = {
+                    "APFSContainerUUID": ctnr_uuid,
+                    "CapacityCeiling": size,
+                }
+            else:
+                self.container = None
+        else:
+            self.container = container
 
 
 class FakeDiskUtil:
@@ -1195,6 +2212,18 @@ class FakeDiskUtil:
         index = min(self.round, len(self.partition_rounds) - 1)
         self.round += 1
         return self.partition_rounds[index]
+
+    def get_resize_limits(self, name):
+        index = max(0, min(self.round - 1, len(self.partition_rounds) - 1))
+        for part in self.partition_rounds[index]:
+            if part.name == name and not part.free:
+                return {
+                    "CurrentSize": part.size,
+                    "ContainerCurrentSize": part.size,
+                    "MinimumSizeNoGuard": 1,
+                    "MinimumSizePreferred": 1,
+                }
+        return {}
 
     def resizeContainer(self, name, new_size):
         self.resize_calls.append((name, new_size))
@@ -1766,6 +2795,8 @@ class EncryptedRecoveryFirmwareTests(unittest.TestCase):
             def collect_firmware(self, pkg):
                 fake_stub.subprocess.run(["hdiutil", "attach", "-quiet", "-readonly",
                                           "-mountpoint", "recovery", str(test.image)], check=True)
+                if getattr(test, "failing", False):
+                    raise OSError(1, "Operation not permitted")
                 fake_stub.subprocess.run(["tar", "czf", "all_firmware.tar.gz"], check=True)
                 fake_stub.subprocess.run(["hdiutil", "detach", "-quiet", "recovery"])
                 return pkg
@@ -1804,6 +2835,28 @@ class EncryptedRecoveryFirmwareTests(unittest.TestCase):
         ])
         # The stub's own image is untouched; install_files replaces it.
         self.assertEqual(self.image.read_bytes()[:4], b"AEA1")
+
+    def test_a_failed_collection_detaches_the_recovery_ramdisk(self):
+        # Run 1 on a J616s left its ramdisk attached, so run 2's attach failed.
+        self.failing = True
+        installer = self.make(b"koly" + b"\0" * 60)
+        mountpoint = os.path.abspath("recovery")
+        detaches = []
+        with patch("omarchy_asahi.os.path.ismount", lambda path: path == mountpoint), \
+                patch("omarchy_asahi.subprocess.run",
+                      lambda command, **kwargs: detaches.append(command) or subprocess.CompletedProcess(command, 0)):
+            with self.assertRaisesRegex(OSError, "Operation not permitted"):
+                self.collect(installer)
+        self.assertEqual(detaches, [["hdiutil", "detach", "-quiet", mountpoint]])
+
+    def test_a_successful_collection_leaves_detaching_to_the_stub(self):
+        installer = self.make(b"koly" + b"\0" * 60)
+        detaches = []
+        with patch("omarchy_asahi.os.path.ismount", lambda path: True), \
+                patch("omarchy_asahi.subprocess.run",
+                      lambda command, **kwargs: detaches.append(command) or subprocess.CompletedProcess(command, 0)):
+            self.assertEqual(self.collect(installer), "pkg")
+        self.assertEqual(detaches, [])
 
     def test_an_image_that_will_not_decrypt_is_refused(self):
         self.decrypt = FakeDecrypt({})
@@ -2061,6 +3114,49 @@ class BoardStage1Tests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"asahi stage 1")
 
 
+class MachOStage1Tests(unittest.TestCase):
+    UUID = "97c92d03-2cb3-461f-9134-134a58cc9fdc"
+
+    def test_the_block_inside_the_boot_object_is_filled_in_place(self):
+        image = macho_stage1(j700_stage1())
+        filled = fill_macho_stage1(image, self.UUID, "m1n1/boot-ctxr.bin")
+        self.assertEqual(len(filled), len(image))
+        raw = fill_aurora_stage1(j700_stage1(), self.UUID, "m1n1/boot-ctxr.bin", 0)
+        self.assertEqual(filled, image.replace(j700_stage1(), raw))
+
+    def test_a_raw_image_or_a_block_outside_text_exec_is_refused(self):
+        outside = macho_stage1(b"no block here")
+        outside = outside[:-len(j700_stage1())] + j700_stage1()
+        for image in (j700_stage1(), outside):
+            with self.assertRaises(AsahiAdapterError):
+                fill_macho_stage1(image, self.UUID, "m1n1/boot-ctxr.bin")
+
+    def test_the_choice_is_by_chip_not_board(self):
+        members = {"esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin"}
+        # A board no list names, on an M4-or-later chip, still gets it.
+        self.assertEqual(confined_stage1("j999ap", 0x8132, members).stage2_member, "esp/m1n1/boot-ctxr.bin")
+        self.assertEqual(confined_stage1("j775cap", 0x6050, members).member, "esp/aurora/stage1.macho")
+        self.assertEqual(confined_stage1("j700ap", 0x8140, members).stage2_member, "esp/m1n1/boot-ctxr.bin")
+        for device_class, chip_id in (("j713ap", 0x8122), ("j713ap", None), ("j613ap", 0x8122)):
+            with self.subTest(device_class=device_class, chip_id=chip_id):
+                self.assertIsNone(confined_stage1(device_class, chip_id, members))
+
+    def test_only_an_image_without_the_macho_stage1_keeps_the_neo_raw(self):
+        raw = {"esp/aurora/stage1-j700.bin", "esp/m1n1/boot-j700.bin"}
+        macho = raw | {"esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin"}
+        self.assertIsNone(confined_stage1("j700ap", 0x8140, raw))
+        self.assertEqual(board_stage1("j700ap", "26.6.2", raw).member, "esp/aurora/stage1-j700.bin")
+        self.assertIsNotNone(confined_stage1("j700ap", 0x8140, macho))
+        self.assertIsNone(board_stage1("j700ap", "26.6.2", macho))
+        # An M4 has no raw Stage 1 to keep.
+        with self.assertRaisesRegex(AsahiAdapterError, "no esp/aurora/stage1.macho"):
+            confined_stage1("j713ap", 0x8132, raw)
+        # A Neo whose chip was not read never takes the raw Stage 1 beside a Mach-O one.
+        with self.assertRaisesRegex(AsahiAdapterError, "execute window"):
+            confined_stage1("j700ap", None, macho)
+        self.assertIsNone(confined_stage1("j700ap", None, raw))
+
+
 class EspBoardLayoutTests(unittest.TestCase):
     MEMBERS = [
         "esp/EFI/BOOT/BOOTAA64.EFI",
@@ -2111,6 +3207,28 @@ class EspBoardLayoutTests(unittest.TestCase):
     def test_a_neo_payload_without_its_stage2_is_refused(self):
         with self.assertRaisesRegex(AsahiAdapterError, "no esp/m1n1/boot-j700.bin for the MacBook Neo"):
             esp_board_layout("j700ap", ["esp/m1n1/boot.bin"])
+
+    def test_an_image_with_the_macho_stage1_gives_the_neo_the_confined_layout(self):
+        members = self.MEMBERS + ["esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin"]
+        confined = ConfinedStage1("esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin")
+        self.assertEqual(esp_board_layout("j700ap", members, confined=confined), {
+            "esp/EFI/BOOT/BOOTAA64.EFI": "EFI/BOOT/BOOTAA64.EFI",
+            "esp/aurora/stage1-j700.bin": "aurora/stage1-j700.bin",
+            "esp/m1n1/boot.bin": "m1n1/boot.bin",
+            "esp/m1n1/boot-ctxr.bin": "m1n1/boot-ctxr.bin",
+        })
+        # Without its raw pair too: an image need not carry it any more.
+        self.assertEqual(esp_board_layout("j700ap", ["esp/m1n1/boot.bin"] + members[-2:], confined=confined), {
+            "esp/m1n1/boot.bin": "m1n1/boot.bin",
+            "esp/m1n1/boot-ctxr.bin": "m1n1/boot-ctxr.bin",
+        })
+        for device_class in ("j613ap", "j314s"):
+            with self.subTest(device_class=device_class):
+                self.assertEqual(esp_board_layout(device_class, members), {
+                    "esp/EFI/BOOT/BOOTAA64.EFI": "EFI/BOOT/BOOTAA64.EFI",
+                    "esp/aurora/stage1-j700.bin": "aurora/stage1-j700.bin",
+                    "esp/m1n1/boot.bin": "m1n1/boot.bin",
+                })
 
     def test_a_member_outside_the_esp_is_refused(self):
         with self.assertRaises(AsahiAdapterError):
@@ -2401,7 +3519,8 @@ class NeoRadioFirmwareTests(unittest.TestCase):
 class NeoTouchIdCalibrationTests(unittest.TestCase):
     """The MacBook Neo's FSC2 calibration joins its vendor firmware package."""
 
-    def run_hook(self, device_class, collect, partitions=None, sensor_present=lambda: True, required=True):
+    def run_hook(self, device_class, collect, partitions=None, sensor_present=lambda: True, required=True,
+                 factory_root_key=None, collect_root_key=None):
         package = SimpleNamespace(added=[])
         package.add_file = lambda name, data: package.added.append((name, data))
         dutil = SimpleNamespace(
@@ -2414,7 +3533,14 @@ class NeoTouchIdCalibrationTests(unittest.TestCase):
         installer = SimpleNamespace(sysinfo=SimpleNamespace(device_class=device_class), dutil=dutil)
         firmware = SimpleNamespace(core=SimpleNamespace(FWFile=lambda name, data: ("FWFile", name, data)))
         with patch("omarchy_asahi.asahi_firmware", firmware):
-            _collect_neo_touch_id(installer, package, collect=collect, sensor_present=sensor_present, required=required)
+            if factory_root_key is None:
+                import omarchy_mesa
+
+                def factory_root_key():
+                    raise omarchy_mesa.MesaError("no factory root key in this test")
+            _collect_neo_touch_id(installer, package, collect=collect, sensor_present=sensor_present,
+                                  factory_root_key=factory_root_key, required=required,
+                                  collect_root_key=collect_root_key)
         return package.added
 
     def test_a_neo_reads_the_raw_iboot_system_container(self):
@@ -2431,6 +3557,26 @@ class NeoTouchIdCalibrationTests(unittest.TestCase):
 
     def test_other_macs_collect_nothing(self):
         self.assertEqual(self.run_hook("j613ap", lambda device: self.fail("read the container")), [])
+
+    def test_a_factory_root_key_is_collected_with_calibration(self):
+        records = []
+
+        def collect(device, root_key_record=None):
+            records.append(root_key_record)
+            files = {"apple/mesacal-j700.bin": b"img4"}
+            if root_key_record is not None:
+                files["apple/msrk-j700.bin"] = root_key_record
+            return files
+
+        self.run_hook("j700ap", collect, factory_root_key=lambda: self.fail("collected while disabled"))
+        self.assertEqual(records, [None])
+        records.clear()
+        added = self.run_hook("j700ap", collect, factory_root_key=lambda: b"comb", collect_root_key=True)
+        self.assertEqual(records, [b"comb"])
+        self.assertEqual(added, [
+            ("apple/mesacal-j700.bin", ("FWFile", "apple/mesacal-j700.bin", b"img4")),
+            ("apple/msrk-j700.bin", ("FWFile", "apple/msrk-j700.bin", b"comb")),
+        ])
 
     def test_a_failed_collection_stops_installation(self):
         import omarchy_mesa
@@ -2466,6 +3612,1140 @@ class NeoTouchIdCalibrationTests(unittest.TestCase):
         partitions = [{"Content": "Apple_APFS", "DeviceIdentifier": "disk0s1"}]
         with self.assertRaisesRegex(AsahiAdapterError, "does not start"):
             self.run_hook("j700ap", lambda device: self.fail("read"), partitions)
+
+
+class InstalledMacosWiFiTests(unittest.TestCase):
+    """collect_firmware takes Wi-Fi through omarchy_wifi (aurora-installer 34f90a5)."""
+
+    def collect(self, device_class, firmware, error=None):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        image = Path(root.name, "VG", "usr/standalone/firmware/arm64eBaseSystem.dmg")
+        image.parent.mkdir(parents=True)
+        image.write_bytes(b"plain recovery image")
+        calls = []
+
+        class Stub:
+            def __init__(self, *args):
+                self.osi = SimpleNamespace(vgid="VG", recovery=root.name)
+                self.sysinfo = SimpleNamespace(device_class=device_class)
+
+            def load_identity(self):
+                pass
+
+            def install_files(self, cur_os):
+                pass
+
+            def collect_firmware(self, pkg):
+                calls.append(("collect", pkg))
+
+        def require():
+            calls.append(("require",))
+            if error is not None:
+                raise error
+
+        @contextmanager
+        def collectors(stub, upstream, machine, **kwargs):
+            entry = ("collectors", stub is fake_stub, upstream, machine)
+            if "read_board" in kwargs:
+                entry += (kwargs["read_board"](),)
+            calls.append(entry)
+            yield SimpleNamespace(require=require)
+
+        fake_stub = SimpleNamespace(StubInstaller=Stub, WiFiFWCollection=object, BluetoothFWCollection=object,
+                                    subprocess=subprocess)
+        with patch("omarchy_asahi.stub", fake_stub), patch("omarchy_asahi.asahi_firmware", firmware), \
+                patch("omarchy_asahi.omarchy_wifi.collectors", collectors):
+            stub_installer("sysinfo", "dutil", "osinfo").collect_firmware("pkg")
+        return calls
+
+    def test_collection_runs_inside_the_wifi_collectors_then_requires_radios(self):
+        calls = self.collect("j614sap", SimpleNamespace(wifi="upstream wifi"))
+        self.assertEqual(calls, [("collectors", True, "upstream wifi", "j614s"), ("collect", "pkg"), ("require",)])
+
+    def test_a_package_without_radios_stops_the_install(self):
+        import omarchy_wifi
+
+        with self.assertRaisesRegex(AsahiAdapterError, "Wi-Fi firmware collection failed: j616s: lacks"):
+            self.collect("j616sap", SimpleNamespace(wifi="upstream wifi"), omarchy_wifi.WiFiError("j616s: lacks"))
+
+    def test_without_upstream_wifi_nothing_is_rebound(self):
+        self.assertEqual(self.collect("j314sap", SimpleNamespace()), [("collect", "pkg")])
+
+    def test_neo_keeps_wifi_collectors_without_broadcom_board_lookup(self):
+        # J700's MediaTek MT7932 radios are collected by _collect_neo_radios,
+        # while its ADT wlan node still carries wlan-pcie,bcm4387 beside
+        # module-instance izuba. Keep omarchy_wifi.collectors active for
+        # Recovery's dangling-alias handling, with read_board returning None.
+        with patch("omarchy_asahi._neo_peripheral_collectors", return_value=contextmanager(lambda: (yield))()), \
+                patch("omarchy_asahi._collect_neo_radios"), \
+                patch("omarchy_asahi._collect_neo_touch_id"), \
+                patch("omarchy_asahi._validate_neo_firmware_package"):
+            calls = self.collect("j700ap", SimpleNamespace(wifi="upstream wifi"))
+        self.assertEqual(
+            calls,
+            [("collectors", True, "upstream wifi", "j700", None), ("collect", "pkg"), ("require",)],
+        )
+
+
+class DiskUtilPartitionLookupHardeningTests(unittest.TestCase):
+    def test_add_partition_retries_get_list_when_disk0_transiently_absent(self):
+        import omarchy_asahi
+
+        sleeps = []
+
+        class TransientDiskUtil:
+            def __init__(self):
+                self.action_calls = 0
+                self.list_calls = 0
+                self.disk_parts = {"disk0": {"Partitions": [{"DeviceIdentifier": "disk0s2"}]}}
+
+            def get_list(self):
+                self.list_calls += 1
+                # First two post-addPartition polls omit disk0 while macOS re-reads GPT.
+                if self.list_calls <= 2:
+                    self.disk_parts = {}
+                else:
+                    self.disk_parts = {
+                        "disk0": {
+                            "Partitions": [
+                                {"DeviceIdentifier": "disk0s2"},
+                                {"DeviceIdentifier": "disk0s4"},
+                            ]
+                        }
+                    }
+
+            def get_partitions(self, dskname):
+                dsk = self.disk_parts[dskname]
+                return [SimpleNamespace(name=p["DeviceIdentifier"]) for p in dsk["Partitions"]]
+
+            def addPartition(self, after, fs, label, size):
+                self.action_calls += 1
+                disk = after.rsplit("s", 1)[0]
+                self.get_list()
+                parts = self.get_partitions(disk)
+                for idx, part in enumerate(parts):
+                    if part.name == after:
+                        return parts[idx + 1]
+                raise AssertionError("Could not find new partition")
+
+        dutil = TransientDiskUtil()
+        omarchy_asahi.harden_diskutil_partition_lookup(
+            dutil,
+            max_attempts=5,
+            retry_delay=0.25,
+            sleep=sleeps.append,
+        )
+        # Idempotent second call must not double-wrap.
+        omarchy_asahi.harden_diskutil_partition_lookup(
+            dutil,
+            max_attempts=5,
+            retry_delay=0.25,
+            sleep=sleeps.append,
+        )
+
+        new_part = dutil.addPartition("disk0s2", "apfs", "Omarchy", 2_500_000_000)
+        self.assertEqual(new_part.name, "disk0s4")
+        self.assertEqual(dutil.action_calls, 1)
+        self.assertEqual(dutil.list_calls, 3)
+        self.assertEqual(sleeps, [0.25, 0.25])
+
+    def test_get_partitions_fails_closed_after_retry_budget_exhausted(self):
+        import omarchy_asahi
+
+        sleeps = []
+
+        class MissingDiskUtil:
+            def __init__(self):
+                self.list_calls = 0
+                self.disk_parts = {}
+
+            def get_list(self):
+                self.list_calls += 1
+                self.disk_parts = {}
+
+            def get_partitions(self, dskname):
+                return self.disk_parts[dskname]
+
+        dutil = MissingDiskUtil()
+        omarchy_asahi.harden_diskutil_partition_lookup(
+            dutil,
+            max_attempts=3,
+            retry_delay=0.1,
+            sleep=sleeps.append,
+        )
+        with self.assertRaises(KeyError):
+            dutil.get_partitions("disk0")
+        self.assertEqual(dutil.list_calls, 3)
+        self.assertEqual(sleeps, [0.1, 0.1, 0.1])
+
+    def test_refresh_parts_retries_get_info_when_sys_disk_transiently_absent(self):
+        sleeps = []
+
+        class FlakyInfoDiskUtil:
+            def __init__(self):
+                self.info_calls = 0
+                self.disk_parts = {}
+                self.disks = {}
+
+            def get_info(self):
+                self.info_calls += 1
+                if self.info_calls < 3:
+                    self.disk_parts = {}
+                    self.disks = {}
+                else:
+                    self.disk_parts = {"disk0": {"Partitions": []}}
+                    self.disks = {"disk0": {"Content": "GUID_partition_scheme"}}
+
+            def get_list(self):
+                self.get_info()
+
+            def get_partitions(self, dskname):
+                _ = self.disk_parts[dskname]
+                return [SimpleNamespace(name="disk0s2")]
+
+        dutil = FlakyInfoDiskUtil()
+        installer = SimpleNamespace(dutil=dutil, sys_disk="disk0", parts=[])
+        adapter = AsahiStage1Adapter(
+            installer=installer,
+            metadata_path="unused",
+            payload_path="unused",
+            stub_size=2_499_805_184,
+            sleep=sleeps.append,
+        )
+        adapter._refresh_parts()
+        self.assertEqual(dutil.info_calls, 3)
+        self.assertEqual(len(sleeps), 2)
+        self.assertEqual([p.name for p in installer.parts], ["disk0s2"])
+
+    def test_refresh_parts_single_budget_and_fails_when_sys_disk_missing_from_disks(self):
+        sleeps = []
+
+        class MissingFromDisksDiskUtil:
+            def __init__(self):
+                self.info_calls = 0
+                self.list_calls = 0
+                self.disk_parts = {}
+                self.disks = {}
+
+            def get_info(self):
+                self.info_calls += 1
+                self.disk_parts = {"disk0": {"Partitions": []}}
+                self.disks = {}
+
+            def get_list(self):
+                self.list_calls += 1
+
+            def get_partitions(self, dskname):
+                return [SimpleNamespace(name="disk0s2")]
+
+        dutil = MissingFromDisksDiskUtil()
+        installer = SimpleNamespace(dutil=dutil, sys_disk="disk0", parts=[])
+        adapter = AsahiStage1Adapter(
+            installer=installer,
+            metadata_path="unused",
+            payload_path="unused",
+            stub_size=2_499_805_184,
+            sleep=sleeps.append,
+        )
+        with self.assertRaises(KeyError):
+            adapter._refresh_parts()
+        self.assertEqual(dutil.info_calls, 11)
+        self.assertEqual(dutil.list_calls, 0)
+        self.assertEqual(len(sleeps), 10)
+
+    def test_add_partition_never_selects_stale_free_extent_or_macos_partition(self):
+        import omarchy_asahi
+
+        sleeps = []
+
+        class StaleListingDiskUtil:
+            def __init__(self, reveal_on_poll):
+                self.reveal_on_poll = reveal_on_poll
+                self.action_calls = 0
+                self.list_calls = 0
+                self.disk_parts = {"disk0": {"Partitions": [{"DeviceIdentifier": "disk0s2"}]}}
+
+            def action(self, *args, **kwargs):
+                self.action_calls += 1
+
+            def get_list(self):
+                self.list_calls += 1
+                if self.list_calls == 1:
+                    # Poll 1: disk0 omitted completely
+                    self.disk_parts = {}
+                elif self.reveal_on_poll is not None and self.list_calls >= self.reveal_on_poll:
+                    # Poll N: new stub disk0s4 finally visible
+                    self.disk_parts = {
+                        "disk0": {
+                            "Partitions": [
+                                {"DeviceIdentifier": "disk0s2"},
+                                {"DeviceIdentifier": "disk0s4"},
+                            ]
+                        }
+                    }
+                else:
+                    # Poll 2: disk0 present, but stale pre-mutation listing (disk0s4 missing)
+                    self.disk_parts = {"disk0": {"Partitions": [{"DeviceIdentifier": "disk0s2"}]}}
+
+            def get_partitions(self, dskname):
+                entries = [p["DeviceIdentifier"] for p in self.disk_parts[dskname]["Partitions"]]
+                parts = [SimpleNamespace(name="disk0s2", free=False, type="Apple_APFS")]
+                if "disk0s4" in entries:
+                    parts.append(
+                        SimpleNamespace(
+                            name="disk0s4",
+                            free=False,
+                            type="Apple_APFS",
+                            offset=400_524_288_000,
+                            size=2_499_805_184,
+                            uuid="44444444-4444-4444-8444-444444444444",
+                        )
+                    )
+                else:
+                    # Upstream DiskUtil labels free space with the preceding partition name.
+                    parts.append(SimpleNamespace(name="disk0s2", free=True, type=None))
+                return parts
+
+            def get_partition_info(self, dev, refresh_apfs=False):
+                return SimpleNamespace(
+                    name=dev,
+                    free=False,
+                    type="Apple_APFS",
+                    offset=400_524_288_000 if dev == "disk0s4" else 524_288_000,
+                    size=2_499_805_184 if dev == "disk0s4" else 400_000_000_000,
+                    uuid=f"uuid-{dev}",
+                )
+
+            def addPartition(self, after, fs, label, size):
+                raise AssertionError("wrapped addPartition should have replaced this")
+
+        # 1. Stale poll 2 is skipped; poll 3 reveals disk0s4 with only 1 mutation call.
+        dutil = StaleListingDiskUtil(reveal_on_poll=3)
+        omarchy_asahi.harden_diskutil_partition_lookup(
+            dutil, max_attempts=4, retry_delay=0.1, sleep=sleeps.append
+        )
+        part = dutil.addPartition("disk0s2", "apfs", "Omarchy", 2_499_805_184)
+        self.assertEqual(part.name, "disk0s4")
+        self.assertEqual(dutil.action_calls, 1)
+        self.assertEqual(dutil.list_calls, 3)
+        self.assertEqual(sleeps, [0.1, 0.1])
+
+        # 2. If new partition never appears, fail closed and never return disk0s2.
+        sleeps.clear()
+        stuck = StaleListingDiskUtil(reveal_on_poll=None)
+        omarchy_asahi.harden_diskutil_partition_lookup(
+            stuck, max_attempts=3, retry_delay=0.1, sleep=sleeps.append
+        )
+        with self.assertRaisesRegex(AsahiAdapterError, "Could not find new partition"):
+            stuck.addPartition("disk0s2", "apfs", "Omarchy", 2_499_805_184)
+        self.assertEqual(stuck.action_calls, 1)
+        self.assertEqual(stuck.list_calls, 4)
+        self.assertEqual(sleeps, [0.1, 0.1, 0.1])
+
+    def test_verify_prepared_target_refuses_macos_or_mismatched_partition(self):
+        installer = SimpleNamespace(dutil=None, sys_disk="disk0", parts=[])
+        adapter = AsahiStage1Adapter(
+            installer=installer,
+            metadata_path="unused",
+            payload_path="unused",
+            stub_size=2_499_805_184,
+        )
+        plan = SimpleNamespace(offset_bytes=400_524_288_000)
+        macos_part = FakePart(
+            "disk0s2",
+            offset=524_288_000,
+            size=400_000_000_000,
+            free=False,
+        )
+        with self.assertRaisesRegex(AsahiAdapterError, "did not match the approved plan"):
+            adapter._verify_prepared_target(macos_part, plan, previous_name="disk0s2")
+
+        valid_stub = FakePart(
+            "disk0s4",
+            offset=400_524_288_000,
+            size=2_499_805_184,
+            free=False,
+        )
+        adapter._verify_prepared_target(valid_stub, plan, previous_name="disk0s2")
+
+    def test_add_partition_rejects_missing_or_none_partitions_without_partition_disk(self):
+        import omarchy_asahi
+
+        class MalformedDiskUtil:
+            def __init__(self, disk_entry):
+                self.disk_parts = {"disk0": disk_entry}
+                self.partition_disk_calls = 0
+                self.action_calls = 0
+
+            def get_list(self):
+                pass
+
+            def get_partitions(self, dskname):
+                return []
+
+            def get_partition_info(self, name, refresh_apfs=False):
+                return None
+
+            def action(self, *args, **kwargs):
+                self.action_calls += 1
+
+            def partitionDisk(self, *args, **kwargs):
+                self.partition_disk_calls += 1
+                return None
+
+            def addPartition(self, after, fs, label, size):
+                raise AssertionError("wrapped addPartition should have replaced this")
+
+        missing_key = MalformedDiskUtil({})
+        omarchy_asahi.harden_diskutil_partition_lookup(missing_key)
+        with self.assertRaises(KeyError):
+            missing_key.addPartition("disk0", "apfs", "Omarchy", 2_499_805_184)
+        self.assertEqual(missing_key.partition_disk_calls, 0)
+        self.assertEqual(missing_key.action_calls, 0)
+
+        none_value = MalformedDiskUtil({"Partitions": None})
+        omarchy_asahi.harden_diskutil_partition_lookup(none_value)
+        with self.assertRaisesRegex(AsahiAdapterError, "invalid Partitions entry"):
+            none_value.addPartition("disk0", "apfs", "Omarchy", 2_499_805_184)
+        self.assertEqual(none_value.partition_disk_calls, 0)
+        self.assertEqual(none_value.action_calls, 0)
+
+
+class FastUserSwitchingAndSystemExitTests(unittest.TestCase):
+    """Issue #319: FUS session discovery, OMARCHY_MACHINE_OWNER, and SystemExit safety."""
+
+    def test_parse_console_user_prefers_top_level_name_over_fus_sessions(self):
+        import omarchy_asahi
+
+        scutil_fus = b"""<dictionary> {
+  GID : 20
+  Name : alice
+  SessionInfo : <array> {
+    0 : <dictionary> {
+      kCGSSessionOnConsoleKey : TRUE
+      kCGSSessionUserNameKey : alice
+    }
+    1 : <dictionary> {
+      kCGSSessionOnConsoleKey : FALSE
+      kCGSSessionUserNameKey : bob
+    }
+  }
+  UID : 501
+}
+"""
+        self.assertEqual(omarchy_asahi.parse_console_user(scutil_fus), "alice")
+
+        # When Name is loginwindow, prefer the on-console session over an earlier
+        # background one, and ensure nested dicts inside SessionInfo[i] do not
+        # reset session fields.
+        scutil_loginwindow = b"""<dictionary> {
+  Name : loginwindow
+  SessionInfo : <array> {
+    0 : <dictionary> {
+      Name : nested-decoy
+      kCGSSessionOnConsoleKey : FALSE
+      kCGSSessionUserNameKey : bob
+    }
+    1 : <dictionary> {
+      kCGSSessionUserNameKey : alice
+      NestedMetadata : <dictionary> {
+        kCGSSessionUserNameKey : nested-ignored
+        kCGSSessionOnConsoleKey : FALSE
+      }
+      kCGSSessionOnConsoleKey : TRUE
+    }
+  }
+}
+"""
+        self.assertEqual(omarchy_asahi.parse_console_user(scutil_loginwindow), "alice")
+
+        # Without Name or OnConsole, take the first valid session (never overwrite with later FUS).
+        scutil_no_name = b"""<dictionary> {
+  SessionInfo : <array> {
+    0 : <dictionary> {
+      kCGSSessionUserNameKey : _mbsetupuser
+    }
+    1 : <dictionary> {
+      kCGSSessionUserNameKey : alice
+    }
+    2 : <dictionary> {
+      kCGSSessionUserNameKey : bob
+    }
+  }
+}
+"""
+        self.assertEqual(omarchy_asahi.parse_console_user(scutil_no_name), "alice")
+        self.assertIsNone(omarchy_asahi.parse_console_user(b"No such key\n"))
+        self.assertIsNone(omarchy_asahi.parse_console_user(b"  Name : loginwindow\n"))
+
+    def test_harden_system_info_login_user_fixes_fus_overwrite_and_handles_fallback(self):
+        import omarchy_asahi
+
+        class FakeSystemInfo:
+            def __init__(self):
+                self.boot_mode = "macOS"
+                self.login_user = None
+                self.fetch()
+
+            def fetch(self):
+                # Upstream bug: secondary FUS session overwrote login_user.
+                self.login_user = "bob"
+
+        fake_module = SimpleNamespace(SystemInfo=FakeSystemInfo)
+        omarchy_asahi.harden_system_info_login_user(
+            fake_module,
+            read_user=lambda: "alice",
+        )
+        # Idempotent second call must not double-wrap.
+        omarchy_asahi.harden_system_info_login_user(
+            fake_module,
+            read_user=lambda: "should-not-replace",
+        )
+        self.assertEqual(FakeSystemInfo().login_user, "alice")
+
+        class EmptyConsoleSystemInfo:
+            def __init__(self):
+                self.boot_mode = "macOS"
+                self.login_user = None
+                self.fetch()
+
+            def fetch(self):
+                self.login_user = "loginwindow"
+
+        fallback_module = SimpleNamespace(SystemInfo=EmptyConsoleSystemInfo)
+        omarchy_asahi.harden_system_info_login_user(
+            fallback_module,
+            read_user=lambda: None,
+            environment={"OMARCHY_MACHINE_OWNER": "alice"},
+        )
+        self.assertEqual(EmptyConsoleSystemInfo().login_user, "alice")
+
+    def _make_stage1_fixture(self, *, dutil, admin_users, login_user, authorized_owner):
+        import omarchy_asahi
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        metadata = root / "installer_data.json"
+        payload = root / "payload.zip"
+        metadata.write_text(
+            json.dumps(
+                {
+                    "os_list": [
+                        {
+                            "omarchy_target": omarchy_asahi.TARGET,
+                            "package": payload.name,
+                            "boot_object": "m1n1.bin",
+                            "next_object": "m1n1/boot.bin",
+                            "icon": "omarchy-volume.icns",
+                            "default_os_name": "Omarchy",
+                            "partitions": [
+                                {
+                                    "name": "EFI",
+                                    "type": "EFI",
+                                    "source": "esp",
+                                    "size": "500MB",
+                                    "format": "fat",
+                                    "copy_firmware": True,
+                                    "copy_installer_data": True,
+                                },
+                                {
+                                    "name": "Boot",
+                                    "type": "Linux",
+                                    "image": "boot.img",
+                                    "size": "2GB",
+                                },
+                                {
+                                    "name": "Root",
+                                    "type": "Linux",
+                                    "image": "root.img",
+                                    "size": "32GB",
+                                    "expand": True,
+                                },
+                            ],
+                        }
+                    ]
+                }
+            )
+        )
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("omarchy-volume.icns", b"omarchy-icon")
+            archive.writestr("esp/m1n1/boot.bin", "m1n1")
+            archive.writestr("esp/EFI/BOOT/BOOTAA64.EFI", "grub")
+            archive.writestr("boot.img", b"b" * 4096)
+            archive.writestr("root.img", b"r" * 4096)
+
+        dutil.stub_icon_path = str(root / ".VolumeIcon.icns")
+        installer = FakeInstaller(dutil)
+        installer.cur_os = SimpleNamespace(admin_users=list(admin_users))
+        installer.sysinfo = SimpleNamespace(
+            device_class="j613ap",
+            boot_mode="macOS",
+            login_user=login_user,
+        )
+        adapter = AsahiStage1Adapter(
+            installer=installer,
+            metadata_path=str(metadata),
+            payload_path=str(payload),
+            stub_size=2 * GIB,
+            authorized_owner=authorized_owner,
+        )
+        return root, installer, adapter
+
+    def test_prepare_target_aligns_authorized_owner_and_preserves_preboot_safety(self):
+        from omarchy_contract import Journal
+        from omarchy_stage1 import run_stage1
+
+        source = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="11111111-1111-4111-8111-111111111111",
+            container={
+                "APFSContainerUUID": "22222222-2222-4222-8222-222222222222",
+                "CapacityCeiling": 500 * GIB,
+            },
+        )
+        resized_free = FakePart(
+            "disk0s3",
+            offset=421 * GIB,
+            size=80 * GIB,
+            free=True,
+            part_type="Free space",
+        )
+        plan = SimpleNamespace(
+            plan_digest="a" * 64,
+            candidate_kind="resize",
+            source_identifier="disk0s2",
+            offset_bytes=421 * GIB,
+            length_bytes=80 * GIB,
+            minimum_container_bytes=320 * GIB,
+        )
+
+        # 1. FUS poisoned login_user="bob", but helper-authenticated owner "alice"
+        #    is an admin in cur_os.admin_users: check_cur_os observes "alice",
+        #    does not mutate Preboot, succeeds, and restores sysinfo.login_user.
+        observed_users = []
+        dutil_ok = FakeDiskUtil([[source], [source], [resized_free]])
+        _, installer_ok, adapter_ok = self._make_stage1_fixture(
+            dutil=dutil_ok,
+            admin_users=("alice",),
+            login_user="bob",
+            authorized_owner="alice",
+        )
+
+        def check_ok():
+            observed_users.append(installer_ok.sysinfo.login_user)
+            if installer_ok.sysinfo.login_user not in installer_ok.cur_os.admin_users:
+                raise SystemExit(1)
+
+        installer_ok.check_cur_os = check_ok
+        adapter_ok.preflight(plan)
+        adapter_ok.preflight_stage("prepare_target", plan)
+        evidence = json.loads(adapter_ok.prepare_target(plan))
+        self.assertEqual(observed_users, ["alice"])
+        self.assertEqual(installer_ok.sysinfo.login_user, "bob")
+        self.assertEqual(evidence["partition_identifier"], "disk0s4")
+
+        # 2. Authorized owner "charlie" is NOT in cur_os.admin_users even though
+        #    console user is "alice": check_cur_os sees "charlie", may mutate
+        #    Preboot (preboot_may_mutate=True), and SystemExit(1) MUST fail
+        #    closed without triggering clean abort!
+        dutil_preboot = FakeDiskUtil([[source], [source], [source]])
+        _, installer_preboot, adapter_preboot = self._make_stage1_fixture(
+            dutil=dutil_preboot,
+            admin_users=("alice",),
+            login_user="alice",
+            authorized_owner="charlie",
+        )
+        observed_preboot = []
+
+        def check_preboot_exit():
+            observed_preboot.append(installer_preboot.sysinfo.login_user)
+            raise SystemExit(1)
+
+        installer_preboot.check_cur_os = check_preboot_exit
+        adapter_preboot.preflight(plan)
+        adapter_preboot.preflight_stage("prepare_target", plan)
+        with self.assertRaises(SystemExit):
+            adapter_preboot.prepare_target(plan)
+        self.assertEqual(observed_preboot, ["charlie"])
+        self.assertEqual(installer_preboot.sysinfo.login_user, "alice")
+        self.assertFalse(adapter_preboot.consume_clean_abort("prepare_target", plan))
+
+        # 3. SystemExit when NOT preboot_may_mutate and NOT mutation_attempted
+        #    and live snapshot matches preflight triggers clean abort AND rolls
+        #    back apfs_preparation_started cleanly in run_stage1.
+        dutil_clean_exit = FakeDiskUtil([[source], [source], [source]])
+        root, installer_clean, adapter_clean = self._make_stage1_fixture(
+            dutil=dutil_clean_exit,
+            admin_users=("alice",),
+            login_user="bob",
+            authorized_owner="alice",
+        )
+        installer_clean.check_cur_os = lambda: (_ for _ in ()).throw(SystemExit(1))
+
+        journal_path = root / "stage1.jsonl"
+        journal = Journal(str(journal_path))
+        journal.inspection("apple,j613", "supported")
+        layout = journal.inventory(
+            "disk0",
+            [
+                {
+                    "kind": "resize",
+                    "source_identifier": "disk0s2",
+                    "offset_bytes": 1 * GIB,
+                    "length_bytes": 500 * GIB,
+                    "minimum_install_bytes": 64 * GIB,
+                    "minimum_container_bytes": 320 * GIB,
+                }
+            ],
+        )
+        digest = journal.plan(
+            device_identifier="apple,j613",
+            layout_digest=layout,
+            candidate_kind="resize",
+            source_identifier="disk0s2",
+            requested_length_bytes=80 * GIB,
+            engine_version="v0.9.2-omarchy.test",
+            engine_digest="sha256:" + "d" * 64,
+            metadata_digest="sha256:" + "e" * 64,
+            payload_digest="sha256:" + "f" * 64,
+            required_human_steps=["enterOneTrueRecovery", "authenticateMachineOwner"],
+        )
+        journal_plan = SimpleNamespace(**{**plan.__dict__, "plan_digest": digest})
+        adapter_clean.preflight(journal_plan)
+        with self.assertRaises(SystemExit):
+            run_stage1(journal_plan, journal, adapter_clean)
+        self.assertEqual(journal.events, set())
+        self.assertEqual(len(journal.records), 3)
+        self.assertEqual(
+            len(journal_path.read_text(encoding="utf-8").splitlines()),
+            3,
+        )
+
+        # 4. SystemExit AFTER mutation_attempted (during resizeContainer) MUST
+        #    never trigger clean abort.
+        class ExitOnResizeDiskUtil(FakeDiskUtil):
+            def resizeContainer(self, name, size):
+                self.resize_calls.append((name, size))
+                raise SystemExit(1)
+
+        dutil_post_mutation = ExitOnResizeDiskUtil([[source], [source], [source]])
+        _, _, adapter_post = self._make_stage1_fixture(
+            dutil=dutil_post_mutation,
+            admin_users=("alice",),
+            login_user="alice",
+            authorized_owner="alice",
+        )
+        adapter_post.preflight(plan)
+        adapter_post.preflight_stage("prepare_target", plan)
+        with self.assertRaises(SystemExit):
+            adapter_post.prepare_target(plan)
+        self.assertEqual(len(dutil_post_mutation.resize_calls), 1)
+        self.assertFalse(adapter_post.consume_clean_abort("prepare_target", plan))
+
+
+class DecoupledCameraCollectionTests(unittest.TestCase):
+    """Issue #321: extended ISP + appleh16camerad decoupled from j700ap gate."""
+
+    def _isp_blob(self, entry, fill):
+        import struct
+
+        data = bytearray([fill] * ((entry.size + 63) & ~63))
+        struct.pack_into(
+            ">8I", data, 0, entry.magic, 1, 0, 0, 0x1000000, 0x10000, 0, 0x3C00000
+        )
+        pad = (-len(data)) % 0x1000
+        return bytes(data) + bytes(pad)
+
+    def test_j715_extracts_imx958_from_libexec_and_archives_h16_without_neo_als(self):
+        import omarchy_isp
+
+        legacy = omarchy_isp.SetFile(0x248, 0x18200103, "1820_01XX", 0x442C)
+        commands = []
+        collected = []
+
+        class FWFile:
+            def __init__(self, name, data):
+                self.name, self.data = name, data
+
+        class UpstreamISP:
+            def __init__(self, source):
+                self.fwfiles = []
+                self.load(source)
+
+            def files(self):
+                return self.fwfiles
+
+        original_als = object()
+
+        with tempfile.TemporaryDirectory() as work:
+            old_cwd = os.getcwd()
+            os.chdir(work)
+            try:
+                (Path("recovery/usr/sbin")).mkdir(parents=True)
+                (Path("recovery/usr/libexec")).mkdir(parents=True)
+                (Path("recovery/usr/sbin/appleh13camerad")).write_bytes(
+                    self._isp_blob(legacy, 0x10)
+                )
+                (Path("recovery/usr/libexec/appleh16camerad")).write_bytes(
+                    self._isp_blob(omarchy_isp.IMX958_2224, 0x24)
+                    + self._isp_blob(omarchy_isp.IMX958_2226, 0x26)
+                )
+                recovery_dmg = Path("stub-recovery/vg-1/usr/standalone/firmware/arm64eBaseSystem.dmg")
+                recovery_dmg.parent.mkdir(parents=True)
+                recovery_dmg.write_bytes(b"plain")
+
+                class Stub:
+                    def __init__(self, *args):
+                        self.sysinfo = SimpleNamespace(device_class="j715ap")
+                        self.osi = SimpleNamespace(recovery="stub-recovery", vgid="vg-1")
+
+                    def load_identity(self):
+                        pass
+
+                    def install_files(self, cur_os):
+                        pass
+
+                    def collect_firmware(self, pkg):
+                        # Non-Neo boards must never replace AlsFWCollection.
+                        assert fake_stub.AlsFWCollection is original_als
+                        collected.extend(fake_stub.ISPFWCollection("recovery/usr/sbin/").files())
+                        fake_stub.subprocess.run(
+                            [
+                                "tar",
+                                "czf",
+                                "all_firmware.tar.gz",
+                                "fud_firmware",
+                                "-C",
+                                "recovery/usr/share",
+                                "firmware",
+                                "-C",
+                                "../../usr/sbin",
+                                "appleh13camerad",
+                                "-C",
+                                "/System/Library/Caches",
+                                "com.apple.factorydata",
+                                "-C",
+                                "/tmp/als",
+                                "apple",
+                            ],
+                            check=True,
+                        )
+
+                fake_process = SimpleNamespace(
+                    run=lambda command, **kwargs: commands.append(command)
+                )
+                fake_stub = SimpleNamespace(
+                    StubInstaller=Stub,
+                    AlsFWCollection=original_als,
+                    ISPFWCollection=UpstreamISP,
+                    subprocess=fake_process,
+                )
+                fake_firmware = SimpleNamespace(
+                    core=SimpleNamespace(FWFile=FWFile),
+                    isp=SimpleNamespace(
+                        ISP_SETFILES=[legacy],
+                        FWFile=FWFile,
+                        ISPFWCollection=UpstreamISP,
+                    ),
+                )
+                with patch("omarchy_asahi.stub", fake_stub), patch(
+                    "omarchy_asahi.asahi_firmware", fake_firmware
+                ), patch(
+                    "omarchy_asahi.omarchy_als.read_lsci",
+                    side_effect=AssertionError("j715ap must never read Neo LSCI"),
+                ):
+                    installer = stub_installer("sysinfo", "dutil", "osinfo")
+                    installer.collect_firmware(SimpleNamespace(manifest=[]))
+
+                self.assertEqual(
+                    {name for name, _ in collected},
+                    {
+                        "apple/isp_1820_01XX.dat",
+                        "apple/isp_2224_01XX.dat",
+                        "apple/isp_2226_02XX.dat",
+                    },
+                )
+                self.assertEqual(len(commands), 1)
+                tar_cmd = commands[0]
+                self.assertEqual(
+                    tar_cmd,
+                    [
+                        "tar",
+                        "czf",
+                        "all_firmware.tar.gz",
+                        "fud_firmware",
+                        "-C",
+                        "recovery/usr/share",
+                        "firmware",
+                        "-C",
+                        str(Path("recovery/usr/sbin").resolve()),
+                        "appleh13camerad",
+                        "-C",
+                        "/System/Library/Caches",
+                        "com.apple.factorydata",
+                        "-C",
+                        "/tmp/als",
+                        "apple",
+                        "-C",
+                        str(Path("recovery/usr/libexec").resolve()),
+                        "appleh16camerad",
+                    ],
+                )
+                self.assertNotIn("j700-exbright-LSCI.bin", tar_cmd)
+                self.assertIs(fake_stub.ISPFWCollection, UpstreamISP)
+                self.assertIs(fake_stub.subprocess, fake_process)
+            finally:
+                os.chdir(old_cwd)
+
+    def test_libexec_only_recovery_rewrites_or_omits_h13_and_produces_valid_tarball(self):
+        import tarfile
+        import omarchy_isp
+
+        legacy = omarchy_isp.SetFile(0x248, 0x18200103, "1820_01XX", 0x442C)
+
+        class FWFile:
+            def __init__(self, name, data):
+                self.name, self.data = name, data
+
+        class UpstreamISP:
+            def __init__(self, source):
+                self.fwfiles = []
+                self.load(source)
+
+            def files(self):
+                return self.fwfiles
+
+        for include_h13_in_libexec in (False, True):
+            with self.subTest(include_h13_in_libexec=include_h13_in_libexec):
+                with tempfile.TemporaryDirectory() as work:
+                    old_cwd = os.getcwd()
+                    os.chdir(work)
+                    try:
+                        # No recovery/usr/sbin at all — libexec-only Recovery!
+                        Path("fud_firmware").mkdir()
+                        Path("fud_firmware/fud.bin").write_bytes(b"fud")
+                        Path("recovery/usr/share/firmware").mkdir(parents=True)
+                        Path("recovery/usr/share/firmware/wifi.bin").write_bytes(b"wifi")
+                        Path("recovery/usr/libexec").mkdir(parents=True)
+                        Path("recovery/usr/libexec/appleh16camerad").write_bytes(
+                            self._isp_blob(omarchy_isp.IMX958_2224, 0x24)
+                        )
+                        if include_h13_in_libexec:
+                            Path("recovery/usr/libexec/appleh13camerad").write_bytes(
+                                self._isp_blob(legacy, 0x13)
+                            )
+                        factory_parent = Path(work) / "factory"
+                        (factory_parent / "com.apple.factorydata").mkdir(parents=True)
+                        (factory_parent / "com.apple.factorydata/f").write_bytes(b"fac")
+                        als_tmp = Path(work) / "als"
+                        (als_tmp / "apple").mkdir(parents=True)
+                        (als_tmp / "apple/als").write_bytes(b"als")
+                        recovery_dmg = Path(
+                            "stub-recovery/vg-1/usr/standalone/firmware/arm64eBaseSystem.dmg"
+                        )
+                        recovery_dmg.parent.mkdir(parents=True)
+                        recovery_dmg.write_bytes(b"plain")
+
+                        extracted = []
+
+                        class Stub:
+                            def __init__(self, *args):
+                                self.sysinfo = SimpleNamespace(device_class="j715ap")
+                                self.osi = SimpleNamespace(
+                                    recovery="stub-recovery", vgid="vg-1"
+                                )
+
+                            def load_identity(self):
+                                pass
+
+                            def install_files(self, cur_os):
+                                pass
+
+                            def collect_firmware(self, pkg):
+                                extracted.extend(
+                                    fake_stub.ISPFWCollection("recovery/usr/sbin/").files()
+                                )
+                                fake_stub.subprocess.run(
+                                    [
+                                        "tar",
+                                        "czf",
+                                        "all_firmware.tar.gz",
+                                        "fud_firmware",
+                                        "-C",
+                                        "recovery/usr/share",
+                                        "firmware",
+                                        "-C",
+                                        "../../usr/sbin",
+                                        "appleh13camerad",
+                                        "-C",
+                                        str(factory_parent),
+                                        "com.apple.factorydata",
+                                        "-C",
+                                        str(als_tmp),
+                                        "apple",
+                                    ],
+                                    check=True,
+                                )
+
+                        fake_stub = SimpleNamespace(
+                            StubInstaller=Stub,
+                            AlsFWCollection=object(),
+                            ISPFWCollection=UpstreamISP,
+                            subprocess=subprocess,
+                        )
+                        fake_firmware = SimpleNamespace(
+                            core=SimpleNamespace(FWFile=FWFile),
+                            isp=SimpleNamespace(
+                                ISP_SETFILES=[legacy],
+                                FWFile=FWFile,
+                                ISPFWCollection=UpstreamISP,
+                            ),
+                        )
+                        with patch("omarchy_asahi.stub", fake_stub), patch(
+                            "omarchy_asahi.asahi_firmware", fake_firmware
+                        ):
+                            installer = stub_installer("sysinfo", "dutil", "osinfo")
+                            installer.collect_firmware(SimpleNamespace(manifest=[]))
+
+                        with tarfile.open("all_firmware.tar.gz", "r:gz") as archive:
+                            names = archive.getnames()
+                        self.assertEqual(names.count("appleh16camerad"), 1)
+                        self.assertEqual(
+                            names.count("appleh13camerad"),
+                            1 if include_h13_in_libexec else 0,
+                        )
+                        for expected_member in (
+                            "fud_firmware/fud.bin",
+                            "firmware/wifi.bin",
+                            "com.apple.factorydata/f",
+                            "apple/als",
+                        ):
+                            self.assertIn(expected_member, names)
+                        if include_h13_in_libexec:
+                            self.assertEqual(
+                                {name for name, _ in extracted},
+                                {"apple/isp_1820_01XX.dat", "apple/isp_2224_01XX.dat"},
+                            )
+                        else:
+                            self.assertEqual(
+                                {name for name, _ in extracted},
+                                {"apple/isp_2224_01XX.dat"},
+                            )
+                    finally:
+                        os.chdir(old_cwd)
+
+    def test_neo_full_collect_archives_h16_once_and_keeps_als_and_required_sensors(self):
+        import omarchy_isp
+
+        s1921 = omarchy_isp.SetFile(0x558, 0x19210106, "1921_01XX", 0xAD40)
+        s1922 = omarchy_isp.SetFile(0x558, 0x19220201, "1922_02XX", 0xAD40)
+        commands = []
+
+        class FWFile:
+            def __init__(self, name, data):
+                self.name, self.data = name, data
+
+        class UpstreamISP:
+            def __init__(self, source):
+                self.fwfiles = []
+                self.load(source)
+
+            def files(self):
+                return self.fwfiles
+
+        original_als = object()
+
+        with tempfile.TemporaryDirectory() as work:
+            old_cwd = os.getcwd()
+            os.chdir(work)
+            try:
+                Path("recovery/usr/libexec").mkdir(parents=True)
+                Path("recovery/usr/libexec/appleh16camerad").write_bytes(
+                    self._isp_blob(s1921, 1)
+                    + self._isp_blob(s1922, 2)
+                    + self._isp_blob(omarchy_isp.IMX558_1925, 3)
+                )
+                recovery_dmg = Path("stub-recovery/vg-1/usr/standalone/firmware/arm64eBaseSystem.dmg")
+                recovery_dmg.parent.mkdir(parents=True)
+                recovery_dmg.write_bytes(b"plain")
+
+                class Stub:
+                    def __init__(self, *args):
+                        self.sysinfo = SimpleNamespace(device_class="j700ap")
+                        self.osi = SimpleNamespace(recovery="stub-recovery", vgid="vg-1")
+
+                    def load_identity(self):
+                        pass
+
+                    def install_files(self, cur_os):
+                        pass
+
+                    def collect_firmware(self, pkg):
+                        assert fake_stub.AlsFWCollection is not original_als
+                        fake_stub.ISPFWCollection("recovery/usr/sbin/")
+                        fake_stub.subprocess.run(
+                            ["tar", "czf", "all_firmware.tar.gz", "fud_firmware"],
+                            check=True,
+                        )
+
+                fake_process = SimpleNamespace(
+                    run=lambda command, **kwargs: commands.append(command)
+                )
+                fake_stub = SimpleNamespace(
+                    StubInstaller=Stub,
+                    AlsFWCollection=original_als,
+                    ISPFWCollection=UpstreamISP,
+                    subprocess=fake_process,
+                )
+                fake_firmware = SimpleNamespace(
+                    core=SimpleNamespace(FWFile=FWFile),
+                    isp=SimpleNamespace(
+                        ISP_SETFILES=[s1921, s1922],
+                        FWFile=FWFile,
+                        ISPFWCollection=UpstreamISP,
+                    ),
+                )
+                pkg = SimpleNamespace(
+                    manifest=[
+                        "FILE apple/tpmtfw-j700.bin SHA256 x",
+                        "FILE apple/j700-aop-als-cal.bin SHA256 x",
+                        "FILE apple/isp_1921_01XX.dat SHA256 x",
+                        "FILE apple/isp_1922_02XX.dat SHA256 x",
+                        "FILE apple/isp_1925_03XX.dat SHA256 x",
+                    ]
+                )
+                with patch("omarchy_asahi.stub", fake_stub), patch(
+                    "omarchy_asahi.asahi_firmware", fake_firmware
+                ), patch(
+                    "omarchy_asahi.omarchy_als.read_lsci", return_value=b"raw-lsci"
+                ), patch(
+                    "omarchy_asahi.omarchy_als.calibration", return_value=b"cal-als"
+                ), patch("omarchy_asahi._collect_neo_radios"), patch(
+                    "omarchy_asahi._collect_neo_touch_id"
+                ):
+                    installer = stub_installer("sysinfo", "dutil", "osinfo")
+                    installer.collect_firmware(pkg)
+
+                self.assertEqual(len(commands), 1)
+                tar_cmd = commands[0]
+                self.assertEqual(tar_cmd.count("appleh16camerad"), 1)
+                self.assertEqual(tar_cmd.count("j700-exbright-LSCI.bin"), 1)
+                self.assertIs(fake_stub.AlsFWCollection, original_als)
+                self.assertIs(fake_stub.ISPFWCollection, UpstreamISP)
+                self.assertIs(fake_stub.subprocess, fake_process)
+            finally:
+                os.chdir(old_cwd)
+
+    def test_confirmed_dead_code_removed(self):
+        import omarchy_asahi
+
+        self.assertFalse(hasattr(omarchy_asahi, "_WithoutRecoveryMount"))
+        self.assertFalse(hasattr(AsahiStage1Adapter, "_verify_raw_image"))
 
 
 if __name__ == "__main__":

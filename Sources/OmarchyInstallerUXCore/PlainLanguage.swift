@@ -19,12 +19,66 @@
     public static let checkContinue = "Continue"
     public static let checkAgain = "Check again"
     public static let inspectingHeadline = "Checking this Mac…"
-    public static let inspectingSubheadline =
-      "Checking the Mac model, macOS version, power, FileVault, and free disk space."
+    public static let inspectingSubheadline = "Making sure this Mac is ready for Omarchy…"
 
     // MARK: Screen A2 — Existing install
 
     public static let existingInstallHeadline = "Omarchy is already installed"
+    public static let setUpRecoveryAccount = "Set Up Recovery Password…"
+    public static let recoveryAccountSetupHeadline = "Set up a recovery password"
+    public static let finishRecoveryAccount = "Finish Recovery Password…"
+    public static let recoveryAccountStartedNote =
+      "Optional: you started setting up a recovery password but didn’t finish. To finish it, select Installation → Finish Recovery Password… from the menu bar."
+    public static let recoveryAccountFinishHeadline = "Finish setting up your recovery password"
+
+    /// What Recovery offers for a skipped account: Utilities → Create Recovery
+    /// Account… on its completion screen, or, once the account was started,
+    /// "Resume recovery setup" and then its authorization steps.
+    public static func recoveryAccountSteps(
+      volumeName: String,
+      holdInstruction: String,
+      resuming: Bool
+    ) -> [RecoveryStep] {
+      var steps = pendingRecoverySteps(
+        volumeName: volumeName,
+        holdInstruction: holdInstruction
+      )
+      if resuming {
+        steps.append(
+          RecoveryStep(
+            number: 4,
+            title:
+              "At Resume recovery setup, enter the recovery password twice, then choose Continue."))
+        steps.append(
+          RecoveryStep(
+            number: 5, title: "Follow the steps on screen to authorize the recovery account."))
+      } else {
+        steps.append(
+          RecoveryStep(
+            number: 4,
+            title:
+              "Choose Utilities → Create Recovery Account…, then choose a username and password."))
+      }
+      return steps
+    }
+
+    /// Steps shown when reopening the installer with an installation that has
+    /// finished Stage 1 on macOS and is still waiting for Recovery.
+    public static func pendingRecoverySteps(
+      volumeName: String,
+      holdInstruction: String
+    ) -> [RecoveryStep] {
+      [
+        RecoveryStep(
+          number: 1,
+          title: "Shut down completely and wait about 20 seconds after the screen turns off."),
+        RecoveryStep(number: 2, title: holdInstruction),
+        RecoveryStep(
+          number: 3,
+          title: "Choose “\(volumeName)”, click Continue, then sign in with your macOS account."),
+      ]
+    }
+
     public static let closeInstaller = "Close"
 
     // MARK: Screen B — Plan
@@ -51,20 +105,18 @@
     public static let installHoldAcknowledgement = "Tick the backup box above to continue."
     public static let installHoldDownload = "Install unlocks once the download is verified."
     public static let downloadingPackagesTitle = "Downloading Omarchy"
-    public static let encryptLinuxDiskTitle = "Encrypt the Omarchy disk"
-    public static let encryptLinuxDiskPassword =
-      "The Omarchy password you create at first boot will unlock the encrypted disk after installation."
-    public static let encryptLinuxDiskNoRecovery =
-      "There is no separate recovery key, so keep the password somewhere safe."
+    /// One help line under the disk card; there is no encryption choice.
+    public static let encryptionNote =
+      "Your first-boot password encrypts Omarchy. Keep it safe."
     public static let encryptionChoiceNotRecorded =
       "The encryption choice wasn’t saved, so Omarchy will encrypt its disk at first boot."
     public static let encryptionOptOutRecorded =
       "Disk encryption is off, and that choice was saved."
     public static let encryptionChoiceUnconfirmed =
       "Encryption was recorded, but the installer could not confirm the disk was unmounted."
-    public static let prefetchWaitingForNetwork = "Waiting for Wi-Fi or Ethernet…"
     public static let prefetchPaused = "Download paused"
     public static let prefetchVerifying = "Verifying the download…"
+    public static let prefetchVerified = "Download complete"
     public static let prefetchFailed = "The download failed or didn’t pass verification."
     public static let prefetchRetry = "Try again"
 
@@ -72,14 +124,12 @@
       switch state {
       case .idle, .downloading:
         downloadingPackagesTitle
-      case .waitingForUnmeteredNetwork:
-        prefetchWaitingForNetwork
       case .paused:
         prefetchPaused
       case .verifying:
         prefetchVerifying
       case .verified:
-        downloadingPackagesTitle
+        prefetchVerified
       case .failed:
         prefetchFailed
       case .cancelled:
@@ -169,10 +219,71 @@
     public static let installDegraded =
       "Live progress isn’t available. The installer will check the installation record when complete."
     public static let installVerifyingOwner = "Checking your macOS account…"
-    public static let installStageLabels = [
-      "Preparing disk space", "Installing boot files",
-      "Preparing final setup",
-    ]
+    public static let installShrinkingMacOSGuidance =
+      "Shrinking macOS storage… This commonly takes 10–60+ minutes depending on disk usage. Keep this Mac open and plugged in."
+    /// Elapsed shrink time after which the live and relaunch resize screens
+    /// surface a calm recovery escape hatch if disk activity stays flat.
+    public static let resizeEscalationThresholdSeconds: TimeInterval = 30 * 60
+    public static let resizeExtendedWaitHeadline =
+      "macOS storage resize is taking longer than usual"
+    public static let resizeExtendedWaitGuidance =
+      "Large macOS volumes can take 30–60+ minutes to prepare while macOS moves files and checks storage. Keep this Mac open and plugged in, and do not start another installation. If disk activity stays flat for a long time and the installer never finishes, check the running disk operation in Activity Monitor or contact support before taking recovery steps. After any interrupted resize and a clean restart, Installation → Remove Omarchy… can inspect the disk layout and reclaim trapped space without deleting macOS files."
+    public static func relaunchResizeFinishedHeadline(storeIdentifier: String) -> String {
+      "The disk resize on \(storeIdentifier) appears to have finished"
+    }
+
+    public static func relaunchResizeFinishedGuidance(storeIdentifier: String) -> String {
+      "The watched disk resize on \(storeIdentifier) appears to have finished. Choose Check again to recheck for active installer work or APFS disk resizes and inspect the current disk state."
+    }
+
+    public static func relaunchResizeUnverifiableHeadline(storeIdentifier: String) -> String {
+      "Couldn’t confirm whether the disk resize on \(storeIdentifier) is still running"
+    }
+
+    public static func relaunchResizeUnverifiableGuidance(storeIdentifier: String) -> String {
+      "Couldn’t confirm whether the disk resize on \(storeIdentifier) is still running. Choose Check again to recheck."
+    }
+
+    public static func bootContainerResizeExtendedWaitGuidance(storeIdentifier: String) -> String {
+      "The disk resize on \(storeIdentifier) is still running on macOS’s startup disk. Resizing a large macOS container can take 30–60+ minutes. Wait for it to finish, or verify in Activity Monitor whether it is still making progress before taking any recovery steps, then choose Check again."
+    }
+
+    public static func otherContainerResizeExtendedWaitGuidance(storeIdentifier: String) -> String {
+      "The disk resize on \(storeIdentifier) is still running on another storage container (not macOS’s startup container). Wait for it to finish, then choose Check again."
+    }
+
+    public static func unknownTargetResizeExtendedWaitGuidance(storeIdentifier: String) -> String {
+      "The disk resize on \(storeIdentifier) is still running, and the installer couldn’t confirm which disk it belongs to. Wait for it to finish, then choose Check again."
+    }
+
+    public static func shouldShowResizeEscalation(elapsed: TimeInterval) -> Bool {
+      elapsed >= resizeEscalationThresholdSeconds
+    }
+
+    public static func elapsedTime(_ seconds: TimeInterval) -> String {
+      let total = max(0, Int(seconds.rounded(.down)))
+      let hours = total / 3600
+      let minutes = (total % 3600) / 60
+      let secs = total % 60
+      if hours > 0 {
+        return "\(hours) hr \(minutes) min elapsed"
+      }
+      if minutes > 0 {
+        return "\(minutes) min \(secs) s elapsed"
+      }
+      return "\(secs) s elapsed"
+    }
+
+    public static func diskActivitySummary(throughputBytesPerSecond: Double?) -> String {
+      guard let throughputBytesPerSecond else {
+        return "Disk activity: monitoring…"
+      }
+      let mbPerSecond = max(0, throughputBytesPerSecond) / 1_000_000
+      if mbPerSecond >= 1 {
+        return String(format: "Disk activity: active (%.1f MB/s)", mbPerSecond)
+      }
+      return String(format: "Disk activity: quiet (%.2f MB/s)", mbPerSecond)
+    }
 
     public static func installPhaseTitle(forPhase phase: String?) -> String {
       switch phase {
@@ -222,16 +333,13 @@
 
     public static let recoveryHeadline = "Finish setup"
     public static let recoveryShutDown = "Shut down"
-    public static let shutdownConfirmationTitle = "Shut down this Mac now?"
-    public static let shutdownConfirmationBody =
-      "Save your work first. When this Mac is off, press and hold the power button until “Loading startup options” appears. Choose Omarchy → Finish Installation, then sign in with your macOS account."
-    public static let shutdownConfirmationAction = "Shut down"
     public static let mediaHeadline = "Connect the installation media"
 
     /// Numbered plain-language steps for the signed `requiredHumanSteps`
     /// tokens. Unknown tokens are surfaced rather than dropped.
     public static func recoverySteps(
-      for requiredHumanSteps: [String]
+      for requiredHumanSteps: [String],
+      volumeName: String = "Omarchy"
     ) -> [RecoveryStep] {
       var steps = [RecoveryStep]()
       var number = 1
@@ -240,16 +348,17 @@
         number += 1
       }
       func enterRecovery() {
-        append("Shut down this Mac", "Save your work first.")
+        append(
+          "Shut down this Mac",
+          "Save your work first, then wait about 20 seconds after the screen turns off.")
         append(
           "Hold the power button",
-          "When this Mac is off, press and hold the power button until “Loading startup options” appears."
-        )
+          "Press and hold once continuously until “Loading startup options” appears.")
       }
       func authenticate() {
         append(
           "Finish installation",
-          "Choose Omarchy → Finish Installation, then sign in with your macOS account.")
+          "Choose \(volumeName), click Continue, then sign in with your macOS account.")
       }
       for token in requiredHumanSteps {
         switch token {
@@ -286,6 +395,10 @@
     public static let channelUnverified = "Couldn’t verify"
     public static let channelMenuCheckAgain = "Check Channels Again"
 
+    public static func channelInstallerOutdated(minimumVersion: InstallerVersion) -> String {
+      "Requires installer \(minimumVersion)"
+    }
+
     public static func badge(for channel: ReleaseChannel) -> String {
       switch channel {
       case .stable: channelStable
@@ -306,6 +419,8 @@
         case .none, .available: nil
         case .noRelease: channelNoMacRelease
         case .modelUnavailable: channelModelUnavailable
+        case .installerOutdated(let minimumVersion, _):
+          channelInstallerOutdated(minimumVersion: minimumVersion)
         case .checkFailed(.network): channelUnreachable
         case .checkFailed(.verification): channelUnverified
         }
@@ -462,6 +577,113 @@
       )
     }
 
+    public static func activeWork(_ work: ActiveWorkDisplay) -> FailureDisplay {
+      if let store = work.activeResizeStoreIdentifier {
+        return FailureDisplay(
+          headline: "A macOS disk resize is already running",
+          plainDetail:
+            "macOS is currently resizing \(store) in the background. Disk checks are paused so this window does not wait on a busy storage service.",
+          remedy:
+            "Keep this Mac open and plugged in while the resize finishes, and do not start another installation. Choose Check again once it completes."
+        )
+      }
+      return FailureDisplay(
+        headline: "Another installer window or disk operation is active",
+        plainDetail:
+          "Either an Omarchy installation or removal is currently running in the background, or another copy of \(windowTitle) is already open.",
+        remedy:
+          "Close any other open copy of \(windowTitle), or wait for the running installation or removal to finish, then choose Check again."
+      )
+    }
+
+    public static let workStateUnknown = FailureDisplay(
+      headline: "Couldn’t confirm whether another disk operation is running",
+      plainDetail:
+        "The installer couldn’t verify whether the installation service is currently active, so disk checks paused safely.",
+      remedy:
+        "Wait for any earlier installation or removal to finish and choose Check again. If you recently updated \(windowTitle) and this message persists, restart your Mac so the previous service stops cleanly, then reopen \(windowTitle)."
+    )
+
+    public static let resizeStatusUnknown = FailureDisplay(
+      headline: "Couldn’t confirm whether a macOS disk resize is running",
+      plainDetail:
+        "The installer couldn’t verify whether macOS is currently resizing a disk, so disk checks paused safely.",
+      remedy: "Wait for any disk operation to finish and choose Check again."
+    )
+
+    public static let removalWorkStateUnknown =
+      "Couldn’t confirm whether the installation service is currently active. Wait for any earlier installation or removal to finish and try again. If you recently updated \(windowTitle) and this persists, restart your Mac so the previous service stops cleanly, then reopen \(windowTitle)."
+
+    public static let removalResizeStatusUnknown =
+      "Couldn’t confirm whether macOS is currently resizing a disk. Wait for any disk operation to finish and try again."
+
+    public static let removalServiceMismatch =
+      "The installed removal service doesn’t match this build of \(windowTitle). Install a matching build of \(windowTitle) and its service (or reinstall from the latest package) before retrying. No disk changes were made."
+
+    public static let removalRunningServiceMismatch =
+      "An older removal service is still running and doesn’t match this build of \(windowTitle). Restart your Mac or reinstall from the latest package so the updated service loads before retrying. No disk changes were made."
+
+    public static func trappedContainer(_ trapped: TrappedContainerDisplay) -> FailureDisplay {
+      let container = bytes(trapped.containerBytes)
+      let partition = bytes(trapped.partitionBytes)
+      let trappedText = bytes(trapped.trappedBytes)
+      switch trapped.topology {
+      case .middlePartitionsPresent:
+        return FailureDisplay(
+          headline: "macOS storage has \(trappedText) of unreclaimed resize space",
+          plainDetail:
+            "Your macOS APFS container (\(container)) is smaller than its partition (\(partition)), and another partition sits between macOS and Apple Recovery. No disk changes were made during this check, and this layout needs review before changing partitions.",
+          remedy:
+            "If a disk resize just stopped responding, restart macOS first. Inspect the disk layout in Disk Utility or run `diskutil apfs list` before removing an existing installation or reclaiming space."
+        )
+      case .unexpectedLayout:
+        return FailureDisplay(
+          headline: "macOS storage has \(trappedText) of unreclaimed resize space",
+          plainDetail:
+            "Your macOS APFS container (\(container)) is smaller than its partition (\(partition)), and your disk has an unexpected partition layout that needs review before automatic recovery. No disk changes were made during this check.",
+          remedy:
+            "If a disk resize just stopped responding, restart macOS first. Inspect the disk layout in Disk Utility or run `diskutil list` and `diskutil apfs list` before changing partitions."
+        )
+      case .unreadable:
+        return FailureDisplay(
+          headline: "macOS storage has \(trappedText) of unreclaimed resize space",
+          plainDetail:
+            "Your macOS APFS container (\(container)) is smaller than its partition (\(partition)), and the installer couldn’t read the full partition map to confirm whether automatic recovery is available. No disk changes were made during this check.",
+          remedy:
+            "Choose Check again to retry, or run `diskutil list` and `diskutil apfs list` to inspect the disk layout before changing partitions."
+        )
+      case .directToRecovery:
+        break
+      }
+      if trapped.canRecoverViaRemoval {
+        return FailureDisplay(
+          headline: "macOS storage has \(trappedText) of trapped space from an earlier resize",
+          plainDetail:
+            "Your macOS APFS container (\(container)) is smaller than its disk partition (\(partition)), leaving \(trappedText) unusable by both macOS and Omarchy. No disk changes were made during this check.",
+          remedy:
+            "Choose Installation → Remove Omarchy… from the menu bar to inspect and return the trapped space to macOS (if this layout hasn’t been recorded on an earlier boot yet, Remove Omarchy will record it and ask for one clean restart first; nothing in macOS will be deleted)."
+        )
+      }
+      if trapped.notchBlockedByLowFreeSpace,
+        let freeBytes = trapped.containerFreeBytes
+      {
+        return FailureDisplay(
+          headline: "macOS needs a little free space before reclaiming \(trappedText)",
+          plainDetail:
+            "Your macOS APFS container (\(container)) has \(trappedText) of trapped space inside its \(partition) partition, but only \(bytes(freeBytes)) is currently free inside macOS — too low for macOS to start automatic two-step recovery. No disk changes were made during this check.",
+          remedy:
+            "Free at least 200 MB in macOS, restart macOS if a resize was recently interrupted, then reopen Remove Omarchy (or run `diskutil apfs resizeContainer \(trapped.physicalStoreIdentifier) limits`)."
+        )
+      }
+      return FailureDisplay(
+        headline: "macOS storage size doesn’t match its partition",
+        plainDetail:
+          "Your macOS APFS container (\(container)) is \(trappedText) smaller than its partition (\(partition)). That gap is too small for automatic notch recovery, and no disk changes were made during this check.",
+        remedy:
+          "Restart macOS if a resize was recently interrupted, then run `diskutil apfs resizeContainer \(trapped.physicalStoreIdentifier) limits` and share the output with support before retrying installation."
+      )
+    }
+
     // MARK: Engine failures
 
     public static let replanAction = "Check available space"
@@ -540,6 +762,40 @@
           technicalDetail: technicalDetail,
           remedy: unchanged
             ? "Choose Check again to inspect this Mac and prepare a new plan. \(engineDiagnosticsLocation)"
+            : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)"
+        )
+      case .inconsistentMacOSResizeMetrics:
+        return FailureDisplay(
+          headline: "macOS storage resize metrics couldn’t be verified",
+          plainDetail:
+            "The installer engine reported inconsistent macOS resize metrics (for example, trapped space from an earlier resize or unexpected container limits). \(diskState)",
+          technicalDetail: technicalDetail,
+          remedy:
+            "If an earlier resize stalled, restart macOS and choose Installation → Remove Omarchy… from the menu bar to check for and reclaim trapped space. Otherwise copy the error details and check macOS Disk Utility before trying again. \(engineDiagnosticsLocation)"
+        )
+      case .insufficientMacOSFreeSpace:
+        let detail = notice.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summaryLine =
+          detail.isEmpty
+          ? "macOS does not have enough free space to prepare the installation files." : detail
+        return FailureDisplay(
+          headline: "Not enough free space on macOS to prepare installation",
+          plainDetail: "\(summaryLine) \(diskState)",
+          technicalDetail: technicalDetail,
+          remedy: unchanged
+            ? "Free up space on your macOS volume, then choose Check again."
+            : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)"
+        )
+      case .firmwareBelowRelease:
+        let detail = notice.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summaryLine =
+          detail.isEmpty ? "This Mac’s firmware is older than this release requires." : detail
+        return FailureDisplay(
+          headline: "Update macOS to install this release",
+          plainDetail: "\(summaryLine) \(diskState)",
+          technicalDetail: technicalDetail,
+          remedy: unchanged
+            ? "Update macOS in System Settings → General → Software Update, then open this installer again."
             : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)"
         )
       case .unclassified:
@@ -663,6 +919,8 @@
           )
         case .engineFailed(let notice):
           return engineFailure(notice, technicalDetail: technical)
+        case .typedHelperError(let payload):
+          return typedHelperFailure(payload, technicalDetail: technical)
         case .helperRejected(let domain, let code):
           let replaced = ClosedEngineHelperError.beingReplaced as NSError
           if domain == replaced.domain, code == replaced.code {
@@ -696,6 +954,16 @@
               plainDetail:
                 "Keep your Mac powered on. An installation may still be running; check its installation record before starting another attempt.",
               technicalDetail: technical
+            )
+          }
+          let bootSession = ClosedEngineHelperError.bootSessionUnavailable as NSError
+          if domain == bootSession.domain, code == bootSession.code {
+            return FailureDisplay(
+              headline: "The installation service couldn’t verify this Mac’s boot session",
+              plainDetail:
+                "The service couldn’t record the current boot session before starting. No disk changes were made.",
+              technicalDetail: technical,
+              remedy: "Restart your Mac, then open this installer and try again."
             )
           }
           return FailureDisplay(
@@ -751,6 +1019,14 @@
           return earlierRemovalGate(unfinished: true, technicalDetail: technical)
         case .earlierInstallRecordUncleared:
           return earlierRemovalGate(unfinished: false, technicalDetail: technical)
+        case .bootSessionUnavailable:
+          return FailureDisplay(
+            headline: "The installation service couldn’t verify this Mac’s boot session",
+            plainDetail:
+              "The service couldn’t record the current boot session before starting. No disk changes were made.",
+            technicalDetail: technical,
+            remedy: "Restart your Mac, then open this installer and try again."
+          )
         default:
           return FailureDisplay(
             headline: "The installation service reported an error",
@@ -817,6 +1093,16 @@
         switch preparation {
         case .unsupportedDevice(let identifier):
           return unsupportedModel(deviceIdentifier: identifier, technicalDetail: technical)
+        case .trappedMacOSContainer(let partition, let ceiling):
+          let trapped = partition > ceiling ? partition - ceiling : 0
+          return FailureDisplay(
+            headline: "macOS storage has trapped space from an earlier resize",
+            plainDetail:
+              "About \(bytes(trapped)) of space inside the macOS partition is currently outside the macOS APFS container, so installation cannot plan a resize yet. No disk changes were made.",
+            technicalDetail: technical,
+            remedy:
+              "If an earlier resize stalled, restart macOS first. Then choose Check again to inspect whether Installation → Remove Omarchy… can reclaim the trapped space, or review the disk layout in Disk Utility."
+          )
         default:
           return FailureDisplay(
             headline: "An installation plan couldn’t be prepared",
@@ -840,6 +1126,21 @@
               "Download the latest \(windowTitle) and open it.",
             actionURL: downloadURL,
             actionTitle: downloadInstaller
+          )
+        case .installerVersionUnavailable(let minimum, let downloadURL):
+          let detail =
+            minimum.map {
+              "This release requires installer \($0) or later, and this build doesn’t report a valid release version. Installation cannot continue and no disk changes were made."
+            }
+            ?? "This build doesn’t report a valid release version, so the installer couldn’t verify release compatibility. Installation cannot continue and no disk changes were made."
+          return FailureDisplay(
+            headline: "This installer’s version couldn’t be verified",
+            plainDetail: detail,
+            technicalDetail: technical,
+            remedy:
+              "Download the latest \(windowTitle) and open it.",
+            actionURL: downloadURL,
+            actionTitle: downloadURL == nil ? nil : downloadInstaller
           )
         case .hostBlocked(let reason):
           return FailureDisplay(
@@ -935,13 +1236,101 @@
       }
 
       if let catalog = error as? SupportCatalogError {
-        return FailureDisplay(
-          headline: "The support catalog couldn’t be verified",
-          plainDetail:
-            "The catalog did not meet the installer’s signature or version requirements. Installation cannot continue.",
-          technicalDetail: String(describing: catalog),
-          remedy: "Try again later, or download the latest installer."
-        )
+        switch catalog {
+        case .installerOutdated(let current, let minimum, let downloadURL):
+          return FailureDisplay(
+            headline: "This installer is out of date",
+            plainDetail:
+              "This release requires installer \(minimum) or later. You’re using \(current).",
+            technicalDetail: String(describing: catalog),
+            remedy:
+              "Download the latest \(windowTitle) and open it.",
+            actionURL: downloadURL,
+            actionTitle: downloadInstaller
+          )
+        case .installerVersionUnavailable(let minimum, let downloadURL):
+          return FailureDisplay(
+            headline: "This installer’s version couldn’t be verified",
+            plainDetail:
+              "This release requires installer \(minimum) or later, and this build doesn’t report a valid release version. Installation cannot continue and no disk changes were made.",
+            technicalDetail: String(describing: catalog),
+            remedy:
+              "Download the latest \(windowTitle) and open it.",
+            actionURL: downloadURL,
+            actionTitle: downloadInstaller
+          )
+        default:
+          return FailureDisplay(
+            headline: "The support catalog couldn’t be verified",
+            plainDetail:
+              "The catalog did not meet the installer’s signature or version requirements. Installation cannot continue.",
+            technicalDetail: String(describing: catalog),
+            remedy: "Try again later, or download the latest installer."
+          )
+        }
+      }
+
+      if let sequence = error as? SupportCatalogSequenceError {
+        switch sequence {
+        case .rollback:
+          return FailureDisplay(
+            headline: "The release catalog is older than one already verified",
+            plainDetail:
+              "The release server returned an older catalog than this Mac previously accepted, so the installer stopped to prevent a downgrade. No disk changes were made.",
+            technicalDetail: technical,
+            remedy:
+              "Wait a few minutes for release caches to update, then try again. If this persists, check again later or choose another release channel from the menu bar."
+          )
+        case .sequenceReuse:
+          return FailureDisplay(
+            headline: "The release catalog failed a sequence check",
+            plainDetail:
+              "The release server returned different catalog data under a sequence number this Mac already verified. Installation cannot continue and no disk changes were made.",
+            technicalDetail: technical,
+            remedy:
+              "Try again later, or copy the error details to report this verification error."
+          )
+        case .invalidStoredIdentity:
+          return FailureDisplay(
+            headline: "Saved release verification state is invalid",
+            plainDetail:
+              "The installer couldn’t verify its release catalog sequence record. Installation cannot continue and no disk changes were made.",
+            technicalDetail: technical,
+            remedy: "Try again later, or download the latest \(windowTitle)."
+          )
+        }
+      }
+
+      if let storeError = error as? AcceptedCatalogIdentityStoreError {
+        switch storeError {
+        case .unsafeDirectory:
+          return FailureDisplay(
+            headline: "The installer’s state folder couldn’t be verified",
+            plainDetail:
+              "The folder storing verified release history doesn’t meet the installer’s safety checks. Installation cannot continue and no disk changes were made.",
+            technicalDetail: technical,
+            remedy:
+              "Check permissions on the installer’s Application Support folder or copy the error details for support."
+          )
+        case .unsafeState:
+          return FailureDisplay(
+            headline: "Saved release history couldn’t be verified",
+            plainDetail:
+              "The file recording previously verified release catalogs couldn’t be trusted or read safely, so the installer stopped rather than skipping rollback protection. No disk changes were made.",
+            technicalDetail: technical,
+            remedy:
+              "Copy the error details before repairing or removing the installer’s saved catalog state, then reopen \(windowTitle)."
+          )
+        case .writeFailed:
+          return FailureDisplay(
+            headline: "Couldn’t save verified release state",
+            plainDetail:
+              "The installer verified the release catalog but couldn’t record its sequence safely on disk. Installation has not started and no disk changes were made.",
+            technicalDetail: technical,
+            remedy:
+              "Check that your home folder has free disk space and write permissions, then try again."
+          )
+        }
       }
 
       return FailureDisplay(
@@ -952,6 +1341,112 @@
         remedy:
           "If installation has started, keep your Mac connected to power and check the verified installation record before trying again."
       )
+    }
+
+    // MARK: Typed helper failures
+
+    private static func typedHelperFailure(
+      _ payload: TypedHelperErrorPayload,
+      technicalDetail: String
+    ) -> FailureDisplay {
+      if payload.category == .engineFailed {
+        return engineFailure(
+          EngineFailureNotice(
+            reason: payload.engineReasonRawValue.flatMap(EngineFailureReason.init(rawValue:))
+              ?? .unclassified,
+            exitStatus: payload.exitStatus ?? -1,
+            diskUnchanged: payload.diskUnchanged,
+            summary: payload.summary
+          ),
+          technicalDetail: technicalDetail
+        )
+      }
+      if payload.diskUnchanged,
+        payload.code == "live_layout_digest_mismatch" || payload.code == "live_extent_mismatch"
+      {
+        return engineFailure(
+          EngineFailureNotice(
+            reason: .diskLayoutChanged,
+            exitStatus: payload.exitStatus ?? 0,
+            diskUnchanged: true,
+            summary: payload.summary
+          ),
+          technicalDetail: technicalDetail
+        )
+      }
+      switch payload.category {
+      case .helperBeingReplaced:
+        return FailureDisplay(
+          headline: helperBeingReplacedHeadline,
+          plainDetail: helperBeingReplacedDetail,
+          technicalDetail: technicalDetail
+        )
+      case .helperRetiring:
+        return FailureDisplay(
+          headline: helperRetiringHeadline,
+          plainDetail: helperRetiringDetail,
+          technicalDetail: technicalDetail
+        )
+      case .helperBusy:
+        return FailureDisplay(
+          headline: "An installation may already be running",
+          plainDetail:
+            "Keep your Mac powered on. An installation may still be running; check its installation record before starting another attempt.",
+          technicalDetail: technicalDetail
+        )
+      case .earlierRemovalBlocked:
+        return earlierRemovalGate(
+          unfinished: payload.code == "earlier_removal_unfinished",
+          technicalDetail: technicalDetail
+        )
+      case .bootSessionUnavailable:
+        return FailureDisplay(
+          headline: "The installation service couldn’t verify this Mac’s boot session",
+          plainDetail:
+            "The service couldn’t record the current boot session before starting. No disk changes were made.",
+          technicalDetail: technicalDetail,
+          remedy: "Restart your Mac, then open this installer and try again."
+        )
+      case .credentialsRejected:
+        return FailureDisplay(
+          headline: authorizeRejected,
+          plainDetail: "This request did not change the disk.",
+          technicalDetail: technicalDetail
+        )
+      case .insufficientDiskSpace:
+        return FailureDisplay(
+          headline: "Not enough free disk space",
+          plainDetail: payload.diskUnchanged
+            ? "Your Mac doesn’t have enough free space to start installation. No disk changes were made."
+            : "Your Mac ran out of free space during installation.",
+          technicalDetail: technicalDetail,
+          remedy: payload.diskUnchanged
+            ? "Free some space on your Mac, then check this Mac again to build a fresh plan."
+            : "Keep your Mac connected to power and check the verified installation record before trying again."
+        )
+      case .catalogAuthentication, .payloadImport, .invalidRequest, .cancelled,
+        .recoveryAuthorizationRequired, .internalFailure, .engineFailed:
+        if payload.diskUnchanged {
+          let detail =
+            payload.summary.isEmpty
+            ? "The installation service refused the request before making any changes. No disk changes were made."
+            : "The installation service refused the request before making any changes (\(payload.summary)). No disk changes were made."
+          return FailureDisplay(
+            headline: "Installation didn’t start",
+            plainDetail: detail,
+            technicalDetail: technicalDetail,
+            remedy: "Check this Mac again to prepare a fresh installation plan."
+          )
+        }
+        return FailureDisplay(
+          headline: "The installation service couldn’t complete the request",
+          plainDetail:
+            "The service returned an error. The app cannot confirm whether disk changes have started.",
+          technicalDetail: technicalDetail,
+          remedy:
+            "Save the error details and check the verified installation record before trying again."
+        )
+      }
     }
 
     // MARK: Formatting
