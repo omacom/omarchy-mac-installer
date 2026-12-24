@@ -12,6 +12,15 @@ public struct TryOmarchyExport: Equatable, Sendable {
   public let verified: Bool
   let bundleIdentity: TryOmarchyExportFileIdentity
 
+  /// Opaque to the UI. A new bundle or receipt invalidates a check even
+  /// when all the fields shown on screen stayed the same.
+  package struct Revision: Equatable, Sendable {
+    fileprivate let bundle: TryOmarchyExportFileIdentity
+    fileprivate let receipt: TryOmarchyExportReceipt
+  }
+
+  package var revision: Revision { Revision(bundle: bundleIdentity, receipt: receipt) }
+
   public var bundleURL: URL {
     directory.appendingPathComponent(TryOmarchyExportDiscovery.bundleName)
   }
@@ -160,6 +169,13 @@ public struct TryOmarchyExportDiscovery: Sendable {
     }
     guard SHA256Digest.prefixedHex(hasher.finalize()) == export.receipt.bundleDigest.rawValue else {
       throw TryOmarchyExportProblem.digestMismatch
+    }
+    // The open descriptor can still refer to the old file after a rename.
+    guard case .success(let current) = inspect(export.receipt.exportID),
+      current.revision == export.revision, current.publishedAt == export.publishedAt,
+      current.directory == export.directory
+    else {
+      throw TryOmarchyExportProblem.changedDuringVerification
     }
     return TryOmarchyExport(
       directory: export.directory,

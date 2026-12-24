@@ -12,7 +12,10 @@
     public let expandedBytes: UInt64
     public let bundleBytes: UInt64
 
+    private let revision: TryOmarchyExport.Revision?
+
     public init(_ export: TryOmarchyExport) {
+      revision = export.revision
       id = export.receipt.exportID
       publishedAt = export.publishedAt
       entries = export.receipt.entries
@@ -27,6 +30,7 @@
       expandedBytes: UInt64,
       bundleBytes: UInt64
     ) {
+      revision = nil
       self.id = id
       self.publishedAt = publishedAt
       self.entries = entries

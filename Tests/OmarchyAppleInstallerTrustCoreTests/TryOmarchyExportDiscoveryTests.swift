@@ -245,6 +245,36 @@ struct TryOmarchyExportDiscoveryTests {
     }
   }
 
+  @Test(arguments: ["bundle.age", "receipt.json"])
+  func replacementWhileReadingInvalidatesTheOpenFile(_ name: String) throws {
+    let folder = try Folder()
+    let directory = try folder.publish(payload: Data(repeating: 1, count: 1_100_000))
+    let export = try #require(try folder.found().exports.first)
+    let file = directory.appendingPathComponent(name)
+    var data = try Data(contentsOf: file)
+    if name == "receipt.json" {
+      data = Data(
+        String(decoding: data, as: UTF8.self)
+          .replacingOccurrences(of: export.receipt.requestID, with: UUID().uuidString.lowercased())
+          .utf8)
+    }
+    var reads = 0
+    #expect(throws: TryOmarchyExportProblem.changedDuringVerification) {
+      try folder.discovery.verify(export) {
+        reads += 1
+        if reads == 2 {
+          do {
+            try data.write(to: file, options: .atomic)
+            try FileManager.default.setAttributes(
+              [.modificationDate: export.publishedAt], ofItemAtPath: file.path)
+          } catch { Issue.record(error) }
+        }
+        return false
+      }
+    }
+    #expect(reads >= 2)
+  }
+
   @Test func verificationStopsWhenCancelled() throws {
     let folder = try Folder()
     try folder.publish()

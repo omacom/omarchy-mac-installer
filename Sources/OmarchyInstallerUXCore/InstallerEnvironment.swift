@@ -762,12 +762,12 @@
     func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability]
     /// Looks for Try Omarchy migration exports and checks each one's layout,
     /// receipt, size and header. Never reads past the ciphertext's header.
-    func tryOmarchyExports() async -> TryOmarchyExportsDisplay
+    @MainActor func tryOmarchyExports() async -> TryOmarchyExportsDisplay
     /// Hashes the chosen export's ciphertext against its receipt. Returns
     /// `.verified` or `.failed`; the passphrase is never involved.
-    func verifyTryOmarchyExport(id: String) async -> TryOmarchyExportCheck
+    @MainActor func verifyTryOmarchyExport(id: String) async -> TryOmarchyExportCheck
     /// Stops a check still hashing, once nothing waits for its answer.
-    func cancelTryOmarchyExportCheck()
+    @MainActor func cancelTryOmarchyExportCheck()
   }
 
   extension InstallerEnvironment {

@@ -2,21 +2,32 @@
   import Foundation
   import OmarchyAppleInstallerTrustCore
 
-  /// The checked Try Omarchy exports from the latest look, kept by export id
-  /// so the page can act on an id without ever holding a trust object.
-  public final class TryOmarchyExportShelf: @unchecked Sendable {
-    private let lock = NSLock()
-    private var exports: [String: TryOmarchyExport] = [:]
-    /// Each check is numbered; a newer check or a cancel stops older ones.
-    private var verification = 0
-    private let discovery: TryOmarchyExportDiscovery
+  protocol TryExportReader: Sendable {
+    func discover() -> Result<TryOmarchyExportDiscoveryResult, TryOmarchyExportProblem>
+    func verify(_ export: TryOmarchyExport, isCancelled: () -> Bool) throws -> TryOmarchyExport
+  }
 
-    public init(discovery: TryOmarchyExportDiscovery) {
-      self.discovery = discovery
+  extension TryOmarchyExportDiscovery: TryExportReader {}
+
+  /// Start requests and apply their results on the session's actor, in the
+  /// same order as the page. Only the file reads run on background queues.
+  @MainActor
+  public final class TryOmarchyExportShelf {
+    private var exports: [String: TryOmarchyExport] = [:]
+    private var search = 0
+    private var verification: Progress?
+    private let reader: any TryExportReader
+
+    nonisolated init(reader: any TryExportReader) {
+      self.reader = reader
+    }
+
+    public nonisolated convenience init(discovery: TryOmarchyExportDiscovery) {
+      self.init(reader: discovery)
     }
 
     /// Try Omarchy's Exports folder in this user's home.
-    public static func home() -> TryOmarchyExportShelf {
+    public nonisolated static func home() -> TryOmarchyExportShelf {
       TryOmarchyExportShelf(
         discovery: TryOmarchyExportDiscovery(
           directory: TryOmarchyExportDiscovery.exportsDirectory(
@@ -27,45 +38,42 @@
     }
 
     public func look() async -> TryOmarchyExportsDisplay {
-      let discovery = discovery
-      let result = await Self.offCooperativePool { discovery.discover() }
+      search += 1
+      let request = search
+      let result = await Self.offCooperativePool { [reader] in reader.discover() }
+      guard request == search else { return .notChecked }
       switch result {
       case .success(let found):
-        lock.withLock {
-          exports = Dictionary(
-            uniqueKeysWithValues: found.exports.map { ($0.receipt.exportID, $0) }
-          )
-        }
+        exports = Dictionary(
+          uniqueKeysWithValues: found.exports.map { ($0.receipt.exportID, $0) }
+        )
         return .found(
           found.exports.map(TryOmarchyExportDisplay.init),
           unusable: found.rejected.count
         )
       case .failure:
-        lock.withLock { exports = [:] }
+        exports = [:]
         return .unavailable
       }
     }
 
     /// Hashes the export the latest look saw; a replaced or changed file fails.
     public func verify(id: String) async -> TryOmarchyExportCheck {
-      guard let export = lock.withLock({ exports[id] }) else {
-        return .failed(PlainLanguage.tryExportMissing)
+      cancelVerification()
+      guard let export = exports[id] else { return .failed(PlainLanguage.tryExportMissing) }
+      let check = Progress(totalUnitCount: 1)
+      verification = check
+      let result = await Self.offCooperativePool { [reader] in
+        Result { try reader.verify(export) { check.isCancelled } }
       }
-      let current = lock.withLock {
-        verification += 1
-        return verification
-      }
-      let discovery = discovery
-      let result = await Self.offCooperativePool {
-        Result {
-          try discovery.verify(export) { [self] in lock.withLock { verification != current } }
-        }
-      }
+      guard verification === check else { return .failed(PlainLanguage.tryExportMissing) }
+      verification = nil
       switch result {
       case .success(let verified):
-        lock.withLock {
-          if exports[id] == export { exports[id] = verified }
-        }
+        guard let current = exports[id], current.revision == export.revision,
+          current.publishedAt == export.publishedAt
+        else { return .failed(PlainLanguage.tryExportFailure(.changedDuringVerification)) }
+        exports[id] = verified
         return .verified
       case .failure(let problem as TryOmarchyExportProblem):
         return .failed(PlainLanguage.tryExportFailure(problem))
@@ -76,7 +84,8 @@
 
     /// Stops the check under way, if any; its answer is no longer wanted.
     public func cancelVerification() {
-      lock.withLock { verification += 1 }
+      verification?.cancel()
+      verification = nil
     }
 
     /// File reads and hashing can take a while; keep them off the shared pool.
