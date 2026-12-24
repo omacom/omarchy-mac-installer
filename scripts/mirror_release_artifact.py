@@ -64,12 +64,14 @@ class Artifact:
         self.content_type = content_type
 
 
-def pinned_engine() -> Artifact:
+def pinned_engine(expected_version: str = "") -> Artifact:
     lock = json.loads(catalog_release.SOURCE_LOCK.read_text())
     version = lock["downstream_overlay"]["version"]
     artifact = lock["validation_artifact"]
     if not catalog_release.ENGINE_VERSION.match(version):
         raise Refusal(f"the lock names no engine version: {version}")
+    if expected_version and version != expected_version:
+        raise Refusal(f"Engine/source-lock.json pins {version}, not requested {expected_version}")
     return Artifact(tag=f"engine-{version}", file_name=artifact["filename"], size=artifact["size_bytes"],
                     sha256=artifact["sha256"], key=f"{base_prefix()}engine/{version}/{artifact['filename']}",
                     content_type="application/gzip")
@@ -246,7 +248,9 @@ def mirror(artifact: Artifact, endpoint: r2_s3.Endpoint, repo: str, token: str) 
 
 
 def main(argv: list[str]) -> int:
-    if argv != ["engine"] and not (len(argv) == 2 and argv[0] == "app"):
+    valid_engine = argv == ["engine"] or (len(argv) == 3 and argv[0] == "engine" and argv[1] == "--expect-version")
+    valid_app = len(argv) == 2 and argv[0] == "app"
+    if not (valid_engine or valid_app):
         print(__doc__.split("\n\n", 2)[1], file=sys.stderr)
         return 64
     try:
@@ -260,7 +264,11 @@ def main(argv: list[str]) -> int:
         if not token:
             raise Refusal("no GitHub token (GH_TOKEN)")
         repo = catalog_release.stopgap_repo()
-        artifacts = [pinned_engine()] if argv == ["engine"] else published_app(argv[1], repo, token)
+        if valid_engine:
+            expected = argv[2] if len(argv) == 3 else ""
+            artifacts = [pinned_engine(expected)]
+        else:
+            artifacts = published_app(argv[1], repo, token)
         for artifact in artifacts:
             mirror(artifact, endpoint, repo, token)
     except Refusal as refusal:

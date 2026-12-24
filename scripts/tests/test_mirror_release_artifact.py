@@ -166,6 +166,9 @@ class MirrorTests(unittest.TestCase):
                          (f"engine-{lock['downstream_overlay']['version']}", lock["validation_artifact"]["filename"],
                           lock["validation_artifact"]["size_bytes"], lock["validation_artifact"]["sha256"]))
         self.assertEqual(engine.key, f"{mirror.base_prefix()}engine/{lock['downstream_overlay']['version']}/{engine.file_name}")
+        self.assertEqual(mirror.pinned_engine(lock["downstream_overlay"]["version"]).tag, engine.tag)
+        with self.assertRaisesRegex(mirror.Refusal, "not requested v0.9.2-omarchy.other"):
+            mirror.pinned_engine("v0.9.2-omarchy.other")
 
 
 

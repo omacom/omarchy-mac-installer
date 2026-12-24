@@ -449,14 +449,43 @@ class Secrets(unittest.TestCase):
     def test_mirror_dispatch_triggers_mac_mirror_on_main_without_secrets(self):
         dispatch = text(WORKFLOWS / "mirror-dispatch.yml")
         self.assertEqual(triggers(WORKFLOWS / "mirror-dispatch.yml"), {"release", "workflow_dispatch"})
+        self.assertIn("types: [published]", dispatch)
         self.assertIn("\npermissions: {}\n", dispatch)
         self.assertNotIn("secrets.", dispatch)
         job = jobs(WORKFLOWS / "mirror-dispatch.yml")["dispatch"]
         self.assertEqual(field(job, "if"), "github.repository == 'omacom/omarchy-mac-installer'")
         self.assertEqual(field(job, "runs-on"), "ubuntu-24.04")
+        self.assertIn("contents: read", job)
+        self.assertIn("actions: write", job)
         self.assertIn("ref: main", job)
-        self.assertIn('gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=engine', job)
+        self.assertIn('gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=engine -f "version=$locked"', job)
         self.assertIn('gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=app -f "version=$version"', job)
+        mirror_job = jobs(WORKFLOWS / "mac-mirror.yml")["mirror"]
+        self.assertIn("group: mac-mirror-${{ inputs.artifact }}-${{ inputs.version || 'lock' }}", mirror_job)
+        # Execute the dispatcher step script against a stub gh binary.
+        script = step_script(WORKFLOWS / "mirror-dispatch.yml", "Decide and dispatch mac-mirror")
+        tmp = Path(tempfile.mkdtemp(prefix="omarchy-mirror-dispatch-"))
+        self.addCleanup(shutil.rmtree, tmp)
+        log = tmp / "gh.log"
+        stub = tmp / "gh"
+        stub.write_text(f'#!/bin/bash\nprintf "%s\\n" "$*" >>"{log}"\n')
+        stub.chmod(0o755)
+        locked = json.loads((ROOT / "Engine" / "source-lock.json").read_text())["downstream_overlay"]["version"]
+        for tag, want in (
+            (f"engine-{locked}", f"workflow run mac-mirror.yml --repo omacom/omarchy-mac-installer --ref main -f artifact=engine -f version={locked}"),
+            ("engine-v0.9.2-omarchy.other", ""),
+            ("v2.4.2", "workflow run mac-mirror.yml --repo omacom/omarchy-mac-installer --ref main -f artifact=app -f version=2.4.2"),
+            ("v2.4.2-rc1", ""),
+            ("catalog-stable", ""),
+        ):
+            log.write_text("")
+            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "GH_TOKEN": "t",
+                   "REPOSITORY": "omacom/omarchy-mac-installer", "TAG": tag,
+                   "GITHUB_STEP_SUMMARY": str(tmp / "summary")}
+            res = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=ROOT, env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, (tag, res.stdout, res.stderr))
+            self.assertEqual(log.read_text().strip(), want, tag)
 
     def test_catalogs_stay_on_github_until_r2_is_chosen(self):
         for workflow in ("mac-catalog.yml", "mac-catalog-sign.yml"):

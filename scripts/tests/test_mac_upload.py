@@ -940,6 +940,61 @@ class R2DestinationTests(unittest.TestCase):
         self.assertEqual(sink.size, len(data))
         self.assertEqual(sink.hash.hexdigest(), hashlib.sha256(data).hexdigest())
 
+    def test_r2_fetch_resumes_after_premature_eof_without_exception(self):
+        destination = upload.R2Destination("omarchy-mac", self.image, endpoint="https://a.r2.cloudflarestorage.com",
+                                           access_key="id", secret_key="secret")
+        data = b"0123456789"
+        ranges = []
+
+        class TruncatedResp(io.BytesIO):
+            def __init__(self, chunk: bytes, status: int, headers: dict[str, str]):
+                super().__init__(chunk)
+                self.status = status
+                self.headers = headers
+
+        def eof_get(request, timeout=None):
+            rng = request.get_header("Range")
+            ranges.append(rng)
+            if rng is None:
+                return TruncatedResp(data[:3], 200, {"Content-Length": str(len(data))})
+            offset = int(rng.removeprefix("bytes=").removesuffix("-"))
+            return TruncatedResp(data[offset:], 206, {"Content-Range": f"bytes {offset}-{len(data) - 1}/{len(data)}"})
+
+        upload.urllib.request.urlopen = eof_get
+        sink = upload.HashSink()
+        with contextlib.redirect_stderr(io.StringIO()):
+            destination.fetch("IMAGE", sink)
+        self.assertEqual(ranges, [None, "bytes=3-"])
+        self.assertEqual(sink.size, len(data))
+        self.assertEqual(sink.hash.hexdigest(), hashlib.sha256(data).hexdigest())
+
+    def test_r2_retry_survives_truncated_503_error_body_and_malformed_retry_after(self):
+        destination = upload.R2Destination("omarchy-mac", self.image, endpoint="https://a.r2.cloudflarestorage.com",
+                                           access_key="id", secret_key="secret")
+        attempts = 0
+
+        class BrokenBody:
+            def read(self, _n=-1):
+                raise upload.http.client.IncompleteRead(b"<Error>")
+
+            def close(self):
+                pass
+
+        def flaky(request, timeout=None):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise urllib.error.HTTPError(
+                    request.full_url, 503, "Service Unavailable",
+                    {"Retry-After": "9" * 5000}, BrokenBody(),
+                )
+            return io.BytesIO(b"")
+
+        upload.urllib.request.urlopen = flaky
+        with contextlib.redirect_stderr(io.StringIO()):
+            destination.put("IMAGE", self.artifact / "IMAGE")
+        self.assertEqual(attempts, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

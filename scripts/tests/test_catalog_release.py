@@ -2386,9 +2386,10 @@ class RetryAndMirrorCheckTests(unittest.TestCase):
         seen = []
 
         class HeadResp(io.BytesIO):
-            def __init__(self, headers):
-                super().__init__(b"")
+            def __init__(self, headers, body=b"", status=200):
+                super().__init__(body)
                 self.headers = headers
+                self.status = status
 
         def ok_open(url, timeout=60, headers=None, method="GET"):
             seen.append((method, url))
@@ -2396,6 +2397,8 @@ class RetryAndMirrorCheckTests(unittest.TestCase):
                 return HeadResp({"Content-Length": str(engine["sizeBytes"])})
             if method == "HEAD" and url.endswith(".dmg"):
                 raise urllib.error.HTTPError(url, 405, "Method Not Allowed", None, io.BytesIO(b""))
+            if url.endswith(".dmg"):
+                return HeadResp({"Content-Range": "bytes 0-0/1024"}, body=b"x", status=206)
             return HeadResp({})
 
         with unittest.mock.patch.object(release, "open_url", side_effect=ok_open), \
@@ -2406,6 +2409,47 @@ class RetryAndMirrorCheckTests(unittest.TestCase):
             [engine["url"], real_config["installer"]["downloadURL"],
              real_config["installer"]["downloadURL"], f"{real_config['installer']['downloadURL']}.sha256"],
         )
+
+        # Empty body or wrong Content-Range total on 405 fallback must refuse.
+        def empty_405(url, timeout=60, headers=None, method="GET"):
+            if method == "HEAD":
+                raise urllib.error.HTTPError(url, 405, "Method Not Allowed", None, io.BytesIO(b""))
+            return HeadResp({}, body=b"", status=206)
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=empty_405):
+            with self.assertRaisesRegex(release.Refusal, "empty body on Range GET"):
+                release.check_mirrored_config(config_path)
+
+        def wrong_range_405(url, timeout=60, headers=None, method="GET"):
+            if method == "HEAD":
+                raise urllib.error.HTTPError(url, 405, "Method Not Allowed", None, io.BytesIO(b""))
+            return HeadResp({"Content-Range": "bytes 0-0/999"}, body=b"x", status=206)
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=wrong_range_405):
+            with self.assertRaisesRegex(release.Refusal, "reports Content-Length 999"):
+                release.check_mirrored_config(config_path)
+
+        # Shared deadline across all 3 probes must bound total waiting time.
+        clock = {"now": 1000.0}
+        slept = []
+
+        def fake_monotonic():
+            return clock["now"]
+
+        def fake_sleep(seconds):
+            slept.append(seconds)
+            clock["now"] += seconds
+
+        def always_404(url, timeout=60, headers=None, method="GET"):
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, io.BytesIO(b""))
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=always_404), \
+                unittest.mock.patch.object(release.time, "monotonic", side_effect=fake_monotonic), \
+                unittest.mock.patch.object(release.time, "sleep", side_effect=fake_sleep), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaisesRegex(release.Refusal, "answers HTTP 404; mirror it first"):
+                release.check_mirrored_config(config_path, wait_seconds=45)
+        self.assertLessEqual(sum(slept), 45.0)
 
         # 404 on engine must refuse clearly.
         def missing_engine(url, timeout=60, headers=None, method="GET"):
@@ -2423,7 +2467,23 @@ class RetryAndMirrorCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(release.Refusal, "reports Content-Length 123"):
                 release.check_mirrored_config(config_path)
 
-    def test_github_release_host_retries_transient_502_on_release_read(self):
+    def test_read_back_does_not_multiply_retries_on_real_hosts(self):
+        gh_host = release.GitHubReleaseHost("omacom/omarchy-mac-installer")
+        calls = 0
+
+        def always_502(url, timeout=60, headers=None):
+            nonlocal calls
+            calls += 1
+            raise urllib.error.HTTPError(url, 502, "Bad Gateway", None, io.BytesIO(b""))
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=always_502), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaisesRegex(release.Refusal, "does not serve the catalog just published"):
+                release.read_back(gh_host, "stable", b"expected", sleep=lambda _s: None)
+        # Exactly 1 + len(READBACK_DELAYS) = 15 attempts, NEVER 15 * 5 = 75!
+        self.assertEqual(calls, 1 + len(release.READBACK_DELAYS))
+
+    def test_github_release_host_retries_transient_502_and_cleans_starter_asset(self):
         host = release.GitHubReleaseHost("omacom/omarchy-mac-installer")
         responses = iter([
             subprocess.CompletedProcess(["gh"], 1, "", "HTTP 502: Bad Gateway"),
@@ -2433,6 +2493,40 @@ class RetryAndMirrorCheckTests(unittest.TestCase):
                 unittest.mock.patch("sys.stderr", io.StringIO()):
             found = host.release("catalog-stable")
         self.assertEqual(found["tag_name"], "catalog-stable")
+
+        # 502 upload that leaves a broken `starter` asset cleans only that asset and retries.
+        env_path = self.directory / "cat.signed.json"
+        env_path.write_bytes(b"signed")
+        tag = "catalog-stable"
+        staged = "catalog-stable.signed.json.next"
+        state = {"assets": [], "upload_calls": 0, "deleted_ids": []}
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["gh", "api"] and f"releases/tags/{tag}" in cmd[2]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"tag_name": tag, "draft": False, "prerelease": True, "assets": list(state["assets"])}), ""
+                )
+            if cmd[:3] == ["gh", "release", "upload"]:
+                state["upload_calls"] += 1
+                if state["upload_calls"] == 1:
+                    state["assets"].append({"id": 77, "name": staged, "state": "starter"})
+                    return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502: Bad Gateway")
+                state["assets"].append({"id": 88, "name": staged, "state": "uploaded"})
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:4] == ["gh", "api", "-X", "DELETE"]:
+                asset_id = int(cmd[4].rsplit("/", 1)[1])
+                state["deleted_ids"].append(asset_id)
+                state["assets"] = [a for a in state["assets"] if a["id"] != asset_id]
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:4] == ["gh", "api", "-X", "PATCH"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"unexpected gh call: {cmd}")
+
+        with unittest.mock.patch("subprocess.run", side_effect=fake_run), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            host.publish("stable", env_path)
+        self.assertEqual(state["upload_calls"], 2)
+        self.assertEqual(state["deleted_ids"], [77])
 
 
 if __name__ == "__main__":

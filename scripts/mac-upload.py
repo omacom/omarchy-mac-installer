@@ -612,6 +612,7 @@ class R2Destination:
 
     def fetch(self, name: str, sink: BinaryIO) -> None:
         offset = 0
+        expected_total: int | None = None
         for attempt in range(FETCH_ATTEMPTS):
             headers = {"Range": f"bytes={offset}-"} if offset else None
             try:
@@ -625,9 +626,21 @@ class R2Destination:
                         raise Refusal(
                             f"R2 ignored a resume request for {name} (HTTP {getattr(response, 'status', 'unknown')})"
                         )
+                    resp_headers = getattr(response, "headers", None)
+                    if expected_total is None and resp_headers is not None:
+                        content_range = resp_headers.get("Content-Range")
+                        content_length = resp_headers.get("Content-Length")
+                        if content_range and "/" in content_range:
+                            total_str = content_range.rsplit("/", 1)[1].strip()
+                            if total_str.isdigit():
+                                expected_total = int(total_str)
+                        elif offset == 0 and content_length and content_length.strip().isdigit():
+                            expected_total = int(content_length.strip())
                     while block := response.read(READ_BLOCK_BYTES):
                         sink.write(block)
                         offset += len(block)
+                if expected_total is not None and offset < expected_total:
+                    raise http.client.IncompleteRead(b"", expected_total - offset)
                 return
             except urllib.error.HTTPError as error:
                 raise self._refusal(f"read {name} back", error) from error

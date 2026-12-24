@@ -8,6 +8,8 @@ the account.
 """
 from __future__ import annotations
 
+import datetime
+import email.utils
 import hashlib
 import hmac
 import http.client
@@ -81,8 +83,17 @@ def refusal_text(action: str, error: urllib.error.HTTPError) -> str:
 def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
     if retry_after:
         value = retry_after.strip()
-        if value.isdigit():
+        if value.isdigit() and len(value) <= 6:
             return min(float(int(value)), MAX_RETRY_AFTER_SECONDS)
+        try:
+            parsed = email.utils.parsedate_to_datetime(value)
+            if parsed is not None:
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+                delta = (parsed - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+                return max(0.0, min(delta, MAX_RETRY_AFTER_SECONDS))
+        except (TypeError, ValueError, OverflowError):
+            pass
     base = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
     return base + random.uniform(0.0, base * 0.25)
 
@@ -144,8 +155,13 @@ class Endpoint:
             except urllib.error.HTTPError as error:
                 if error.code in RETRYABLE_HTTP_STATUS and attempt < max_retries:
                     retry_after = error.headers.get("Retry-After") if error.headers else None
-                    code = error_code(error)
-                    error.close()
+                    code = ""
+                    try:
+                        code = error_code(error)
+                    except Exception:
+                        code = ""
+                    finally:
+                        error.close()
                     print(f"r2_s3: {method} {key or '/'} returned HTTP {error.code}"
                           f"{f' {code}' if code else ''}; retrying ({attempt + 1}/{max_retries})",
                           file=sys.stderr)

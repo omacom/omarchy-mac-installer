@@ -1187,7 +1187,17 @@ HTTP_RETRY_DELAYS = (2.0, 4.0, 8.0, 16.0)
 REMOTE_READ_ATTEMPTS = 8
 
 
-def open_url_with_retry(url: str, timeout: float = 60, headers: dict[str, str] | None = None, method: str = "GET"):
+def _http_retry_delay(attempt: int, retry_after: str | None = None) -> float:
+    return r2_s3._retry_delay(attempt, retry_after) if hasattr(r2_s3, "_retry_delay") else HTTP_RETRY_DELAYS[attempt]
+
+
+def open_url_with_retry(
+    url: str,
+    timeout: float = 60,
+    headers: dict[str, str] | None = None,
+    method: str = "GET",
+    deadline: float | None = None,
+):
     """Open URL, retrying transient HTTP 408/429/5xx and network errors."""
     kwargs: dict = {"timeout": timeout}
     if headers is not None:
@@ -1195,12 +1205,24 @@ def open_url_with_retry(url: str, timeout: float = 60, headers: dict[str, str] |
     if method != "GET":
         kwargs["method"] = method
     for attempt in range(len(HTTP_RETRY_DELAYS) + 1):
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and attempt > 0:
+                raise TimeoutError(f"deadline exceeded before retrying {url}")
+            if remaining > 0:
+                kwargs["timeout"] = min(timeout, remaining)
         try:
             return open_url(url, **kwargs)
         except urllib.error.HTTPError as error:
             if error.code in RETRYABLE_HTTP_STATUS and attempt < len(HTTP_RETRY_DELAYS):
+                retry_after = error.headers.get("Retry-After") if error.headers else None
                 error.close()
-                delay = HTTP_RETRY_DELAYS[attempt]
+                delay = _http_retry_delay(attempt, retry_after)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    delay = min(delay, remaining)
                 print(
                     f"{url}: HTTP {error.code}; retrying ({attempt + 1}/{len(HTTP_RETRY_DELAYS)})",
                     file=sys.stderr,
@@ -1211,11 +1233,50 @@ def open_url_with_retry(url: str, timeout: float = 60, headers: dict[str, str] |
         except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError, OSError) as error:
             if attempt < len(HTTP_RETRY_DELAYS):
                 delay = HTTP_RETRY_DELAYS[attempt]
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    delay = min(delay, remaining)
                 print(
                     f"{url}: {type(error).__name__}; retrying ({attempt + 1}/{len(HTTP_RETRY_DELAYS)})",
                     file=sys.stderr,
                 )
                 time.sleep(delay)
+                continue
+            raise
+    raise AssertionError("unreachable")
+
+
+def read_url_bytes_with_retry(
+    url: str,
+    max_bytes: int,
+    *,
+    timeout: float = 60,
+    headers: dict[str, str] | None = None,
+    retry: bool = True,
+) -> bytes:
+    """Open and read up to MAX_BYTES+1 from URL, retrying mid-stream drops too."""
+    attempts = len(HTTP_RETRY_DELAYS) + 1 if retry else 1
+    kwargs: dict = {"timeout": timeout}
+    if headers is not None:
+        kwargs["headers"] = headers
+    for attempt in range(attempts):
+        try:
+            with open_url(url, **kwargs) as response:
+                return response.read(max_bytes + 1)
+        except urllib.error.HTTPError as error:
+            if retry and error.code in RETRYABLE_HTTP_STATUS and attempt + 1 < attempts:
+                retry_after = error.headers.get("Retry-After") if error.headers else None
+                error.close()
+                print(f"{url}: HTTP {error.code}; retrying ({attempt + 1}/{attempts - 1})", file=sys.stderr)
+                time.sleep(_http_retry_delay(attempt, retry_after))
+                continue
+            raise
+        except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError, OSError) as error:
+            if retry and attempt + 1 < attempts:
+                print(f"{url}: {type(error).__name__}; retrying ({attempt + 1}/{attempts - 1})", file=sys.stderr)
+                time.sleep(HTTP_RETRY_DELAYS[attempt])
                 continue
             raise
     raise AssertionError("unreachable")
@@ -1270,8 +1331,7 @@ def verify_remote_installer(installer: dict) -> None:
     url = installer["downloadURL"]
     name = url.rsplit("/", 1)[1]
     try:
-        with open_url_with_retry(f"{url}.sha256") as response:
-            line = response.read(1024).decode(errors="replace")
+        line = read_url_bytes_with_retry(f"{url}.sha256", 1024).decode(errors="replace")
     except urllib.error.HTTPError as error:
         raise Refusal(f"installer.downloadURL: {url}.sha256 answers HTTP {error.code}; mirror the app first") from None
     match = re.fullmatch(r"([0-9a-f]{64})  (\S+)\n?", line)
@@ -1286,69 +1346,85 @@ def verify_remote_installer(installer: dict) -> None:
     print(f"remote_verified=installer {digest}")
 
 
+def _probe_once(url: str, label: str, deadline: float | None = None) -> int | None:
+    """Single reachability probe (HEAD, falling back to 1-byte Range GET on 405).
+    Returns the declared total byte size if available, or None."""
+    try:
+        with open_url_with_retry(url, timeout=30, headers=NO_CACHE, method="HEAD", deadline=deadline) as response:
+            length = response.headers.get("Content-Length") if response.headers else None
+        return int(length.strip()) if (length and length.strip().isdigit()) else None
+    except urllib.error.HTTPError as error:
+        if error.code != 405:
+            raise
+        error.close()
+        with open_url_with_retry(
+            url, timeout=30, headers={**NO_CACHE, "Range": "bytes=0-0"}, deadline=deadline
+        ) as response:
+            sample = response.read(1)
+            if not sample:
+                raise Refusal(f"{label}: {url} returned an empty body on Range GET")
+            headers = getattr(response, "headers", None)
+            content_range = headers.get("Content-Range") if headers else None
+            if content_range and "/" in content_range:
+                total = content_range.rsplit("/", 1)[1].strip()
+                if total.isdigit():
+                    return int(total)
+            content_length = headers.get("Content-Length") if headers else None
+            if getattr(response, "status", 206) == 200 and content_length and content_length.strip().isdigit():
+                return int(content_length.strip())
+            return None
+
+
 def probe_remote_url(
     url: str,
     label: str,
     expected_size: int | None = None,
     wait_seconds: int = 0,
+    deadline: float | None = None,
 ) -> None:
-    """Fast pre-flight reachability check (HEAD, falling back to a 1-byte Range GET
-    if HEAD returns 405) so missing R2 mirrors fail in seconds before building."""
-    deadline = time.monotonic() + max(0, wait_seconds)
+    """Fast pre-flight reachability check so missing R2 mirrors fail in seconds
+    before building. When DEADLINE (or WAIT_SECONDS) is set, polls on HTTP 404
+    until that shared deadline expires."""
+    effective_deadline = deadline if deadline is not None else (
+        time.monotonic() + wait_seconds if wait_seconds > 0 else None
+    )
     while True:
         try:
-            with open_url_with_retry(url, timeout=30, headers=NO_CACHE, method="HEAD") as response:
-                length = response.headers.get("Content-Length") if response.headers else None
+            reported_size = _probe_once(url, label, deadline=effective_deadline)
             break
         except urllib.error.HTTPError as error:
-            if error.code == 405:
-                error.close()
-                try:
-                    with open_url_with_retry(
-                        url, timeout=30, headers={**NO_CACHE, "Range": "bytes=0-0"}
-                    ) as response:
-                        response.read(1)
-                        length = None
-                    break
-                except urllib.error.HTTPError as get_error:
-                    code = get_error.code
-                    get_error.close()
-                    if code == 404 and time.monotonic() < deadline:
-                        print(f"{label}: {url} answered HTTP 404; waiting for mirror", file=sys.stderr)
-                        time.sleep(15)
-                        continue
-                    raise Refusal(f"{label}: {url} answers HTTP {code}; mirror it first") from None
             code = error.code
             error.close()
-            if code == 404 and time.monotonic() < deadline:
-                print(f"{label}: {url} answered HTTP 404; waiting for mirror", file=sys.stderr)
-                time.sleep(15)
-                continue
+            if code == 404 and effective_deadline is not None:
+                remaining = effective_deadline - time.monotonic()
+                if remaining > 0:
+                    print(f"{label}: {url} answered HTTP 404; waiting for mirror", file=sys.stderr)
+                    time.sleep(min(15.0, remaining))
+                    continue
             raise Refusal(f"{label}: {url} answers HTTP {code}; mirror it first") from None
         except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError, OSError) as error:
             raise Refusal(f"{label}: {url} could not be reached ({type(error).__name__})") from None
-    if expected_size is not None and length is not None and length.strip().isdigit():
-        if int(length.strip()) != expected_size:
-            raise Refusal(
-                f"{label}: {url} reports Content-Length {length.strip()}, not pinned {expected_size}"
-            )
+    if expected_size is not None and reported_size is not None and reported_size != expected_size:
+        raise Refusal(f"{label}: {url} reports Content-Length {reported_size}, not pinned {expected_size}")
     print(f"mirrored_ok={label} {url}")
 
 
 def check_mirrored_config(config_path: Path, wait_seconds: int = 0) -> None:
     """Verify the engine and installer artifacts named by the pipeline config
-    are already mirrored and reachable before spending CI compute."""
+    are already mirrored and reachable before spending CI compute, sharing one
+    monotonic deadline across all probes."""
     config = load_json(config_path, str(config_path))
     if not isinstance(config, dict) or "engine" not in config:
         raise Refusal(f"{config_path} must be a pipeline config object with an engine block")
+    deadline = time.monotonic() + wait_seconds if wait_seconds > 0 else None
     engine = pipeline_engine(config["engine"])
-    probe_remote_url(engine["url"], "engine", expected_size=engine["sizeBytes"], wait_seconds=wait_seconds)
+    probe_remote_url(engine["url"], "engine", expected_size=engine["sizeBytes"], deadline=deadline)
     installer = config.get("installer")
     if installer is None:
         raise Refusal(f"{config_path} names no app release (installer); set it before running a real release")
     installer = check_installer(installer, engine)
-    probe_remote_url(installer["downloadURL"], "installer", wait_seconds=wait_seconds)
-    probe_remote_url(f"{installer['downloadURL']}.sha256", "installer.sha256", wait_seconds=wait_seconds)
+    probe_remote_url(installer["downloadURL"], "installer", deadline=deadline)
+    probe_remote_url(f"{installer['downloadURL']}.sha256", "installer.sha256", deadline=deadline)
 
 
 def verify_remote_artifact(artifact: dict, field: str) -> None:
@@ -1528,7 +1604,7 @@ class ScratchHost:
     def describe(self, channel: str) -> str:
         return str(self.directory / f"catalog-{channel}.signed.json")
 
-    def fetch(self, channel: str, timeout: float = 60) -> bytes | None:
+    def fetch(self, channel: str, timeout: float = 60, retry: bool = True) -> bytes | None:
         path = self.directory / f"catalog-{channel}.signed.json"
         return path.read_bytes() if path.is_file() else None
 
@@ -1556,10 +1632,11 @@ class GitHubReleaseHost:
     def describe(self, channel: str) -> str:
         return f"https://github.com/{self.repo}/releases/download/catalog-{channel}/catalog-{channel}.signed.json"
 
-    def fetch(self, channel: str, timeout: float = 60) -> bytes | None:
+    def fetch(self, channel: str, timeout: float = 60, retry: bool = True) -> bytes | None:
         try:
-            with open_url_with_retry(self.describe(channel), timeout=timeout, headers=NO_CACHE) as response:
-                data = response.read(MAXIMUM_CATALOG_BYTES * 2 + 1)
+            data = read_url_bytes_with_retry(
+                self.describe(channel), MAXIMUM_CATALOG_BYTES * 2, timeout=timeout, headers=NO_CACHE, retry=retry
+            )
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 return None
@@ -1573,12 +1650,18 @@ class GitHubReleaseHost:
         "Internal Server Error", "Bad Gateway", "Service Unavailable", "Gateway Timeout",
         "connection reset", "i/o timeout", "TLS handshake timeout", "unexpected EOF",
     )
+    GH_TIMEOUT_SECONDS = 120
 
     def gh(self, *arguments: str, check: bool = True, retry: bool = False) -> subprocess.CompletedProcess:
         attempts = len(HTTP_RETRY_DELAYS) + 1 if retry else 1
         result = None
         for attempt in range(attempts):
-            result = subprocess.run(["gh", *arguments], capture_output=True, text=True)
+            try:
+                result = subprocess.run(
+                    ["gh", *arguments], capture_output=True, text=True, timeout=self.GH_TIMEOUT_SECONDS
+                )
+            except subprocess.TimeoutExpired:
+                result = subprocess.CompletedProcess(["gh", *arguments], 124, "", "i/o timeout")
             if result.returncode == 0:
                 return result
             if retry and attempt + 1 < attempts and any(token in result.stderr for token in self.TRANSIENT_GH_ERRORS):
@@ -1603,9 +1686,12 @@ class GitHubReleaseHost:
             raise Refusal(f"reading the {tag} release failed: {result.stderr.strip()}")
         return json.loads(result.stdout)
 
-    def asset_ids(self, tag: str) -> dict[str, int]:
+    def asset_records(self, tag: str) -> dict[str, dict]:
         release = self.release(tag)
-        return {asset["name"]: asset["id"] for asset in (release or {}).get("assets", [])}
+        return {asset["name"]: asset for asset in (release or {}).get("assets", [])}
+
+    def asset_ids(self, tag: str) -> dict[str, int]:
+        return {name: asset["id"] for name, asset in self.asset_records(tag).items()}
 
     def preflight(self, channel: str) -> None:
         """Refuse while an earlier publish left its staged catalog behind: it
@@ -1643,13 +1729,21 @@ class GitHubReleaseHost:
                 uploaded = self.gh("release", "upload", tag, str(upload), "--repo", self.repo, check=False)
                 if uploaded.returncode == 0:
                     break
-                if (
-                    attempt < len(HTTP_RETRY_DELAYS)
-                    and any(token in uploaded.stderr for token in self.TRANSIENT_GH_ERRORS)
-                    and staged not in self.asset_ids(tag)
+                if attempt < len(HTTP_RETRY_DELAYS) and any(
+                    token in uploaded.stderr for token in self.TRANSIENT_GH_ERRORS
                 ):
-                    time.sleep(HTTP_RETRY_DELAYS[attempt])
-                    continue
+                    current = self.asset_records(tag).get(staged)
+                    if current is not None and current.get("state") == "starter":
+                        # GitHub documents that a 502 upload can leave a broken empty
+                        # `starter` asset behind; remove only that incomplete asset.
+                        self.gh(
+                            "api", "-X", "DELETE", f"repos/{self.repo}/releases/assets/{current['id']}",
+                            check=False, retry=True,
+                        )
+                        current = self.asset_records(tag).get(staged)
+                    if current is None:
+                        time.sleep(HTTP_RETRY_DELAYS[attempt])
+                        continue
                 raise Refusal(f"gh release upload failed: {uploaded.stderr.strip()}")
         assets = self.asset_ids(tag)
         if staged not in assets:
@@ -1703,11 +1797,12 @@ class R2CatalogHost:
     def describe(self, channel: str) -> str:
         return f"{self.base}/catalog-{channel}.signed.json"
 
-    def fetch(self, channel: str, timeout: float = 60) -> bytes | None:
+    def fetch(self, channel: str, timeout: float = 60, retry: bool = True) -> bytes | None:
         """What an app is served: the URL it fetches, unchanged."""
         try:
-            with open_url_with_retry(self.describe(channel), timeout=timeout, headers=NO_CACHE) as response:
-                data = response.read(MAXIMUM_CATALOG_BYTES * 2 + 1)
+            data = read_url_bytes_with_retry(
+                self.describe(channel), MAXIMUM_CATALOG_BYTES * 2, timeout=timeout, headers=NO_CACHE, retry=retry
+            )
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 return None
@@ -2026,8 +2121,13 @@ def read_back(host, channel: str, data: bytes, sleep=time.sleep) -> None:
         if delay:
             sleep(delay)
         try:
-            served = host.fetch(channel, timeout=READBACK_TIMEOUT)
-        except (OSError, urllib.error.URLError) as error:
+            # Single retry loop owned here so readback stays strictly bounded
+            # inside the publish job timeout (no nested retry multiplication).
+            try:
+                served = host.fetch(channel, timeout=READBACK_TIMEOUT, retry=False)
+            except TypeError:
+                served = host.fetch(channel, timeout=READBACK_TIMEOUT)
+        except (OSError, http.client.HTTPException, urllib.error.URLError) as error:
             print(f"readback attempt {attempt}: {error}", file=sys.stderr)
             continue
         if served == data:

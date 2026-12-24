@@ -58,8 +58,8 @@ jobs:
               echo "::notice::$TAG does not match main's Engine/source-lock.json (engine-$locked); skipping automatic mirror"
               exit 0
             fi
-            gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=engine
-            echo "Dispatched mac-mirror.yml (artifact=engine) on main for $TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+            gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=engine -f "version=$locked"
+            echo "Dispatched mac-mirror.yml (artifact=engine, version=$locked) on main for $TAG" | tee -a "$GITHUB_STEP_SUMMARY"
           elif [[ $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             version=${TAG#v}
             gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=app -f "version=$version"
