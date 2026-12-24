@@ -40,7 +40,7 @@ class RecoveryInputKeyTests(unittest.TestCase):
         (tmp / "Recovery").mkdir()
         (tmp / "Recovery" / "main.swift").write_text("let a = 1\n")
         (tmp / "Packaging").mkdir()
-        (tmp / "Packaging" / "identity.conf").write_text('INSTALLER_RECOVERY_APP_NAME="Omarchy Installer"\n')
+        (tmp / "Packaging" / "identity.conf").write_text('INSTALLER_RECOVERY_APP_NAME="Probe Recovery"\n')
         (tmp / "Development" / "RecoveryAccountQualification").mkdir(parents=True)
         (tmp / "Development" / "RecoveryAccountQualification" / "main.swift").write_text("let b = 1\n")
         (tmp / "Package.swift").write_text("// package\n")
