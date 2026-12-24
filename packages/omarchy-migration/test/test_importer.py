@@ -223,6 +223,11 @@ class ImportTests(unittest.TestCase):
         self.assertFalse((self.home / ".local/state/omarchy-migration").exists())
         self.assertFalse((self.home / "Projects").exists())
 
+    def test_a_passphrase_larger_than_a_pipe_is_refused(self):
+        terminal = ScriptedTerminal([b"x" * (1024 * 1024)], "Import")
+        self.assertEqual(self.run_import(terminal), 1)
+        self.assertIn("passphrase_too_long", terminal.text())
+
     def test_an_empty_passphrase_stops_without_importing(self):
         terminal = ScriptedTerminal([b""], "Import")
         self.assertEqual(self.run_import(terminal), 0)

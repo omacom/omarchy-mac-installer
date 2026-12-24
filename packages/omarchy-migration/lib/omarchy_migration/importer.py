@@ -150,17 +150,8 @@ def waiting_exports(home):
 
 def run_review(operation, secret, arguments, migration):
     """Run plan or apply with the passphrase on a pipe; returns (document, error code)."""
-    read, write = os.pipe()
-    try:
-        os.write(write, secret + b"\n")
-        os.close(write)
-        write = None
-        result = subprocess.run([*migration, operation, *arguments, "--passphrase-fd", str(read)],
-                                pass_fds=(read,), capture_output=True, text=True, check=False)
-    finally:
-        os.close(read)
-        if write is not None:
-            os.close(write)
+    result = subprocess.run([*migration, operation, *arguments, "--passphrase-fd", "0"],
+                            input=secret + b"\n", capture_output=True, check=False)
     if result.returncode == 0:
         return json.loads(result.stdout), None
     try:
