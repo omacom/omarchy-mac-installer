@@ -31,20 +31,38 @@
   /// and `RecoveryInstallData.stage1Payload`.
   public enum RecoveryBootMode: String, Codable, Equatable, Sendable {
     case raw
+    case standard = "macho-standard"
     case macho
+
+    public var isMachO: Bool {
+      self == .macho || self == .standard
+    }
+
+    /// Single source of truth for chip / device / boot-mode compatibility shared
+    /// by `BootAndRecoveryStager.stageFreshRecovery` and `RecoveryBundleInventory`.
+    public func isCompatible(withChipID chipID: UInt64, deviceIdentifier: String?) -> Bool {
+      let usesWindow = AuraStage1Format.usesExecuteWindow(chipID: chipID)
+      if !usesWindow {
+        return self == .raw || self == .standard
+      }
+      if deviceIdentifier == "apple,j700" {
+        return self == .raw || self == .macho
+      }
+      return self == .macho
+    }
 
     public var stage1PayloadRelativePath: String {
       switch self {
       case .raw:
         return "raw/aura-raw.bin"
-      case .macho:
+      case .standard, .macho:
         return "macho/aura-boot.macho"
       }
     }
 
     public var stage2ESPPath: String {
       switch self {
-      case .raw:
+      case .raw, .standard:
         return AuraStage1Format.standardStage2Path
       case .macho:
         return AuraStage1Format.confinedStage2Path
@@ -121,9 +139,9 @@
     }
   }
 
-  /// Confined Mach-O Stage 1 + confined Stage 2 selection for execute-window
-  /// Apple Silicon chips (M4, A18 Pro, M5 and later).
-  public struct ConfinedStage1Selection: Equatable, Sendable {
+  /// Mach-O Stage 1 + Stage 2 member selection shared by confined (execute-window
+  /// M4/A18 Pro/M5+) and standard unpadded (M1–M3) strategies.
+  public struct MachOStage1Selection: Equatable, Sendable {
     public let stage1Member: String
     public let stage2Member: String
 
@@ -133,9 +151,13 @@
     }
   }
 
-  /// Selected Stage 1 boot-object strategy covering all 4 supported paths.
+  public typealias ConfinedStage1Selection = MachOStage1Selection
+  public typealias StandardMachOStage1Selection = MachOStage1Selection
+
+  /// Selected Stage 1 boot-object strategy covering all supported paths.
   public enum Stage1BootStrategy: Equatable, Sendable {
     case confinedMachO(ConfinedStage1Selection)
+    case standardMachO(StandardMachOStage1Selection)
     case commonAuroraRaw(AuroraBoardStage1Spec)
     case boardAuroraRaw(AuroraBoardStage1Spec)
     case legacyM1N1
@@ -144,6 +166,8 @@
       switch self {
       case .confinedMachO:
         return .macho
+      case .standardMachO:
+        return .standard
       case .commonAuroraRaw, .boardAuroraRaw, .legacyM1N1:
         return .raw
       }
@@ -179,6 +203,7 @@
     public static let commonStage1Member = "esp/aurora/stage1.bin"
     public static let machoStage1Member = "esp/aurora/stage1.macho"
     public static let maxConfinedStage2Bytes = Int(ExecuteWindow.auraSlot)  // 16 MiB
+    public static let maxStandardStage2Bytes = 256 << 20  // 256 MiB
     public static let maxProxyWindowMs: UInt32 = 99_999
     public static let placeholderUUID = "00000000-0000-0000-0000-000000000000"
 
@@ -221,15 +246,17 @@
       "j700ap": "esp/m1n1/boot-j700.bin"
     ]
 
-    /// Selects which of the 4 Stage 1 boot-object paths applies to this Mac,
-    /// chip ID, OS firmware, and payload ESP member set.
+    /// Selects which Stage 1 boot-object path applies to this Mac, chip ID,
+    /// OS firmware, and payload ESP member set. Pass `allowStandardMachO: false`
+    /// only when verifying a historical pre-Wave-1C raw checkpoint layout.
     public static func resolveStrategy(
       deviceClass: String,
       chipID: UInt64?,
       osFirmware: String,
       espMembers: [String],
       commonStage1Policy: CommonStage1Policy? = nil,
-      nativeRecoveryGUI: Bool = true
+      nativeRecoveryGUI: Bool = true,
+      allowStandardMachO: Bool = true
     ) throws -> Stage1BootStrategy {
       let memberSet = Set(espMembers)
       let policyAllowed =
@@ -253,6 +280,19 @@
           )
         }
         return .confinedMachO(confined)
+      }
+
+      if allowStandardMachO,
+        nativeRecoveryGUI,
+        memberSet.contains(machoStage1Member),
+        memberSet.contains(standardStage2Member)
+      {
+        return .standardMachO(
+          StandardMachOStage1Selection(
+            stage1Member: machoStage1Member,
+            stage2Member: standardStage2Member
+          )
+        )
       }
 
       if commonAllowed {
@@ -527,11 +567,14 @@
     }
 
     /// Pre-mutation dry-run check for a Mach-O Stage 1 image (`omarchy_asahi.py:848-857`).
-    public static func validateMachOStage1(image: Data) throws {
+    public static func validateMachOStage1(
+      image: Data,
+      stage2Path: String = AuraStage1Format.confinedStage2Path
+    ) throws {
       _ = try fillMachOStage1(
         image: image,
         espUUID: placeholderUUID,
-        stage2Path: AuraStage1Format.confinedStage2Path
+        stage2Path: stage2Path
       )
     }
 
@@ -726,7 +769,13 @@
       let confined = strategy.confinedSelection
       let selectedBoardStage1 = strategy.boardAuroraSpec
 
-      if isCommon {
+      let isStandardMachO: Bool
+      if case .standardMachO = strategy {
+        isStandardMachO = true
+      } else {
+        isStandardMachO = false
+      }
+      if isCommon || isStandardMachO {
         guard uniqueMembers.contains(Stage1BootObjectBuilder.standardStage2Member) else {
           throw BootAndRecoveryStagingError.missingRequiredESPMember(
             Stage1BootObjectBuilder.standardStage2Member
@@ -1245,15 +1294,9 @@
         )
       }
       let chipID = UInt64(host.chipID)
-      let usesWindow = AuraStage1Format.usesExecuteWindow(chipID: chipID)
-      if !usesWindow, request.bootMode != .raw {
+      guard request.bootMode.isCompatible(withChipID: chipID, deviceIdentifier: hostDeviceID) else {
         throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
-          "non-execute-window chip cannot stage Mach-O Recovery boot mode"
-        )
-      }
-      if usesWindow, hostDeviceID != "apple,j700", request.bootMode != .macho {
-        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
-          "execute-window chip requires Mach-O Recovery boot mode"
+          "Recovery boot mode \(request.bootMode.rawValue) is incompatible with \(hostDeviceID)"
         )
       }
 
@@ -1621,6 +1664,11 @@
         )
       }
       let templateInventory = templateAudit.inventory
+      guard templateAudit.supportedBootModes.contains(request.bootMode) else {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "source Recovery template does not support boot mode \(request.bootMode.rawValue)"
+        )
+      }
       if let manifestURL = request.templateManifestURL {
         let manifestData = try AtomicProtectedFileWriter.readRegularFile(
           at: manifestURL,
@@ -1654,7 +1702,9 @@
       // 4. Read finalized per-install payloads (never embedded in the template).
       let stage1Bytes = try readBoundedPayload(at: request.bootObjectURL, maxBytes: 256 << 20)
       let stage2MaxBytes =
-        request.bootMode == .macho ? Stage1BootObjectBuilder.maxConfinedStage2Bytes : (256 << 20)
+        request.bootMode == .macho
+        ? Stage1BootObjectBuilder.maxConfinedStage2Bytes
+        : Stage1BootObjectBuilder.maxStandardStage2Bytes
       let stage2Bytes = try readRelativeBoundedPayload(
         under: request.espMountURL,
         relativePath: request.bootMode.stage2ESPPath,

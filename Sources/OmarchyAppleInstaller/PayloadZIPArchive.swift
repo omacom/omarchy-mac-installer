@@ -513,11 +513,39 @@
               detail: "confined Stage 2 size must be between 1 byte and 16 MiB"
             )
           }
+        case .standardMachO(let selection):
+          required.append(selection.stage1Member)
+          required.append(selection.stage2Member)
+          guard let stage2Record = recordsByPath[selection.stage2Member],
+            !stage2Record.info.isDirectory
+          else {
+            throw PayloadZIPArchiveError.missingRequiredMember(selection.stage2Member)
+          }
+          guard stage2Record.info.uncompressedSize > 0,
+            stage2Record.info.uncompressedSize
+              <= UInt64(Stage1BootObjectBuilder.maxStandardStage2Bytes)
+          else {
+            throw PayloadZIPArchiveError.invalidImageSize(
+              member: selection.stage2Member,
+              detail: "standard Stage 2 size must be between 1 byte and 256 MiB"
+            )
+          }
         case .commonAuroraRaw(let spec), .boardAuroraRaw(let spec):
           required.append(spec.member)
         case .legacyM1N1:
           break
         }
+      }
+      if let standardStage2 = recordsByPath[Stage1BootObjectBuilder.standardStage2Member],
+        !standardStage2.info.isDirectory,
+        standardStage2.info.uncompressedSize == 0
+          || standardStage2.info.uncompressedSize
+            > UInt64(Stage1BootObjectBuilder.maxStandardStage2Bytes)
+      {
+        throw PayloadZIPArchiveError.invalidImageSize(
+          member: Stage1BootObjectBuilder.standardStage2Member,
+          detail: "standard Stage 2 size must be between 1 byte and 256 MiB"
+        )
       }
 
       for member in required {

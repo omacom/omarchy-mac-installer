@@ -1483,57 +1483,76 @@
     /// failure before hashing OR bytes/digest mismatch), falls back read-only
     /// to Python's historical `esp_board_layout` when it differs for this host
     /// and payload (e.g. a Python-created ESP that retained `stage1-j700.bin`).
+    /// When `fallbackStrategy` is supplied (e.g. pre-Wave-1C raw strategy for
+    /// a checkpoint created before `macho-standard`), it is accepted only on
+    /// an exact `(installedBytes, sha256Hex)` match.
     public static func verifyRecordedESPCheckpoint(
       espMountURL: URL,
       payloadZIP: PayloadZIPArchive,
       deviceClass: String,
       osFirmware: String?,
       strategy: Stage1BootStrategy,
+      fallbackStrategy: Stage1BootStrategy? = nil,
       expectedBytes: UInt64,
       expectedSHA256: String
     ) throws {
       let members = payloadZIP.nonDirectoryESPMembers
-      let swiftLayout = try ESPBoardLayout.plan(
-        deviceClass: deviceClass,
-        osFirmware: osFirmware,
-        members: members,
-        strategy: strategy
-      )
-      do {
-        let verified = try verifyESPTree(
-          espMountURL: espMountURL,
-          payloadZIP: payloadZIP,
-          layout: swiftLayout
+      var candidateStrategies: [Stage1BootStrategy] = [strategy]
+      if let fallbackStrategy, fallbackStrategy != strategy {
+        candidateStrategies.append(fallbackStrategy)
+      }
+      var testedLayouts: [[String: String]] = []
+      for candidate in candidateStrategies {
+        let swiftLayout = try ESPBoardLayout.plan(
+          deviceClass: deviceClass,
+          osFirmware: osFirmware,
+          members: members,
+          strategy: candidate
         )
-        if verified.installedBytes == expectedBytes
-          && verified.sha256Hex == expectedSHA256.lowercased()
-        {
-          return
+        if !testedLayouts.contains(swiftLayout) {
+          testedLayouts.append(swiftLayout)
+          do {
+            let verified = try verifyESPTree(
+              espMountURL: espMountURL,
+              payloadZIP: payloadZIP,
+              layout: swiftLayout
+            )
+            if verified.installedBytes == expectedBytes
+              && verified.sha256Hex == expectedSHA256.lowercased()
+            {
+              return
+            }
+          } catch {
+            // Fall through to check historical Python / legacy fallback layouts.
+          }
         }
-      } catch {
-        // Fall through to check historical Python layout if applicable.
-      }
 
-      let pythonLayout = try computeHistoricalPythonESPLayout(
-        deviceClass: deviceClass,
-        members: members,
-        strategy: strategy
-      )
-      guard pythonLayout != swiftLayout else {
-        throw NativeStage1LiveAdapterError.espVerificationFailed(
-          "ESP tree verification did not match recorded checkpoint evidence")
+        let pythonLayout = try computeHistoricalPythonESPLayout(
+          deviceClass: deviceClass,
+          members: members,
+          strategy: candidate
+        )
+        if !testedLayouts.contains(pythonLayout) {
+          testedLayouts.append(pythonLayout)
+          do {
+            let historicalVerified = try verifyESPTree(
+              espMountURL: espMountURL,
+              payloadZIP: payloadZIP,
+              layout: pythonLayout
+            )
+            if historicalVerified.installedBytes == expectedBytes
+              && historicalVerified.sha256Hex == expectedSHA256.lowercased()
+            {
+              return
+            }
+          } catch {
+            // Continue checking remaining candidate layouts.
+          }
+        }
       }
-      let historicalVerified = try verifyESPTree(
-        espMountURL: espMountURL,
-        payloadZIP: payloadZIP,
-        layout: pythonLayout
+      throw NativeStage1LiveAdapterError.espVerificationFailed(
+        "ESP tree did not match recorded checkpoint under Swift, legacy, or historical Python layout"
       )
-      guard historicalVerified.installedBytes == expectedBytes,
-        historicalVerified.sha256Hex == expectedSHA256.lowercased()
-      else {
-        throw NativeStage1LiveAdapterError.espVerificationFailed(
-          "ESP tree did not match recorded checkpoint under Swift or historical Python layout")
-      }
     }
   }
 
@@ -1966,6 +1985,7 @@
       deviceClass: String,
       osFirmware: String?,
       strategy: Stage1BootStrategy,
+      fallbackStrategy: Stage1BootStrategy? = nil,
       pendingSystemMountRestoreURL: URL? = nil,
       expectedOwner: uid_t = geteuid(),
       fsyncFile: @escaping @Sendable (Int32) -> Int32 = { Darwin.fsync($0) },
@@ -2288,6 +2308,7 @@
             deviceClass: deviceClass,
             osFirmware: osFirmware,
             strategy: strategy,
+            fallbackStrategy: fallbackStrategy,
             expectedBytes: efiRecorded.installedBytes,
             expectedSHA256: efiRecorded.contentSHA256
           )

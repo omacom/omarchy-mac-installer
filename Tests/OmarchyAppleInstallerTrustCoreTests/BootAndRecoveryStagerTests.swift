@@ -862,6 +862,63 @@
       )
     }
 
+    func testStageFreshRecoveryRejectsTemplateMissingRequestedBootMode() throws {
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("omarchy-unsupported-mode-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let system = root.appendingPathComponent("System", isDirectory: true)
+      let esp = root.appendingPathComponent("ESP", isDirectory: true)
+      let template = root.appendingPathComponent(
+        "Template/\(InstallerProductIdentity.recoveryAppBundleName)", isDirectory: true)
+      // Legacy template omits OmarchyRecoveryBootModes -> defaults to [.raw, .macho] (no .standard).
+      try createMinimalRecoveryTemplate(at: template)
+      try createStubAndESPFixtures(system: system, esp: esp)
+
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy",
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444"
+      )
+      let verifier = makeMockLiveRecoveryVerifier(
+        deviceIdentifier: "apple,j314s",
+        chipID: 0x6000,
+        target: target,
+        espUUID: espUUIDUpper,
+        system: system,
+        esp: esp
+      )
+      let stager = BootAndRecoveryStager(
+        signatureVerifier: AlwaysPassBundleVerifier(),
+        targetVerifier: verifier
+      )
+      XCTAssertThrowsError(
+        try stager.stageFreshRecovery(
+          FreshRecoveryStagingRequest(
+            target: target,
+            espUUID: espUUIDUpper,
+            deviceIdentifier: "apple,j314s",
+            bootMode: .standard,
+            systemVolumeURL: system,
+            espMountURL: esp,
+            bootObjectURL: system.appendingPathComponent("boot.bin"),
+            templateAppURL: template,
+            signingRequirement: validPinnedRequirement,
+            bootstrap: validBootstrap,
+            walkOptions: .init(requiredOwner: geteuid())
+          )
+        )
+      ) { error in
+        guard case BootAndRecoveryStagingError.recoveryStagingFailed(let detail) = error else {
+          return XCTFail("expected recoveryStagingFailed, got \(error)")
+        }
+        XCTAssertTrue(detail.contains("macho-standard"), "unexpected detail: \(detail)")
+      }
+    }
+
     // MARK: - Single-Pass Fresh Recovery Staging (B6 + B7 Hardening)
 
     func testFreshRecoveryStagingEnforcesSigningLiveHostVerificationCeilingAndNonDestructiveResume()
@@ -1766,7 +1823,8 @@
 
     private func createMinimalRecoveryTemplate(
       at appURL: URL,
-      executablePayload: String = "synthetic-recovery-binary"
+      executablePayload: String = "synthetic-recovery-binary",
+      supportedBootModes: [String]? = nil
     ) throws {
       let fm = FileManager.default
       try fm.createDirectory(
@@ -1774,7 +1832,7 @@
         withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o755]
       )
-      let info: [String: Any] = [
+      var info: [String: Any] = [
         "CFBundleExecutable": "OmarchyRecovery",
         "CFBundleIdentifier": RecoveryTemplateIdentity.identifier,
         "CFBundleShortVersionString": "0.1",
@@ -1782,6 +1840,9 @@
         "OmarchyRecoveryBuildMode": "recovery",
         "OmarchyRecoveryDataLayout": "external-install-data-v1",
       ]
+      if let supportedBootModes {
+        info[RecoveryBundleInventory.bootModesInfoPlistKey] = supportedBootModes
+      }
       let infoURL = appURL.appendingPathComponent("Contents/Info.plist")
       try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         .write(to: infoURL)

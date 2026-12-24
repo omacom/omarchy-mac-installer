@@ -843,7 +843,7 @@
         else { return nil }
       }
       switch bootMode {
-      case "raw":
+      case "raw", "macho-standard":
         guard stage2Path == "m1n1/boot.bin" else { return nil }
       case "macho":
         guard stage2Path == "m1n1/boot-ctxr.bin" else { return nil }

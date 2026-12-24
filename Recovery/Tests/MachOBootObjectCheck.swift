@@ -476,7 +476,25 @@ import Foundation
     refusesFill(object(valid, entry: 0x10000), raw: raw, filled: filled, "not its entry point")
     refusesFill(carrier, raw: Data(count: 0x430001), filled: Data(count: 0x430001), "too large")
 
-    // M4 and later use the Mach-O Stage 1; every M1 to M3 chip keeps raw.
+    // Unpadded Mach-O readOnlySize matches __TEXT_EXEC fileoff + vmsize.
+    let unpadded = auraObject(raw: rawImage())
+    let expectedReadOnly = try MachOBootObject.readOnlySize(unpadded)
+    precondition(expectedReadOnly == 0x28000)
+    let unpaddedInspect = """
+      kcbz : 0
+      kcrz : \(expectedReadOnly)
+      """
+    let unpaddedUsed = try MachOBootObject.checkInspection(
+      unpaddedInspect, readOnlySize: expectedReadOnly)
+    precondition(unpaddedUsed == "kcrz \(expectedReadOnly)")
+    do {
+      _ = try MachOBootObject.checkInspection(
+        unpaddedInspect.replacingOccurrences(of: "kcbz : 0", with: "kcbz : 16384"),
+        readOnlySize: expectedReadOnly)
+      preconditionFailure("accepted unpadded object with nonzero kcbz")
+    } catch {}
+
+    // M4 and later require an execute-window (padded) Mach-O Stage 1; M1 to M3 do not.
     for chip: UInt64 in [0x8132, 0x6040, 0x6041, 0x8140, 0x8142, 0x6050, 0x6051, 0x6052, 0x8150] {
       precondition(AuraStage1Format.usesExecuteWindow(chipID: chip), String(chip, radix: 16))
     }

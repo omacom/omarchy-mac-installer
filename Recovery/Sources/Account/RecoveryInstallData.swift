@@ -139,7 +139,7 @@ public enum RecoveryInstallData {
     guard let value = object["bootMode"] else { return "raw/aura-raw.bin" }
     switch value as? String {
     case "raw"?: return "raw/aura-raw.bin"
-    case "macho"?: return "macho/aura-boot.macho"
+    case "macho"?, "macho-standard"?: return "macho/aura-boot.macho"
     default: throw AccountSetupFailure("The old Recovery payload manifest is invalid.")
     }
   }

@@ -501,6 +501,14 @@
         config["groupUUID"] as? String == target.groupUUID,
         config["prebootUUID"] as? String == target.prebootUUID
       else { throw AccountSetupFailure("The Recovery app does not match this installation.") }
+      if let rawBootMode = config["bootMode"] as? String,
+        let configuredBootMode = RecoveryBootMode(rawValue: rawBootMode),
+        !sourceAudit.supportedBootModes.contains(configuredBootMode)
+      {
+        throw AccountSetupFailure(
+          "This installer’s Recovery app does not support the target volume’s boot mode (\(configuredBootMode.rawValue)). Update the installer and retry."
+        )
+      }
       try operations.refreshMountedGroup(target)
       // Complete a verified legacy-data migration before evaluating skip or
       // swapping the app. If an app update rolls back, both survive.
@@ -603,6 +611,10 @@
       case .requiresUpdate(.bootModeMismatch):
         throw AccountSetupFailure(
           "The Recovery boot mode on the target volume is incompatible with this Mac."
+        )
+      case .requiresUpdate(.templateUnsupportedBootMode):
+        throw AccountSetupFailure(
+          "This installer’s Recovery app does not support the target volume’s boot mode. Update the installer and retry."
         )
       case .requiresUpdate(.customBootArgumentsCeilingMismatch):
         throw AccountSetupFailure(
