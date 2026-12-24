@@ -88,7 +88,7 @@
     public private(set) var tryExportCheck: TryOmarchyExportCheck = .idle
     private var tryExportDiscoveryRequest = 0
     private var tryExportCheckRequest = 0
-    private var tryExportOfferRequest = 0
+    public private(set) var tryExportOfferRequest: UUID?
 
     /// An export is chosen on the first page, before any plan exists.
     public var canChooseTryExport: Bool {
@@ -107,14 +107,15 @@
       tryExports = found
       guard let chosen = chosenTryExportID else { return }
       guard let after = found.exports.first(where: { $0.id == chosen }) else {
-        tryExportCheckRequest += 1
-        environment.cancelTryOmarchyExportCheck()
-        chosenTryExportID = nil
-        tryExportCheck = .idle
+        clearTryExport()
         return
       }
-      if after != before, tryExportCheck == .verified {
-        tryExportCheck = .idle
+      if after != before {
+        tryExportCheckRequest += 1
+        environment.cancelTryOmarchyExportCheck()
+        tryExportCheck =
+          tryExportCheck == .checking
+          ? .failed(PlainLanguage.tryExportFailure(.changedDuringVerification)) : .idle
       }
     }
 
@@ -126,19 +127,30 @@
 
     /// Migrate to Native: looks again, then chooses the newest export and
     /// checks it, every time, since its files may have changed since.
-    public func offerNewestTryExport() async {
-      tryExportOfferRequest += 1
-      let request = tryExportOfferRequest
+    public func offerNewestTryExport(request: UUID = UUID()) async {
+      guard !Task.isCancelled else { return }
+      tryExportOfferRequest = request
+      if chosenTryExportID != nil { clearTryExport() }
+      tryExports = .notChecked
       await refreshTryExports()
-      guard request == tryExportOfferRequest, let newest = tryExports.exports.first else { return }
+      guard !Task.isCancelled, request == tryExportOfferRequest,
+        let newest = tryExports.exports.first
+      else { return }
       await chooseTryExport(newest.id)
     }
 
-    /// Install Without Migrating: drops the chosen export, and an offer still
-    /// looking can't choose one again.
-    public func declineTryExport() async {
-      tryExportOfferRequest += 1
-      await chooseTryExport(nil)
+    /// Dismissal and Install Without Migrating must invalidate the offer
+    /// before the sheet closes, even if discovery or hashing is still running.
+    public func declineTryExport() {
+      tryExportOfferRequest = nil
+      clearTryExport()
+    }
+
+    private func clearTryExport() {
+      tryExportCheckRequest += 1
+      environment.cancelTryOmarchyExportCheck()
+      chosenTryExportID = nil
+      tryExportCheck = .idle
     }
 
     /// Chooses an export (or none) and checks its ciphertext against the
@@ -147,14 +159,12 @@
       guard canChooseTryExport,
         id.map({ id in tryExports.exports.contains(where: { $0.id == id }) }) ?? true
       else { return }
-      tryExportCheckRequest += 1
-      let request = tryExportCheckRequest
       guard let id else {
-        environment.cancelTryOmarchyExportCheck()
-        chosenTryExportID = nil
-        tryExportCheck = .idle
+        declineTryExport()
         return
       }
+      tryExportCheckRequest += 1
+      let request = tryExportCheckRequest
       chosenTryExportID = id
       tryExportCheck = .checking
       let check = await environment.verifyTryOmarchyExport(id: id)

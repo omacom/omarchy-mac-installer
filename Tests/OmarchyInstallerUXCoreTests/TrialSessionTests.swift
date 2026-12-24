@@ -445,8 +445,8 @@
           exportWaitsInOutbox: trial.exportWaitsInOutbox, phase: trial.phase),
         .waiting(stopping: false))
 
-      var published = 0
-      trial.shutDownToPublishExport { published += 1 }
+      let request = try XCTUnwrap(trial.migrationRequest)
+      trial.shutDownToPublishExport()
       XCTAssertEqual(environment.shutdowns, 1)
       XCTAssertEqual(trial.phase, .stopping)
       XCTAssertEqual(
@@ -456,7 +456,7 @@
         .waiting(stopping: true))
       environment.exportInOutbox = false
       send(.exited(status: 0))
-      XCTAssertEqual(published, 1)
+      XCTAssertNotEqual(trial.migrationRequest, request)
       XCTAssertFalse(trial.exportWaitsInOutbox)
       XCTAssertTrue(trial.showsMigrationNotice, "The sheet stays to offer the published export")
       XCTAssertEqual(installs, 0)
@@ -464,6 +464,44 @@
       trial.continueToInstall()
       XCTAssertEqual(installs, 1)
       XCTAssertEqual(environment.shutdowns, 1, "Omarchy is already down")
+    }
+
+    func testGuestShutdownRefreshesAnOpenSheetEvenIfTheOutboxWasEmpty() throws {
+      let environment = FakeTrialEnvironment()
+      environment.makeVM()
+      let trial = TrialSession(environment: environment)
+      trial.openAtLaunch()
+      trial.start()
+      let send = try XCTUnwrap(environment.onEvent)
+      send(.ready)
+      trial.follow(.supported)
+      trial.chooseInstall {}
+      let request = try XCTUnwrap(trial.migrationRequest)
+      send(.stopping)
+      XCTAssertEqual(trial.migrationRequest, request)
+      send(.exited(status: 0))
+      XCTAssertTrue(trial.showsMigrationNotice)
+      XCTAssertNotEqual(trial.migrationRequest, request)
+      XCTAssertFalse(trial.exportWaitsInOutbox)
+      XCTAssertEqual(environment.shutdowns, 0)
+    }
+
+    func testDismissalWhilePublishingDoesNotRestartTheOfferOnExit() throws {
+      let environment = FakeTrialEnvironment()
+      environment.makeVM()
+      environment.exportInOutbox = true
+      let trial = TrialSession(environment: environment)
+      trial.openAtLaunch()
+      trial.start()
+      let send = try XCTUnwrap(environment.onEvent)
+      send(.ready)
+      trial.follow(.supported)
+      trial.chooseInstall { XCTFail("Cancelled") }
+      trial.shutDownToPublishExport()
+      trial.dismissMigrationNotice()
+      send(.exited(status: 0))
+      XCTAssertNil(trial.migrationRequest)
+      XCTAssertFalse(trial.showsMigrationNotice)
     }
 
     func testShutDownToPublishNeedsAWaitingExport() throws {
@@ -476,11 +514,11 @@
       trial.follow(.supported)
       trial.chooseInstall {}
       XCTAssertFalse(trial.exportWaitsInOutbox)
-      trial.shutDownToPublishExport {}
+      trial.shutDownToPublishExport()
       XCTAssertEqual(environment.shutdowns, 0)
       trial.dismissMigrationNotice()
       environment.exportInOutbox = true
-      trial.shutDownToPublishExport {}
+      trial.shutDownToPublishExport()
       XCTAssertEqual(environment.shutdowns, 0, "Only from the sheet")
     }
 

@@ -127,19 +127,26 @@ struct OnePageInstallerView: View {
     }
     .sheet(isPresented: migrationNoticeBinding) {
       if let trial {
+        let request = trial.migrationRequest
         let offer = migrationOffer(trial)
         MigrationSheet(
           offer: offer,
           onPrimary: { migrate(offer, trial) },
           onInstallWithoutMigrating: {
-            Task {
-              await session.declineTryExport()
-              trial.continueToInstall()
-            }
+            session.declineTryExport()
+            trial.continueToInstall()
           },
-          onCancel: { trial.dismissMigrationNotice() }
+          onCancel: cancelMigration
         )
-        .task { await session.offerNewestTryExport() }
+        .task(id: request) {
+          guard let request, trial.migrationRequest == request, !trial.exportWaitsInOutbox else {
+            return
+          }
+          await session.offerNewestTryExport(request: request)
+        }
+        .onDisappear {
+          if trial.migrationRequest == request { cancelMigration() }
+        }
       }
     }
     .sheet(isPresented: $showsRecoveryRetryConfirmation) {
@@ -553,7 +560,9 @@ struct OnePageInstallerView: View {
 
   private func migrationOffer(_ trial: TrialSession) -> TrialMigrationOffer {
     TrialMigrationOffer(
-      exports: session.tryExports, chosenID: session.chosenTryExportID,
+      exports: session.tryExportOfferRequest == trial.migrationRequest
+        ? session.tryExports : .notChecked,
+      chosenID: session.chosenTryExportID,
       check: session.tryExportCheck, exportWaitsInOutbox: trial.exportWaitsInOutbox,
       phase: trial.phase)
   }
@@ -561,21 +570,28 @@ struct OnePageInstallerView: View {
   /// Install with These Files keeps the chosen export for the install; Shut
   /// Down Omarchy publishes the export it holds, then offers it.
   private func migrate(_ offer: TrialMigrationOffer, _ trial: TrialSession) {
+    guard offer == migrationOffer(trial) else { return }
     switch offer.primary {
     case .installWithExport(enabled: true):
       trial.continueToInstall()
     case .shutDownToPublish(enabled: true):
-      trial.shutDownToPublishExport { Task { await session.offerNewestTryExport() } }
+      trial.shutDownToPublishExport()
     case .installWithExport, .shutDownToPublish, nil:
       break
     }
+  }
+
+  private func cancelMigration() {
+    guard let trial, trial.showsMigrationNotice else { return }
+    session.declineTryExport()
+    trial.dismissMigrationNotice()
   }
 
   private var migrationNoticeBinding: Binding<Bool> {
     Binding(
       get: { trial?.showsMigrationNotice == true },
       set: { presented in
-        if !presented { trial?.dismissMigrationNotice() }
+        if !presented { cancelMigration() }
       }
     )
   }
