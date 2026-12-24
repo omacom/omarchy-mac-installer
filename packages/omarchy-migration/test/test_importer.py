@@ -192,6 +192,21 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(self.run_import(again), 0)
         self.assertIn("No export from Try Omarchy is waiting.", again.text())
 
+    def test_a_late_conflict_is_not_reported_as_a_successful_replacement(self):
+        terminal = ScriptedTerminal([fixture.SECRET], "Import")
+        review = importer.run_review
+
+        def conflict(operation, *args):
+            if operation == "apply":
+                return {"job_id": "job", "categories": [{"conflicts": 1}]}, None
+            return review(operation, *args)
+
+        with patch.object(importer, "run_review", conflict):
+            self.assertEqual(self.run_import(terminal), 0)
+        self.assertNotIn("replaced 1 untouched defaults", terminal.text())
+        self.assertNotIn("Backups of the replaced defaults", terminal.text())
+        self.assertIn("changed during import", terminal.text())
+
     def test_yes_reboots_and_skips_the_closing_prompt(self):
         terminal = ScriptedTerminal([fixture.SECRET], "Import", confirm=True)
         self.assertEqual(self.run_import(terminal), 0)

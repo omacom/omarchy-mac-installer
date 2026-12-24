@@ -260,11 +260,16 @@ def import_export(ui, home, work, export_id, *, migration, defaults=SKEL):
     _remove_tree(scratch)
     replaced = len(summary["replaces_default"])
     conflicts = sum(item["conflicts"] for item in report["categories"])
-    ui.say(f"Imported {plan_totals(summary)['create']} files"
-           + (f" and replaced {replaced} untouched defaults" if replaced else "") + "."
-           + (f" {conflicts} stayed as they were here." if conflicts else ""))
-    if summary["replaces_default"]:
-        ui.say(f"Backups of the replaced defaults are in {job}.")
+    if conflicts > len(summary["kept"]):
+        ui.say(f"Some files changed during import. {conflicts} entries stayed as they were here.")
+        if replaced:
+            ui.say(f"Check {job} for backups of any defaults that were replaced.")
+    else:
+        ui.say(f"Imported {plan_totals(summary)['create']} files"
+               + (f" and replaced {replaced} untouched defaults" if replaced else "") + "."
+               + (f" {conflicts} stayed as they were here." if conflicts else ""))
+        if replaced:
+            ui.say(f"Backups of the replaced defaults are in {job}.")
     apply_omarchy(ui, home, summary.get("omarchy") or {})
     return "imported"
 
