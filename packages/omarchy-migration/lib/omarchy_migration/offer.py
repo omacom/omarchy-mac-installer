@@ -127,15 +127,13 @@ def main(argv=None):
     wait = _command("omarchy-notification-wait", search)
     if wait is not None:
         subprocess.run([wait], check=False)
-    shown = []
     for kind, value in actions:
         if kind == "failed":
-            shown.append(subprocess.Popen([send, "-u", "critical", FAILED_TITLE, FAILED_BODY]))
-            remember_failure(arguments.home, value)
+            result = subprocess.run([send, "-u", "critical", FAILED_TITLE, FAILED_BODY], check=False)
+            if result.returncode == 0:
+                remember_failure(arguments.home, value)
         else:
-            shown.append(subprocess.Popen([send, "-u", "critical", OFFER_TITLE, OFFER_BODY, "--exec", *IMPORT]))
-    for process in shown:
-        process.wait()
+            subprocess.run([send, "-u", "critical", OFFER_TITLE, OFFER_BODY, "--exec", *IMPORT], check=False)
     return 0
 
 

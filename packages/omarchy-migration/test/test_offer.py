@@ -101,7 +101,7 @@ class NotificationTests(unittest.TestCase):
         path.chmod(0o755)
 
     def run_offer(self):
-        with patch.dict(os.environ, {"PATH": str(self.bin)}), patch.object(offer, "FALLBACK_PATH", ()), \
+        with patch.dict(os.environ, {"PATH": str(self.bin), "OMARCHY_PATH": ""}), patch.object(offer, "FALLBACK_PATH", ()), \
                 contextlib.redirect_stderr(io.StringIO()):
             return offer.main(["--state", str(self.state), "--home", str(self.home)])
 
@@ -133,6 +133,17 @@ class NotificationTests(unittest.TestCase):
         (self.state / claim.FAILED_NAME).write_text(json.dumps(
             {"schema": claim.FAILED_SCHEMA, "export_id": None, "reason": "digest_mismatch"}))
         self.run_offer()
+        self.run_offer()
+        self.assertEqual(self.calls(), [["omarchy-notification-send", "-u", "critical", offer.FAILED_TITLE, offer.FAILED_BODY]])
+
+    def test_retries_a_failed_claim_notice_when_the_sender_failed(self):
+        sender = self.bin / "omarchy-notification-send"
+        sender.write_text("#!/bin/sh\nexit 1\n")
+        sender.chmod(0o755)
+        (self.state / claim.FAILED_NAME).write_text(json.dumps(
+            {"schema": claim.FAILED_SCHEMA, "export_id": EXPORT_ID, "reason": "digest_mismatch"}))
+        self.run_offer()
+        self.tool("omarchy-notification-send")
         self.run_offer()
         self.assertEqual(self.calls(), [["omarchy-notification-send", "-u", "critical", offer.FAILED_TITLE, offer.FAILED_BODY]])
 
