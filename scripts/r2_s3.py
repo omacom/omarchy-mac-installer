@@ -26,7 +26,7 @@ from typing import BinaryIO, Callable
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 S3_NAMESPACE = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 BUCKET = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
-RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
 RETRY_DELAYS = (2.0, 4.0, 8.0, 16.0)
 MAX_RETRY_AFTER_SECONDS = 60.0
 
@@ -124,6 +124,7 @@ class Endpoint:
     def request(self, method: str, key: str, *, query: dict[str, str] | None = None,
                 headers: dict[str, str] | None = None, body: BinaryIO | None = None, size: int = 0,
                 payload_sha256: str = EMPTY_SHA256, timeout: float = 600,
+                max_retries: int | None = None,
                 on_retry: Callable[[int, BaseException], None] | None = None):
         """One signed request for KEY ('' for the bucket), retrying transient
         5xx/429 and transport errors with bounded backoff. HTTP errors are
@@ -135,9 +136,9 @@ class Endpoint:
             url += "?" + urllib.parse.urlencode(sorted(query.items()), quote_via=urllib.parse.quote, safe="-_.~")
         can_retry = body is None or (hasattr(body, "seekable") and body.seekable())
         start_pos = body.tell() if (body is not None and can_retry) else 0
-        max_retries = len(RETRY_DELAYS) if can_retry else 0
+        retry_limit = (len(RETRY_DELAYS) if max_retries is None else max_retries) if can_retry else 0
 
-        for attempt in range(max_retries + 1):
+        for attempt in range(retry_limit + 1):
             if attempt > 0 and body is not None:
                 body.seek(start_pos)
             signed = sigv4_headers(method=method, host=self.host, path=path, query=query, headers=headers or {},
@@ -153,17 +154,12 @@ class Endpoint:
             try:
                 return urllib.request.urlopen(request, timeout=timeout)
             except urllib.error.HTTPError as error:
-                if error.code in RETRYABLE_HTTP_STATUS and attempt < max_retries:
+                if error.code in RETRYABLE_HTTP_STATUS and attempt < retry_limit:
                     retry_after = error.headers.get("Retry-After") if error.headers else None
-                    code = ""
-                    try:
-                        code = error_code(error)
-                    except Exception:
-                        code = ""
-                    finally:
-                        error.close()
-                    print(f"r2_s3: {method} {key or '/'} returned HTTP {error.code}"
-                          f"{f' {code}' if code else ''}; retrying ({attempt + 1}/{max_retries})",
+                    # Close immediately without reading a potentially stalled error body.
+                    error.close()
+                    print(f"r2_s3: {method} {key or '/'} returned HTTP {error.code}; "
+                          f"retrying ({attempt + 1}/{retry_limit})",
                           file=sys.stderr)
                     if on_retry is not None:
                         on_retry(attempt + 1, error)
@@ -172,9 +168,9 @@ class Endpoint:
                 raise
             except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError) as error:
                 reason = getattr(error, "reason", error)
-                if attempt < max_retries:
+                if attempt < retry_limit:
                     print(f"r2_s3: {method} {key or '/'} failed ({type(reason).__name__}); "
-                          f"retrying ({attempt + 1}/{max_retries})", file=sys.stderr)
+                          f"retrying ({attempt + 1}/{retry_limit})", file=sys.stderr)
                     if on_retry is not None:
                         on_retry(attempt + 1, error)
                     time.sleep(_retry_delay(attempt))

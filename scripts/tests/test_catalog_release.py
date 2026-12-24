@@ -2430,6 +2430,46 @@ class RetryAndMirrorCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(release.Refusal, "reports Content-Length 999"):
                 release.check_mirrored_config(config_path)
 
+        # Missing or wrong-offset Content-Range on HTTP 206 must refuse.
+        for bad_cr in ({}, {"Content-Range": f"bytes 5-5/{engine['sizeBytes']}"}):
+            def bad_206(url, timeout=60, headers=None, method="GET", hdrs=bad_cr):
+                if method == "HEAD":
+                    raise urllib.error.HTTPError(url, 405, "Method Not Allowed", None, io.BytesIO(b""))
+                return HeadResp(hdrs, body=b"x", status=206)
+            with unittest.mock.patch.object(release, "open_url", side_effect=bad_206):
+                with self.assertRaisesRegex(release.Refusal, "invalid Content-Range"):
+                    release.check_mirrored_config(config_path)
+
+        # Empty Content-Length 0 must refuse even for unpinned installer files.
+        def empty_installer(url, timeout=60, headers=None, method="GET"):
+            if url == engine["url"]:
+                return HeadResp({"Content-Length": str(engine["sizeBytes"])})
+            return HeadResp({"Content-Length": "0"})
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=empty_installer):
+            with self.assertRaisesRegex(release.Refusal, "empty Content-Length 0"):
+                release.check_mirrored_config(config_path)
+
+        # Short download (fewer bytes than declared Content-Length) in read_url_bytes_with_retry retries.
+        short_calls = 0
+
+        def short_then_full(url, timeout=60, headers=None):
+            nonlocal short_calls
+            short_calls += 1
+            if short_calls == 1:
+                return HeadResp({"Content-Length": "10"}, body=b"abc", status=200)
+            return HeadResp({"Content-Length": "10"}, body=b"0123456789", status=200)
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=short_then_full), \
+                unittest.mock.patch.object(release.time, "sleep"), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            got = release.read_url_bytes_with_retry("https://example.invalid/cat.json", 1024)
+        self.assertEqual(got, b"0123456789")
+        self.assertEqual(short_calls, 2)
+
+        # Cloudflare 524 is retried.
+        self.assertIn(524, release.RETRYABLE_HTTP_STATUS)
+
         # Shared deadline across all 3 probes must bound total waiting time.
         clock = {"now": 1000.0}
         slept = []
@@ -2528,6 +2568,31 @@ class RetryAndMirrorCheckTests(unittest.TestCase):
             host.publish("stable", env_path)
         self.assertEqual(state["upload_calls"], 2)
         self.assertEqual(state["deleted_ids"], [77])
+
+        # Lost HTTP response after GitHub already stored exact .next asset recovers without leaving .next stuck.
+        env_bytes = env_path.read_bytes()
+        env_sha = f"sha256:{hashlib.sha256(env_bytes).hexdigest()}"
+        lost_state = {"assets": [], "upload_calls": 0, "patched": False}
+
+        def fake_lost_response(cmd, **kwargs):
+            if cmd[:2] == ["gh", "api"] and f"releases/tags/{tag}" in cmd[2]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"tag_name": tag, "draft": False, "prerelease": True, "assets": list(lost_state["assets"])}), ""
+                )
+            if cmd[:3] == ["gh", "release", "upload"]:
+                lost_state["upload_calls"] += 1
+                lost_state["assets"].append({"id": 99, "name": staged, "state": "uploaded", "size": len(env_bytes), "digest": env_sha})
+                return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502: Bad Gateway")
+            if cmd[:4] == ["gh", "api", "-X", "PATCH"]:
+                lost_state["patched"] = True
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"unexpected gh call: {cmd}")
+
+        with unittest.mock.patch("subprocess.run", side_effect=fake_lost_response), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            host.publish("stable", env_path)
+        self.assertEqual(lost_state["upload_calls"], 1)
+        self.assertTrue(lost_state["patched"])
 
 
 if __name__ == "__main__":

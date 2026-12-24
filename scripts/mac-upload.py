@@ -543,11 +543,16 @@ class R2Destination:
 
     def _request(self, method: str, key: str, *, query: dict[str, str] | None = None,
                  headers: dict[str, str] | None = None, body: BinaryIO | None = None, size: int = 0,
-                 payload_sha256: str = EMPTY_SHA256):
+                 payload_sha256: str = EMPTY_SHA256, max_retries: int | None = None):
         self._last_request_retried = False
+        kwargs: dict = dict(
+            query=query, headers=headers, body=body, size=size,
+            payload_sha256=payload_sha256, on_retry=self._mark_retried,
+        )
+        if max_retries is not None:
+            kwargs["max_retries"] = max_retries
         try:
-            return self.endpoint.request(method, key, query=query, headers=headers, body=body, size=size,
-                                         payload_sha256=payload_sha256, on_retry=self._mark_retried)
+            return self.endpoint.request(method, key, **kwargs)
         except r2_s3.R2Error as error:
             raise Refusal(str(error)) from None
 
@@ -616,10 +621,12 @@ class R2Destination:
         for attempt in range(FETCH_ATTEMPTS):
             headers = {"Range": f"bytes={offset}-"} if offset else None
             try:
+                # Single bounded retry loop across both open and stream readbacks:
+                # max_retries=0 prevents multiplying FETCH_ATTEMPTS by r2_s3 retries.
                 response = (
-                    self._request("GET", self.prefix + name, headers=headers)
+                    self._request("GET", self.prefix + name, headers=headers, max_retries=0)
                     if headers is not None
-                    else self._request("GET", self.prefix + name)
+                    else self._request("GET", self.prefix + name, max_retries=0)
                 )
                 with response:
                     if offset and getattr(response, "status", 206) != 206:
@@ -643,6 +650,12 @@ class R2Destination:
                     raise http.client.IncompleteRead(b"", expected_total - offset)
                 return
             except urllib.error.HTTPError as error:
+                if error.code in r2_s3.RETRYABLE_HTTP_STATUS and attempt + 1 < FETCH_ATTEMPTS:
+                    retry_after = error.headers.get("Retry-After") if error.headers else None
+                    error.close()
+                    print(f"  r2 fetch {name} returned HTTP {error.code} at {offset} bytes; resuming", file=sys.stderr)
+                    time.sleep(r2_s3._retry_delay(attempt, retry_after))
+                    continue
                 raise self._refusal(f"read {name} back", error) from error
             except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError, OSError) as error:
                 if attempt + 1 == FETCH_ATTEMPTS:

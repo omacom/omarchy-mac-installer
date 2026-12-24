@@ -73,8 +73,8 @@ jobs:
           set -euo pipefail
           git fetch -q origin "+refs/heads/main:refs/remotes/origin/main"
           base=$(git merge-base HEAD origin/main)
-          if git diff --quiet "$base" HEAD -- .github/mac-release-pipeline.json; then
-            echo "::notice::.github/mac-release-pipeline.json is unchanged since the merge base; skipping mirror reachability check"
+          if git diff --quiet "$base" HEAD -- .github/mac-release-pipeline.json Engine/source-lock.json; then
+            echo "::notice::.github/mac-release-pipeline.json and Engine/source-lock.json are unchanged since the merge base; skipping mirror reachability check"
             exit 0
           fi
           python3 -I scripts/catalog_release.py check-mirrored --config .github/mac-release-pipeline.json --wait-seconds 240

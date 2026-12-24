@@ -608,7 +608,8 @@ class FakeR2(upload.R2Destination):
         self.store = store
         self.calls: list[tuple[str, str]] = []
 
-    def _request(self, method, key, *, query=None, headers=None, body=None, size=0, payload_sha256=upload.EMPTY_SHA256):
+    def _request(self, method, key, *, query=None, headers=None, body=None, size=0,
+                 payload_sha256=upload.EMPTY_SHA256, max_retries=None):
         self.calls.append((method, key))
         query = query or {}
         if method == "GET" and key == "":
@@ -967,6 +968,23 @@ class R2DestinationTests(unittest.TestCase):
         self.assertEqual(ranges, [None, "bytes=3-"])
         self.assertEqual(sink.size, len(data))
         self.assertEqual(sink.hash.hexdigest(), hashlib.sha256(data).hexdigest())
+
+    def test_r2_fetch_caps_total_attempts_without_nested_r2_s3_multiplication(self):
+        destination = upload.R2Destination("omarchy-mac", self.image, endpoint="https://a.r2.cloudflarestorage.com",
+                                           access_key="id", secret_key="secret")
+        calls = 0
+
+        def always_503(request, timeout=None):
+            nonlocal calls
+            calls += 1
+            raise urllib.error.HTTPError(request.full_url, 503, "Service Unavailable", None, io.BytesIO(b""))
+
+        upload.urllib.request.urlopen = always_503
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(upload.Refusal):
+                destination.fetch("IMAGE", upload.HashSink())
+        # Strictly FETCH_ATTEMPTS (6), never FETCH_ATTEMPTS * 5 = 30.
+        self.assertEqual(calls, upload.FETCH_ATTEMPTS)
 
     def test_r2_retry_survives_truncated_503_error_body_and_malformed_retry_after(self):
         destination = upload.R2Destination("omarchy-mac", self.image, endpoint="https://a.r2.cloudflarestorage.com",
