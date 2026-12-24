@@ -13,11 +13,12 @@
 
     private func offer(
       _ exports: TryOmarchyExportsDisplay, chosen: String? = nil,
-      check: TryOmarchyExportCheck = .idle, waits: Bool = false, phase: TrialPhase = .hidden
+      check: TryOmarchyExportCheck = .idle, waits: Bool = false, phase: TrialPhase = .hidden,
+      offersNativeExports: Bool = false
     ) -> TrialMigrationOffer {
       TrialMigrationOffer(
         exports: exports, chosenID: chosen, check: check, exportWaitsInOutbox: waits,
-        phase: phase)
+        phase: phase, offersNativeExports: offersNativeExports)
     }
 
     func testOffersTheNewestExportOnceItsCheckPasses() {
@@ -70,15 +71,21 @@
         "Once Omarchy is down the outbox has been published")
     }
 
-    func testWithoutAnExportItSaysHowToMakeOne() {
-      XCTAssertEqual(offer(.none), .none(running: false))
-      XCTAssertEqual(offer(.unavailable), .none(running: false))
-      XCTAssertNil(offer(.none).primary)
-      XCTAssertTrue(offer(.none).message.contains("Start Omarchy"))
-      let running = offer(.none, phase: .running(permissions))
-      XCTAssertEqual(running, .none(running: true))
-      XCTAssertTrue(running.message.contains("Setup → Move to Native Install"))
-      XCTAssertFalse(running.message.contains("Start Omarchy"))
+    func testInstructionsRequireAnExportCapableVMAndReadableExports() {
+      let running = TrialPhase.running(permissions)
+      let command = "Setup → Move to Native Install"
+      for empty in [offer(.none), offer(.none, phase: running)] {
+        XCTAssertNil(empty.primary)
+        XCTAssertFalse(empty.message.contains(command))
+        XCTAssertEqual(empty.message, PlainLanguage.trialMigrationNone)
+      }
+      let capable = offer(.none, phase: running, offersNativeExports: true)
+      XCTAssertTrue(capable.message.contains(command))
+      let unsafe = offer(.unavailable, phase: running, offersNativeExports: true)
+      XCTAssertNil(unsafe.primary)
+      XCTAssertFalse(unsafe.isBusy)
+      XCTAssertEqual(unsafe.message, PlainLanguage.tryExportUnavailable)
+      XCTAssertFalse(unsafe.message.contains(command))
     }
 
     func testFindsAFinishedExportInTheVMsOutbox() throws {

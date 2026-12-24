@@ -21,6 +21,7 @@ final class LiveTrialEnvironment: TrialEnvironment {
   private var pendingStart: Task<Void, Never>?
   private var startCancelled = false
   private(set) var runsFetchedKit = false
+  private(set) var offersNativeExports = false
   /// The kit's networking daemon, whose job build-app.sh copies into this
   /// app's Contents/Library/LaunchDaemons.
   private let networkDaemon = SMAppService.daemon(plistName: "dev.tryomarchy.kit.network.plist")
@@ -140,12 +141,14 @@ final class LiveTrialEnvironment: TrialEnvironment {
     self.client = client
     runsFetchedKit = choice.isFetched
     lease = choice.lease
+    let manifest = try? layout.manifest()
     Self.logger.info(
-      "Starting Try with kit \((try? layout.manifest().version.description) ?? "unknown", privacy: .public)"
+      "Starting Try with kit \(manifest?.version.description ?? "unknown", privacy: .public)"
     )
     do {
       let configuration = try TrialRunConfiguration.make(
         productName: InstallerProductIdentity.appName)
+      offersNativeExports = VMRunClient.offered(configuration, by: manifest).nativeExports
       // The main queue keeps the events in the order the client delivers them.
       try client.start(configuration) {
         [weak self] event in

@@ -11,12 +11,12 @@
     case export(TryOmarchyExportDisplay, TryOmarchyExportCheck)
     /// Omarchy holds a finished export that its shutdown publishes.
     case waiting(stopping: Bool)
-    /// Nothing to bring across yet; Omarchy may be running or not.
-    case none(running: Bool)
+    case none(canExport: Bool)
+    case unavailable
 
     public init(
       exports: TryOmarchyExportsDisplay, chosenID: String?, check: TryOmarchyExportCheck,
-      exportWaitsInOutbox: Bool, phase: TrialPhase
+      exportWaitsInOutbox: Bool, phase: TrialPhase, offersNativeExports: Bool = false
     ) {
       let running: Bool
       switch phase {
@@ -35,13 +35,13 @@
         self = .looking
       case .found(let found, _):
         guard let newest = found.first else {
-          self = .none(running: running)
+          self = .none(canExport: offersNativeExports)
           return
         }
         let chosen = chosenID.flatMap { id in found.first { $0.id == id } }
         self = .export(chosen ?? newest, chosen == nil ? .idle : check)
       case .unavailable:
-        self = .none(running: running)
+        self = .unavailable
       }
     }
 
@@ -53,8 +53,9 @@
       case .export(let export, _): PlainLanguage.trialMigrationExport(export)
       case .waiting(let stopping):
         stopping ? PlainLanguage.trialMigrationPublishing : PlainLanguage.trialMigrationWaiting
-      case .none(let running):
-        running ? PlainLanguage.trialMigrationNoneRunning : PlainLanguage.trialMigrationNone
+      case .none(let canExport):
+        canExport ? PlainLanguage.trialMigrationCanExport : PlainLanguage.trialMigrationNone
+      case .unavailable: PlainLanguage.tryExportUnavailable
       }
     }
 
@@ -73,7 +74,7 @@
     public var isBusy: Bool {
       switch self {
       case .looking, .export(_, .idle), .export(_, .checking), .waiting(stopping: true): true
-      case .export, .waiting, .none: false
+      case .export, .waiting, .none, .unavailable: false
       }
     }
 
@@ -88,7 +89,7 @@
       switch self {
       case .export(_, let check): .installWithExport(enabled: check == .verified)
       case .waiting(let stopping): .shutDownToPublish(enabled: !stopping)
-      case .looking, .none: nil
+      case .looking, .none, .unavailable: nil
       }
     }
   }

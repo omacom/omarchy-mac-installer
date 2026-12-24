@@ -564,7 +564,7 @@ struct OnePageInstallerView: View {
         ? session.tryExports : .notChecked,
       chosenID: session.chosenTryExportID,
       check: session.tryExportCheck, exportWaitsInOutbox: trial.exportWaitsInOutbox,
-      phase: trial.phase)
+      phase: trial.phase, offersNativeExports: trial.offersNativeExports)
   }
 
   /// Install with These Files keeps the chosen export for the install; Shut

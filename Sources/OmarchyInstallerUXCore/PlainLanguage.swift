@@ -31,7 +31,7 @@
     public static let tryExportNotYet =
       "This installer checks the export but can’t bring it across yet."
     public static let tryExportUnavailable =
-      "Try Omarchy’s Exports folder can be changed by other users, so its exports were skipped."
+      "The installer couldn’t safely read Try Omarchy’s Exports folder. Check the folder’s permissions and try again."
     public static let tryExportMissing =
       "That export is no longer in Try Omarchy’s Exports folder. Export again from Try Omarchy."
 

@@ -22,6 +22,7 @@
     var unregisterError: Error?
     var runsFetchedKit = false
     var exportInOutbox = false
+    var offersNativeExports = false
 
     func space() -> TrialSpace { currentSpace }
     func vmBytes() async -> Int64 { 9_400_000_000 }
@@ -464,6 +465,21 @@
       trial.continueToInstall()
       XCTAssertEqual(installs, 1)
       XCTAssertEqual(environment.shutdowns, 1, "Omarchy is already down")
+    }
+
+    func testOnlyARunningVMWithTheExportShareOffersTheMenuCommand() throws {
+      let environment = FakeTrialEnvironment()
+      environment.makeVM()
+      let trial = TrialSession(environment: environment)
+      trial.openAtLaunch()
+      trial.start()
+      let send = try XCTUnwrap(environment.onEvent)
+      send(.ready)
+      XCTAssertFalse(trial.offersNativeExports)
+      environment.offersNativeExports = true
+      XCTAssertTrue(trial.offersNativeExports)
+      send(.exited(status: 0))
+      XCTAssertFalse(trial.offersNativeExports)
     }
 
     func testGuestShutdownRefreshesAnOpenSheetEvenIfTheOutboxWasEmpty() throws {

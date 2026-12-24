@@ -21,6 +21,8 @@
     func shutDown()
     /// Moves the VM in the default folder to the Trash.
     func deleteVM() throws
+    /// The run configuration and the selected kit both allow exports.
+    var offersNativeExports: Bool { get }
     /// A finished export waits in the VM's outbox, published when it stops.
     func hasExportInOutbox() -> Bool
     /// The kit's bridged-networking daemon, which this app registers as itself.
@@ -281,6 +283,11 @@
       case .starting, .running, .stopping: true
       case .hidden, .ready, .failed: false
       }
+    }
+
+    public var offersNativeExports: Bool {
+      guard case .running = phase else { return false }
+      return environment.offersNativeExports
     }
 
     /// Shut Down in the menu, while Omarchy starts or runs.
