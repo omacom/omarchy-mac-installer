@@ -96,8 +96,8 @@
       return true
     }
 
-    /// Looks again. A chosen export that is gone is dropped; one still there
-    /// keeps its check, since the environment re-reads it before any use.
+    /// Keep the selection only for the same export. If it changes during
+    /// verification, keep the failure visible so the person knows why it stopped.
     public func refreshTryExports() async {
       tryExportDiscoveryRequest += 1
       let request = tryExportDiscoveryRequest
@@ -110,12 +110,13 @@
         clearTryExport()
         return
       }
-      if after != before {
+      guard after != before else { return }
+      if tryExportCheck == .checking {
         tryExportCheckRequest += 1
         environment.cancelTryOmarchyExportCheck()
-        tryExportCheck =
-          tryExportCheck == .checking
-          ? .failed(PlainLanguage.tryExportFailure(.changedDuringVerification)) : .idle
+        tryExportCheck = .failed(PlainLanguage.tryExportFailure(.changedDuringVerification))
+      } else {
+        clearTryExport()
       }
     }
 

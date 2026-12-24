@@ -185,7 +185,7 @@
         "Every offer hashes the export again, since its files may have changed")
     }
 
-    func testAChangedExportLosesItsCheck() async {
+    func testReplacingAVerifiedExportClearsTheSelectionUntilChosenAgain() async {
       let changed = TryOmarchyExportDisplay(
         id: Self.newer.id, publishedAt: Self.newer.publishedAt.addingTimeInterval(60),
         entries: Self.newer.entries, expandedBytes: Self.newer.expandedBytes,
@@ -202,10 +202,15 @@
 
       await session.refreshTryExports()
       XCTAssertEqual(session.tryExportCheck, .verified, "The same export keeps its check")
+      await session.inspect()
       await session.refreshTryExports()
-      XCTAssertEqual(session.chosenTryExportID, Self.newer.id)
+      XCTAssertNil(session.chosenTryExportID)
       XCTAssertEqual(session.tryExportCheck, .idle)
       XCTAssertNil(session.chosenTryExport)
+
+      await session.chooseTryExport(changed.id)
+      XCTAssertEqual(environment.checkedTryExports, [Self.newer.id, changed.id])
+      XCTAssertEqual(session.chosenTryExport, changed)
     }
 
     func testDecliningStopsAnOfferStillLooking() async {
