@@ -117,6 +117,7 @@ class Triggers(unittest.TestCase):
         "edge-dispatch.yml": {"repository_dispatch"},
         "release-dispatch.yml": {"repository_dispatch"},
         "mac-mirror.yml": {"workflow_dispatch"},
+        "mirror-dispatch.yml": {"release", "workflow_dispatch"},
         "mac-pipeline-pins.yml": {"release", "workflow_dispatch"},
     }
 
@@ -445,6 +446,18 @@ class Secrets(unittest.TestCase):
         self.assertRegex(job, r"\n    permissions:\n      contents: read # [^\n]*\n    concurrency:")
         self.assertNotIn("pull_request", mirror)
 
+    def test_mirror_dispatch_triggers_mac_mirror_on_main_without_secrets(self):
+        dispatch = text(WORKFLOWS / "mirror-dispatch.yml")
+        self.assertEqual(triggers(WORKFLOWS / "mirror-dispatch.yml"), {"release", "workflow_dispatch"})
+        self.assertIn("\npermissions: {}\n", dispatch)
+        self.assertNotIn("secrets.", dispatch)
+        job = jobs(WORKFLOWS / "mirror-dispatch.yml")["dispatch"]
+        self.assertEqual(field(job, "if"), "github.repository == 'omacom/omarchy-mac-installer'")
+        self.assertEqual(field(job, "runs-on"), "ubuntu-24.04")
+        self.assertIn("ref: main", job)
+        self.assertIn('gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=engine', job)
+        self.assertIn('gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=app -f "version=$version"', job)
+
     def test_catalogs_stay_on_github_until_r2_is_chosen(self):
         for workflow in ("mac-catalog.yml", "mac-catalog-sign.yml"):
             with self.subTest(workflow):
@@ -485,7 +498,8 @@ class Secrets(unittest.TestCase):
 
 class Hardening(unittest.TestCase):
     PIPELINE_FILES = ("mac-release-pipeline.yml", "mac-acceptance.yml", "mac-image.yml", "recovery-app.yml",
-                      "mac-upload.yml", "mac-catalog.yml", "edge-dispatch.yml", "release-dispatch.yml", "mac-mirror.yml")
+                      "mac-upload.yml", "mac-catalog.yml", "edge-dispatch.yml", "release-dispatch.yml",
+                      "mac-mirror.yml", "mirror-dispatch.yml")
 
     def test_every_action_is_pinned_to_a_commit(self):
         for workflow in sorted(WORKFLOWS.glob("*.yml")):
@@ -1129,6 +1143,7 @@ class Plan(unittest.TestCase):
         plan = jobs(PIPELINE)["plan"]
         self.assertIn("DRY_RUN: ${{ inputs.dry-run }}", plan)
         self.assertIn("EVENT: ${{ github.event_name }}", plan)
+        self.assertIn("scripts/catalog_release.py check-mirrored", plan)
 
     def test_every_run_starts_only_from_main(self):
         # The image builds only from main: a dry run elsewhere would skip

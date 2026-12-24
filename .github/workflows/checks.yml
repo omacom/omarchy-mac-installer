@@ -67,6 +67,17 @@ jobs:
             exit 0
           fi
           python3 -I scripts/pipeline_pins.py --check-published
+      - name: Check mirrored artifacts when pipeline pins change
+        if: github.ref != 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          git fetch -q origin "+refs/heads/main:refs/remotes/origin/main"
+          base=$(git merge-base HEAD origin/main)
+          if git diff --quiet "$base" HEAD -- .github/mac-release-pipeline.json; then
+            echo "::notice::.github/mac-release-pipeline.json is unchanged since the merge base; skipping mirror reachability check"
+            exit 0
+          fi
+          python3 -I scripts/catalog_release.py check-mirrored --config .github/mac-release-pipeline.json --wait-seconds 240
       - name: Save portable evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

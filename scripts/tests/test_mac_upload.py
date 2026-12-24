@@ -825,6 +825,121 @@ class R2DestinationTests(unittest.TestCase):
             destination.put("IMAGE", self.artifact / "IMAGE")
         self.assertEqual(self.store, {})
 
+    def test_r2_put_retries_transient_500_and_502_and_rewinds_body(self):
+        destination = upload.R2Destination("omarchy-mac", self.image, endpoint="https://a.r2.cloudflarestorage.com",
+                                           access_key="id", secret_key="secret")
+        expected = (self.artifact / "IMAGE").read_bytes()
+        bodies = []
+        attempts = 0
+
+        def flaky(request, timeout=None):
+            nonlocal attempts
+            attempts += 1
+            bodies.append(request.data.read())
+            if attempts == 1:
+                raise urllib.error.HTTPError(request.full_url, 500, "Internal Server Error", None,
+                                             io.BytesIO(b"<Error><Code>InternalError</Code></Error>"))
+            if attempts == 2:
+                raise urllib.error.HTTPError(request.full_url, 502, "Bad Gateway", None,
+                                             io.BytesIO(b"<Error><Code>InternalError</Code></Error>"))
+            return io.BytesIO(b"")
+
+        upload.urllib.request.urlopen = flaky
+        with contextlib.redirect_stderr(io.StringIO()):
+            destination.put("IMAGE", self.artifact / "IMAGE")
+        self.assertEqual(attempts, 3)
+        self.assertEqual(bodies, [expected, expected, expected])
+
+    def test_r2_put_handles_ambiguous_5xx_then_412_by_verifying_bytes(self):
+        destination = upload.R2Destination("omarchy-mac", self.image, endpoint="https://a.r2.cloudflarestorage.com",
+                                           access_key="id", secret_key="secret")
+        expected = (self.artifact / "IMAGE").read_bytes()
+        remote_bytes = {"data": expected}
+        calls = []
+
+        def ambiguous(request, timeout=None):
+            method = request.get_method()
+            calls.append(method)
+            if method == "PUT":
+                request.data.read()
+                if calls.count("PUT") == 1:
+                    raise urllib.error.HTTPError(request.full_url, 500, "Internal Server Error", None,
+                                                 io.BytesIO(b"<Error><Code>InternalError</Code></Error>"))
+                raise urllib.error.HTTPError(request.full_url, 412, "Precondition Failed", None, io.BytesIO(b""))
+            return io.BytesIO(remote_bytes["data"])
+
+        upload.urllib.request.urlopen = ambiguous
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            destination.put("IMAGE", self.artifact / "IMAGE")
+        self.assertEqual(calls, ["PUT", "PUT", "GET"])
+
+        # Different bytes after an ambiguous retry must still refuse.
+        calls.clear()
+        remote_bytes["data"] = expected[:-1] + b"?"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(upload.Refusal, "different bytes after retry"):
+                destination.put("IMAGE", self.artifact / "IMAGE")
+
+    def test_r2_put_does_not_retry_403_or_first_attempt_412(self):
+        destination = upload.R2Destination("omarchy-mac", self.image, endpoint="https://a.r2.cloudflarestorage.com",
+                                           access_key="id", secret_key="secret")
+        for code in (403, 412):
+            with self.subTest(code=code):
+                calls = 0
+
+                def fail(request, timeout=None):
+                    nonlocal calls
+                    calls += 1
+                    raise urllib.error.HTTPError(request.full_url, code, "Error", None, io.BytesIO(b""))
+
+                upload.urllib.request.urlopen = fail
+                with self.assertRaises(upload.Refusal):
+                    destination.put("IMAGE", self.artifact / "IMAGE")
+                self.assertEqual(calls, 1)
+
+    def test_r2_fetch_resumes_after_mid_stream_drop(self):
+        destination = upload.R2Destination("omarchy-mac", self.image, endpoint="https://a.r2.cloudflarestorage.com",
+                                           access_key="id", secret_key="secret")
+        data = b"0123456789abcdef" * 10
+        ranges = []
+
+        class PartialStream:
+            status = 200
+
+            def __init__(self):
+                self.sent = False
+
+            def read(self, _n=-1):
+                if not self.sent:
+                    self.sent = True
+                    return data[:32]
+                raise ConnectionResetError("connection dropped mid-stream")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class ResumeStream(io.BytesIO):
+            status = 206
+
+        def flaky_get(request, timeout=None):
+            rng = request.get_header("Range")
+            ranges.append(rng)
+            if rng is None:
+                return PartialStream()
+            offset = int(rng.removeprefix("bytes=").removesuffix("-"))
+            return ResumeStream(data[offset:])
+
+        upload.urllib.request.urlopen = flaky_get
+        sink = upload.HashSink()
+        with contextlib.redirect_stderr(io.StringIO()):
+            destination.fetch("IMAGE", sink)
+        self.assertEqual(ranges, [None, "bytes=32-"])
+        self.assertEqual(sink.size, len(data))
+        self.assertEqual(sink.hash.hexdigest(), hashlib.sha256(data).hexdigest())
+
 
 if __name__ == "__main__":
     unittest.main()

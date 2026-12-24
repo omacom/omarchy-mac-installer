@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import urllib.error
 from pathlib import Path
 
@@ -2329,6 +2330,109 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
         )
         self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
         self.assertEqual(json.loads(good_empty.read_text())["sequence"], 1700000000)
+
+
+class RetryAndMirrorCheckTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = Path(tempfile.mkdtemp(prefix="omarchy-catalog-retry-"))
+        self.addCleanup(shutil.rmtree, self.directory)
+        orig_sleep = release.time.sleep
+        release.time.sleep = lambda _s: None
+        self.addCleanup(setattr, release.time, "sleep", orig_sleep)
+
+    def test_remote_digest_retries_transient_502_and_resumes_but_fails_fast_on_404(self):
+        data = b"catalog payload chunk " * 100
+        calls = []
+
+        class Response(io.BytesIO):
+            def __init__(self, chunk: bytes, status: int):
+                super().__init__(chunk)
+                self.status = status
+
+        def fake_open(url, timeout=60, headers=None, method="GET"):
+            calls.append((url, headers))
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(url, 502, "Bad Gateway", None, io.BytesIO(b""))
+            if len(calls) == 2:
+                return Response(data[:50], 200)
+            if len(calls) == 3:
+                raise urllib.error.HTTPError(url, 503, "Service Unavailable", None, io.BytesIO(b""))
+            offset = int(headers["Range"].removeprefix("bytes=").removesuffix("-"))
+            return Response(data[offset:], 206)
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=fake_open), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            digest, size = release.remote_digest("https://mac.omarchy.org/v1/releases/x/a.zip", len(data))
+        self.assertEqual((digest, size), (hashlib.sha256(data).hexdigest(), len(data)))
+        self.assertEqual(len(calls), 4)
+
+        not_found_calls = 0
+
+        def fail_404(url, timeout=60, headers=None, method="GET"):
+            nonlocal not_found_calls
+            not_found_calls += 1
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, io.BytesIO(b""))
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=fail_404):
+            with self.assertRaises(urllib.error.HTTPError):
+                release.remote_digest("https://mac.omarchy.org/v1/releases/x/missing.zip", 10)
+        self.assertEqual(not_found_calls, 1)
+
+    def test_check_mirrored_config_validates_engine_and_installer_urls(self):
+        config_path = self.directory / "pipeline.json"
+        real_config = json.loads((release.ROOT / ".github" / "mac-release-pipeline.json").read_text())
+        config_path.write_text(json.dumps(real_config))
+        engine = release.pipeline_engine(real_config["engine"])
+        seen = []
+
+        class HeadResp(io.BytesIO):
+            def __init__(self, headers):
+                super().__init__(b"")
+                self.headers = headers
+
+        def ok_open(url, timeout=60, headers=None, method="GET"):
+            seen.append((method, url))
+            if url == engine["url"]:
+                return HeadResp({"Content-Length": str(engine["sizeBytes"])})
+            if method == "HEAD" and url.endswith(".dmg"):
+                raise urllib.error.HTTPError(url, 405, "Method Not Allowed", None, io.BytesIO(b""))
+            return HeadResp({})
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=ok_open), \
+                unittest.mock.patch("sys.stdout", io.StringIO()):
+            release.check_mirrored_config(config_path)
+        self.assertEqual(
+            [url for _, url in seen],
+            [engine["url"], real_config["installer"]["downloadURL"],
+             real_config["installer"]["downloadURL"], f"{real_config['installer']['downloadURL']}.sha256"],
+        )
+
+        # 404 on engine must refuse clearly.
+        def missing_engine(url, timeout=60, headers=None, method="GET"):
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, io.BytesIO(b""))
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=missing_engine):
+            with self.assertRaisesRegex(release.Refusal, "answers HTTP 404; mirror it first"):
+                release.check_mirrored_config(config_path)
+
+        # Content-Length mismatch on engine must refuse.
+        def wrong_size(url, timeout=60, headers=None, method="GET"):
+            return HeadResp({"Content-Length": "123"})
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=wrong_size):
+            with self.assertRaisesRegex(release.Refusal, "reports Content-Length 123"):
+                release.check_mirrored_config(config_path)
+
+    def test_github_release_host_retries_transient_502_on_release_read(self):
+        host = release.GitHubReleaseHost("omacom/omarchy-mac-installer")
+        responses = iter([
+            subprocess.CompletedProcess(["gh"], 1, "", "HTTP 502: Bad Gateway"),
+            subprocess.CompletedProcess(["gh"], 0, json.dumps({"tag_name": "catalog-stable", "assets": []}), ""),
+        ])
+        with unittest.mock.patch("subprocess.run", side_effect=lambda *a, **k: next(responses)), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            found = host.release("catalog-stable")
+        self.assertEqual(found["tag_name"], "catalog-stable")
 
 
 if __name__ == "__main__":
