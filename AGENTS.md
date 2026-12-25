@@ -15,7 +15,7 @@ During an active goal, choose and implement the best reversible local source, te
 
 Local source edits, pure tests, read-only inspection, and disposable artifacts are reversible. Obtain the owner's explicit authorization immediately before helper registration (`SMJobBless`), privileged execution, disk or boot-policy mutation, signing or notarization with production credentials, catalog signing, publication, deployment, or physical-device work.
 
-Public builds keep unqualified boards fail-closed until official support and physical qualification both exist: the signed catalog (derived from `scripts/supported-models.json`) and the engine's chip/board tables decide, never a board name hardcoded in app code. Developer builds (`OmarchyDeveloperBuild`, sealed developer catalog only) may admit unqualified boards their engine supports.
+Public builds keep boards fail-closed unless admitted by the signed catalog (derived from `scripts/supported-models.json`) and the installer's chip/board tables, never a board name hardcoded in app code. `rc` and `stable` require physical qualification; `edge` may admit runnable boards for hardware qualification with preview notes ([`docs/mac-release-pipeline.md`](docs/mac-release-pipeline.md#qualification-on-edge)). Developer builds (`OmarchyDeveloperBuild`, sealed developer catalog only) may admit `developer` boards the installer supports.
 
 Preserve the imported engine lock (`Engine/source-lock.json`), release trust configuration (`Release/`), and host restrictions; changes to those contracts require separate review and validation.
 

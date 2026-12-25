@@ -352,14 +352,20 @@
         return qualified == nil || qualified == "developer" ? nil : identifier
       }
       XCTAssertTrue(offered.contains("apple,j616s"))
-      // Every Mac in supported-models.json (stable, rc, edge, developer, and
-      // refused — including apple,j575d) has a friendly name in MacModelNames.
+      // Every Mac in supported-models.json (stable, rc, edge, and developer)
+      // has a friendly name in MacModelNames.
+      XCTAssertEqual(macs.count, 65)
       for identifier in macs.keys.sorted() {
         XCTAssertNotNil(MacModelNames.name(for: identifier), identifier)
       }
       XCTAssertEqual(MacModelNames.name(for: "apple,j575d"), "Mac Studio (M3 Ultra, 2025)")
       XCTAssertEqual(MacModelNames.entry(for: "apple,j575d")?.chipGeneration, "M3")
       XCTAssertEqual(MacModelNames.entry(for: "apple,j575d")?.family, "Mac Studio")
+      XCTAssertEqual(
+        MacModelNames.name(for: "apple,k116c"), "MacBook Pro 16-inch OLED (M5 Max, 2026)")
+      XCTAssertEqual(MacModelNames.name(for: "apple,j804"), "MacBook Pro 14-inch (M6)")
+      XCTAssertEqual(MacModelNames.name(for: "apple,j873g"), "Mac mini (M6)")
+      XCTAssertEqual(MacModelNames.name(for: "apple,j833ct"), "iMac 24-inch (M6)")
       for identifier in identifiers.union(offered) {
         XCTAssertNotNil(MacModelNames.name(for: identifier), identifier)
       }

@@ -271,12 +271,17 @@ class CatalogGeneratorTests(unittest.TestCase):
 
     def test_refused_and_unknown_macs_are_rejected_with_a_reason(self) -> None:
         for identifier, fragment in (
-            ("apple,j575d", "no j575dap device or T6032 chip"),
-            ("apple,j804", "not in scripts/supported-models.json"),
+            ("apple,j833ct", "developer board"),
+            ("apple,j999", "not in scripts/supported-models.json"),
         ):
             document = json.loads(json.dumps(self.inputs))
+            document["installer"].update(minimum_version="2.4.3", latest_version="2.4.3")
             document["device_identifiers"].append(identifier)
             self.assertRejected(document, fragment)
+        # Newly enabled 27.2 edge boards require app 2.4.3.
+        document = json.loads(json.dumps(self.inputs))
+        document["device_identifiers"].append("apple,j804")
+        self.assertRejected(document, "apple,j804 needs app 2.4.3 or newer")
 
     def test_the_manifest_is_every_m1_m2_and_m3_mac_and_the_neo(self) -> None:
         macs = json.loads(MANIFEST.read_text())["macs"]
@@ -295,18 +300,21 @@ class CatalogGeneratorTests(unittest.TestCase):
             "the M3 Macs and the MacBook Neo are tested",
         )
         refused = {identifier for identifier, record in macs.items() if "refused" in record}
-        self.assertEqual(refused, {"apple,j575d"})
-        # The M5 bring-up boards, developer catalogs only. The M4 boards are
-        # on edge.
+        self.assertEqual(refused, set())
+        # The M6 iMac stays developer-only until NVMe/network/display DT lands.
+        # Every other M3 Ultra, M4, M5, and M6 Mac is on edge.
         developer = {
             identifier
             for identifier, record in macs.items()
             if record.get("qualified") == "developer"
         }
-        self.assertEqual(developer, {"apple,j815", "apple,j714s"})
+        self.assertEqual(developer, {"apple,j833ct"})
         edge = {identifier for identifier, record in macs.items() if record.get("qualified") == "edge"}
-        self.assertEqual(len(edge), 12)
+        self.assertEqual(len(edge), 29)
         self.assertIn("apple,j616s", edge)
+        self.assertIn("apple,j575d", edge)
+        self.assertIn("apple,j804", edge)
+        self.assertIn("apple,k116c", edge)
         for template in sorted(MANIFEST.parent.glob("release-inputs*.template.json")):
             identifiers = json.loads(template.read_text())["device_identifiers"]
             self.assertEqual(sorted(identifiers), sorted(stable), template.name)
@@ -378,12 +386,23 @@ class CatalogGeneratorTests(unittest.TestCase):
     def test_a_developer_group_takes_only_developer_boards(self) -> None:
         for identifier, fragment in (
             ("apple,j293", "lists apple,j293 twice"),
-            ("apple,j575d", "not a developer board"),
-            ("apple,j804", "not a developer board"),
+            ("apple,j999", "not a developer board"),
         ):
             document = self.with_neo()
             document["developer_models"][0]["device_identifiers"] = [identifier]
             self.assertRejected(document, fragment, developer=True)
+        # Developer boards (apple,j833ct) are admitted in a developer group when
+        # the app floor satisfies their app_minimum.
+        document = self.with_neo()
+        document["installer"].update(minimum_version="2.4.3", latest_version="2.4.3")
+        (self.assets / "installer_data-dev.json").write_bytes(b"dev-metadata" * 8)
+        document["developer_models"].append({
+            "payload_name": self.inputs["payload_name"],
+            "metadata_name": "installer_data-dev.json",
+            "device_identifiers": ["apple,j833ct"],
+        })
+        result = self.generate(document, developer=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_developer_group_cannot_duck_its_macs_app_floor(self) -> None:
         # A board short of stable used to be left out of the list the floor was
