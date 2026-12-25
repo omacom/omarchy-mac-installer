@@ -394,17 +394,27 @@ def download_channel_db(channel: str, target: Path) -> None:
     raise catalog_release.Refusal(f"could not fetch {url}: {last_error}")
 
 
+class GhError(RuntimeError):
+    """Error raised when a `gh` subprocess fails, preserving raw stderr
+    separately from command arguments (such as numeric run IDs)."""
+
+    def __init__(self, command: tuple[str, ...], stderr: str) -> None:
+        self.command = command
+        self.stderr = stderr
+        super().__init__(f"gh {' '.join(command)} failed: {stderr}")
+
+
 def gh_json(*args: str) -> object:
     proc = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
     if proc.returncode != 0:
-        raise RuntimeError(f"gh {' '.join(args[:3])} failed: {proc.stderr.strip()}")
+        raise GhError(args[:3], proc.stderr.strip())
     return json.loads(proc.stdout)
 
 
 def gh_run(*args: str) -> str:
     proc = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
     if proc.returncode != 0:
-        raise RuntimeError(f"gh {' '.join(args[:3])} failed: {proc.stderr.strip()}")
+        raise GhError(args[:3], proc.stderr.strip())
     return proc.stdout.strip()
 
 
@@ -465,22 +475,23 @@ def _fetch_issue_comments(repo: str, number: int) -> list[dict]:
     for page in range(1, MAX_ISSUE_PAGES + 1):
         batch = gh_json("api", f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}")
         if not isinstance(batch, list):
-            break
+            raise RuntimeError(f"unexpected issue comments response for #{number}")
         comments.extend(batch)
         if len(batch) < 100:
-            break
-    return comments
+            return comments
+    raise RuntimeError(f"issue #{number} exceeded {MAX_ISSUE_PAGES} comment pages; deferring reconciliation")
 
 
 def find_open_alert(repo: str, channel: str) -> dict | None:
-    """Locate the open reconciliation alert for CHANNEL across all open issues
-    (paginated, strongly consistent, independent of unrelated open issues and
-    independent of whether label creation succeeded)."""
+    """Locate the open reconciliation alert for CHANNEL across paginated open
+    issues (ignoring PRs and independent of whether label creation succeeded).
+    Raises RuntimeError if pagination hits MAX_ISSUE_PAGES without exhausting
+    open issues so absence is never assumed silently."""
     wanted = alert_issue_title(channel)
     for page in range(1, MAX_ISSUE_PAGES + 1):
         batch = gh_json("api", f"repos/{repo}/issues?state=open&per_page=100&page={page}")
         if not isinstance(batch, list):
-            return None
+            raise RuntimeError("unexpected open issues response from GitHub API")
         for issue in batch:
             if "pull_request" in issue:
                 continue
@@ -499,7 +510,7 @@ def find_open_alert(repo: str, channel: str) -> dict | None:
                 }
         if len(batch) < 100:
             return None
-    return None
+    raise RuntimeError(f"open issues exceeded {MAX_ISSUE_PAGES} pages; deferring reconciliation")
 
 
 def _issue_all_text(issue: dict) -> str:
@@ -576,21 +587,23 @@ def _dispatch_pipeline(repo: str, decision: dict) -> None:
     gh_run(*args)
 
 
-RERUN_DEFINITIVE_REJECTION_MARKERS = (
-    "http 403",
-    "http 422",
-    "403",
-    "422",
+RERUN_DEFINITIVE_HTTP_RE = re.compile(r"\bhttp\s+(?:403|422)\b", re.IGNORECASE)
+RERUN_DEFINITIVE_PHRASES = (
     "cannot be re-run",
+    "cannot be rerun",
     "cannot rerun",
-    "expired",
-    "not allowed",
+    "workflow run cannot be re-run",
 )
 
 
-def _is_definitive_rerun_rejection(error_text: str) -> bool:
-    lowered = error_text.lower()
-    return any(marker in lowered for marker in RERUN_DEFINITIVE_REJECTION_MARKERS)
+def _is_definitive_rerun_rejection(error: RuntimeError) -> bool:
+    """Inspect only the GitHub CLI/API stderr (never command arguments such as
+    run IDs) to determine whether GitHub definitively rejected the rerun."""
+    stderr = error.stderr if isinstance(error, GhError) else str(error)
+    if RERUN_DEFINITIVE_HTTP_RE.search(stderr):
+        return True
+    lowered = stderr.lower()
+    return any(phrase in lowered for phrase in RERUN_DEFINITIVE_PHRASES)
 
 
 def _handle_rerun_error(repo: str, decision: dict, rerun_error: RuntimeError) -> bool:
@@ -610,16 +623,29 @@ def _handle_rerun_error(repo: str, decision: dict, rerun_error: RuntimeError) ->
             f"({refresh_error}); deferring to next cycle to avoid duplicate dispatch"
         )
         return True
-    refreshed_status = refreshed.get("status") if isinstance(refreshed, dict) else None
-    refreshed_attempt = int((refreshed.get("run_attempt") if isinstance(refreshed, dict) else None) or prev_attempt)
-    if refreshed_status in ACTIVE_STATUSES or refreshed_attempt > prev_attempt:
+    if not isinstance(refreshed, dict):
+        decision["action"] = "error"
+        decision["reason"] = (
+            f"rerun of run {run_id} failed ({rerun_error}) and status refresh returned invalid payload; "
+            f"deferring to next cycle"
+        )
+        return True
+    refreshed_status = refreshed.get("status")
+    raw_attempt = refreshed.get("run_attempt")
+    valid_attempt = isinstance(raw_attempt, int) and not isinstance(raw_attempt, bool)
+    if refreshed_status in ACTIVE_STATUSES or (valid_attempt and raw_attempt > prev_attempt):
         decision["action"] = "wait"
         decision["reason"] = (
-            f"run {run_id} is now {refreshed_status} (attempt {refreshed_attempt}) after ambiguous "
+            f"run {run_id} is now {refreshed_status} (attempt {raw_attempt}) after ambiguous "
             f"rerun CLI error; skipping duplicate dispatch"
         )
         return False
-    if _is_definitive_rerun_rejection(str(rerun_error)):
+    if (
+        refreshed_status == "completed"
+        and valid_attempt
+        and raw_attempt == prev_attempt
+        and _is_definitive_rerun_rejection(rerun_error)
+    ):
         print(
             f"reconcile_releases: {decision['channel']} rerun of {run_id} was rejected "
             f"({rerun_error}); falling back to fresh dispatch",
@@ -631,8 +657,9 @@ def _handle_rerun_error(repo: str, decision: dict, rerun_error: RuntimeError) ->
         return False
     decision["action"] = "error"
     decision["reason"] = (
-        f"rerun of run {run_id} failed with ambiguous error ({rerun_error}) while run remains "
-        f"{refreshed_status}; deferring to next cycle"
+        f"rerun of run {run_id} failed ({rerun_error}) with refreshed state "
+        f"status={refreshed_status!r} attempt={raw_attempt!r} (expected completed/{prev_attempt}); "
+        f"deferring to next cycle"
     )
     return True
 

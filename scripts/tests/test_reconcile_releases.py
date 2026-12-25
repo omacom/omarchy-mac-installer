@@ -546,6 +546,67 @@ class DecideActionTests(unittest.TestCase):
         stable_dec = [d for d in decisions if d["channel"] == "stable"][0]
         self.assertEqual(stable_dec["action"], "error")
 
+    def test_real_gh_run_wrapper_rejects_run_id_403_422_false_positives_and_incomplete_refresh(self):
+        """Exercise the real gh_run() / GhError wrapper via mocked subprocess.run."""
+        now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        cases = [
+            # Run ID containing 403/422 with transient 502 / connection reset MUST defer, NOT dispatch.
+            ("run_id_has_403_http_502", 123403456, 2, "HTTP 502: Bad Gateway", {"id": 123403456, "status": "completed", "run_attempt": 2}, "error", True, False),
+            ("run_id_has_422_reset", 123422456, 2, "connection reset by peer", {"id": 123422456, "status": "completed", "run_attempt": 2}, "error", True, False),
+            # Empty or mismatched refreshed attempt MUST defer even on HTTP 403/422.
+            ("empty_refresh_403", 999, 2, "HTTP 403: Forbidden", {}, "error", True, False),
+            ("lower_attempt_refresh_422", 999, 2, "HTTP 422: Unprocessable Entity", {"id": 999, "status": "completed", "run_attempt": 1}, "error", True, False),
+            # Real HTTP 422 rejection with explicitly confirmed completed + unchanged attempt -> dispatches.
+            ("confirmed_422_rejection", 123403456, 2, "HTTP 422: This workflow run cannot be re-run", {"id": 123403456, "status": "completed", "run_attempt": 2}, "dispatch", False, True),
+            # Active refreshed run -> wait without dispatching.
+            ("active_after_502", 123403456, 2, "HTTP 502: Bad Gateway", {"id": 123403456, "status": "queued", "run_attempt": 2}, "wait", False, False),
+        ]
+
+        for label, run_id, prev_attempt, rerun_stderr, refreshed_payload, want_action, want_err, want_dispatch in cases:
+            with self.subTest(label):
+                failed_run = [{
+                    "id": run_id, "head_branch": "main", "display_title": "Mac release pipeline (v4.6.3)",
+                    "status": "completed", "conclusion": "failure", "run_attempt": prev_attempt,
+                    "created_at": now_iso, "html_url": f"https://example.invalid/{run_id}",
+                }]
+                subproc_cmds = []
+
+                def fake_subproc(cmd, **_kwargs):
+                    subproc_cmds.append(cmd)
+                    if cmd[:3] == ["gh", "run", "rerun"]:
+                        return reconcile.subprocess.CompletedProcess(cmd, 1, "", rerun_stderr)
+                    if cmd[:3] == ["gh", "workflow", "run"]:
+                        return reconcile.subprocess.CompletedProcess(cmd, 0, "", "")
+                    if cmd[:2] == ["gh", "api"]:
+                        path = cmd[2]
+                        if "release-dispatch.yml" in path:
+                            return reconcile.subprocess.CompletedProcess(cmd, 0, json.dumps({"workflow_runs": []}), "")
+                        if "mac-release-pipeline.yml" in path:
+                            return reconcile.subprocess.CompletedProcess(cmd, 0, json.dumps({"workflow_runs": failed_run}), "")
+                        if "issues?state=open" in path:
+                            return reconcile.subprocess.CompletedProcess(cmd, 0, json.dumps([]), "")
+                        if f"actions/runs/{run_id}" in path:
+                            return reconcile.subprocess.CompletedProcess(cmd, 0, json.dumps(refreshed_payload), "")
+                    raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+                with unittest.mock.patch.object(reconcile.subprocess, "run", side_effect=fake_subproc), \
+                        unittest.mock.patch.object(reconcile, "download_channel_db", side_effect=lambda ch, t: make_db(t, {"omarchy": "4.6.3-1", "omarchy-settings": "4.6.3-1"})), \
+                        unittest.mock.patch.object(
+                            reconcile, "catalog_evidence_revision",
+                            side_effect=lambda ch, *_: "omarchy-mac-4.6.3-rc-r1-2026.12.24-561ddf31a201" if ch == "rc" else "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215",
+                        ), \
+                        unittest.mock.patch("sys.stderr", io.StringIO()):
+                    decisions, had_errors = reconcile.execute_reconcile(
+                        "omacom/omarchy-mac-installer", "github-release", catalog.DEFAULT_TRUST_ROOT,
+                        dry_run=False, max_attempts=3,
+                    )
+                self.assertEqual(had_errors, want_err)
+                stable_dec = [d for d in decisions if d["channel"] == "stable"][0]
+                self.assertEqual(stable_dec["action"], want_action)
+                dispatched = [c for c in subproc_cmds if c[:3] == ["gh", "workflow", "run"]]
+                self.assertEqual(bool(dispatched), want_dispatch)
+
 
 if __name__ == "__main__":
     unittest.main()
