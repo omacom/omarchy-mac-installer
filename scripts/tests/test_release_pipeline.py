@@ -478,6 +478,14 @@ class Secrets(unittest.TestCase):
             f'printf "%s\\n" "$*" >>"{log}"\n'
             'if [[ $1 == release && $2 == view ]]; then\n'
             '  if [[ ${STUB_VIEW_MODE:-ok} == 404 ]]; then echo "release not found" >&2; exit 1; fi\n'
+            '  if [[ ${STUB_VIEW_MODE:-ok} == 404_then_ok ]]; then\n'
+            f'    cnt_file="{tmp}/view_count"\n'
+            '    cnt=$(cat "$cnt_file" 2>/dev/null || echo 0)\n'
+            '    cnt=$((cnt + 1))\n'
+            '    echo "$cnt" >"$cnt_file"\n'
+            '    if (( cnt == 1 )); then echo "release not found" >&2; exit 1; fi\n'
+            '    echo "false"; exit 0\n'
+            '  fi\n'
             '  if [[ ${STUB_VIEW_MODE:-ok} == 502 ]]; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi\n'
             '  echo "${STUB_DRAFT:-false}"\n'
             'elif [[ $1 == release && $2 == download ]]; then\n'
@@ -501,6 +509,8 @@ class Secrets(unittest.TestCase):
             ("release", "engine-v0.9.2-omarchy.other", "false", "ok", 0, ""),
             ("push", "", "false", "ok", 0,
              f"workflow run mac-mirror.yml --repo omacom/omarchy-mac-installer --ref main -f artifact=engine -f version={locked}"),
+            ("push", "", "false", "404_then_ok", 0,
+             f"workflow run mac-mirror.yml --repo omacom/omarchy-mac-installer --ref main -f artifact=engine -f version={locked}"),
             ("push", "", "true", "ok", 0, ""),
             ("push", "", "false", "404", 0, ""),
             ("push", "", "false", "502", 1, ""),
@@ -510,6 +520,7 @@ class Secrets(unittest.TestCase):
             ("release", "catalog-stable", "false", "ok", 0, ""),
         ):
             log.write_text("")
+            (tmp / "view_count").unlink(missing_ok=True)
             env = {"PATH": f"{tmp}:{os.environ['PATH']}", "GH_TOKEN": "t",
                    "REPOSITORY": "omacom/omarchy-mac-installer", "EVENT_NAME": event_name, "TAG": tag,
                    "STUB_DRAFT": draft, "STUB_VIEW_MODE": view_mode, "RUNNER_TEMP": str(tmp),

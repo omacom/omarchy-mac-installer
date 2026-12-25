@@ -71,15 +71,15 @@ jobs:
               fi
               err=$(<"$err_file")
               rm -f "$err_file"
-              if [[ $err == *"release not found"* || $err == *"HTTP 404"* ]]; then
-                echo "::notice::$tag is not yet a published release (404); will mirror when $tag is published"
-                exit 0
-              fi
               if (( attempt == 4 )); then
+                if [[ $err == *"release not found"* || $err == *"HTTP 404"* ]]; then
+                  echo "::notice::$tag is not yet a published release (404 after $attempt attempts); will mirror when $tag is published"
+                  exit 0
+                fi
                 echo "::error::Failed to look up $tag after $attempt attempts: $err" >&2
                 exit 1
               fi
-              echo "Transient error looking up $tag (attempt $attempt/4): $err; retrying..." >&2
+              echo "Transient or not-yet-visible lookup for $tag (attempt $attempt/4): $err; retrying..." >&2
               sleep $(( attempt * 5 ))
             done
             if [[ $draft == true ]]; then
