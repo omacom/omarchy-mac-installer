@@ -310,7 +310,7 @@ jobs:
       channel: ${{ needs.plan.outputs.lane }}
       sequence: ${{ needs.build.outputs.built-at }}
       dry-run: false
-      require-approval: false
+      require-approval: ${{ inputs.runner != '' || inputs.builder-ref != '' }}
     secrets:
       CATALOG_SIGNING_KEY: ${{ secrets.CATALOG_SIGNING_KEY }}
       R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}

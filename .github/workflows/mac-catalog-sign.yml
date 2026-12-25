@@ -203,14 +203,17 @@ jobs:
                   -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins/mac-release-pipeline.json"
                 gh api "repos/$GITHUB_REPOSITORY/contents/Engine/source-lock.json?ref=$main_sha" \
                   -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins/source-lock.json"
+                gh api "repos/$GITHUB_REPOSITORY/contents/scripts/supported-models.json?ref=$main_sha" \
+                  -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins/supported-models.json"
                 python3 -I scripts/catalog_release.py check-pipeline-pins \
                   --catalog "$catalog" \
                   --config "$RUNNER_TEMP/main-pins/mac-release-pipeline.json" \
-                  --engine-lock "$RUNNER_TEMP/main-pins/source-lock.json"
+                  --engine-lock "$RUNNER_TEMP/main-pins/source-lock.json" \
+                  --supported-models "$RUNNER_TEMP/main-pins/supported-models.json"
               fi
               if [[ $CHANNEL == rc || $CHANNEL == stable ]]; then
                 python3 -I scripts/reconcile_releases.py verify-catalog-current \
-                  --channel "$CHANNEL" --catalog "$catalog"
+                  --channel "$CHANNEL" --catalog "$catalog" --host github-release
               fi
               ;;
             promotion:rc | promotion:stable)
@@ -316,6 +319,9 @@ jobs:
           GATE: ${{ inputs.gate }}
           EXPECTED: ${{ inputs.catalog-sha256 }}
           HOSTS: ${{ inputs.catalog-hosts }}
+          REQUIRE_APPROVAL: ${{ inputs.require-approval }}
+          ALLOW_ENGINE_DIGEST: ${{ inputs.allow-engine-digest }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
           R2_ENDPOINT: ${{ contains(inputs.catalog-hosts, 'r2') && secrets.R2_ENDPOINT || '' }}
           R2_ACCESS_KEY_ID: ${{ contains(inputs.catalog-hosts, 'r2') && secrets.R2_ACCESS_KEY_ID || '' }}
           R2_SECRET_ACCESS_KEY: ${{ contains(inputs.catalog-hosts, 'r2') && secrets.R2_SECRET_ACCESS_KEY || '' }}
@@ -328,12 +334,29 @@ jobs:
           esac
           envelope=$RUNNER_TEMP/catalog-signed/catalog-$CHANNEL.signed.json
           python3 scripts/catalog_release.py verify-envelope --envelope "$envelope" --expect-sha256 "$EXPECTED"
+          if [[ $GATE == evidence && $REQUIRE_APPROVAL != true && -z $ALLOW_ENGINE_DIGEST && $WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/mac-release-pipeline.yml@refs/heads/main" ]]; then
+            mkdir -p "$RUNNER_TEMP/main-pins-publish"
+            main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)
+            gh api "repos/$GITHUB_REPOSITORY/contents/.github/mac-release-pipeline.json?ref=$main_sha" \
+              -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins-publish/mac-release-pipeline.json"
+            gh api "repos/$GITHUB_REPOSITORY/contents/Engine/source-lock.json?ref=$main_sha" \
+              -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins-publish/source-lock.json"
+            gh api "repos/$GITHUB_REPOSITORY/contents/scripts/supported-models.json?ref=$main_sha" \
+              -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins-publish/supported-models.json"
+            python3 -I scripts/catalog_release.py check-pipeline-pins \
+              --envelope "$envelope" \
+              --config "$RUNNER_TEMP/main-pins-publish/mac-release-pipeline.json" \
+              --engine-lock "$RUNNER_TEMP/main-pins-publish/source-lock.json" \
+              --supported-models "$RUNNER_TEMP/main-pins-publish/supported-models.json"
+          fi
           if [[ $GATE == evidence && ($CHANNEL == rc || $CHANNEL == stable) ]]; then
             python3 -I scripts/reconcile_releases.py verify-catalog-current \
-              --channel "$CHANNEL" --envelope "$envelope"
+              --channel "$CHANNEL" --envelope "$envelope" --host github-release
           fi
+          extra=()
+          [[ $CHANNEL != edge ]] || extra=(--allow-superseded)
           python3 scripts/catalog_release.py publish --channel "$CHANNEL" --envelope "$envelope" \
-            --host "$HOSTS" | tee "$RUNNER_TEMP/publish.log"
+            --host "$HOSTS" "${extra[@]}" | tee "$RUNNER_TEMP/publish.log"
           {
             echo '### Published'
             echo '```'

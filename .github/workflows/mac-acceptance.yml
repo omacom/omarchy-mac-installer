@@ -333,6 +333,7 @@ jobs:
           name: acceptance-evidence
           path: ${{ env.RECORD }}
           if-no-files-found: error
+          overwrite: true
           retention-days: 90
 
       # run.txt, serial and guest logs, SHA256SUMS; the harness redacts the

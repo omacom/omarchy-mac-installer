@@ -96,8 +96,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: mac-image-${{ inputs.lane || 'edge' }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
-  cancel-in-progress: ${{ (inputs.lane || 'edge') == 'edge' && !inputs.dry-run }}
+  group: mac-image-${{ github.workflow_ref == format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository) && format('pipeline-{0}', inputs.lane || 'edge') || (github.ref == 'refs/heads/main' && format('standalone-{0}', inputs.lane || 'edge') || format('branch-{0}', github.run_id)) }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.workflow_ref == format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository) && (inputs.lane || 'edge') == 'edge' && !inputs.dry-run }}
 
 defaults:
   run:

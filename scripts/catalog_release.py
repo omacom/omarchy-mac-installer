@@ -1924,6 +1924,11 @@ def command_publish(arguments) -> None:
             continue
         host.preflight(channel)
         live = live_sequence(host, channel, trust_root, openssl)
+        if document["sequence"] < live and getattr(arguments, "allow_superseded", False) and channel == "edge":
+            print("superseded=true")
+            print(f"sequence={document['sequence']}")
+            print(f"live_sequence={live}")
+            return
         if document["sequence"] <= live:
             raise Refusal(f"sequence {document['sequence']} does not follow the published {live} at {host.describe(channel)}")
         pending.append((host, live))
@@ -2140,12 +2145,16 @@ def command_download_payload(arguments) -> None:
 
 
 def check_catalog_pipeline_pins(
-    catalog: dict, config_path: Path, engine_lock_path: Path = SOURCE_LOCK
+    catalog: dict,
+    config_path: Path,
+    engine_lock_path: Path = SOURCE_LOCK,
+    supported_models_path: Path = supported_models.MANIFEST,
 ) -> str:
-    """Verify CATALOG's installer block and every model's engine pin match
-    main's .github/mac-release-pipeline.json and Engine/source-lock.json.
-    Enforced for automated (non-override) signing so edge, rc, and stable
-    catalogs cannot be signed with arbitrary or stale engine/installer pins."""
+    """Verify CATALOG's installer block, every model's engine pin, and the
+    channel's board coverage match main's .github/mac-release-pipeline.json,
+    Engine/source-lock.json, and scripts/supported-models.json. Enforced for
+    automated (non-override) signing and publishing so stale or withdrawn
+    pins/boards cannot ship."""
     config = load_json(config_path, str(config_path))
     if not isinstance(config, dict) or "engine" not in config or not isinstance(config.get("installer"), dict):
         raise Refusal(f"{config_path} must declare engine and installer blocks")
@@ -2174,14 +2183,28 @@ def check_catalog_pipeline_pins(
             or model.get("engineArtifact") != expected_artifact
         ):
             raise Refusal(f"model {ident} engine pin does not match main's Engine/source-lock.json and pipeline config")
+    channel = catalog.get("channel")
+    if channel is not None:
+        board_errors = supported_models.catalog_errors(catalog, channel, path=supported_models_path)
+        if board_errors:
+            raise Refusal("catalog does not match main's scripts/supported-models.json: " + "; ".join(board_errors))
     return f"pipeline_pins=verified engine={expected_engine['version']} installer={expected_installer['latestVersion']}"
 
 
 def command_check_pipeline_pins(arguments) -> None:
-    catalog = load_json(arguments.catalog, "catalog")
+    if (arguments.catalog is None) == (arguments.envelope is None):
+        raise Refusal("pass exactly one of --catalog or --envelope")
+    if arguments.envelope is not None:
+        if not arguments.envelope.is_file() or arguments.envelope.is_symlink():
+            raise Refusal(f"missing or unsafe envelope: {arguments.envelope}")
+        catalog = verify_envelope(arguments.envelope.read_bytes(), read_trust_root(arguments.trust_root))
+    else:
+        catalog = load_json(arguments.catalog, "catalog")
     if not isinstance(catalog, dict):
         raise Refusal("catalog must be a JSON object")
-    print(check_catalog_pipeline_pins(catalog, arguments.config, arguments.engine_lock))
+    print(check_catalog_pipeline_pins(
+        catalog, arguments.config, arguments.engine_lock, arguments.supported_models
+    ))
 
 
 def command_public_key(arguments) -> None:
@@ -2268,9 +2291,13 @@ def parse_arguments(argv: list[str]):
     dl_payload.add_argument("--out", type=Path, required=True)
 
     check_pins = commands.add_parser("check-pipeline-pins")
-    check_pins.add_argument("--catalog", type=Path, required=True)
+    pins_src = check_pins.add_mutually_exclusive_group(required=True)
+    pins_src.add_argument("--catalog", type=Path)
+    pins_src.add_argument("--envelope", type=Path)
+    check_pins.add_argument("--trust-root", type=Path, default=DEFAULT_TRUST_ROOT)
     check_pins.add_argument("--config", type=Path, default=ROOT / ".github" / "mac-release-pipeline.json")
     check_pins.add_argument("--engine-lock", type=Path, default=SOURCE_LOCK)
+    check_pins.add_argument("--supported-models", type=Path, default=supported_models.MANIFEST)
 
     engine = commands.add_parser("check-engine")
     engine.add_argument("--catalog", type=Path, required=True)
@@ -2305,6 +2332,8 @@ def parse_arguments(argv: list[str]):
     publish.add_argument("--envelope", type=Path, required=True)
     publish.add_argument("--host", required=True)
     publish.add_argument("--trust-root", type=Path, default=DEFAULT_TRUST_ROOT)
+    publish.add_argument("--allow-superseded", action="store_true",
+                         help="On edge, exit 0 with superseded=true if a strictly newer sequence is already live")
     publish.add_argument("--tombstone", action="store_true",
                          help="Publish a Schema-4 stopgap tombstone preserving a subset of valid models")
     return parser.parse_args(argv)

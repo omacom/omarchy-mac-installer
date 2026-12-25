@@ -158,14 +158,15 @@ class LiveChannelReleaseTests(unittest.TestCase):
         with unittest.mock.patch.object(catalog, "catalog_host", return_value=FakeHost(None)):
             self.assertIsNone(reconcile.catalog_evidence_revision("stable", "github-release", catalog.DEFAULT_TRUST_ROOT))
 
-        # Every malformed existing catalog MUST refuse rather than returning None.
+        # Every malformed existing catalog MUST refuse rather than returning None or looking up-to-date.
         for label, bad_doc in (
             ("empty models", {"channel": "stable", "models": []}),
             ("missing revision", {"channel": "stable", "models": [{}]}),
             ("non-string revision", {"channel": "stable", "models": [{"evidenceRevision": 123}]}),
+            ("malformed deviceIdentifier", {"channel": "stable", "models": [{"deviceIdentifier": "BAD ID", "evidenceRevision": "omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"}]}),
             ("multiple revisions", {"channel": "stable", "models": [
-                {"evidenceRevision": "omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"},
-                {"evidenceRevision": "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215"},
+                {"deviceIdentifier": "apple,j314s", "evidenceRevision": "omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"},
+                {"deviceIdentifier": "apple,j316s", "evidenceRevision": "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215"},
             ]}),
         ):
             with self.subTest(label), \
@@ -174,6 +175,17 @@ class LiveChannelReleaseTests(unittest.TestCase):
                     unittest.mock.patch.object(catalog, "verify_envelope", return_value=bad_doc):
                 with self.assertRaises(catalog.Refusal):
                     reconcile.catalog_evidence_revision("stable", "github-release", catalog.DEFAULT_TRUST_ROOT)
+
+        # verify_catalog_matches_live with host_spec refuses downgrading a newer published catalog
+        # even if pkgs.omarchy.org rolled back to an older tag.
+        db_old = make_db(self.tmp / "stable-old.db", {"omarchy": "4.6.2-1", "omarchy-settings": "4.6.2-1"})
+        cand = self.tmp / "cand-462.json"
+        cand.write_text(json.dumps({"models": [{"evidenceRevision": "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215"}]}))
+        with unittest.mock.patch.object(
+            reconcile, "catalog_evidence_revision", return_value="omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"
+        ):
+            with self.assertRaisesRegex(catalog.Refusal, "refusing automatic downgrade"):
+                reconcile.verify_catalog_matches_live("stable", catalog_path=cand, db_path=db_old, host_spec="github-release")
 
 
 class DecideActionTests(unittest.TestCase):
@@ -242,6 +254,24 @@ class DecideActionTests(unittest.TestCase):
         missing_decision = reconcile.decide_action(self.live, "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215", missing_ts, now=self.now)
         self.assertEqual(missing_decision["action"], "dispatch")
 
+        # Stale run head_sha != current main_sha dispatches a fresh run with mac_revision=2 instead of rerunning stale pins.
+        stale_run = [{
+            "id": 103, "head_branch": "main", "head_sha": "1" * 40,
+            "display_title": "Mac release pipeline (v4.6.3)",
+            "status": "completed", "conclusion": "failure", "run_attempt": 1,
+            "created_at": "2026-12-24T20:00:00Z",
+        }]
+        stale_decision = reconcile.decide_action(
+            self.live, "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215", stale_run,
+            now=self.now, main_sha="2" * 40,
+        )
+        self.assertEqual(stale_decision["action"], "dispatch")
+        self.assertEqual(stale_decision["mac_revision"], 2)
+
+        # Recently completed release-dispatch.yml (within 120s) counts as active so async run creation never duplicates.
+        self.assertTrue(reconcile._dispatch_recently_active([{"status": "completed", "updated_at": "2026-12-24T23:59:00Z"}], self.now))
+        self.assertFalse(reconcile._dispatch_recently_active([{"status": "completed", "updated_at": "2026-12-24T23:50:00Z"}], self.now))
+
     def test_reruns_failed_jobs_until_max_attempts_then_alerts(self):
         runs = [{"id": 51560778392, "head_branch": "main", "display_title": "Mac release pipeline (v4.6.3)",
                  "status": "completed", "conclusion": "failure", "run_attempt": 1,
@@ -273,25 +303,36 @@ class DecideActionTests(unittest.TestCase):
             "run_url": "https://example.invalid/123", "reason": "exhausted 3 pipeline attempts",
         }
         marker = reconcile.alert_marker(decision)
+        id_marker = reconcile.alert_identity_marker("stable")
         ex_marker = reconcile.exhaustion_marker("stable", "v4.6.3")
+        bot_user = {"login": reconcile.BOT_LOGIN}
+        human_user = {"login": "some-human"}
+        # Bot issue is matched by durable body marker even if renamed; human-filed issue with exact title is ignored.
+        spoofed_human = {
+            "number": 4, "title": reconcile.alert_issue_title("stable"), "user": human_user,
+            "body": f"{id_marker}\n{ex_marker}\n", "comments": [], "labels": [],
+        }
         existing = {
-            "number": 5, "title": reconcile.alert_issue_title("stable"),
-            "body": f"header\n{marker}\n{ex_marker}\n", "comments": [], "labels": [],
+            "number": 5, "title": "Renamed: stable blocked alert", "user": bot_user,
+            "body": f"header\n{id_marker}\n{marker}\n{ex_marker}\n",
+            "comments": [{"user": human_user, "body": reconcile.exhaustion_marker("stable", "v4.6.4")}],
+            "labels": [],
         }
         self.assertTrue(reconcile.alert_already_recorded(existing, marker))
         self.assertTrue(reconcile.issue_records_exhaustion(existing, "stable", "v4.6.3"))
+        # Human comment trying to spoof exhaustion for v4.6.4 MUST be ignored.
         self.assertFalse(reconcile.issue_records_exhaustion(existing, "stable", "v4.6.4"))
 
-        # Even if label creation fails (False), open_or_update_alert finds the existing
-        # unlabeled issue by title and does NOT create a duplicate issue or comment.
+        # Even if label creation fails (False), open_or_update_alert ignores the human issue,
+        # finds the renamed bot issue by body identity marker, and does NOT duplicate.
         with unittest.mock.patch.object(reconcile, "ensure_label", return_value=False), \
-                unittest.mock.patch.object(reconcile, "gh_json", return_value=[existing]), \
+                unittest.mock.patch.object(reconcile, "gh_json", return_value=[spoofed_human, existing]), \
                 unittest.mock.patch.object(reconcile, "gh_run") as mock_gh:
             reconcile.open_or_update_alert("omacom/omarchy-mac-installer", decision)
         mock_gh.assert_not_called()
 
-        # close_resolved_alert also finds and closes an unlabeled issue by title.
-        with unittest.mock.patch.object(reconcile, "gh_json", return_value=[existing]), \
+        # close_resolved_alert closes ONLY the bot issue (never the human issue).
+        with unittest.mock.patch.object(reconcile, "gh_json", return_value=[spoofed_human, existing]), \
                 unittest.mock.patch.object(reconcile, "gh_run") as mock_close:
             reconcile.close_resolved_alert("omacom/omarchy-mac-installer", {
                 "channel": "stable", "release_tag": "v4.6.3",
@@ -300,16 +341,18 @@ class DecideActionTests(unittest.TestCase):
         mock_close.assert_called_once()
         self.assertEqual(mock_close.call_args[0][:3], ("issue", "close", "5"))
 
-        # RC error must not stop stable reconciliation, and release-dispatch.yml is queried BEFORE mac-release-pipeline.yml.
-        api_order = []
+        # RC error must not stop stable reconciliation, and DBs are downloaded BEFORE Actions snapshots
+        # with release-dispatch.yml queried BEFORE mac-release-pipeline.yml.
+        events = []
 
         def fake_gh_json(*args):
-            api_order.append(args)
-            if args[:1] == ("api",):
-                return {"workflow_runs": []}
-            return []
+            events.append(("gh", args[1]))
+            if "commits/main" in args[1]:
+                return {"sha": "a" * 40}
+            return {"workflow_runs": []}
 
         def download_side_effect(channel, target):
+            events.append(("db", channel))
             if channel == "rc":
                 raise catalog.Refusal("rc db unreachable")
             make_db(target, {"omarchy": "4.6.3-1", "omarchy-settings": "4.6.3-1"})
@@ -327,26 +370,31 @@ class DecideActionTests(unittest.TestCase):
         self.assertTrue(had_errors)
         by_channel = {d["channel"]: d["action"] for d in decisions}
         self.assertEqual(by_channel, {"rc": "error", "stable": "up-to-date"})
-        self.assertIn("release-dispatch.yml", api_order[0][1])
-        self.assertIn("mac-release-pipeline.yml", api_order[1][1])
+        self.assertEqual([e[0] for e in events[:2]], ["db", "db"])
+        self.assertIn("release-dispatch.yml", events[2][1])
+        self.assertIn("mac-release-pipeline.yml", events[3][1])
 
     def test_durable_exhaustion_caps_both_dispatch_and_rerun_in_dry_run_and_live(self):
+        bot_user = {"login": reconcile.BOT_LOGIN}
         ex_issue = {
             "number": 42,
             "title": reconcile.alert_issue_title("stable"),
-            "body": f"exhausted\n{reconcile.exhaustion_marker('stable', 'v4.6.3')}\n",
+            "user": bot_user,
+            "body": f"exhausted\n{reconcile.alert_identity_marker('stable')}\n{reconcile.exhaustion_marker('stable', 'v4.6.3')}\n",
             "comments": [],
             "labels": [{"name": reconcile.ALERT_LABEL}],
         }
         non_ex_issue = {
             "number": 43,
             "title": reconcile.alert_issue_title("stable"),
-            "body": "downgrade\n<!-- reconcile-key: stable:v4.6.3:downgrade:none:old -->\n",
+            "user": bot_user,
+            "body": f"downgrade\n{reconcile.alert_identity_marker('stable')}\n<!-- reconcile-key: stable:v4.6.3:downgrade:none:old -->\n",
             "comments": [],
             "labels": [{"name": reconcile.ALERT_LABEL}],
         }
         recent_failed_run = [{
-            "id": 999, "head_branch": "main", "display_title": "Mac release pipeline (v4.6.3)",
+            "id": 999, "head_branch": "main", "head_sha": "a" * 40,
+            "display_title": "Mac release pipeline (v4.6.3)",
             "status": "completed", "conclusion": "failure", "run_attempt": 1,
             "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "html_url": "https://example.invalid/999",
@@ -358,11 +406,13 @@ class DecideActionTests(unittest.TestCase):
         # Both empty history (would dispatch) and partial history (1 failed run -> would rerun-failed)
         # MUST be capped to alert in BOTH dry_run=True and dry_run=False when exhaustion issue is open,
         # even when the alert sits past 100 unrelated open issues (position 101+ on page 2).
-        page1_unrelated = [{"number": 1000 + i, "title": f"Unrelated issue {i}", "body": ""} for i in range(100)]
+        page1_unrelated = [{"number": 1000 + i, "title": f"Unrelated issue {i}", "user": {"login": "u"}, "body": ""} for i in range(100)]
 
         def fake_gh_json_paginated(*args):
             if args[:1] == ("api",):
                 path = args[1]
+                if "commits/main" in path:
+                    return {"sha": "a" * 40}
                 if "release-dispatch.yml" in path:
                     return {"workflow_runs": []}
                 if "issues?state=open" in path and path.endswith("&page=1"):
@@ -402,6 +452,8 @@ class DecideActionTests(unittest.TestCase):
         def fake_gh_json_non_ex(*args):
             if args[:1] == ("api",):
                 path = args[1]
+                if "commits/main" in path:
+                    return {"sha": "a" * 40}
                 if "release-dispatch.yml" in path:
                     return {"workflow_runs": []}
                 if "issues?state=open" in path:
@@ -460,6 +512,8 @@ class DecideActionTests(unittest.TestCase):
         def fake_gh_json_still_completed(*args):
             if args[:1] == ("api",):
                 path = args[1]
+                if "commits/main" in path:
+                    return {"sha": "a" * 40}
                 if "release-dispatch.yml" in path:
                     return {"workflow_runs": []}
                 if "issues?state=open" in path:
@@ -500,6 +554,8 @@ class DecideActionTests(unittest.TestCase):
         def fake_gh_json_now_queued(*args):
             if args[:1] == ("api",):
                 path = args[1]
+                if "commits/main" in path:
+                    return {"sha": "a" * 40}
                 if "release-dispatch.yml" in path:
                     return {"workflow_runs": []}
                 if "issues?state=open" in path:
@@ -554,10 +610,12 @@ class DecideActionTests(unittest.TestCase):
             # Run ID containing 403/422 with transient 502 / connection reset MUST defer, NOT dispatch.
             ("run_id_has_403_http_502", 123403456, 2, "HTTP 502: Bad Gateway", {"id": 123403456, "status": "completed", "run_attempt": 2}, "error", True, False),
             ("run_id_has_422_reset", 123422456, 2, "connection reset by peer", {"id": 123422456, "status": "completed", "run_attempt": 2}, "error", True, False),
-            # Empty or mismatched refreshed attempt MUST defer even on HTTP 403/422.
-            ("empty_refresh_403", 999, 2, "HTTP 403: Forbidden", {}, "error", True, False),
+            # Generic HTTP 403 (e.g. GitHub rate limit) MUST defer instead of triggering a full rebuild.
+            ("rate_limit_403", 999, 2, "HTTP 403: API rate limit exceeded", {"id": 999, "status": "completed", "run_attempt": 2}, "error", True, False),
+            # Empty or mismatched refreshed attempt MUST defer even on HTTP 422.
+            ("empty_refresh_422", 999, 2, "HTTP 422: Unprocessable Entity", {}, "error", True, False),
             ("lower_attempt_refresh_422", 999, 2, "HTTP 422: Unprocessable Entity", {"id": 999, "status": "completed", "run_attempt": 1}, "error", True, False),
-            # Real HTTP 422 rejection with explicitly confirmed completed + unchanged attempt -> dispatches.
+            # Real HTTP 422 rejection with explicitly confirmed completed + unchanged attempt -> dispatches with mac-revision=2.
             ("confirmed_422_rejection", 123403456, 2, "HTTP 422: This workflow run cannot be re-run", {"id": 123403456, "status": "completed", "run_attempt": 2}, "dispatch", False, True),
             # Active refreshed run -> wait without dispatching.
             ("active_after_502", 123403456, 2, "HTTP 502: Bad Gateway", {"id": 123403456, "status": "queued", "run_attempt": 2}, "wait", False, False),
@@ -566,7 +624,8 @@ class DecideActionTests(unittest.TestCase):
         for label, run_id, prev_attempt, rerun_stderr, refreshed_payload, want_action, want_err, want_dispatch in cases:
             with self.subTest(label):
                 failed_run = [{
-                    "id": run_id, "head_branch": "main", "display_title": "Mac release pipeline (v4.6.3)",
+                    "id": run_id, "head_branch": "main", "head_sha": "a" * 40,
+                    "display_title": "Mac release pipeline (v4.6.3)",
                     "status": "completed", "conclusion": "failure", "run_attempt": prev_attempt,
                     "created_at": now_iso, "html_url": f"https://example.invalid/{run_id}",
                 }]
@@ -580,6 +639,8 @@ class DecideActionTests(unittest.TestCase):
                         return reconcile.subprocess.CompletedProcess(cmd, 0, "", "")
                     if cmd[:2] == ["gh", "api"]:
                         path = cmd[2]
+                        if "commits/main" in path:
+                            return reconcile.subprocess.CompletedProcess(cmd, 0, json.dumps({"sha": "a" * 40}), "")
                         if "release-dispatch.yml" in path:
                             return reconcile.subprocess.CompletedProcess(cmd, 0, json.dumps({"workflow_runs": []}), "")
                         if "mac-release-pipeline.yml" in path:

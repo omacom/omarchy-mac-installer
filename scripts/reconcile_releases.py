@@ -47,6 +47,8 @@ ALERT_LABEL = "release-blocked"
 MAX_RERUN_AGE_DAYS = 13
 MAX_RUN_PAGES = 5
 MAX_ISSUE_PAGES = 50
+DISPATCH_SETTLE_SECONDS = 120
+BOT_LOGIN = "github-actions[bot]"
 
 # Strict per-channel image revision regexes (never allowing `-rc-r` to match stable's `-r<N>-`).
 STABLE_IMAGE_RE = re.compile(
@@ -166,10 +168,12 @@ def verify_catalog_matches_live(
     envelope_path: Path | None = None,
     trust_root: Path = catalog_release.DEFAULT_TRUST_ROOT,
     db_path: Path,
+    host_spec: str | None = None,
 ) -> str:
     """Refuse if the unsigned catalog or signed envelope's evidenceRevision
     does not strictly match the live omarchy + omarchy-settings release pair
-    for CHANNEL in DB_PATH."""
+    for CHANNEL in DB_PATH, or (when HOST_SPEC is given) if it would downgrade
+    an already-published newer catalog."""
     if (catalog_path is None) == (envelope_path is None):
         raise catalog_release.Refusal("pass exactly one of --catalog or --envelope")
     live = live_channel_release(channel, db_path)
@@ -196,15 +200,24 @@ def verify_catalog_matches_live(
         raise catalog_release.Refusal(
             f"catalog evidenceRevision {revision!r} does not match live {channel} release {live.release_tag}"
         )
+    if host_spec is not None:
+        published_rev = catalog_evidence_revision(channel, host_spec, trust_root)
+        if published_rev is not None:
+            published_key = parse_image_revision(channel, published_rev)
+            if published_key is not None and parsed < published_key:
+                raise catalog_release.Refusal(
+                    f"catalog {revision!r} ({live.release_tag}) is older than published "
+                    f"catalog-{channel} ({published_rev}); refusing automatic downgrade"
+                )
     return f"channel_current={channel} {live.release_tag} ({revision})"
 
 
 def catalog_evidence_revision(channel: str, host_spec: str, trust_root: Path) -> str | None:
     """The evidenceRevision served by the live signed catalog for CHANNEL, or
     None ONLY when no catalog exists yet. Refuses invalid envelopes, wrong
-    declared channels, empty models, missing/non-string revisions, or multiple
-    distinct revisions so a malformed existing catalog is never mistaken for an
-    absent one."""
+    declared channels, malformed client-schema model fields, empty models,
+    missing/non-string revisions, or multiple distinct revisions so a corrupt
+    existing catalog never looks absent or up-to-date."""
     host = catalog_release.catalog_host(host_spec)
     data = host.fetch(channel)
     if data is None:
@@ -214,6 +227,11 @@ def catalog_evidence_revision(channel: str, host_spec: str, trust_root: Path) ->
     if declared != channel:
         raise catalog_release.Refusal(
             f"live catalog at {host.describe(channel)} declares channel {declared!r}, not {channel!r}"
+        )
+    model_errs = catalog_release.supported_models.model_errors(document.get("models"))
+    if model_errs:
+        raise catalog_release.Refusal(
+            f"live catalog at {host.describe(channel)} has malformed model entries: {'; '.join(model_errs)}"
         )
     return _extract_catalog_revision(document)
 
@@ -238,6 +256,7 @@ def decide_action(
     dispatch_active: bool = False,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     now: datetime.datetime | None = None,
+    main_sha: str | None = None,
 ) -> dict:
     """Pure reconciliation policy for one channel.
 
@@ -354,7 +373,13 @@ def decide_action(
             ),
         }
 
-    if latest_conclusion in ("failure", "timed_out") and latest_id is not None and _run_within_rerun_window(latest, current_time):
+    stale_sha = bool(main_sha and latest.get("head_sha") and latest.get("head_sha") != main_sha)
+    if (
+        not stale_sha
+        and latest_conclusion in ("failure", "timed_out")
+        and latest_id is not None
+        and _run_within_rerun_window(latest, current_time)
+    ):
         return {
             "channel": live.channel,
             "release_tag": live.release_tag,
@@ -363,16 +388,20 @@ def decide_action(
             "run_id": latest_id,
             "run_attempt": int(latest.get("run_attempt") or 1),
             "run_url": latest_url,
+            "mac_revision": len(matching) + 1,
             "reason": f"re-running failed jobs on run {latest_id} (attempt {total_attempts + 1}/{max_attempts})",
         }
 
+    next_rev = len(matching) + 1
+    stale_note = f" (run SHA {str(latest.get('head_sha'))[:8]} lags main {main_sha[:8]})" if stale_sha else ""
     return {
         "channel": live.channel,
         "release_tag": live.release_tag,
         "final_tag_on_rc": live.final_tag_on_rc,
         "action": "dispatch",
-        "reason": f"latest run {latest_id} ended with {latest_conclusion}; dispatching fresh run "
-                  f"(attempt {total_attempts + 1}/{max_attempts})",
+        "mac_revision": next_rev,
+        "reason": f"latest run {latest_id} ended with {latest_conclusion}{stale_note}; dispatching fresh run "
+                  f"(mac-revision={next_rev}, attempt {total_attempts + 1}/{max_attempts})",
     }
 
 
@@ -446,6 +475,10 @@ def alert_issue_title(channel: str) -> str:
     return f"Release blocked: Mac {channel} catalog behind pkgs.omarchy.org"
 
 
+def alert_identity_marker(channel: str) -> str:
+    return f"<!-- mac-release-reconcile-alert: {channel} -->"
+
+
 def exhaustion_marker(channel: str, release_tag: str) -> str:
     return f"<!-- reconcile-exhausted: {channel}:{release_tag} -->"
 
@@ -470,6 +503,11 @@ def ensure_label(repo: str) -> bool:
     return True
 
 
+def _is_bot_authored(record: dict) -> bool:
+    user = record.get("user")
+    return isinstance(user, dict) and user.get("login") == BOT_LOGIN
+
+
 def _fetch_issue_comments(repo: str, number: int) -> list[dict]:
     comments: list[dict] = []
     for page in range(1, MAX_ISSUE_PAGES + 1):
@@ -483,11 +521,12 @@ def _fetch_issue_comments(repo: str, number: int) -> list[dict]:
 
 
 def find_open_alert(repo: str, channel: str) -> dict | None:
-    """Locate the open reconciliation alert for CHANNEL across paginated open
-    issues (ignoring PRs and independent of whether label creation succeeded).
-    Raises RuntimeError if pagination hits MAX_ISSUE_PAGES without exhausting
-    open issues so absence is never assumed silently."""
-    wanted = alert_issue_title(channel)
+    """Locate the bot-authored open reconciliation alert for CHANNEL across
+    paginated open issues using its durable body identity marker (resilient to
+    issue renames, immune to human-filed issues with the same title, and
+    independent of whether label creation succeeded). Raises RuntimeError if
+    pagination hits MAX_ISSUE_PAGES without exhausting open issues."""
+    id_marker = alert_identity_marker(channel)
     for page in range(1, MAX_ISSUE_PAGES + 1):
         batch = gh_json("api", f"repos/{repo}/issues?state=open&per_page=100&page={page}")
         if not isinstance(batch, list):
@@ -495,7 +534,8 @@ def find_open_alert(repo: str, channel: str) -> dict | None:
         for issue in batch:
             if "pull_request" in issue:
                 continue
-            if issue.get("title") == wanted:
+            body = issue.get("body") or ""
+            if _is_bot_authored(issue) and id_marker in body:
                 number = issue["number"]
                 comments = issue.get("comments")
                 if not isinstance(comments, list):
@@ -504,7 +544,8 @@ def find_open_alert(repo: str, channel: str) -> dict | None:
                     "number": number,
                     "title": issue.get("title"),
                     "url": issue.get("html_url") or issue.get("url"),
-                    "body": issue.get("body") or "",
+                    "user": issue.get("user"),
+                    "body": body,
                     "comments": comments,
                     "labels": issue.get("labels") or [],
                 }
@@ -514,8 +555,12 @@ def find_open_alert(repo: str, channel: str) -> dict | None:
 
 
 def _issue_all_text(issue: dict) -> str:
-    parts = [issue.get("body") or ""]
-    parts.extend(comment.get("body") or "" for comment in (issue.get("comments") or []))
+    """Read ONLY bot-authored issue body and bot-authored comments so untrusted
+    human comments cannot forge exhaustion or deduplication markers."""
+    parts = [issue.get("body") or ""] if _is_bot_authored(issue) else []
+    for comment in (issue.get("comments") or []):
+        if isinstance(comment, dict) and _is_bot_authored(comment):
+            parts.append(comment.get("body") or "")
     return "\n".join(parts)
 
 
@@ -531,7 +576,7 @@ def open_or_update_alert(repo: str, decision: dict) -> None:
     channel = decision["channel"]
     title = alert_issue_title(channel)
     marker = alert_marker(decision)
-    extra_markers = [marker]
+    extra_markers = [alert_identity_marker(channel), marker]
     if decision.get("alert_kind") == "exhausted" and decision.get("release_tag"):
         extra_markers.append(exhaustion_marker(channel, decision["release_tag"]))
     body = (
@@ -584,10 +629,13 @@ def _dispatch_pipeline(repo: str, decision: dict) -> None:
     ]
     if decision["final_tag_on_rc"]:
         args += ["-f", "final-tag-on-rc=true"]
+    mac_rev = decision.get("mac_revision")
+    if isinstance(mac_rev, int) and mac_rev > 1:
+        args += ["-f", f"mac-revision={mac_rev}"]
     gh_run(*args)
 
 
-RERUN_DEFINITIVE_HTTP_RE = re.compile(r"\bhttp\s+(?:403|422)\b", re.IGNORECASE)
+RERUN_DEFINITIVE_HTTP_RE = re.compile(r"\bhttp\s+422\b", re.IGNORECASE)
 RERUN_DEFINITIVE_PHRASES = (
     "cannot be re-run",
     "cannot be rerun",
@@ -664,27 +712,69 @@ def _handle_rerun_error(repo: str, decision: dict, rerun_error: RuntimeError) ->
     return True
 
 
+def _dispatch_recently_active(runs: list[dict], now: datetime.datetime) -> bool:
+    """True when release-dispatch.yml is currently running OR finished within
+    DISPATCH_SETTLE_SECONDS (covering GitHub Actions' async workflow_dispatch
+    run creation lag so reconciliation does not start a duplicate build)."""
+    for run in runs:
+        if run.get("status") in ACTIVE_STATUSES:
+            return True
+        updated = run.get("updated_at")
+        if isinstance(updated, str):
+            try:
+                ts = datetime.datetime.strptime(updated, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+            except ValueError:
+                continue
+            delta = (now - ts).total_seconds()
+            if 0 <= delta <= DISPATCH_SETTLE_SECONDS:
+                return True
+    return False
+
+
 def execute_reconcile(repo: str, host_spec: str, trust_root: Path, *, dry_run: bool, max_attempts: int) -> tuple[list[dict], bool]:
     """Reconcile rc and stable independently so a failure on one channel never
     prevents reconciling the other. Returns (decisions, had_errors)."""
-    # Query release-dispatch.yml BEFORE mac-release-pipeline.yml so a dispatch
-    # that completes between snapshots is guaranteed to appear in pipeline_runs.
-    dispatch_resp = gh_json(
-        "api", f"repos/{repo}/actions/workflows/release-dispatch.yml/runs?per_page=10"
-    )
-    dispatch_active = any(
-        run.get("status") in ACTIVE_STATUSES for run in dispatch_resp.get("workflow_runs", [])
-    )
-    pipeline_runs = fetch_pipeline_runs(repo)
-
     decisions: list[dict] = []
     had_errors = False
+    now = datetime.datetime.now(datetime.timezone.utc)
     with tempfile.TemporaryDirectory(prefix="omarchy-reconcile-") as tmp:
+        # Step 1: Download channel DBs BEFORE querying Actions runs so any
+        # package publish observed in omarchy.db has already fired
+        # release-dispatch.yml before our workflow snapshots are taken.
+        channel_live: dict[str, LiveRelease | None] = {}
+        channel_errors: dict[str, Exception] = {}
         for channel in CHANNELS:
             try:
                 db_path = Path(tmp) / f"{channel}-omarchy.db"
                 download_channel_db(channel, db_path)
-                live = live_channel_release(channel, db_path)
+                channel_live[channel] = live_channel_release(channel, db_path)
+            except Exception as error:
+                channel_errors[channel] = error
+
+        # Step 2: Query release-dispatch.yml BEFORE mac-release-pipeline.yml,
+        # and read current main SHA so retries never rerun stale pins.
+        dispatch_resp = gh_json(
+            "api", f"repos/{repo}/actions/workflows/release-dispatch.yml/runs?per_page=10"
+        )
+        dispatch_runs = dispatch_resp.get("workflow_runs", []) if isinstance(dispatch_resp, dict) else []
+        dispatch_active = _dispatch_recently_active(dispatch_runs, now)
+        pipeline_runs = fetch_pipeline_runs(repo)
+        main_commit = gh_json("api", f"repos/{repo}/commits/main")
+        main_sha = main_commit.get("sha") if isinstance(main_commit, dict) and isinstance(main_commit.get("sha"), str) else None
+
+        for channel in CHANNELS:
+            if channel in channel_errors:
+                error = channel_errors[channel]
+                had_errors = True
+                decisions.append({
+                    "channel": channel,
+                    "action": "error",
+                    "reason": str(error),
+                })
+                print(f"reconcile_releases: {channel} failed: {error}", file=sys.stderr)
+                continue
+            try:
+                live = channel_live[channel]
                 if live is None:
                     decisions.append({
                         "channel": channel,
@@ -699,6 +789,8 @@ def execute_reconcile(repo: str, host_spec: str, trust_root: Path, *, dry_run: b
                     pipeline_runs,
                     dispatch_active=dispatch_active,
                     max_attempts=max_attempts,
+                    now=now,
+                    main_sha=main_sha,
                 )
                 # Durable retry cap (read-only lookup, evaluated in BOTH dry-run
                 # and live mode so dry-run mirrors live decisions): if an open
@@ -759,6 +851,7 @@ def main(argv: list[str]) -> int:
     group.add_argument("--catalog", type=Path)
     group.add_argument("--envelope", type=Path)
     verify.add_argument("--trust-root", type=Path, default=catalog_release.DEFAULT_TRUST_ROOT)
+    verify.add_argument("--host", default=None, help="Catalog host to refuse downgrades against (e.g. github-release)")
     verify.add_argument("--db", type=Path, default=None, help="Local omarchy.db (tests); fetches live if omitted")
 
     rec = sub.add_parser("reconcile")
@@ -774,7 +867,7 @@ def main(argv: list[str]) -> int:
             if args.db is not None:
                 print(verify_catalog_matches_live(
                     args.channel, catalog_path=args.catalog, envelope_path=args.envelope,
-                    trust_root=args.trust_root, db_path=args.db,
+                    trust_root=args.trust_root, db_path=args.db, host_spec=args.host,
                 ))
             else:
                 with tempfile.TemporaryDirectory(prefix="omarchy-verify-current-") as tmp:
@@ -782,7 +875,7 @@ def main(argv: list[str]) -> int:
                     download_channel_db(args.channel, db_path)
                     print(verify_catalog_matches_live(
                         args.channel, catalog_path=args.catalog, envelope_path=args.envelope,
-                        trust_root=args.trust_root, db_path=db_path,
+                        trust_root=args.trust_root, db_path=db_path, host_spec=args.host,
                     ))
         elif args.command == "reconcile":
             decisions, had_errors = execute_reconcile(

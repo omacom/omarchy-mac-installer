@@ -2515,6 +2515,32 @@ class AutoSignVerificationTests(unittest.TestCase):
             self.assertIn("superseded=true", sup.stdout)
             self.assertFalse((self.directory / f"sup-{seq}" / "catalog-edge.json").exists())
 
+        # During publish on edge, --allow-superseded exits 0 when strictly newer sequence is already live,
+        # but still refuses an equal-sequence collision with different bytes.
+        older_prep = subprocess.run(
+            [sys.executable, str(SCRIPT), "prepare", "--channel", "edge",
+             "--image", IMAGE, "--payload", str(p_file), "--engine", str(e_file),
+             "--installer-data", str(m_file), "--evidence", str(ev_file),
+             "--installer", str(i_file), "--now", NOW, "--sequence", str(SEQUENCE - 10),
+             "--out", str(self.directory / "older-edge")],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertIn("superseded=false", older_prep.stdout)
+        subprocess.run(
+            [sys.executable, str(SCRIPT), "sign", "--key-env", "CATALOG_SIGNING_KEY",
+             "--catalog", str(self.directory / "older-edge" / "catalog-edge.json"),
+             "--trust-root", str(trust_root), "--out", str(self.directory / "signed-older-edge")],
+            check=True, capture_output=True, env=sign_env,
+        )
+        sup_pub = subprocess.run(
+            [sys.executable, str(SCRIPT), "publish", "--channel", "edge",
+             "--envelope", str(self.directory / "signed-older-edge" / "catalog-edge.signed.json"),
+             "--host", f"scratch:{scratch}", "--trust-root", str(trust_root), "--allow-superseded"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(sup_pub.returncode, 0, sup_pub.stderr)
+        self.assertIn("superseded=true", sup_pub.stdout)
+
         # On rc and stable, --allow-superseded must still refuse a non-advancing sequence.
         for ch, img, zip_name in (("rc", RC_IMAGE, RC_ZIP), ("stable", STABLE_IMAGE, STABLE_ZIP)):
             ch_payload = artifact(img, zip_name, PAYLOAD)
