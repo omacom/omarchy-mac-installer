@@ -187,6 +187,12 @@ class LiveChannelReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(catalog.Refusal, "refusing automatic downgrade"):
                 reconcile.verify_catalog_matches_live("stable", catalog_path=cand, db_path=db_old, host_spec="github-release")
 
+        with unittest.mock.patch.object(
+            reconcile, "catalog_evidence_revision", return_value="omarchy-mac-4.6.3-rc2-r1-2026.12.24-561ddf31a201"
+        ):
+            with self.assertRaisesRegex(catalog.Refusal, "unrecognized evidenceRevision"):
+                reconcile.verify_catalog_matches_live("stable", catalog_path=cand, db_path=db_old, host_spec="github-release")
+
 
 class DecideActionTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -204,7 +204,11 @@ def verify_catalog_matches_live(
         published_rev = catalog_evidence_revision(channel, host_spec, trust_root)
         if published_rev is not None:
             published_key = parse_image_revision(channel, published_rev)
-            if published_key is not None and parsed < published_key:
+            if published_key is None:
+                raise catalog_release.Refusal(
+                    f"published catalog-{channel} has unrecognized evidenceRevision {published_rev!r}"
+                )
+            if parsed < published_key:
                 raise catalog_release.Refusal(
                     f"catalog {revision!r} ({live.release_tag}) is older than published "
                     f"catalog-{channel} ({published_rev}); refusing automatic downgrade"
