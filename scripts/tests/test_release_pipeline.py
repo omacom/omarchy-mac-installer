@@ -1093,6 +1093,33 @@ class NativeRecovery(unittest.TestCase):
                                  stdin=subprocess.DEVNULL, capture_output=True, text=True)
             self.assertEqual(res.returncode, expect_rc, (existing_json, res.stdout, res.stderr))
 
+    def test_published_recovery_must_match_its_attested_inventory(self):
+        digest = self.recovery_input()
+        script = step_script(WORKFLOWS / "recovery-app-publish.yml", "Check existing prerelease")
+        gh = self.work / "gh"
+        gh.write_text("""#!/bin/bash
+case $1 in
+  api) echo '{"draft":false,"assets":[{"name":"native-recovery.tar","state":"uploaded"},{"name":"source.txt","state":"uploaded"}]}' ;;
+  release) cp "$FIXTURE"/* "${!#}/" ;;
+  attestation) exit 0 ;;
+  *) exit 99 ;;
+esac
+""")
+        gh.chmod(0o755)
+        files = self.work / "recovery-input"
+        output = self.work / "output"
+        env = dict(PATH=f"{self.work}:{os.environ['PATH']}", FIXTURE=str(files),
+                   RUNNER_TEMP=str(self.work), GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="owner/repo",
+                   TAG="recovery-" + "c" * 16, KEY="c" * 64)
+        for expected in (digest, "0" * 64):
+            output.write_text("")
+            (files / "source.txt").write_text(f"recovery_input_key={'c' * 64}\nrecovery_app_manifest_sha256={expected}\n")
+            result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, expected == digest, result)
+            self.assertEqual("exists=true" in output.read_text(), expected == digest)
+            if expected != digest:
+                self.assertIn("Recovery manifest differs from the pinned input", result.stderr)
+
     def test_the_resolver_and_the_builder_both_take_the_recovery_app(self):
         workflow = text(IMAGE)
         resolves = commands(workflow, "mac-image-inputs resolve")
