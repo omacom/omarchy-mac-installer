@@ -817,10 +817,7 @@ def execute_reconcile(repo: str, host_spec: str, trust_root: Path, *, dry_run: b
                                 f"exhausted retries for {live.release_tag}"
                             ),
                         }
-                decisions.append(decision)
-                if dry_run:
-                    continue
-                action = decision["action"]
+                action = None if dry_run else decision["action"]
                 if action == "up-to-date":
                     close_resolved_alert(repo, decision)
                 elif action == "rerun-failed":
@@ -834,6 +831,7 @@ def execute_reconcile(repo: str, host_spec: str, trust_root: Path, *, dry_run: b
                     _dispatch_pipeline(repo, decision)
                 elif action == "alert":
                     open_or_update_alert(repo, decision)
+                decisions.append(decision)
             except Exception as error:
                 had_errors = True
                 decisions.append({

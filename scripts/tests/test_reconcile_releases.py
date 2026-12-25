@@ -380,6 +380,24 @@ class DecideActionTests(unittest.TestCase):
         self.assertIn("release-dispatch.yml", events[2][1])
         self.assertIn("mac-release-pipeline.yml", events[3][1])
 
+    def test_failed_dispatch_reports_only_the_error_for_each_channel(self):
+        def download(channel, target):
+            make_db(target, {"omarchy": "4.6.3-1", "omarchy-settings": "4.6.3-1"})
+
+        with unittest.mock.patch.object(reconcile, "gh_json", return_value=[]), \
+                unittest.mock.patch.object(reconcile, "download_channel_db", side_effect=download), \
+                unittest.mock.patch.object(reconcile, "catalog_evidence_revision", return_value=None), \
+                unittest.mock.patch.object(reconcile, "gh_run", side_effect=RuntimeError("dispatch failed")), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            decisions, had_errors = reconcile.execute_reconcile(
+                "omacom/omarchy-mac-installer", "github-release", catalog.DEFAULT_TRUST_ROOT,
+                dry_run=False, max_attempts=3,
+            )
+        self.assertTrue(had_errors)
+        self.assertEqual(decisions, [
+            {"channel": channel, "action": "error", "reason": "dispatch failed"} for channel in reconcile.CHANNELS
+        ])
+
     def test_durable_exhaustion_caps_both_dispatch_and_rerun_in_dry_run_and_live(self):
         bot_user = {"login": reconcile.BOT_LOGIN}
         ex_issue = {
