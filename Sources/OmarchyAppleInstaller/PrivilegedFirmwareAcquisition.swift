@@ -102,17 +102,32 @@
     public let kernelcache: LiveCapturedFileSource?
     public let pinnedRadio25G83Files: [LiveCapturedFileSource]
     public let audioTuningFiles: [LiveCapturedFileSource]
+    public let displayCalibrationFiles: [LiveCapturedFileSource]
+    public let displayVendorCalibration: LiveCapturedFileSource?
+    public let ispANEFile: LiveCapturedFileSource?
+    public let centauriFiles: [LiveCapturedFileSource]
+    public let touchscreenFirmware: LiveCapturedFileSource?
 
     public init(
       fudFirmwareFiles: [LiveCapturedFileSource] = [],
       kernelcache: LiveCapturedFileSource? = nil,
       pinnedRadio25G83Files: [LiveCapturedFileSource] = [],
-      audioTuningFiles: [LiveCapturedFileSource] = []
+      audioTuningFiles: [LiveCapturedFileSource] = [],
+      displayCalibrationFiles: [LiveCapturedFileSource] = [],
+      displayVendorCalibration: LiveCapturedFileSource? = nil,
+      ispANEFile: LiveCapturedFileSource? = nil,
+      centauriFiles: [LiveCapturedFileSource] = [],
+      touchscreenFirmware: LiveCapturedFileSource? = nil
     ) {
       self.fudFirmwareFiles = fudFirmwareFiles
       self.kernelcache = kernelcache
       self.pinnedRadio25G83Files = pinnedRadio25G83Files
       self.audioTuningFiles = audioTuningFiles
+      self.displayCalibrationFiles = displayCalibrationFiles
+      self.displayVendorCalibration = displayVendorCalibration
+      self.ispANEFile = ispANEFile
+      self.centauriFiles = centauriFiles
+      self.touchscreenFirmware = touchscreenFirmware
     }
   }
 
@@ -157,6 +172,7 @@
     public let collectMesaFactoryRecords: Bool
     public let collectBWC2Record: Bool
     public let collectHmCARecords: Bool
+    public let collectWave2FactoryRecords: Bool
     public let requestedIORegSnapshots: [IORegSnapshotKind]
     public let collectInstalledSystemWiFi: Bool
     /// Optional explicit allowlisted factory record names requested by a caller.
@@ -171,6 +187,7 @@
       collectMesaFactoryRecords: Bool = false,
       collectBWC2Record: Bool = false,
       collectHmCARecords: Bool = true,
+      collectWave2FactoryRecords: Bool = false,
       requestedIORegSnapshots: [IORegSnapshotKind] = IORegSnapshotKind.allCases,
       collectInstalledSystemWiFi: Bool = true,
       explicitFactoryRecordNames: [String] = []
@@ -180,6 +197,7 @@
       self.collectMesaFactoryRecords = collectMesaFactoryRecords
       self.collectBWC2Record = collectBWC2Record
       self.collectHmCARecords = collectHmCARecords
+      self.collectWave2FactoryRecords = collectWave2FactoryRecords
       self.requestedIORegSnapshots = requestedIORegSnapshots
       self.collectInstalledSystemWiFi = collectInstalledSystemWiFi
       self.explicitFactoryRecordNames = explicitFactoryRecordNames
@@ -197,6 +215,7 @@
           collectMesaFactoryRecords: true,
           collectBWC2Record: true,
           collectHmCARecords: false,
+          collectWave2FactoryRecords: true,
           requestedIORegSnapshots: [.armIOSPI2, .chosen, .exbrightLSCI],
           collectInstalledSystemWiFi: false
         )
@@ -207,6 +226,7 @@
         collectMesaFactoryRecords: false,
         collectBWC2Record: false,
         collectHmCARecords: true,
+        collectWave2FactoryRecords: true,
         requestedIORegSnapshots: [.als, .wlan],
         collectInstalledSystemWiFi: true
       )
@@ -275,6 +295,18 @@
       if name == "trustobject-current" { return true }
       if FirmwareAcquisitionManifest.isAllowlistedBWC2Name(name) { return true }
       if FirmwareAcquisitionManifest.isAllowlistedHmCAName(name) { return true }
+      if FirmwareAcquisitionManifest.isAllowlistedWave2FactoryName(name, prefix: "BWCl-") {
+        return true
+      }
+      if FirmwareAcquisitionManifest.isAllowlistedWave2FactoryName(name, prefix: "ADCL-") {
+        return true
+      }
+      if FirmwareAcquisitionManifest.isAllowlistedWave2FactoryName(name, prefix: "dCfg-") {
+        return true
+      }
+      if FirmwareAcquisitionManifest.isAllowlistedWave2FactoryName(name, prefix: "GpCD-") {
+        return true
+      }
       return false
     }
 
@@ -539,16 +571,21 @@
       var trustObjectCurrentFile: FirmwareCapturedFile?
       var hmcaFiles: [FirmwareCapturedFile] = []
       var bwc2File: FirmwareCapturedFile?
+      var bwclFile: FirmwareCapturedFile?
+      var adclFile: FirmwareCapturedFile?
+      var dcfgFile: FirmwareCapturedFile?
+      var gpcdFile: FirmwareCapturedFile?
 
       let effectiveCollectMesaFactory = request.collectMesaFactoryRecords && shouldCollectMesa
       let needsFactoryListing =
         effectiveCollectMesaFactory || request.collectBWC2Record || request.collectHmCARecords
-        || !explicitFactoryNames.isEmpty
+        || request.collectWave2FactoryRecords || !explicitFactoryNames.isEmpty
       if needsFactoryListing {
-        let factoryListingOnlyOptionalNeo =
-          isNeo && !request.collectHmCARecords && explicitFactoryNames.isEmpty
-          && !(effectiveCollectMesaFactory && neoTouchIDRequired)
-          && !(request.collectBWC2Record && neoRadioRequired)
+        let hasMandatoryFactoryConsumer =
+          request.collectHmCARecords || !explicitFactoryNames.isEmpty
+          || (effectiveCollectMesaFactory && (!isNeo || neoTouchIDRequired))
+          || (request.collectBWC2Record && (!isNeo || neoRadioRequired))
+        let factoryListingOnlyOptionalNeo = !hasMandatoryFactoryConsumer
         let entries: [LiveFactoryEntryDescriptor]
         do {
           entries = try reader.listFactoryDataEntries()
@@ -573,7 +610,11 @@
           trustObjectFile: &trustObjectFile,
           trustObjectCurrentFile: &trustObjectCurrentFile,
           hmcaFiles: &hmcaFiles,
-          bwc2File: &bwc2File
+          bwc2File: &bwc2File,
+          bwclFile: &bwclFile,
+          adclFile: &adclFile,
+          dcfgFile: &dcfgFile,
+          gpcdFile: &gpcdFile
         )
       }
 
@@ -582,7 +623,11 @@
         sealRecord: sealFile,
         trustObject: trustObjectFile,
         trustObjectCurrent: trustObjectCurrentFile,
-        hmcaRecords: hmcaFiles
+        hmcaRecords: hmcaFiles,
+        bwclRecord: bwclFile,
+        adclRecord: adclFile,
+        dcfgRecord: dcfgFile,
+        gpcdRecord: gpcdFile
       )
 
       let ioregSection = IORegSnapshotsCaptureSection(
@@ -696,11 +741,75 @@
           FirmwareAcquisitionManifest.isAllowlistedAudioTuningRelativePath($0)
         }
       )
+      let displayCalibrationFiles = try captureSources(
+        liveIPSW.displayCalibrationFiles,
+        prefix: "ipsw_inputs/display_calibration",
+        category: .ipswInput,
+        section: "ipsw_inputs.display_calibration_files",
+        writer: &writer,
+        allowPredicate: {
+          FirmwareAcquisitionManifest.isAllowlistedDisplayCalibrationRelativePath($0)
+        }
+      )
+      var displayVendorFile: FirmwareCapturedFile?
+      if let dven = liveIPSW.displayVendorCalibration {
+        let captured = try captureSources(
+          [dven],
+          prefix: "ipsw_inputs/display_calibration",
+          category: .ipswInput,
+          section: "ipsw_inputs.display_vendor_calibration",
+          writer: &writer,
+          allowPredicate: { $0 == "ipsw_inputs/display_calibration/dven.im4p" }
+        )
+        displayVendorFile = captured.first
+      }
+      var ispANEFile: FirmwareCapturedFile?
+      if let isp = liveIPSW.ispANEFile {
+        let captured = try captureSources(
+          [isp],
+          prefix: "ipsw_inputs/isp_ane",
+          category: .ipswInput,
+          section: "ipsw_inputs.isp_ane_file",
+          writer: &writer,
+          allowPredicate: { $0 == "ipsw_inputs/isp_ane/ispane.afpp" }
+        )
+        ispANEFile = captured.first
+      }
+      let centauriFiles = try captureSources(
+        liveIPSW.centauriFiles,
+        prefix: "ipsw_inputs/centauri",
+        category: .ipswInput,
+        section: "ipsw_inputs.centauri_files",
+        writer: &writer,
+        allowPredicate: {
+          FirmwareAcquisitionManifest.isAllowlistedCentauriRelativePath(
+            $0,
+            deviceClass: request.host.deviceClass
+          )
+        }
+      )
+      var touchscreenFile: FirmwareCapturedFile?
+      if let touch = liveIPSW.touchscreenFirmware {
+        let captured = try captureSources(
+          [touch],
+          prefix: "ipsw_inputs/touchscreen",
+          category: .ipswInput,
+          section: "ipsw_inputs.touchscreen_firmware",
+          writer: &writer,
+          allowPredicate: { $0 == "ipsw_inputs/touchscreen/touch_asic_fw.im4p" }
+        )
+        touchscreenFile = captured.first
+      }
       let ipswSection = IPSWInputsCaptureSection(
         fudFirmwareFiles: fudFiles,
         kernelcache: kernelcacheFile,
         pinnedRadio25G83Files: radio25G83Files,
-        audioTuningFiles: audioTuningFiles
+        audioTuningFiles: audioTuningFiles,
+        displayCalibrationFiles: displayCalibrationFiles,
+        displayVendorCalibration: displayVendorFile,
+        ispANEFile: ispANEFile,
+        centauriFiles: centauriFiles,
+        touchscreenFirmware: touchscreenFile
       )
 
       // 5. Installed-system Wi-Fi fallback tree (strictly read-only source volume)
@@ -820,13 +929,21 @@
       trustObjectFile: inout FirmwareCapturedFile?,
       trustObjectCurrentFile: inout FirmwareCapturedFile?,
       hmcaFiles: inout [FirmwareCapturedFile],
-      bwc2File: inout FirmwareCapturedFile?
+      bwc2File: inout FirmwareCapturedFile?,
+      bwclFile: inout FirmwareCapturedFile?,
+      adclFile: inout FirmwareCapturedFile?,
+      dcfgFile: inout FirmwareCapturedFile?,
+      gpcdFile: inout FirmwareCapturedFile?
     ) throws {
       var sealCandidates: [LiveFactoryEntryDescriptor] = []
       var trustNamedCandidates: [LiveFactoryEntryDescriptor] = []
       var trustCurrentCandidate: LiveFactoryEntryDescriptor?
       var bwc2Candidates: [LiveFactoryEntryDescriptor] = []
       var hmcaCandidates: [LiveFactoryEntryDescriptor] = []
+      var bwclCandidates: [LiveFactoryEntryDescriptor] = []
+      var adclCandidates: [LiveFactoryEntryDescriptor] = []
+      var dcfgCandidates: [LiveFactoryEntryDescriptor] = []
+      var gpcdCandidates: [LiveFactoryEntryDescriptor] = []
       var foundExplicit: Set<String> = []
 
       for entry in entries.sorted(by: { $0.name < $1.name }) {
@@ -850,15 +967,40 @@
         let wantsHmCA =
           (request.collectHmCARecords || explicitlyRequested)
           && FirmwareAcquisitionManifest.isAllowlistedHmCAName(entry.name)
+        let wantsBWCl =
+          (explicitlyRequested || (request.collectWave2FactoryRecords && !isNeo))
+          && FirmwareAcquisitionManifest.isAllowlistedWave2FactoryName(entry.name, prefix: "BWCl-")
+        let wantsADCL =
+          (explicitlyRequested || request.collectWave2FactoryRecords)
+          && FirmwareAcquisitionManifest.isAllowlistedWave2FactoryName(entry.name, prefix: "ADCL-")
+        let wantsDCfg =
+          (explicitlyRequested || request.collectWave2FactoryRecords)
+          && FirmwareAcquisitionManifest.isAllowlistedWave2FactoryName(entry.name, prefix: "dCfg-")
+        let wantsGpCD =
+          (explicitlyRequested || request.collectWave2FactoryRecords)
+          && FirmwareAcquisitionManifest.isAllowlistedWave2FactoryName(entry.name, prefix: "GpCD-")
 
-        guard wantsSeal || wantsTrustNamed || wantsTrustCurrent || wantsBWC2 || wantsHmCA else {
+        guard
+          wantsSeal || wantsTrustNamed || wantsTrustCurrent || wantsBWC2 || wantsHmCA
+            || wantsBWCl || wantsADCL || wantsDCfg || wantsGpCD
+        else {
           continue
         }
         if entry.isSymlink {
-          throw PrivilegedFirmwareAcquisitionError.symlinkInputRejected(entry.name)
+          if explicitlyRequested || wantsSeal || wantsTrustNamed || wantsTrustCurrent || wantsBWC2
+            || wantsHmCA
+          {
+            throw PrivilegedFirmwareAcquisitionError.symlinkInputRejected(entry.name)
+          }
+          continue
         }
         guard entry.isRegularFile else {
-          throw PrivilegedFirmwareAcquisitionError.nonRegularInputRejected(entry.name)
+          if explicitlyRequested || wantsSeal || wantsTrustNamed || wantsTrustCurrent || wantsBWC2
+            || wantsHmCA
+          {
+            throw PrivilegedFirmwareAcquisitionError.nonRegularInputRejected(entry.name)
+          }
+          continue
         }
         if explicitlyRequested {
           foundExplicit.insert(entry.name)
@@ -880,6 +1022,14 @@
           bwc2Candidates.append(entry)
         } else if wantsHmCA {
           hmcaCandidates.append(entry)
+        } else if wantsBWCl {
+          bwclCandidates.append(entry)
+        } else if wantsADCL {
+          adclCandidates.append(entry)
+        } else if wantsDCfg {
+          dcfgCandidates.append(entry)
+        } else if wantsGpCD {
+          gpcdCandidates.append(entry)
         }
       }
 
@@ -1027,34 +1177,75 @@
         )
         hmcaFiles.append(file)
       }
+
+      // Optional Wave 2 factory records: only capture when unambiguous and readable.
+      func captureOptionalWave2(
+        _ candidates: [LiveFactoryEntryDescriptor],
+        prefix: String
+      ) throws -> FirmwareCapturedFile? {
+        let isExplicit = candidates.contains { explicitFactoryNames.contains($0.name) }
+        guard !candidates.isEmpty else { return nil }
+        guard candidates.count == 1, let sole = candidates.first else {
+          if isExplicit {
+            throw PrivilegedFirmwareAcquisitionError.ambiguousFactoryRecord(
+              kind: "\(prefix)*",
+              count: candidates.count
+            )
+          }
+          return nil
+        }
+        let bytes: Data
+        do {
+          bytes = try readBoundedFactoryEntry(
+            sole,
+            reader: reader,
+            maxBytes: UInt64(DisplayCalibrationFirmware.maximumRecordBytes)
+          )
+        } catch {
+          if isExplicit { throw error }
+          return nil
+        }
+        return try writer.writeFile(
+          relativePath: "isc_factory/factory/\(sole.name)",
+          data: bytes,
+          category: .iscFactory,
+          perFileLimit: UInt64(DisplayCalibrationFirmware.maximumRecordBytes)
+        )
+      }
+      bwclFile = try captureOptionalWave2(bwclCandidates, prefix: "BWCl-")
+      adclFile = try captureOptionalWave2(adclCandidates, prefix: "ADCL-")
+      dcfgFile = try captureOptionalWave2(dcfgCandidates, prefix: "dCfg-")
+      gpcdFile = try captureOptionalWave2(gpcdCandidates, prefix: "GpCD-")
     }
 
     private func readBoundedFactoryEntry(
       _ entry: LiveFactoryEntryDescriptor,
-      reader: any LiveFirmwareInputReading
+      reader: any LiveFirmwareInputReading,
+      maxBytes: UInt64? = nil
     ) throws -> Data {
+      let limit = maxBytes ?? limits.maxFactoryMetadataFileBytes
       guard entry.sizeBytes > 0 else {
         throw PrivilegedFirmwareAcquisitionError.emptyInput(entry.name)
       }
-      guard entry.sizeBytes <= limits.maxFactoryMetadataFileBytes else {
+      guard entry.sizeBytes <= limit else {
         throw PrivilegedFirmwareAcquisitionError.byteLimitExceeded(
           category: .iscFactory,
           bytes: entry.sizeBytes,
-          limit: limits.maxFactoryMetadataFileBytes
+          limit: limit
         )
       }
       let bytes = try reader.readFactoryDataEntry(
         named: entry.name,
-        maxBytes: limits.maxFactoryMetadataFileBytes
+        maxBytes: limit
       )
       guard !bytes.isEmpty else {
         throw PrivilegedFirmwareAcquisitionError.emptyInput(entry.name)
       }
-      guard UInt64(bytes.count) <= limits.maxFactoryMetadataFileBytes else {
+      guard UInt64(bytes.count) <= limit else {
         throw PrivilegedFirmwareAcquisitionError.byteLimitExceeded(
           category: .iscFactory,
           bytes: UInt64(bytes.count),
-          limit: limits.maxFactoryMetadataFileBytes
+          limit: limit
         )
       }
       return bytes

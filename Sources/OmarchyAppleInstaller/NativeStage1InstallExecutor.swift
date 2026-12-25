@@ -20,8 +20,11 @@
     public let preExtractedNeoRadioFiles: [LiveCapturedFileSource]
     public let preExtractedStubWiFiFiles: [LiveCapturedFileSource]
     public let preExtractedAudioTuningFiles: [LiveCapturedFileSource]
+    public let preExtractedDisplayCalibrationFiles: [LiveCapturedFileSource]
+    public let preExtractedISPANEFile: LiveCapturedFileSource?
     public let skipInstalledSystemWiFiRead: Bool
     public let scratchParentDirectory: URL
+    public let onWarning: (@Sendable (String) -> Void)?
 
     public init(
       storeIdentifier: String,
@@ -30,8 +33,11 @@
       preExtractedNeoRadioFiles: [LiveCapturedFileSource],
       preExtractedStubWiFiFiles: [LiveCapturedFileSource],
       preExtractedAudioTuningFiles: [LiveCapturedFileSource] = [],
+      preExtractedDisplayCalibrationFiles: [LiveCapturedFileSource] = [],
+      preExtractedISPANEFile: LiveCapturedFileSource? = nil,
       skipInstalledSystemWiFiRead: Bool,
-      scratchParentDirectory: URL
+      scratchParentDirectory: URL,
+      onWarning: (@Sendable (String) -> Void)? = nil
     ) {
       self.storeIdentifier = storeIdentifier
       self.stubResult = stubResult
@@ -39,8 +45,11 @@
       self.preExtractedNeoRadioFiles = preExtractedNeoRadioFiles
       self.preExtractedStubWiFiFiles = preExtractedStubWiFiFiles
       self.preExtractedAudioTuningFiles = preExtractedAudioTuningFiles
+      self.preExtractedDisplayCalibrationFiles = preExtractedDisplayCalibrationFiles
+      self.preExtractedISPANEFile = preExtractedISPANEFile
       self.skipInstalledSystemWiFiRead = skipInstalledSystemWiFiRead
       self.scratchParentDirectory = scratchParentDirectory
+      self.onWarning = onWarning
     }
   }
 
@@ -67,6 +76,12 @@
     public let prepareAudioTuning:
       @Sendable (_ scratchParent: URL) async throws
         -> NativeAudioTuningInputs.PreparedAudioTuning
+    public let prepareDisplayCalibration:
+      @Sendable (_ stubSource: URL, _ machine: String, _ scratchParent: URL) async throws
+        -> NativeDisplayCalibrationInputs.PreparedDisplayCalibration
+    public let prepareISPANE:
+      @Sendable (_ stubSource: URL, _ machine: String, _ scratchParent: URL) async throws
+        -> NativeISPANEInputs.PreparedISPANE
     public let firmwareInputReaderFactory:
       @Sendable (NativeFirmwareReaderInput) -> any LiveFirmwareInputReading
     public let offlineFirmwareParser: any OfflineFirmwareParsing
@@ -130,6 +145,16 @@
           @Sendable (_ scratchParent: URL) async throws
             -> NativeAudioTuningInputs.PreparedAudioTuning
         )? = nil,
+      prepareDisplayCalibration:
+        (
+          @Sendable (_ stubSource: URL, _ machine: String, _ scratchParent: URL) async throws
+            -> NativeDisplayCalibrationInputs.PreparedDisplayCalibration
+        )? = nil,
+      prepareISPANE:
+        (
+          @Sendable (_ stubSource: URL, _ machine: String, _ scratchParent: URL) async throws
+            -> NativeISPANEInputs.PreparedISPANE
+        )? = nil,
       firmwareInputReaderFactory:
         (@Sendable (NativeFirmwareReaderInput) -> any LiveFirmwareInputReading)? = nil,
       offlineFirmwareParser: (any OfflineFirmwareParsing)? = nil,
@@ -167,6 +192,8 @@
         prepareNeo26B123Radio: prepareNeo26B123Radio,
         prepareStubWiFi: prepareStubWiFi,
         prepareAudioTuning: prepareAudioTuning,
+        prepareDisplayCalibration: prepareDisplayCalibration,
+        prepareISPANE: prepareISPANE,
         firmwareInputReaderFactory: firmwareInputReaderFactory,
         offlineFirmwareParser: offlineFirmwareParser,
         rawDeviceOpener: rawDeviceOpener,
@@ -222,6 +249,16 @@
         (
           @Sendable (_ scratchParent: URL) async throws
             -> NativeAudioTuningInputs.PreparedAudioTuning
+        )? = nil,
+      prepareDisplayCalibration:
+        (
+          @Sendable (_ stubSource: URL, _ machine: String, _ scratchParent: URL) async throws
+            -> NativeDisplayCalibrationInputs.PreparedDisplayCalibration
+        )? = nil,
+      prepareISPANE:
+        (
+          @Sendable (_ stubSource: URL, _ machine: String, _ scratchParent: URL) async throws
+            -> NativeISPANEInputs.PreparedISPANE
         )? = nil,
       firmwareInputReaderFactory:
         (@Sendable (NativeFirmwareReaderInput) -> any LiveFirmwareInputReading)? = nil,
@@ -300,6 +337,24 @@
         ?? { scratchParent in
           try await NativeAudioTuningInputs.prepareLive(scratchParent: scratchParent)
         }
+      self.prepareDisplayCalibration =
+        prepareDisplayCalibration
+        ?? { stubSource, machine, scratchParent in
+          try await NativeDisplayCalibrationInputs.prepareLive(
+            stubSource: stubSource,
+            machine: machine,
+            scratchParent: scratchParent
+          )
+        }
+      self.prepareISPANE =
+        prepareISPANE
+        ?? { stubSource, machine, scratchParent in
+          try await NativeISPANEInputs.prepareLive(
+            stubSource: stubSource,
+            machine: machine,
+            scratchParent: scratchParent
+          )
+        }
       self.firmwareInputReaderFactory =
         firmwareInputReaderFactory
         ?? { input in
@@ -311,6 +366,11 @@
             preExtractedNeoRadioFiles: input.preExtractedNeoRadioFiles,
             preExtractedStubWiFiFiles: input.preExtractedStubWiFiFiles,
             preExtractedAudioTuningFiles: input.preExtractedAudioTuningFiles,
+            preExtractedDisplayCalibrationFiles: input.preExtractedDisplayCalibrationFiles,
+            preExtractedISPANEFile: input.preExtractedISPANEFile,
+            restoreBundleURL: input.stubResult.restoreBundleURL,
+            selectedIdentity: input.stubResult.selectedIdentity,
+            onWarning: input.onWarning,
             skipInstalledSystemWiFiRead: input.skipInstalledSystemWiFiRead,
             scratchParentDirectory: input.scratchParentDirectory
           )
@@ -1671,11 +1731,46 @@
         let audioTuningPrep = try await dependencies.prepareAudioTuning(scratchDirectory)
         let audioSeconds = Date().timeIntervalSince(audioStart)
 
+        let fwMachine =
+          hostFirmware.deviceClass.hasSuffix("ap")
+          ? String(hostFirmware.deviceClass.dropLast(2))
+          : hostFirmware.deviceClass
+        let displayStart = Date()
+        let displayCalPrep = try await dependencies.prepareDisplayCalibration(
+          preflight.selectedIPSWURL,
+          fwMachine,
+          scratchDirectory
+        )
+        let displaySeconds = Date().timeIntervalSince(displayStart)
+
+        let ispStart = Date()
+        let ispANEPrep = try await dependencies.prepareISPANE(
+          preflight.selectedIPSWURL,
+          fwMachine,
+          scratchDirectory
+        )
+        let ispSeconds = Date().timeIntervalSince(ispStart)
+
         let firmwareHostMeta = try buildFirmwareHostMetadata(
           hostFirmware: hostFirmware,
           fullMetadata: fullMetadata
         )
         let fwRequest = FirmwareAcquisitionRequest.standard(for: firmwareHostMeta)
+        final class WarningCollector: @unchecked Sendable {
+          private let lock = NSLock()
+          private var items: [String] = []
+          func append(_ warning: String) {
+            lock.lock()
+            items.append(warning)
+            lock.unlock()
+          }
+          func snapshot() -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return items
+          }
+        }
+        let acquisitionWarnings = WarningCollector()
         let fwReader = dependencies.firmwareInputReaderFactory(
           NativeFirmwareReaderInput(
             storeIdentifier: request.storeIdentifier,
@@ -1684,8 +1779,11 @@
             preExtractedNeoRadioFiles: neoRadioFiles,
             preExtractedStubWiFiFiles: stubWiFiFiles,
             preExtractedAudioTuningFiles: audioTuningPrep.files,
+            preExtractedDisplayCalibrationFiles: displayCalPrep.files,
+            preExtractedISPANEFile: ispANEPrep.file,
             skipInstalledSystemWiFiRead: skipHostWiFiRead,
-            scratchParentDirectory: scratchDirectory
+            scratchParentDirectory: scratchDirectory,
+            onWarning: { acquisitionWarnings.append($0) }
           )
         )
         let acqParent = scratchDirectory.appendingPathComponent("fw-acq", isDirectory: true)
@@ -1755,8 +1853,71 @@
             ]
           )
         }
+        if !displayCalPrep.files.isEmpty {
+          var displayFields: [String: String] = [
+            "display_calibration_files": String(displayCalPrep.files.count)
+          ]
+          if let provenance = displayCalPrep.provenance {
+            displayFields["display_calibration_source"] = provenance
+          }
+          journal.recordPerformance(
+            phase: "display_calibration_firmware",
+            seconds: displaySeconds,
+            outcome: "completed",
+            extraFields: displayFields
+          )
+        } else if let reason = displayCalPrep.skippedReason {
+          let warning = "Display calibration tables were not collected (\(reason))."
+          installerLogNotes.append(warning)
+          journal.recordPerformance(
+            phase: "display_calibration_firmware",
+            seconds: displaySeconds,
+            outcome: "completed",
+            extraFields: [
+              "warning_code": "display_calibration_skipped",
+              "warning": warning,
+            ]
+          )
+        }
+        if ispANEPrep.file != nil {
+          var ispFields: [String: String] = ["isp_ane_files": "1"]
+          if let provenance = ispANEPrep.provenance {
+            ispFields["isp_ane_source"] = provenance
+          }
+          journal.recordPerformance(
+            phase: "isp_ane_firmware",
+            seconds: ispSeconds,
+            outcome: "completed",
+            extraFields: ispFields
+          )
+        } else if let reason = ispANEPrep.skippedReason {
+          let warning = "Camera ANE networks were not collected (\(reason))."
+          installerLogNotes.append(warning)
+          journal.recordPerformance(
+            phase: "isp_ane_firmware",
+            seconds: ispSeconds,
+            outcome: "completed",
+            extraFields: [
+              "warning_code": "isp_ane_skipped",
+              "warning": warning,
+            ]
+          )
+        }
         let firmwareSeconds = Date().timeIntervalSince(firmwareStart)
+        for warning in acquisitionWarnings.snapshot() {
+          installerLogNotes.append(warning)
+          journal.recordPerformance(
+            phase: "firmware_extract",
+            seconds: firmwareSeconds,
+            outcome: "completed",
+            extraFields: [
+              "warning_code": "firmware_input_skipped",
+              "warning": warning,
+            ]
+          )
+        }
         for warning in parsedFirmware.warnings {
+          installerLogNotes.append(warning.message)
           journal.recordPerformance(
             phase: "firmware_extract",
             seconds: firmwareSeconds,
