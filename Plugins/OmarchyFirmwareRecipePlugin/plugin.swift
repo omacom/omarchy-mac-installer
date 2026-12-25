@@ -22,6 +22,16 @@ struct OmarchyFirmwareRecipePlugin: BuildToolPlugin {
     let radioOutput = context.pluginWorkDirectoryURL.appending(
       component: "EmbeddedRadioFirmwareRecipes.swift")
 
+    let speakerDir = resources.appending(component: "speaker-tuning")
+    let speakerIndex = speakerDir.appending(component: "index.json")
+    let speakerRecipes = try FileManager.default.contentsOfDirectory(
+      at: speakerDir, includingPropertiesForKeys: nil
+    )
+    .filter { $0.pathExtension == "json" && $0.lastPathComponent != "index.json" }
+    .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    let speakerOutput = context.pluginWorkDirectoryURL.appending(
+      component: "EmbeddedSpeakerTuningRecipes.swift")
+
     return [
       .buildCommand(
         displayName: "Embedding sealed Neo 26B123 firmware recipe",
@@ -44,6 +54,17 @@ struct OmarchyFirmwareRecipePlugin: BuildToolPlugin {
         ] + radioRecipes.map { $0.path(percentEncoded: false) },
         inputFiles: [radioIndex] + radioRecipes,
         outputFiles: [radioOutput]
+      ),
+      .buildCommand(
+        displayName: "Embedding sealed speaker tuning restore image recipes",
+        executable: generator,
+        arguments: [
+          "speaker-tuning",
+          speakerIndex.path(percentEncoded: false),
+          speakerOutput.path(percentEncoded: false),
+        ] + speakerRecipes.map { $0.path(percentEncoded: false) },
+        inputFiles: [speakerIndex] + speakerRecipes,
+        outputFiles: [speakerOutput]
       ),
     ]
   }

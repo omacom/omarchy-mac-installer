@@ -101,15 +101,18 @@
     public let fudFirmwareFiles: [LiveCapturedFileSource]
     public let kernelcache: LiveCapturedFileSource?
     public let pinnedRadio25G83Files: [LiveCapturedFileSource]
+    public let audioTuningFiles: [LiveCapturedFileSource]
 
     public init(
       fudFirmwareFiles: [LiveCapturedFileSource] = [],
       kernelcache: LiveCapturedFileSource? = nil,
-      pinnedRadio25G83Files: [LiveCapturedFileSource] = []
+      pinnedRadio25G83Files: [LiveCapturedFileSource] = [],
+      audioTuningFiles: [LiveCapturedFileSource] = []
     ) {
       self.fudFirmwareFiles = fudFirmwareFiles
       self.kernelcache = kernelcache
       self.pinnedRadio25G83Files = pinnedRadio25G83Files
+      self.audioTuningFiles = audioTuningFiles
     }
   }
 
@@ -683,10 +686,21 @@
         liveIPSW.pinnedRadio25G83Files,
         writer: &writer
       )
+      let audioTuningFiles = try captureSources(
+        liveIPSW.audioTuningFiles,
+        prefix: "ipsw_inputs/audio_tuning",
+        category: .ipswInput,
+        section: "ipsw_inputs.audio_tuning_files",
+        writer: &writer,
+        allowPredicate: {
+          FirmwareAcquisitionManifest.isAllowlistedAudioTuningRelativePath($0)
+        }
+      )
       let ipswSection = IPSWInputsCaptureSection(
         fudFirmwareFiles: fudFiles,
         kernelcache: kernelcacheFile,
-        pinnedRadio25G83Files: radio25G83Files
+        pinnedRadio25G83Files: radio25G83Files,
+        audioTuningFiles: audioTuningFiles
       )
 
       // 5. Installed-system Wi-Fi fallback tree (strictly read-only source volume)

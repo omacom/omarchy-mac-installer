@@ -518,21 +518,25 @@
     public let fudFirmwareFiles: [FirmwareCapturedFile]
     public let kernelcache: FirmwareCapturedFile?
     public let pinnedRadio25G83Files: [FirmwareCapturedFile]
+    public let audioTuningFiles: [FirmwareCapturedFile]
 
     enum CodingKeys: String, CaseIterable, CodingKey {
       case fudFirmwareFiles = "fud_firmware_files"
       case kernelcache = "kernelcache"
       case pinnedRadio25G83Files = "pinned_radio_25g83_files"
+      case audioTuningFiles = "audio_tuning_files"
     }
 
     public init(
       fudFirmwareFiles: [FirmwareCapturedFile] = [],
       kernelcache: FirmwareCapturedFile? = nil,
-      pinnedRadio25G83Files: [FirmwareCapturedFile] = []
+      pinnedRadio25G83Files: [FirmwareCapturedFile] = [],
+      audioTuningFiles: [FirmwareCapturedFile] = []
     ) {
       self.fudFirmwareFiles = fudFirmwareFiles
       self.kernelcache = kernelcache
       self.pinnedRadio25G83Files = pinnedRadio25G83Files
+      self.audioTuningFiles = audioTuningFiles
     }
 
     public init(from decoder: any Decoder) throws {
@@ -556,12 +560,30 @@
         [FirmwareCapturedFile].self,
         forKey: .pinnedRadio25G83Files
       )
+      audioTuningFiles =
+        try StrictJSONKeyValidator.decodeOptionalNoNull(
+          [FirmwareCapturedFile].self,
+          from: container,
+          forKey: .audioTuningFiles,
+          context: "ipsw_inputs"
+        ) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(fudFirmwareFiles, forKey: .fudFirmwareFiles)
+      try container.encodeIfPresent(kernelcache, forKey: .kernelcache)
+      try container.encode(pinnedRadio25G83Files, forKey: .pinnedRadio25G83Files)
+      if !audioTuningFiles.isEmpty {
+        try container.encode(audioTuningFiles, forKey: .audioTuningFiles)
+      }
     }
 
     public var allFiles: [FirmwareCapturedFile] {
       var list = fudFirmwareFiles
       if let kernelcache { list.append(kernelcache) }
       list.append(contentsOf: pinnedRadio25G83Files)
+      list.append(contentsOf: audioTuningFiles)
       return list
     }
   }
@@ -1327,6 +1349,51 @@
         try record(file, expectedCategory: .ipswInput)
       }
 
+      if !ipswInputs.audioTuningFiles.isEmpty {
+        guard ipswInputs.audioTuningFiles.count <= NativeAudioTuningInputs.maximumFiles else {
+          throw FirmwareAcquisitionManifestError.fileCountExceeded(
+            count: ipswInputs.audioTuningFiles.count,
+            limit: NativeAudioTuningInputs.maximumFiles
+          )
+        }
+        var audioBytes: UInt64 = 0
+        var audioPaths = Set<String>()
+        for file in ipswInputs.audioTuningFiles {
+          guard Self.isAllowlistedAudioTuningRelativePath(file.relativePath) else {
+            throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+              section: "ipsw_inputs.audio_tuning_files",
+              path: file.relativePath
+            )
+          }
+          let (sum, overflow) = audioBytes.addingReportingOverflow(file.sizeBytes)
+          if overflow || sum > UInt64(NativeAudioTuningInputs.maximumBytes) {
+            throw FirmwareAcquisitionManifestError.categoryByteLimitExceeded(
+              category: .ipswInput,
+              bytes: overflow ? UInt64.max : sum,
+              limit: UInt64(NativeAudioTuningInputs.maximumBytes)
+            )
+          }
+          audioBytes = sum
+          audioPaths.insert(file.relativePath)
+          try record(file, expectedCategory: .ipswInput)
+        }
+        let requiredAudio: Set<String> = [
+          "ipsw_inputs/audio_tuning/\(NativeAudioTuningInputs.manifestName)",
+          "ipsw_inputs/audio_tuning/\(NativeLSM2Lattice.bundleName)",
+          "ipsw_inputs/audio_tuning/\(NativeAudioTuningInputs.databaseName)",
+        ]
+        guard requiredAudio.isSubset(of: audioPaths),
+          audioPaths.contains(where: {
+            $0.hasPrefix("ipsw_inputs/audio_tuning/Config/AID") && $0.hasSuffix(".plist")
+          })
+        else {
+          throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+            section: "ipsw_inputs.audio_tuning_files",
+            path: requiredAudio.subtracting(audioPaths).sorted().first ?? "Config/AID*.plist"
+          )
+        }
+      }
+
       // 5. installedSystemWiFi
       for file in installedSystemWiFi.files {
         guard Self.isAllowlistedWiFiRelativePath(file.relativePath) else {
@@ -2035,6 +2102,21 @@
         return false
       }
       return true
+    }
+
+    public static func isAllowlistedAudioTuningRelativePath(_ relativePath: String) -> Bool {
+      let prefix = "ipsw_inputs/audio_tuning/"
+      guard relativePath.hasPrefix(prefix),
+        (try? validateRelativeBundlePath(
+          relativePath,
+          requiredPrefix: FirmwareCaptureCategory.ipswInput.directoryPrefix
+        )) != nil,
+        !isForbiddenKeyPath(relativePath)
+      else {
+        return false
+      }
+      let subpath = String(relativePath.dropFirst(prefix.count))
+      return NativeAudioTuningInputs.admittedBundlePath(subpath)
     }
 
     public static func isLowercaseSHA256Hex(_ value: String) -> Bool {
