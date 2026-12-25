@@ -19,8 +19,29 @@
     public let fudFirmwareDirectory: URL
     public let preExtractedNeoRadioFiles: [LiveCapturedFileSource]
     public let preExtractedStubWiFiFiles: [LiveCapturedFileSource]
+    public let preExtractedAudioTuningFiles: [LiveCapturedFileSource]
     public let skipInstalledSystemWiFiRead: Bool
     public let scratchParentDirectory: URL
+
+    public init(
+      storeIdentifier: String,
+      stubResult: AppleStubBuildResult,
+      fudFirmwareDirectory: URL,
+      preExtractedNeoRadioFiles: [LiveCapturedFileSource],
+      preExtractedStubWiFiFiles: [LiveCapturedFileSource],
+      preExtractedAudioTuningFiles: [LiveCapturedFileSource] = [],
+      skipInstalledSystemWiFiRead: Bool,
+      scratchParentDirectory: URL
+    ) {
+      self.storeIdentifier = storeIdentifier
+      self.stubResult = stubResult
+      self.fudFirmwareDirectory = fudFirmwareDirectory
+      self.preExtractedNeoRadioFiles = preExtractedNeoRadioFiles
+      self.preExtractedStubWiFiFiles = preExtractedStubWiFiFiles
+      self.preExtractedAudioTuningFiles = preExtractedAudioTuningFiles
+      self.skipInstalledSystemWiFiRead = skipInstalledSystemWiFiRead
+      self.scratchParentDirectory = scratchParentDirectory
+    }
   }
 
   /// Injectable production dependencies for `NativeStage1InstallExecutor`.
@@ -43,6 +64,9 @@
     public let prepareStubWiFi:
       @Sendable (_ source: URL, _ machine: String, _ board: String?, _ scratchParent: URL)
         async throws -> NativeSystemWiFiFirmware.ExtractedBoardWiFi?
+    public let prepareAudioTuning:
+      @Sendable (_ scratchParent: URL) async throws
+        -> NativeAudioTuningInputs.PreparedAudioTuning
     public let firmwareInputReaderFactory:
       @Sendable (NativeFirmwareReaderInput) -> any LiveFirmwareInputReading
     public let offlineFirmwareParser: any OfflineFirmwareParsing
@@ -101,6 +125,11 @@
           @Sendable (_ source: URL, _ machine: String, _ board: String?, _ scratchParent: URL)
             async throws -> NativeSystemWiFiFirmware.ExtractedBoardWiFi?
         )? = nil,
+      prepareAudioTuning:
+        (
+          @Sendable (_ scratchParent: URL) async throws
+            -> NativeAudioTuningInputs.PreparedAudioTuning
+        )? = nil,
       firmwareInputReaderFactory:
         (@Sendable (NativeFirmwareReaderInput) -> any LiveFirmwareInputReading)? = nil,
       offlineFirmwareParser: (any OfflineFirmwareParsing)? = nil,
@@ -137,6 +166,7 @@
         prepareNeo25G83Radio: prepareNeo25G83Radio,
         prepareNeo26B123Radio: prepareNeo26B123Radio,
         prepareStubWiFi: prepareStubWiFi,
+        prepareAudioTuning: prepareAudioTuning,
         firmwareInputReaderFactory: firmwareInputReaderFactory,
         offlineFirmwareParser: offlineFirmwareParser,
         rawDeviceOpener: rawDeviceOpener,
@@ -187,6 +217,11 @@
         (
           @Sendable (_ source: URL, _ machine: String, _ board: String?, _ scratchParent: URL)
             async throws -> NativeSystemWiFiFirmware.ExtractedBoardWiFi?
+        )? = nil,
+      prepareAudioTuning:
+        (
+          @Sendable (_ scratchParent: URL) async throws
+            -> NativeAudioTuningInputs.PreparedAudioTuning
         )? = nil,
       firmwareInputReaderFactory:
         (@Sendable (NativeFirmwareReaderInput) -> any LiveFirmwareInputReading)? = nil,
@@ -260,6 +295,11 @@
             scratchParent: scratchParent
           )
         }
+      self.prepareAudioTuning =
+        prepareAudioTuning
+        ?? { scratchParent in
+          try await NativeAudioTuningInputs.prepareLive(scratchParent: scratchParent)
+        }
       self.firmwareInputReaderFactory =
         firmwareInputReaderFactory
         ?? { input in
@@ -270,6 +310,7 @@
             kernelcacheURL: input.stubResult.kernelcacheURL,
             preExtractedNeoRadioFiles: input.preExtractedNeoRadioFiles,
             preExtractedStubWiFiFiles: input.preExtractedStubWiFiFiles,
+            preExtractedAudioTuningFiles: input.preExtractedAudioTuningFiles,
             skipInstalledSystemWiFiRead: input.skipInstalledSystemWiFiRead,
             scratchParentDirectory: input.scratchParentDirectory
           )
@@ -335,6 +376,8 @@
           authorization,
           for: .liveInstallExecution(targetGroupUUID: nil)
         )
+      } catch is CancellationError {
+        throw CancellationError()
       } catch OwnerIdentityError.credentialsRejected {
         throw ClosedEngineHelperError.invalidMachineOwnerCredentials
       }
@@ -520,6 +563,8 @@
           journal: journal,
           lastRollbackOutcome: &lastRollbackOutcome
         )
+      } catch is CancellationError {
+        throw CancellationError()
       } catch OwnerIdentityError.credentialsRejected {
         throw ClosedEngineHelperError.invalidMachineOwnerCredentials
       } catch let helperError as ClosedEngineHelperError {
@@ -1622,6 +1667,10 @@
           }
         }
 
+        let audioStart = Date()
+        let audioTuningPrep = try await dependencies.prepareAudioTuning(scratchDirectory)
+        let audioSeconds = Date().timeIntervalSince(audioStart)
+
         let firmwareHostMeta = try buildFirmwareHostMetadata(
           hostFirmware: hostFirmware,
           fullMetadata: fullMetadata
@@ -1634,6 +1683,7 @@
             fudFirmwareDirectory: fudDir,
             preExtractedNeoRadioFiles: neoRadioFiles,
             preExtractedStubWiFiFiles: stubWiFiFiles,
+            preExtractedAudioTuningFiles: audioTuningPrep.files,
             skipInstalledSystemWiFiRead: skipHostWiFiRead,
             scratchParentDirectory: scratchDirectory
           )
@@ -1676,6 +1726,33 @@
             seconds: pendingWiFiProvenance.seconds,
             outcome: "completed",
             extraFields: fields
+          )
+        }
+        var installerLogNotes: [String] = []
+        if !audioTuningPrep.files.isEmpty {
+          var audioFields: [String: String] = [
+            "audio_tuning_files": String(audioTuningPrep.files.count)
+          ]
+          if let provenance = audioTuningPrep.provenance {
+            audioFields["audio_tuning_source"] = provenance
+          }
+          journal.recordPerformance(
+            phase: "audio_tuning_firmware",
+            seconds: audioSeconds,
+            outcome: "completed",
+            extraFields: audioFields
+          )
+        } else if let reason = audioTuningPrep.skippedReason {
+          let warning = NativeAudioTuningInputs.summaryWarning(reason: reason)
+          installerLogNotes.append(warning)
+          journal.recordPerformance(
+            phase: "audio_tuning_firmware",
+            seconds: audioSeconds,
+            outcome: "completed",
+            extraFields: [
+              "warning_code": "speaker_tuning_skipped",
+              "warning": warning,
+            ]
           )
         }
         let firmwareSeconds = Date().timeIntervalSince(firmwareStart)
@@ -1752,6 +1829,7 @@
         ]
         _ = try InstallerRemovalLogWriter.write(
           partitions: removalLogEntries,
+          notes: installerLogNotes,
           underESPRoot: espMountURL,
           fsyncFile: dependencies.fsyncFile
         )
@@ -1812,7 +1890,7 @@
         // Refresh `asahi/installer.log` after Recovery staging (`omarchy_asahi.py:2345-2359`).
         _ = try InstallerRemovalLogWriter.write(
           partitions: removalLogEntries,
-          notes: ["Recovery staged cleanly."],
+          notes: ["Recovery staged cleanly."] + installerLogNotes,
           underESPRoot: espMountURL,
           fsyncFile: dependencies.fsyncFile
         )

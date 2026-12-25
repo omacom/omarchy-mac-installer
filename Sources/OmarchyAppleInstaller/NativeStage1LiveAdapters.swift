@@ -224,6 +224,7 @@
     private let kernelcacheURL: URL?
     private let preExtractedNeoRadioFiles: [LiveCapturedFileSource]
     private let preExtractedStubWiFiFiles: [LiveCapturedFileSource]
+    private let preExtractedAudioTuningFiles: [LiveCapturedFileSource]
     private let skipInstalledSystemWiFiRead: Bool
     private let scratchParentDirectory: URL
     private let factoryDataCachePath: String
@@ -238,6 +239,7 @@
       kernelcacheURL: URL?,
       preExtractedNeoRadioFiles: [LiveCapturedFileSource] = [],
       preExtractedStubWiFiFiles: [LiveCapturedFileSource] = [],
+      preExtractedAudioTuningFiles: [LiveCapturedFileSource] = [],
       skipInstalledSystemWiFiRead: Bool = false,
       scratchParentDirectory: URL,
       factoryDataCachePath: String = LiveHostFirmwareInputReader.defaultFactoryDataCachePath,
@@ -251,6 +253,7 @@
       self.kernelcacheURL = kernelcacheURL
       self.preExtractedNeoRadioFiles = preExtractedNeoRadioFiles
       self.preExtractedStubWiFiFiles = preExtractedStubWiFiFiles
+      self.preExtractedAudioTuningFiles = preExtractedAudioTuningFiles
       self.skipInstalledSystemWiFiRead = skipInstalledSystemWiFiRead
       self.scratchParentDirectory = scratchParentDirectory
       self.factoryDataCachePath = factoryDataCachePath
@@ -797,7 +800,8 @@
       return LiveIPSWInputTree(
         fudFirmwareFiles: fudFiles,
         kernelcache: kernelcache,
-        pinnedRadio25G83Files: preExtractedNeoRadioFiles
+        pinnedRadio25G83Files: preExtractedNeoRadioFiles,
+        audioTuningFiles: preExtractedAudioTuningFiles
       )
     }
 
