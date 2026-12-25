@@ -210,15 +210,33 @@ class LiveChannelReleaseTests(unittest.TestCase):
             )
             self.assertIn("channel_current=stable v4.6.3", out_s4)
 
+        # Populated Schema 4 catalog without `channel` is accepted; populated Schema 5 without `channel` is refused.
+        pop_rev = "omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"
+        pop_s4_no_channel = {
+            "schemaVersion": 4,
+            "sequence": 1700000001,
+            "issuedAt": "2026-12-24T00:00:00Z",
+            "models": [{"deviceIdentifier": "apple,j314s", "status": "enabled", "evidenceRevision": pop_rev}],
+        }
+        with unittest.mock.patch.object(catalog, "catalog_host", return_value=FakeHost(b"{}")), \
+                unittest.mock.patch.object(catalog, "read_trust_root", return_value=b"k" * 32), \
+                unittest.mock.patch.object(catalog, "verify_envelope", return_value=pop_s4_no_channel):
+            self.assertEqual(
+                reconcile.catalog_evidence_revision("stable", "github-release", catalog.DEFAULT_TRUST_ROOT),
+                pop_rev,
+            )
+
         # Every malformed existing catalog (including empty catalogs with missing/invalid timestamps,
-        # Schema 5 empty catalogs omitting channel, or wrong declared channels) MUST refuse
+        # Schema 5 catalogs omitting channel, or wrong declared channels) MUST refuse
         # rather than returning None or looking up-to-date.
         missing_issued_at = {k: v for k, v in valid_empty_doc.items() if k != "issuedAt"}
         schema5_missing_channel = {**publish_channels_empty, "schemaVersion": 5}
+        pop_s5_missing_channel = {**pop_s4_no_channel, "schemaVersion": 5}
         schema4_wrong_channel = {**publish_channels_empty, "channel": "rc"}
         for label, bad_doc in (
             ("malformed empty models", {"channel": "stable", "models": []}),
             ("empty schema 5 missing channel", schema5_missing_channel),
+            ("populated schema 5 missing channel", pop_s5_missing_channel),
             ("empty schema 4 wrong channel", schema4_wrong_channel),
             ("empty missing issuedAt", missing_issued_at),
             ("empty invalid issuedAt format", {**valid_empty_doc, "issuedAt": "not-a-timestamp"}),

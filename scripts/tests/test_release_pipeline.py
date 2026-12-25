@@ -430,7 +430,9 @@ class Lanes(unittest.TestCase):
         self.assertEqual(acc_text.count("overwrite: true"), 2)
         self.assertIn("overwrite: true", text(WORKFLOWS / "mac-catalog.yml"))
         self.assertEqual(text(WORKFLOWS / "mac-catalog-sign.yml").count("overwrite: true"), 2)
-        self.assertIn("overwrite: true", text(WORKFLOWS / "mac-image.yml"))
+        img_jobs = jobs(WORKFLOWS / "mac-image.yml")
+        self.assertIn("overwrite: true", img_jobs["recovery-cache"])
+        self.assertIn("overwrite: true", img_jobs["build"])
 
         # mac-catalog.yml must use workflow_ref (not github.event_name == 'workflow_call',
         # which stays 'workflow_dispatch' when invoked from mac-release-pipeline.yml)
