@@ -104,7 +104,8 @@ jobs:
     name: Plan
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     outputs:
       lane: ${{ steps.plan.outputs.lane }}
       release-tag: ${{ steps.plan.outputs.release-tag }}
@@ -173,6 +174,17 @@ jobs:
             echo "mac-revision=$MAC_REVISION"
           } | tee -a "$GITHUB_OUTPUT"
           echo "dry_run=$DRY_RUN ref=$GITHUB_REF event=$EVENT"
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: inputs.dry-run == false
+        with:
+          persist-credentials: false
+
+      - name: Check that the pinned engine and app are mirrored
+        if: inputs.dry-run == false
+        run: |
+          set -euo pipefail
+          python3 -I scripts/catalog_release.py check-mirrored --config "${PIPELINE_CONFIG:-.github/mac-release-pipeline.json}" --wait-seconds 240
 
   build:
     name: Build
