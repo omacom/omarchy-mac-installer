@@ -113,6 +113,7 @@ class Triggers(unittest.TestCase):
         "mac-image.yml": {"workflow_call", "workflow_dispatch"},
         "recovery-image.yml": {"workflow_dispatch"},
         "recovery-app.yml": {"workflow_call"},
+        "recovery-app-publish.yml": {"push", "workflow_dispatch"},
         "mac-upload.yml": {"workflow_call", "workflow_dispatch"},
         "mac-catalog.yml": {"workflow_call", "workflow_dispatch"},
         "edge-dispatch.yml": {"repository_dispatch"},
@@ -575,8 +576,8 @@ class Secrets(unittest.TestCase):
 
 class Hardening(unittest.TestCase):
     PIPELINE_FILES = ("mac-release-pipeline.yml", "mac-acceptance.yml", "mac-image.yml", "recovery-app.yml",
-                      "mac-upload.yml", "mac-catalog.yml", "edge-dispatch.yml", "release-dispatch.yml",
-                      "mac-mirror.yml", "mirror-dispatch.yml")
+                      "recovery-app-publish.yml", "mac-upload.yml", "mac-catalog.yml", "edge-dispatch.yml",
+                      "release-dispatch.yml", "mac-mirror.yml", "mirror-dispatch.yml")
 
     def test_every_action_is_pinned_to_a_commit(self):
         for workflow in sorted(WORKFLOWS.glob("*.yml")):
@@ -1009,17 +1010,118 @@ class NativeRecovery(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_the_image_job_waits_for_the_recovery_app(self):
-        self.assertEqual(list(self.jobs), ["check", "recovery", "build", "attest"])
-        self.assertEqual(field(self.jobs["recovery"], "needs"), "check")
-        self.assertEqual(condition(self.jobs["check"]), condition(self.jobs["build"]))
+        self.assertEqual(list(self.jobs), ["check", "recovery-cache", "recovery", "build", "attest"])
+        self.assertEqual(field(self.jobs["recovery-cache"], "needs"), "check")
+        self.assertEqual(condition(self.jobs["check"]), condition(self.jobs["recovery-cache"]))
+        self.assertEqual(field(self.jobs["recovery"], "needs"), "[check, recovery-cache]")
         self.assertEqual(field(self.jobs["recovery"], "uses"), "./.github/workflows/recovery-app.yml")
-        self.assertEqual(field(self.jobs["build"], "needs"), "recovery")
-        self.assertIn("RECOVERY_SHA256: ${{ needs.recovery.outputs.manifest-sha256 }}", self.jobs["build"])
-        self.assertIn("name: ${{ needs.recovery.outputs.artifact }}", self.jobs["build"])
+        self.assertEqual(field(self.jobs["build"], "needs"), "[check, recovery-cache, recovery]")
+        self.assertIn("needs.recovery-cache.result == 'success' && needs.recovery-cache.outputs.hit == 'true' && needs.recovery-cache.outputs.manifest-sha256 || needs.recovery.outputs.manifest-sha256",
+                      self.jobs["build"])
+        self.assertIn("needs.recovery-cache.result == 'success' && needs.recovery-cache.outputs.hit == 'true' && needs.recovery-cache.outputs.artifact || needs.recovery.outputs.artifact",
+                      self.jobs["build"])
         # Nothing builds for a run that builds no image, and no pull request starts either.
-        self.assertEqual(condition(self.jobs["recovery"]), condition(self.jobs["build"]))
-        self.assertIn("github.ref == 'refs/heads/main'", condition(self.jobs["recovery"]))
+        for name in ("recovery-cache", "recovery", "build"):
+            cond = condition(self.jobs[name])
+            self.assertIn("github.repository == 'omacom/omarchy-mac-installer'", cond)
+            self.assertIn("github.ref == 'refs/heads/main'", cond)
+            self.assertIn("github.event_name != 'pull_request'", cond)
+            self.assertIn("github.event_name != 'pull_request_target'", cond)
+        self.assertIn("(needs.recovery-cache.result != 'success' || needs.recovery-cache.outputs.hit != 'true')",
+                      condition(self.jobs["recovery"]))
+        self.assertIn("needs.check.result == 'success'", condition(self.jobs["build"]))
+        self.assertIn("((needs.recovery-cache.result == 'success' && needs.recovery-cache.outputs.hit == 'true') || needs.recovery.result == 'success')",
+                      condition(self.jobs["build"]))
+        # Attest job must run on both cache hit (recovery skipped) and cache failure (fallback succeeded).
+        attest_cond = condition(self.jobs["attest"])
+        self.assertIn("!cancelled() && needs.build.result == 'success'", attest_cond)
+        self.assertRegex(self.jobs["recovery-cache"], r"(?m)^    permissions:\n      contents: read\n      attestations: read$")
+        self.assertIn("hit: ${{ steps.lookup.outputs.hit == 'true' && steps.upload.outcome == 'success' }}",
+                      self.jobs["recovery-cache"])
+        self.assertIn("continue-on-error: true", self.jobs["recovery-cache"])
         self.assertRegex(self.jobs["recovery"], r"(?m)^    permissions:\n      contents: read$")
+        cache_script = step_script(IMAGE, "Download and verify pre-built Recovery app")
+        self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/recovery-app-publish.yml"', cache_script)
+        self.assertIn("--source-ref refs/heads/main --deny-self-hosted-runners", cache_script)
+        self.assertIn('grep -Fxq "recovery_input_key=$key"', cache_script)
+        self.assertIn('image-builder/builder/recovery_app.py "$work/unpacked" --sha256 "$digest"', cache_script)
+
+    def test_recovery_app_publish_attests_and_publishes_on_main_without_secrets(self):
+        publish_wf = WORKFLOWS / "recovery-app-publish.yml"
+        body = text(publish_wf)
+        self.assertIn("\npermissions: {}\n", body)
+        self.assertNotIn("secrets.", "\n".join(lines(publish_wf)))
+        self.assertIn("scripts/stage1-execute-window.json", body)
+        wf_jobs = jobs(publish_wf)
+        self.assertEqual(list(wf_jobs), ["check", "build", "publish"])
+        self.assertEqual(field(wf_jobs["build"], "uses"), "./.github/workflows/recovery-app.yml")
+        self.assertEqual(field(wf_jobs["publish"], "environment"), "publish")
+        self.assertRegex(wf_jobs["check"], r"(?m)^    permissions:\n      contents: read\n      attestations: read # [^\n]*$")
+        self.assertRegex(wf_jobs["build"], r"(?m)^    permissions:\n      contents: read$")
+        self.assertIn("contents: write", wf_jobs["publish"])
+        self.assertIn("id-token: write", wf_jobs["publish"])
+        self.assertIn("attestations: write", wf_jobs["publish"])
+        self.assertIn("--target main", wf_jobs["publish"])
+        for job_name in ("check", "build", "publish"):
+            self.assertIn("github.ref == 'refs/heads/main'", condition(wf_jobs[job_name]))
+        self.assertIn("uses: actions/attest-build-provenance@", wf_jobs["publish"])
+        self.assertIn("subject-path: ${{ runner.temp }}/native-recovery/native-recovery.tar", wf_jobs["publish"])
+        self.assertIn("subject-path: ${{ runner.temp }}/native-recovery/source.txt", wf_jobs["publish"])
+        check_script = step_script(publish_wf, "Check existing prerelease")
+        self.assertIn('image-builder/builder/recovery_app.py "$work/unpacked" --sha256 "$digest"', check_script)
+        # Execute Publish immutable prerelease against complete vs incomplete/draft existing release.
+        pub_script = step_script(publish_wf, "Publish immutable prerelease")
+        for existing_json, expect_rc in (
+            ('{"tag_name":"recovery-0123456789abcdef","draft":false,"assets":[{"name":"native-recovery.tar","state":"uploaded"},{"name":"source.txt","state":"uploaded"}]}', 0),
+            ('{"tag_name":"recovery-0123456789abcdef","draft":false,"assets":[{"name":"native-recovery.tar","state":"uploaded"}]}', 1),
+            ('{"tag_name":"recovery-0123456789abcdef","draft":true,"assets":[{"name":"native-recovery.tar","state":"uploaded"},{"name":"source.txt","state":"uploaded"}]}', 1),
+        ):
+            stub_dir = Path(tempfile.mkdtemp(prefix="omarchy-pub-stub-"))
+            self.addCleanup(shutil.rmtree, stub_dir)
+            gh_stub = stub_dir / "gh"
+            gh_stub.write_text(
+                "#!/bin/bash\n"
+                "if [[ $1 == api ]]; then\n"
+                f"  printf '%s\\n' '{existing_json}'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 99\n"
+            )
+            gh_stub.chmod(0o755)
+            env = {"PATH": f"{stub_dir}:{os.environ['PATH']}", "RUNNER_TEMP": str(stub_dir),
+                   "GITHUB_REPOSITORY": "omacom/omarchy-mac-installer", "GITHUB_SHA": "a" * 40,
+                   "TAG": "recovery-0123456789abcdef", "KEY": "a" * 64, "MANIFEST": "b" * 64,
+                   "GITHUB_STEP_SUMMARY": str(stub_dir / "summary")}
+            res = subprocess.run(["bash", "--noprofile", "--norc", "-c", pub_script], env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual(res.returncode, expect_rc, (existing_json, res.stdout, res.stderr))
+
+    def test_published_recovery_must_match_its_attested_inventory(self):
+        digest = self.recovery_input()
+        script = step_script(WORKFLOWS / "recovery-app-publish.yml", "Check existing prerelease")
+        gh = self.work / "gh"
+        gh.write_text("""#!/bin/bash
+case $1 in
+  api) echo '{"draft":false,"assets":[{"name":"native-recovery.tar","state":"uploaded"},{"name":"source.txt","state":"uploaded"}]}' ;;
+  release) cp "$FIXTURE"/* "${!#}/" ;;
+  attestation) exit 0 ;;
+  *) exit 99 ;;
+esac
+""")
+        gh.chmod(0o755)
+        files = self.work / "recovery-input"
+        output = self.work / "output"
+        env = dict(PATH=f"{self.work}:{os.environ['PATH']}", FIXTURE=str(files),
+                   RUNNER_TEMP=str(self.work), GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="owner/repo",
+                   TAG="recovery-" + "c" * 16, KEY="c" * 64)
+        for expected in (digest, "0" * 64):
+            output.write_text("")
+            (files / "source.txt").write_text(f"recovery_input_key={'c' * 64}\nrecovery_app_manifest_sha256={expected}\n")
+            result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, expected == digest, result)
+            self.assertEqual("exists=true" in output.read_text(), expected == digest)
+            if expected != digest:
+                self.assertIn("Recovery manifest differs from the pinned input", result.stderr)
 
     def test_the_resolver_and_the_builder_both_take_the_recovery_app(self):
         workflow = text(IMAGE)
@@ -1061,7 +1163,9 @@ class NativeRecovery(unittest.TestCase):
         download.mkdir()
         subprocess.run(["tar", "-cf", str(download / "native-recovery.tar"), "-C", str(template),
                         image_fixtures.recovery_app.APP, "omarchy-recovery-app.json"], check=True)
-        (download / "source.txt").write_text(f"source_commit={'a' * 40}\nrecovery_app_manifest_sha256={digest}\n")
+        (download / "source.txt").write_text(
+            f"source_commit={'a' * 40}\nrecovery_input_key={'c' * 64}\nrecovery_app_manifest_sha256={digest}\n"
+        )
         return digest
 
     def run_step(self, name: str, digest: str, cwd: Path = ROOT, path: str = "",
