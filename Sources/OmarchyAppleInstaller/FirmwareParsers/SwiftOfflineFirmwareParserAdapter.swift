@@ -697,14 +697,14 @@
         ProResInitFirmware.applies(toChipID: chipID)
       {
         do {
-          let decoded = try Wave2FirmwareImage.decode(rawKC)
+          let decoded = try IMG4PayloadExtractor.extract(from: rawKC)
           if decoded.type == "krnl" {
             for standalone in [false, true] {
               if let outName = ProResInitFirmware.name(
                 forChipID: chipID, standalone: standalone)
               {
                 if let rows = try ProResInitFirmware.extract(
-                  from: decoded.bytes, chipID: chipID, standalone: standalone)
+                  from: decoded.data, chipID: chipID, standalone: standalone)
                 {
                   try addFileToBuilder(
                     &builder,

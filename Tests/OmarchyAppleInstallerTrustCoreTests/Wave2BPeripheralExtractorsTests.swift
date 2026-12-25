@@ -241,6 +241,74 @@
         .init(name: "_fig_0010_64_ff_aa_null", value: 0x1000, section: 1),
       ]
       XCTAssertNil(img32Then64.figs()[0x1000])
+
+      // IMG4-wrapped kernelcache with no AppleProResHW must decode via IMG4PayloadExtractor
+      // without emitting a prores_init_skipped warning.
+      let tempRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("wave2b-prores-img4-\(UUID().uuidString)", isDirectory: true)
+      let stagingParent = tempRoot.appendingPathComponent("staging", isDirectory: true)
+      let outputDir = tempRoot.appendingPathComponent("output", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: stagingParent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+      )
+      try FileManager.default.createDirectory(
+        at: outputDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+      struct KernelStubReader: LiveFirmwareInputReading {
+        let kc: Data
+        let ftab: Data
+        let ticket: Data
+        func readISCPartitionImage(maxBytes: UInt64) throws -> Data? { nil }
+        func listFactoryDataEntries() throws -> [LiveFactoryEntryDescriptor] { [] }
+        func readFactoryDataEntry(named name: String, maxBytes: UInt64) throws -> Data {
+          throw POSIXError(.ENOENT)
+        }
+        func readIORegSnapshot(_ kind: IORegSnapshotKind, maxBytes: UInt64) throws -> Data? { nil }
+        func readRecoveryInputs(maxBytes: UInt64) throws -> LiveRecoveryInputTree {
+          LiveRecoveryInputTree()
+        }
+        func readIPSWInputs(maxBytes: UInt64) throws -> LiveIPSWInputTree {
+          LiveIPSWInputTree(
+            kernelcache: LiveCapturedFileSource(
+              relativePath: "kernelcache.release.t6050", data: kc),
+            centauriFiles: [
+              LiveCapturedFileSource(relativePath: "ftab.bin", data: ftab),
+              LiveCapturedFileSource(relativePath: "centauri.j716cap.im4m", data: ticket),
+            ]
+          )
+        }
+        func readInstalledSystemWiFi(maxBytes: UInt64) throws -> LiveInstalledSystemWiFiTree? {
+          nil
+        }
+      }
+
+      var ftab = Data(repeating: 0x00, count: 0x40)
+      ftab.replaceSubrange(0x20..<0x28, with: Data("rkosftab".utf8))
+      let kcIMG4 = makeIMG4(type: "krnl", payload: Data(machoHeader))
+      let host = FirmwareHostMetadata(
+        deviceClass: "j716cap",
+        deviceIdentifier: "apple,j716c",
+        chipID: "0x6050",
+        macOSVersion: "27.2",
+        sfrVersion: "26.2.123.0.0,0",
+        requiredPeripherals: []
+      )
+      let acquired = try PrivilegedFirmwareAcquisition(expectedOwner: geteuid()).acquire(
+        request: FirmwareAcquisitionRequest(
+          host: host,
+          collectHmCARecords: false,
+          requestedIORegSnapshots: [],
+          collectInstalledSystemWiFi: false
+        ),
+        reader: KernelStubReader(kc: kcIMG4, ftab: ftab, ticket: makeIM4M()),
+        stagingParentDirectory: stagingParent
+      )
+      let parsed = try SwiftOfflineFirmwareParserAdapter(expectedOwner: geteuid()).parse(
+        bundle: acquired,
+        outputDirectory: outputDir
+      )
+      XCTAssertFalse(parsed.warnings.contains { $0.code == "prores_init_skipped" })
     }
 
     // MARK: - Apple N1 Centauri + Adapter Integration
