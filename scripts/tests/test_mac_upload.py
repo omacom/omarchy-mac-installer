@@ -415,9 +415,9 @@ class CatalogInputTests(unittest.TestCase):
         self.assertEqual(inputs["installer_data"]["url"], base + "installer_data.json")
         catalog = load("catalog_release", SCRIPTS / "catalog_release.py")
         engine = catalog.pipeline_engine(json.loads((SCRIPTS.parent / ".github" / "mac-release-pipeline.json").read_text())["engine"])
-        # 2.3.17 or newer: edge offers the M4 Macs, whose app_minimum is that.
-        installer = {"minimumVersion": "2.3.17", "latestVersion": "2.3.17",
-                     "downloadURL": self.BASE.format("v2.3.17") + "app.dmg"}
+        # 2.4.3 or newer: edge offers M3 Ultra, M5, and M6 Macs, whose app_minimum is that.
+        installer = {"minimumVersion": "2.4.3", "latestVersion": "2.4.3",
+                     "downloadURL": self.BASE.format("v2.4.3") + "app.dmg"}
         document = catalog.build_catalog("edge", self.image, payload, engine, inputs["installer_data"],
                                          fixture.evidence(self.sha256, RUN_URL), installer,
                                          catalog.datetime.datetime(2026, 10, 14, tzinfo=catalog.datetime.timezone.utc))

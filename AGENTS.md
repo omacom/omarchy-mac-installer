@@ -50,11 +50,7 @@ Local source edits, pure tests, read-only inspection, and disposable artifacts
 are reversible. Obtain the owner's explicit authorization immediately before
 helper registration, privileged execution, disk or boot-policy mutation,
 signing or notarization with production credentials, publication, deployment,
-or physical-device work. Public builds keep unqualified boards fail-closed until official support and
-physical qualification both exist: the signed catalog (from
-`scripts/supported-models.json`) and the
-engine's chip and board tables decide, never a board name in code. Developer builds (`OmarchyDeveloperBuild`,
-sealed developer catalog only) may admit unqualified boards their engine supports.
+or physical-device work. Public builds keep boards fail-closed unless admitted by the signed catalog (from `scripts/supported-models.json`) and the installer's chip and board tables, never a board name in code. `rc` and `stable` require physical qualification; `edge` may admit runnable boards for hardware qualification with preview notes ([`docs/mac-release-pipeline.md`](docs/mac-release-pipeline.md#qualification-on-edge)). Developer builds (`OmarchyDeveloperBuild`, sealed developer catalog only) may admit `developer` boards the installer supports.
 
 ## Standalone repository conventions
 

@@ -99,9 +99,9 @@ def engine_document() -> dict:
 
 
 def installer_document() -> dict:
-    # At least 2.3.17: edge offers the M4 Macs, whose app_minimum is that.
-    return {"minimumVersion": "2.3.17", "latestVersion": "2.3.17",
-            "downloadURL": f"{release_base('app-v2.3.17')}/Omarchy-Installer.dmg"}
+    # At least 2.4.3: edge offers M3 Ultra, M5, and M6 Macs, whose app_minimum is that.
+    return {"minimumVersion": "2.4.3", "latestVersion": "2.4.3",
+            "downloadURL": f"{release_base('app-v2.4.3')}/Omarchy-Installer.dmg"}
 
 
 def evidence_document(image_sha256: str = sha(PAYLOAD)) -> dict:
@@ -1340,7 +1340,7 @@ class WithdrawalTests(unittest.TestCase):
 
     def test_a_promotion_cannot_add_a_mac_the_source_lacks(self) -> None:
         promoted = self.promote()
-        extra = dict(promoted["models"][0], deviceIdentifier="apple,j815")
+        extra = dict(promoted["models"][0], deviceIdentifier="apple,j833ct")
         promoted["models"] = promoted["models"] + [extra]
         with self.assertRaisesRegex(release.Refusal, "cannot add a Mac the source does not carry"):
             release.check_same_pins(self.source, promoted, "rc")
