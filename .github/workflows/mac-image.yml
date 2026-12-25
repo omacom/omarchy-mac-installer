@@ -96,8 +96,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: mac-image-${{ inputs.lane || 'edge' }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
-  cancel-in-progress: false
+  group: mac-image-${{ github.workflow_ref == format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository) && format('pipeline-{0}', inputs.lane || 'edge') || (github.ref == 'refs/heads/main' && format('standalone-{0}', inputs.lane || 'edge') || format('branch-{0}', github.run_id)) }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.workflow_ref == format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository) && (inputs.lane || 'edge') == 'edge' && !inputs.dry-run }}
 
 defaults:
   run:
@@ -230,6 +230,7 @@ jobs:
             ${{ runner.temp }}/native-recovery-cache/files/native-recovery.tar
             ${{ runner.temp }}/native-recovery-cache/files/source.txt
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   recovery:
@@ -446,6 +447,7 @@ jobs:
           name: mac-image-evidence
           path: ${{ runner.temp }}/mac-image/evidence/
           if-no-files-found: warn
+          overwrite: true
           retention-days: 14
 
   # Apart from the privileged build, so only this job can mint the Sigstore

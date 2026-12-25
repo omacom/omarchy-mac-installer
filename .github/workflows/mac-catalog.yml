@@ -8,10 +8,14 @@ name: Mac catalog
 #            bytes, and builds catalog-<channel>.json enabling every supported
 #            Mac (M1, M2, M3 and the MacBook Neo)
 #   release  mac-catalog-sign.yml, shared with the promote workflow: signs in
-#            the catalog-release environment (main only, the owner approves
-#            each run) after re-checking the evidence, then publishes from a
-#            separate job holding a write token and no key. A dry run signs
-#            and publishes to a scratch directory only.
+#            the catalog-release environment (main only) after independently
+#            verifying the uploaded evidence and payload Sigstore attestations,
+#            pipeline pins, and live release-tag currency, then publishes from a
+#            separate job holding a write token and no key. Automated runs
+#            called from mac-release-pipeline.yml on main skip manual approval;
+#            direct workflow_dispatch runs, engine overrides and promotions
+#            require owner approval in catalog-override. A dry run signs and
+#            publishes to a scratch directory only.
 #
 # Inputs and the evidence record are documented in docs/catalog-release.md.
 # A caller (the release pipeline) must grant contents: write.
@@ -63,6 +67,10 @@ on:
         description: Optional UTC unix timestamp sequence bound to the image's build order (empty uses current UTC time)
         type: string
         default: ''
+      require-approval:
+        description: Require owner approval in catalog-override before signing (default true; only mac-release-pipeline sets false)
+        type: boolean
+        default: true
     secrets:
       # The sign job reads the catalog-release environment's secret, which a
       # caller must still pass: call with `secrets: inherit`. Callers must be
@@ -151,6 +159,7 @@ jobs:
       cancel-in-progress: false
     outputs:
       catalog-sha256: ${{ steps.build.outputs.catalog-sha256 }}
+      superseded: ${{ steps.build.outputs.superseded }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -196,15 +205,25 @@ jobs:
         run: |
           set -euo pipefail
           inputs=$RUNNER_TEMP/catalog-inputs
+          channel=$(<"$inputs/channel")
           sequence=$(<"$inputs/sequence")
+          extra=()
+          [[ $channel != edge ]] || extra=(--allow-superseded)
           python3 scripts/catalog_release.py prepare \
-            --channel "$(<"$inputs/channel")" --image "$(<"$inputs/image")" \
+            --channel "$channel" --image "$(<"$inputs/image")" \
             --payload "$inputs/payload.json" --engine "$inputs/engine.json" \
             --installer-data "$inputs/installer-data.json" --evidence "$inputs/evidence.json" \
             --installer "$inputs/installer.json" --verify-remote --check-live --host github-release \
-            ${sequence:+--sequence "$sequence"} \
+            "${extra[@]}" ${sequence:+--sequence "$sequence"} \
             --out "$inputs" | tee "$inputs/prepare.log"
-          echo "catalog-sha256=$(sed -n 's/^catalog_sha256=//p' "$inputs/prepare.log")" >>"$GITHUB_OUTPUT"
+          superseded=$(sed -n 's/^superseded=//p' "$inputs/prepare.log")
+          echo "superseded=${superseded:-false}" >>"$GITHUB_OUTPUT"
+          if [[ ${superseded:-false} == true ]]; then
+            echo "::notice::edge catalog is already at a newer sequence; skipping superseded build"
+            echo "catalog-sha256=" >>"$GITHUB_OUTPUT"
+          else
+            echo "catalog-sha256=$(sed -n 's/^catalog_sha256=//p' "$inputs/prepare.log")" >>"$GITHUB_OUTPUT"
+          fi
           {
             echo "### Catalog for \`$(<"$inputs/image")\`"
             echo '```'
@@ -213,6 +232,7 @@ jobs:
           } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Check the engine
+        if: steps.build.outputs.superseded != 'true'
         env:
           ALLOW_ENGINE_DIGEST: ${{ inputs.allow-engine-digest }}
           CATALOG_SHA256: ${{ steps.build.outputs.catalog-sha256 }}
@@ -232,18 +252,22 @@ jobs:
           } >>"$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: steps.build.outputs.superseded != 'true'
         with:
           name: catalog-unsigned
           path: ${{ runner.temp }}/catalog-inputs/
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   release:
     name: Sign and publish
     needs: prepare
+    if: needs.prepare.outputs.superseded != 'true'
     uses: ./.github/workflows/mac-catalog-sign.yml
     permissions:
       contents: write # only its publish job, skipped in a dry run, uses it
+      attestations: read # verify acceptance and image attestations in sign
     with:
       channel: ${{ inputs.channel }}
       catalog-sha256: ${{ needs.prepare.outputs.catalog-sha256 }}
@@ -251,4 +275,5 @@ jobs:
       allow-engine-digest: ${{ inputs.allow-engine-digest }}
       dry-run: ${{ inputs.dry-run }}
       catalog-hosts: ${{ inputs.catalog-hosts }}
+      require-approval: ${{ !(format('{0}', inputs.require-approval) == 'false' && github.workflow_ref == format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository)) }}
     secrets: inherit
