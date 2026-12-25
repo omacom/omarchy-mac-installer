@@ -184,10 +184,23 @@ class LiveChannelReleaseTests(unittest.TestCase):
             )
             self.assertIn("channel_current=stable v4.6.3", out_first)
 
-        # Every malformed existing catalog (including a malformed empty object) MUST refuse
-        # rather than returning None or looking up-to-date.
+        valid_empty_with_expiry = {**valid_empty_doc, "expiresAt": "2027-01-01T00:00:00Z"}
+        with unittest.mock.patch.object(catalog, "catalog_host", return_value=FakeHost(b"{}")), \
+                unittest.mock.patch.object(catalog, "read_trust_root", return_value=b"k" * 32), \
+                unittest.mock.patch.object(catalog, "verify_envelope", return_value=valid_empty_with_expiry):
+            self.assertIsNone(reconcile.catalog_evidence_revision("stable", "github-release", catalog.DEFAULT_TRUST_ROOT))
+
+        # Every malformed existing catalog (including empty catalogs with missing/invalid timestamps)
+        # MUST refuse rather than returning None or looking up-to-date.
+        missing_issued_at = {k: v for k, v in valid_empty_doc.items() if k != "issuedAt"}
         for label, bad_doc in (
             ("malformed empty models", {"channel": "stable", "models": []}),
+            ("empty missing issuedAt", missing_issued_at),
+            ("empty invalid issuedAt format", {**valid_empty_doc, "issuedAt": "not-a-timestamp"}),
+            ("empty invalid issuedAt calendar", {**valid_empty_doc, "issuedAt": "2026-02-30T00:00:00Z"}),
+            ("empty invalid expiresAt format", {**valid_empty_doc, "expiresAt": "bad-expiry"}),
+            ("empty expiresAt before issuedAt", {**valid_empty_doc, "expiresAt": "2026-12-23T00:00:00Z"}),
+            ("empty expiresAt equal issuedAt", {**valid_empty_doc, "expiresAt": "2026-12-24T00:00:00Z"}),
             ("missing revision", {"channel": "stable", "models": [{}]}),
             ("non-string revision", {"channel": "stable", "models": [{"evidenceRevision": 123}]}),
             ("malformed deviceIdentifier", {"channel": "stable", "models": [{"deviceIdentifier": "BAD ID", "evidenceRevision": "omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"}]}),

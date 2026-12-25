@@ -2411,7 +2411,27 @@ class AutoSignVerificationTests(unittest.TestCase):
         self.assertEqual((digest, size), (whole_sha, len(whole)))
         self.assertEqual(out_file.read_bytes(), whole)
 
+        # Transient Cloudflare 524 + Retry-After header must retry and honor Retry-After.
+        served[artifact["parts"][1]["sourceURL"]] = part1
+        sleeps = []
+        attempts = {"count": 0}
+        orig_sleep = release.time.sleep
+        release.time.sleep = lambda secs: sleeps.append(secs)
+        self.addCleanup(setattr, release.time, "sleep", orig_sleep)
+
+        def flaky_open(url, timeout=60, headers=None):
+            if url == artifact["parts"][1]["sourceURL"] and attempts["count"] == 0:
+                attempts["count"] += 1
+                raise urllib.error.HTTPError(url, 524, "A Timeout Occurred", {"Retry-After": "13"}, io.BytesIO(b""))
+            return contextlib.closing(io.BytesIO(served[url]))
+
+        release.open_url = flaky_open
+        digest2, size2 = release.download_catalog_payload(catalog, out_file)
+        self.assertEqual((digest2, size2), (whole_sha, len(whole)))
+        self.assertEqual(sleeps, [13.0])
+
         # Tampered remote bytes must refuse.
+        release.open_url = lambda url, timeout=60, headers=None: contextlib.closing(io.BytesIO(served[url]))
         served[artifact["parts"][1]["sourceURL"]] = b"X" * len(part1)
         with self.assertRaisesRegex(release.Refusal, "served sha256"):
             release.download_catalog_payload(catalog, out_file)

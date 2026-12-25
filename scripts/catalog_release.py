@@ -2339,10 +2339,12 @@ def download_catalog_payload(catalog: dict, out_path: Path) -> tuple[str, int]:
                         raise http.client.IncompleteRead(b"", expected_piece_size - piece_size)
                     break
                 except urllib.error.HTTPError as error:
-                    if error.code not in (408, 429, 500, 502, 503, 504) or attempt + 1 == REMOTE_READ_ATTEMPTS:
+                    if error.code not in RETRYABLE_HTTP_STATUS or attempt + 1 == REMOTE_READ_ATTEMPTS:
+                        error.close()
                         raise Refusal(f"payload download {url} answered HTTP {error.code}") from None
+                    retry_after = error.headers.get("Retry-After") if error.headers else None
                     error.close()
-                    time.sleep(5)
+                    time.sleep(max(5.0, r2_s3._retry_delay(attempt, retry_after)))
                 except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError) as error:
                     if piece_size == expected_piece_size:
                         break

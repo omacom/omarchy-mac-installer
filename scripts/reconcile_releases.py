@@ -221,6 +221,19 @@ def verify_catalog_matches_live(
     return f"channel_current={channel} {live.release_tag} ({revision})"
 
 
+def _parse_catalog_timestamp(value: object, field: str, location: str) -> datetime.datetime:
+    if not isinstance(value, str) or not catalog_release.ISO_UTC_TIMESTAMP.fullmatch(value):
+        raise catalog_release.Refusal(
+            f"live empty catalog at {location} has missing or invalid {field}: {value!r}"
+        )
+    try:
+        return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        raise catalog_release.Refusal(
+            f"live empty catalog at {location} has invalid {field}: {value!r}"
+        ) from None
+
+
 def catalog_evidence_revision(channel: str, host_spec: str, trust_root: Path) -> str | None:
     """The evidenceRevision served by the live signed catalog for CHANNEL, or
     None ONLY when no catalog exists yet or the live signed catalog is a valid,
@@ -245,18 +258,27 @@ def catalog_evidence_revision(channel: str, host_spec: str, trust_root: Path) ->
             f"live catalog at {host.describe(channel)} has malformed model entries: {'; '.join(model_errs)}"
         )
     if document["models"] == []:
+        location = host.describe(channel)
         if not catalog_release._is_supported_schema(document.get("schemaVersion")):
             raise catalog_release.Refusal(
-                f"live empty catalog at {host.describe(channel)} has missing or unsupported schemaVersion"
+                f"live empty catalog at {location} has missing or unsupported schemaVersion"
             )
         if not catalog_release._is_uint64_positive(document.get("sequence")):
             raise catalog_release.Refusal(
-                f"live empty catalog at {host.describe(channel)} has missing or invalid sequence"
+                f"live empty catalog at {location} has missing or invalid sequence"
             )
+        issued_at = _parse_catalog_timestamp(document.get("issuedAt"), "issuedAt", location)
+        if "expiresAt" in document and document["expiresAt"] is not None:
+            expires_at = _parse_catalog_timestamp(document["expiresAt"], "expiresAt", location)
+            if not (issued_at < expires_at):
+                raise catalog_release.Refusal(
+                    f"live empty catalog at {location} has expiresAt ({document['expiresAt']!r}) "
+                    f"not after issuedAt ({document['issuedAt']!r})"
+                )
         empty_errs = catalog_release.supported_models.catalog_errors(document, channel)
         if empty_errs:
             raise catalog_release.Refusal(
-                f"live empty catalog at {host.describe(channel)} is invalid: {'; '.join(empty_errs)}"
+                f"live empty catalog at {location} is invalid: {'; '.join(empty_errs)}"
             )
         return None
     return _extract_catalog_revision(document)
