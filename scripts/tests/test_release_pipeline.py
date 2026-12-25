@@ -1036,6 +1036,9 @@ class NativeRecovery(unittest.TestCase):
         attest_cond = condition(self.jobs["attest"])
         self.assertIn("!cancelled() && needs.build.result == 'success'", attest_cond)
         self.assertRegex(self.jobs["recovery-cache"], r"(?m)^    permissions:\n      contents: read\n      attestations: read$")
+        self.assertIn("hit: ${{ steps.lookup.outputs.hit == 'true' && steps.upload.outcome == 'success' }}",
+                      self.jobs["recovery-cache"])
+        self.assertIn("continue-on-error: true", self.jobs["recovery-cache"])
         self.assertRegex(self.jobs["recovery"], r"(?m)^    permissions:\n      contents: read$")
         cache_script = step_script(IMAGE, "Download and verify pre-built Recovery app")
         self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/recovery-app-publish.yml"', cache_script)
