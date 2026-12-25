@@ -770,6 +770,37 @@
         )
       }
 
+      // 7b. SpeakerGuard speaker tuning (from pinned 27.2 restore images via sealed recipes)
+      if !manifest.ipswInputs.audioTuningFiles.isEmpty {
+        let sortedAudio = manifest.ipswInputs.audioTuningFiles.sorted {
+          $0.relativePath < $1.relativePath
+        }
+        var audioBundle = [String: Data]()
+        audioBundle.reserveCapacity(sortedAudio.count)
+        for entry in sortedAudio {
+          let sub = try strippingPrefix("ipsw_inputs/audio_tuning/", from: entry.relativePath)
+          audioBundle[sub] = try requireVerifiedData(entry.relativePath, from: verifiedFiles)
+        }
+        do {
+          try NativeAudioTuningInputs.validateBundle(audioBundle)
+        } catch {
+          throw parserFailure(
+            code: "audio_tuning_failed",
+            message: "Speaker tuning bundle validation failed: \(error)"
+          )
+        }
+        for sub in audioBundle.keys.sorted(by: NativePythonEncoding.precedes) {
+          let data = audioBundle[sub]!
+          let packagePath = "\(NativeAudioTuningInputs.packagePrefix)\(sub)"
+          try addFileToBuilder(
+            &builder,
+            name: packagePath,
+            file: SwiftFirmwareFile(name: packagePath, data: data)
+          )
+          fallbackMembers["\(NativeAudioTuningInputs.fallbackPrefix)\(sub)"] = data
+        }
+      }
+
       // 8. Neo Touch ID / Mesa (strictly offline, ZERO MSRk-* root-key reads or outputs)
       if isNeo {
         let touchIDRequired = required.contains(.touchID)

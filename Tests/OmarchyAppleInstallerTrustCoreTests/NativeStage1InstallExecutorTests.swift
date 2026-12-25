@@ -1167,6 +1167,7 @@
       fsyncFileOverride: (@Sendable (Int32) -> Int32)? = nil,
       rollbackFsyncDirOverride: (@Sendable (Int32) -> Int32)? = nil,
       neoWarningsToEmit: [String] = [],
+      audioTuningOverride: NativeAudioTuningInputs.PreparedAudioTuning? = nil,
       repairManifestURL: URL? = nil
     ) throws -> Scenario {
       let workDir = FileManager.default.temporaryDirectory
@@ -1428,6 +1429,14 @@
               )
             ]
           )
+        },
+        prepareAudioTuning: { _ in
+          audioTuningOverride
+            ?? NativeAudioTuningInputs.PreparedAudioTuning(
+              build: nil,
+              files: [],
+              skippedReason: "test fixture"
+            )
         },
         firmwareInputReaderFactory: { _ in MockFirmwareReader() },
         offlineFirmwareParser: offlineParserOverride ?? MockOfflineFirmwareParser(),
@@ -3966,6 +3975,7 @@
         prepareNeo25G83Radio: helperScenario.dependencies.prepareNeo25G83Radio,
         prepareNeo26B123Radio: helperScenario.dependencies.prepareNeo26B123Radio,
         prepareStubWiFi: helperScenario.dependencies.prepareStubWiFi,
+        prepareAudioTuning: helperScenario.dependencies.prepareAudioTuning,
         firmwareInputReaderFactory: helperScenario.dependencies.firmwareInputReaderFactory,
         offlineFirmwareParser: helperScenario.dependencies.offlineFirmwareParser,
         rawDeviceOpener: helperScenario.dependencies.rawDeviceOpener,
@@ -4032,6 +4042,72 @@
         }
       }
       XCTAssertEqual(helperScenario.blesser.callCount, 3)
+    }
+
+    func testExecutorRecordsAudioTuningProvenanceAndNonBlockingSkipWarning() async throws {
+      // 1. Collected audio tuning records source + count in the Stage 1 journal.
+      let collected = NativeAudioTuningInputs.PreparedAudioTuning(
+        build: "26B123",
+        files: [
+          LiveCapturedFileSource(
+            relativePath: "manifest.json",
+            data: Data("{\"schema\":2}".utf8)
+          ),
+          LiveCapturedFileSource(
+            relativePath: "lsm2-mask-lattice.bin",
+            data: Data(repeating: 0x01, count: NativeLSM2Lattice.size)
+          ),
+        ],
+        skippedReason: nil
+      )
+      let okScenario = try buildScenario(audioTuningOverride: collected)
+      defer { try? FileManager.default.removeItem(at: okScenario.workDir) }
+      _ = try await okScenario.executor.execute(
+        okScenario.package, authorization: okScenario.authorization, operation: .install)
+      let okJournal = try NativeStage1ExecutionJournal(
+        workingDirectory: okScenario.workDir, bindingDigest: okScenario.package.bindingDigest)
+      let okPerfText = try String(contentsOf: okJournal.performanceLogURL, encoding: .utf8)
+      XCTAssertTrue(
+        okPerfText.contains("\"phase\":\"audio_tuning_firmware\""),
+        "missing phase in performance log"
+      )
+      XCTAssertTrue(
+        okPerfText.contains("\"audio_tuning_source\":\"ipsw:26B123\""),
+        "missing provenance in performance log"
+      )
+      XCTAssertTrue(
+        okPerfText.contains("\"audio_tuning_files\":\"2\""),
+        "missing file count in performance log"
+      )
+
+      // 2. Skipped audio tuning does not block install and records a visible warning.
+      let skipped = NativeAudioTuningInputs.PreparedAudioTuning(
+        build: nil,
+        files: [],
+        skippedReason: "this Mac's device tree reported no audio acoustic-id"
+      )
+      let skipScenario = try buildScenario(audioTuningOverride: skipped)
+      defer { try? FileManager.default.removeItem(at: skipScenario.workDir) }
+      _ = try await skipScenario.executor.execute(
+        skipScenario.package, authorization: skipScenario.authorization, operation: .install)
+      let skipJournal = try NativeStage1ExecutionJournal(
+        workingDirectory: skipScenario.workDir, bindingDigest: skipScenario.package.bindingDigest)
+      let skipPerfText = try String(contentsOf: skipJournal.performanceLogURL, encoding: .utf8)
+      XCTAssertTrue(
+        skipPerfText.contains("\"warning_code\":\"speaker_tuning_skipped\""),
+        "missing warning code in performance log"
+      )
+      XCTAssertTrue(
+        skipPerfText.contains("no audio acoustic-id"),
+        "missing skip reason in performance log"
+      )
+      let skipInstallerLogURL = skipScenario.disk.espMountURL.appendingPathComponent(
+        "asahi/installer.log")
+      let skipInstallerLog = try String(contentsOf: skipInstallerLogURL, encoding: .utf8)
+      XCTAssertTrue(
+        skipInstallerLog.contains("no audio acoustic-id"),
+        "missing skip warning in asahi/installer.log"
+      )
     }
   }
 #endif
