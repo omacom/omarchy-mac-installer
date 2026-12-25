@@ -46,6 +46,7 @@ ALERT_LABEL = "release-blocked"
 # so rerun-failed never targets a run whose required upstream artifacts expired.
 MAX_RERUN_AGE_DAYS = 13
 MAX_RUN_PAGES = 5
+MAX_ISSUE_PAGES = 50
 
 # Strict per-channel image revision regexes (never allowing `-rc-r` to match stable's `-r<N>-`).
 STABLE_IMAGE_RE = re.compile(
@@ -199,8 +200,11 @@ def verify_catalog_matches_live(
 
 
 def catalog_evidence_revision(channel: str, host_spec: str, trust_root: Path) -> str | None:
-    """The evidenceRevision served by the live signed catalog for CHANNEL, or None.
-    Refuses an envelope whose declared channel disagrees with CHANNEL."""
+    """The evidenceRevision served by the live signed catalog for CHANNEL, or
+    None ONLY when no catalog exists yet. Refuses invalid envelopes, wrong
+    declared channels, empty models, missing/non-string revisions, or multiple
+    distinct revisions so a malformed existing catalog is never mistaken for an
+    absent one."""
     host = catalog_release.catalog_host(host_spec)
     data = host.fetch(channel)
     if data is None:
@@ -211,11 +215,7 @@ def catalog_evidence_revision(channel: str, host_spec: str, trust_root: Path) ->
         raise catalog_release.Refusal(
             f"live catalog at {host.describe(channel)} declares channel {declared!r}, not {channel!r}"
         )
-    revisions = {model.get("evidenceRevision") for model in document.get("models", [])}
-    if len(revisions) != 1:
-        return None
-    revision = next(iter(revisions))
-    return revision if isinstance(revision, str) else None
+    return _extract_catalog_revision(document)
 
 
 def _run_within_rerun_window(run: dict, now: datetime.datetime) -> bool:
@@ -361,6 +361,7 @@ def decide_action(
             "final_tag_on_rc": live.final_tag_on_rc,
             "action": "rerun-failed",
             "run_id": latest_id,
+            "run_attempt": int(latest.get("run_attempt") or 1),
             "run_url": latest_url,
             "reason": f"re-running failed jobs on run {latest_id} (attempt {total_attempts + 1}/{max_attempts})",
         }
@@ -409,15 +410,23 @@ def gh_run(*args: str) -> str:
 
 def fetch_pipeline_runs(repo: str, max_pages: int = MAX_RUN_PAGES) -> list[dict]:
     """Paginate mac-release-pipeline.yml runs on main so unrelated edge runs
-    cannot push release attempt history out of the lookup window."""
+    cannot push release attempt history out of the lookup window, deduplicating
+    run IDs across pages in case new runs shift page boundaries."""
     runs: list[dict] = []
+    seen_ids: set[int] = set()
     for page in range(1, max_pages + 1):
         resp = gh_json(
             "api",
             f"repos/{repo}/actions/workflows/mac-release-pipeline.yml/runs?branch=main&per_page=100&page={page}",
         )
         batch = resp.get("workflow_runs", []) if isinstance(resp, dict) else []
-        runs.extend(batch)
+        for run in batch:
+            run_id = run.get("id")
+            if isinstance(run_id, int):
+                if run_id in seen_ids:
+                    continue
+                seen_ids.add(run_id)
+            runs.append(run)
         if len(batch) < 100:
             break
     return runs
@@ -451,17 +460,45 @@ def ensure_label(repo: str) -> bool:
     return True
 
 
+def _fetch_issue_comments(repo: str, number: int) -> list[dict]:
+    comments: list[dict] = []
+    for page in range(1, MAX_ISSUE_PAGES + 1):
+        batch = gh_json("api", f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}")
+        if not isinstance(batch, list):
+            break
+        comments.extend(batch)
+        if len(batch) < 100:
+            break
+    return comments
+
+
 def find_open_alert(repo: str, channel: str) -> dict | None:
-    """Locate the open reconciliation alert for CHANNEL regardless of whether
-    label creation succeeded when it was opened."""
-    issues = gh_json(
-        "issue", "list", "--repo", repo, "--state", "open",
-        "--limit", "100", "--json", "number,title,url,body,comments,labels",
-    )
+    """Locate the open reconciliation alert for CHANNEL across all open issues
+    (paginated, strongly consistent, independent of unrelated open issues and
+    independent of whether label creation succeeded)."""
     wanted = alert_issue_title(channel)
-    for issue in issues:
-        if issue.get("title") == wanted:
-            return issue
+    for page in range(1, MAX_ISSUE_PAGES + 1):
+        batch = gh_json("api", f"repos/{repo}/issues?state=open&per_page=100&page={page}")
+        if not isinstance(batch, list):
+            return None
+        for issue in batch:
+            if "pull_request" in issue:
+                continue
+            if issue.get("title") == wanted:
+                number = issue["number"]
+                comments = issue.get("comments")
+                if not isinstance(comments, list):
+                    comments = _fetch_issue_comments(repo, number)
+                return {
+                    "number": number,
+                    "title": issue.get("title"),
+                    "url": issue.get("html_url") or issue.get("url"),
+                    "body": issue.get("body") or "",
+                    "comments": comments,
+                    "labels": issue.get("labels") or [],
+                }
+        if len(batch) < 100:
+            return None
     return None
 
 
@@ -539,6 +576,67 @@ def _dispatch_pipeline(repo: str, decision: dict) -> None:
     gh_run(*args)
 
 
+RERUN_DEFINITIVE_REJECTION_MARKERS = (
+    "http 403",
+    "http 422",
+    "403",
+    "422",
+    "cannot be re-run",
+    "cannot rerun",
+    "expired",
+    "not allowed",
+)
+
+
+def _is_definitive_rerun_rejection(error_text: str) -> bool:
+    lowered = error_text.lower()
+    return any(marker in lowered for marker in RERUN_DEFINITIVE_REJECTION_MARKERS)
+
+
+def _handle_rerun_error(repo: str, decision: dict, rerun_error: RuntimeError) -> bool:
+    """Distinguish a definitively rejected rerun from an ambiguous/lost CLI
+    response. Returns True if an error remains unresolved (caller sets
+    had_errors), or False when resolved (rerun already active or safely fell
+    back to a fresh dispatch). Updates DECISION in place so the reported
+    summary reflects what actually happened."""
+    run_id = decision["run_id"]
+    prev_attempt = int(decision.get("run_attempt") or 1)
+    try:
+        refreshed = gh_json("api", f"repos/{repo}/actions/runs/{run_id}")
+    except Exception as refresh_error:
+        decision["action"] = "error"
+        decision["reason"] = (
+            f"rerun of run {run_id} failed ({rerun_error}) and status refresh failed "
+            f"({refresh_error}); deferring to next cycle to avoid duplicate dispatch"
+        )
+        return True
+    refreshed_status = refreshed.get("status") if isinstance(refreshed, dict) else None
+    refreshed_attempt = int((refreshed.get("run_attempt") if isinstance(refreshed, dict) else None) or prev_attempt)
+    if refreshed_status in ACTIVE_STATUSES or refreshed_attempt > prev_attempt:
+        decision["action"] = "wait"
+        decision["reason"] = (
+            f"run {run_id} is now {refreshed_status} (attempt {refreshed_attempt}) after ambiguous "
+            f"rerun CLI error; skipping duplicate dispatch"
+        )
+        return False
+    if _is_definitive_rerun_rejection(str(rerun_error)):
+        print(
+            f"reconcile_releases: {decision['channel']} rerun of {run_id} was rejected "
+            f"({rerun_error}); falling back to fresh dispatch",
+            file=sys.stderr,
+        )
+        _dispatch_pipeline(repo, decision)
+        decision["action"] = "dispatch"
+        decision["reason"] = f"rerun of run {run_id} was rejected ({rerun_error}); dispatched fresh run"
+        return False
+    decision["action"] = "error"
+    decision["reason"] = (
+        f"rerun of run {run_id} failed with ambiguous error ({rerun_error}) while run remains "
+        f"{refreshed_status}; deferring to next cycle"
+    )
+    return True
+
+
 def execute_reconcile(repo: str, host_spec: str, trust_root: Path, *, dry_run: bool, max_attempts: int) -> tuple[list[dict], bool]:
     """Reconcile rc and stable independently so a failure on one channel never
     prevents reconciling the other. Returns (decisions, had_errors)."""
@@ -606,15 +704,9 @@ def execute_reconcile(repo: str, host_spec: str, trust_root: Path, *, dry_run: b
                     try:
                         gh_run("run", "rerun", str(decision["run_id"]), "--failed", "--repo", repo)
                     except RuntimeError as rerun_error:
-                        # A rejected rerun (e.g. expired artifacts or workflow state)
-                        # does not increment run_attempt; fall back to a fresh
-                        # dispatch so attempts still advance toward max_attempts.
-                        print(
-                            f"reconcile_releases: {channel} rerun of {decision['run_id']} failed "
-                            f"({rerun_error}); falling back to fresh dispatch",
-                            file=sys.stderr,
-                        )
-                        _dispatch_pipeline(repo, decision)
+                        if _handle_rerun_error(repo, decision, rerun_error):
+                            had_errors = True
+                            print(f"reconcile_releases: {channel} {decision['reason']}", file=sys.stderr)
                 elif action == "dispatch":
                     _dispatch_pipeline(repo, decision)
                 elif action == "alert":

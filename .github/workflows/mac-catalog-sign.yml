@@ -198,9 +198,10 @@ jobs:
               rm -f "$inputs/payload.zip"
               if [[ $REQUIRE_APPROVAL != true && -z $ALLOW_ENGINE_DIGEST && $WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/mac-release-pipeline.yml@refs/heads/main" ]]; then
                 mkdir -p "$RUNNER_TEMP/main-pins"
-                gh api "repos/$GITHUB_REPOSITORY/contents/.github/mac-release-pipeline.json?ref=main" \
+                main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)
+                gh api "repos/$GITHUB_REPOSITORY/contents/.github/mac-release-pipeline.json?ref=$main_sha" \
                   -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins/mac-release-pipeline.json"
-                gh api "repos/$GITHUB_REPOSITORY/contents/Engine/source-lock.json?ref=main" \
+                gh api "repos/$GITHUB_REPOSITORY/contents/Engine/source-lock.json?ref=$main_sha" \
                   -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins/source-lock.json"
                 python3 -I scripts/catalog_release.py check-pipeline-pins \
                   --catalog "$catalog" \

@@ -386,8 +386,9 @@ class Lanes(unittest.TestCase):
         self.assertIn("--deny-self-hosted-runners", sign)
         self.assertIn("check-pipeline-pins", sign)
         self.assertIn("--engine-lock", sign)
-        self.assertIn("repos/$GITHUB_REPOSITORY/contents/.github/mac-release-pipeline.json?ref=main", sign)
-        self.assertIn("repos/$GITHUB_REPOSITORY/contents/Engine/source-lock.json?ref=main", sign)
+        self.assertIn('main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)', sign)
+        self.assertIn('repos/$GITHUB_REPOSITORY/contents/.github/mac-release-pipeline.json?ref=$main_sha', sign)
+        self.assertIn('repos/$GITHUB_REPOSITORY/contents/Engine/source-lock.json?ref=$main_sha', sign)
         self.assertIn("verify-catalog-current", sign)
         # Live package currency check in sign must NOT be gated on ALLOW_ENGINE_DIGEST or REQUIRE_APPROVAL.
         sign_block = sign.split("evidence:edge | evidence:rc | evidence:stable)", 1)[1].split("promotion:rc | promotion:stable)", 1)[0]

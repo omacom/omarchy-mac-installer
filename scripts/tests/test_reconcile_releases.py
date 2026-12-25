@@ -143,6 +143,38 @@ class LiveChannelReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(catalog.Refusal, "declares channel 'rc', not 'stable'"):
                 reconcile.verify_catalog_matches_live("stable", envelope_path=env_path, db_path=db)
 
+    def test_catalog_evidence_revision_returns_none_only_when_absent_and_refuses_malformed(self):
+        class FakeHost:
+            def __init__(self, payload):
+                self._payload = payload
+
+            def fetch(self, channel):
+                return self._payload
+
+            def describe(self, channel):
+                return f"fake:{channel}"
+
+        # Absent catalog returns None (valid initial release).
+        with unittest.mock.patch.object(catalog, "catalog_host", return_value=FakeHost(None)):
+            self.assertIsNone(reconcile.catalog_evidence_revision("stable", "github-release", catalog.DEFAULT_TRUST_ROOT))
+
+        # Every malformed existing catalog MUST refuse rather than returning None.
+        for label, bad_doc in (
+            ("empty models", {"channel": "stable", "models": []}),
+            ("missing revision", {"channel": "stable", "models": [{}]}),
+            ("non-string revision", {"channel": "stable", "models": [{"evidenceRevision": 123}]}),
+            ("multiple revisions", {"channel": "stable", "models": [
+                {"evidenceRevision": "omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"},
+                {"evidenceRevision": "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215"},
+            ]}),
+        ):
+            with self.subTest(label), \
+                    unittest.mock.patch.object(catalog, "catalog_host", return_value=FakeHost(b"{}")), \
+                    unittest.mock.patch.object(catalog, "read_trust_root", return_value=b"k" * 32), \
+                    unittest.mock.patch.object(catalog, "verify_envelope", return_value=bad_doc):
+                with self.assertRaises(catalog.Refusal):
+                    reconcile.catalog_evidence_revision("stable", "github-release", catalog.DEFAULT_TRUST_ROOT)
+
 
 class DecideActionTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -324,11 +356,27 @@ class DecideActionTests(unittest.TestCase):
             make_db(target, {"omarchy": "4.6.3-1", "omarchy-settings": "4.6.3-1"})
 
         # Both empty history (would dispatch) and partial history (1 failed run -> would rerun-failed)
-        # MUST be capped to alert in BOTH dry_run=True and dry_run=False when exhaustion issue is open.
+        # MUST be capped to alert in BOTH dry_run=True and dry_run=False when exhaustion issue is open,
+        # even when the alert sits past 100 unrelated open issues (position 101+ on page 2).
+        page1_unrelated = [{"number": 1000 + i, "title": f"Unrelated issue {i}", "body": ""} for i in range(100)]
+
+        def fake_gh_json_paginated(*args):
+            if args[:1] == ("api",):
+                path = args[1]
+                if "release-dispatch.yml" in path:
+                    return {"workflow_runs": []}
+                if "issues?state=open" in path and path.endswith("&page=1"):
+                    return page1_unrelated
+                if "issues?state=open" in path and path.endswith("&page=2"):
+                    return [ex_issue]
+                if f"issues/{ex_issue['number']}/comments" in path:
+                    return []
+            return []
+
         for runs in ([], recent_failed_run):
             for dry_run in (True, False):
                 with unittest.mock.patch.object(reconcile, "fetch_pipeline_runs", return_value=runs), \
-                        unittest.mock.patch.object(reconcile, "gh_json", side_effect=lambda *a: {"workflow_runs": []} if a[0] == "api" else [ex_issue]), \
+                        unittest.mock.patch.object(reconcile, "gh_json", side_effect=fake_gh_json_paginated), \
                         unittest.mock.patch.object(reconcile, "download_channel_db", side_effect=make_channel_db), \
                         unittest.mock.patch.object(
                             reconcile, "catalog_evidence_revision",
@@ -351,8 +399,17 @@ class DecideActionTests(unittest.TestCase):
                     mock_alert.assert_called_once()
 
         # A non-exhaustion issue (e.g. downgrade) must NOT suppress retries for a legitimate dispatch/rerun.
+        def fake_gh_json_non_ex(*args):
+            if args[:1] == ("api",):
+                path = args[1]
+                if "release-dispatch.yml" in path:
+                    return {"workflow_runs": []}
+                if "issues?state=open" in path:
+                    return [non_ex_issue]
+            return []
+
         with unittest.mock.patch.object(reconcile, "fetch_pipeline_runs", return_value=recent_failed_run), \
-                unittest.mock.patch.object(reconcile, "gh_json", side_effect=lambda *a: {"workflow_runs": []} if a[0] == "api" else [non_ex_issue]), \
+                unittest.mock.patch.object(reconcile, "gh_json", side_effect=fake_gh_json_non_ex), \
                 unittest.mock.patch.object(reconcile, "download_channel_db", side_effect=make_channel_db), \
                 unittest.mock.patch.object(
                     reconcile, "catalog_evidence_revision",
@@ -366,49 +423,128 @@ class DecideActionTests(unittest.TestCase):
         stable_dec = [d for d in decisions if d["channel"] == "stable"][0]
         self.assertEqual(stable_dec["action"], "rerun-failed")
 
-    def test_fetch_pipeline_runs_caps_at_max_pages_and_rerun_failure_falls_back_to_dispatch(self):
+    def test_fetch_pipeline_runs_caps_pages_deduplicates_ids_and_handles_rerun_outcomes(self):
         pages = []
 
         def fake_page(*args):
+            page_num = len(pages) + 1
             pages.append(args[1])
-            return {"workflow_runs": [{"id": i} for i in range(100)]}
+            # Include an overlapping run ID (id=9999) on pages 1 and 2 to verify deduplication.
+            batch = [{"id": page_num * 1000 + i} for i in range(99)]
+            batch.append({"id": 9999 if page_num <= 2 else page_num * 1000 + 99})
+            return {"workflow_runs": batch}
 
         with unittest.mock.patch.object(reconcile, "gh_json", side_effect=fake_page):
             runs = reconcile.fetch_pipeline_runs("omacom/omarchy-mac-installer", max_pages=5)
         self.assertEqual(len(pages), 5)
-        self.assertEqual(len(runs), 500)
+        self.assertEqual(len(runs), 499)
+        self.assertEqual(len({r["id"] for r in runs}), 499)
 
-        # If `gh run rerun --failed` is rejected by GitHub API, fall back to a fresh dispatch.
         recent_failed_run = [{
             "id": 999, "head_branch": "main", "display_title": "Mac release pipeline (v4.6.3)",
             "status": "completed", "conclusion": "failure", "run_attempt": 1,
             "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "html_url": "https://example.invalid/999",
         }]
+
+        # Case 1: Definitive 403/422 rerun rejection with run still completed at attempt 1 ->
+        # falls back to fresh dispatch AND updates decision['action'] to 'dispatch'.
         gh_calls = []
 
-        def fake_gh_run(*args):
+        def fake_gh_run_reject(*args):
             gh_calls.append(args)
             if args[:2] == ("run", "rerun"):
-                raise RuntimeError("403 cannot rerun expired artifact")
+                raise RuntimeError("HTTP 403: cannot be re-run (expired artifact)")
             return ""
 
+        def fake_gh_json_still_completed(*args):
+            if args[:1] == ("api",):
+                path = args[1]
+                if "release-dispatch.yml" in path:
+                    return {"workflow_runs": []}
+                if "issues?state=open" in path:
+                    return []
+                if "actions/runs/999" in path:
+                    return {"id": 999, "status": "completed", "run_attempt": 1}
+            return []
+
         with unittest.mock.patch.object(reconcile, "fetch_pipeline_runs", return_value=recent_failed_run), \
-                unittest.mock.patch.object(reconcile, "gh_json", side_effect=lambda *a: {"workflow_runs": []} if a[0] == "api" else []), \
+                unittest.mock.patch.object(reconcile, "gh_json", side_effect=fake_gh_json_still_completed), \
                 unittest.mock.patch.object(reconcile, "download_channel_db", side_effect=lambda ch, t: make_db(t, {"omarchy": "4.6.3-1", "omarchy-settings": "4.6.3-1"})), \
                 unittest.mock.patch.object(
                     reconcile, "catalog_evidence_revision",
                     side_effect=lambda ch, *_: "omarchy-mac-4.6.3-rc-r1-2026.12.24-561ddf31a201" if ch == "rc" else "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215",
                 ), \
-                unittest.mock.patch.object(reconcile, "gh_run", side_effect=fake_gh_run), \
+                unittest.mock.patch.object(reconcile, "gh_run", side_effect=fake_gh_run_reject), \
                 unittest.mock.patch("sys.stderr", io.StringIO()):
-            _, had_errors = reconcile.execute_reconcile(
+            decisions, had_errors = reconcile.execute_reconcile(
                 "omacom/omarchy-mac-installer", "github-release", catalog.DEFAULT_TRUST_ROOT,
                 dry_run=False, max_attempts=3,
             )
         self.assertFalse(had_errors)
         self.assertEqual(gh_calls[0][:3], ("run", "rerun", "999"))
         self.assertEqual(gh_calls[1][:3], ("workflow", "run", "mac-release-pipeline.yml"))
+        stable_dec = [d for d in decisions if d["channel"] == "stable"][0]
+        self.assertEqual(stable_dec["action"], "dispatch")
+
+        # Case 2: Ambiguous CLI error (e.g. lost HTTP 502 response) where GitHub ACTUALLY
+        # accepted the rerun (status is now queued / run_attempt=2) -> MUST NOT dispatch duplicate!
+        gh_calls.clear()
+
+        def fake_gh_run_502(*args):
+            gh_calls.append(args)
+            if args[:2] == ("run", "rerun"):
+                raise RuntimeError("HTTP 502: Bad Gateway")
+            return ""
+
+        def fake_gh_json_now_queued(*args):
+            if args[:1] == ("api",):
+                path = args[1]
+                if "release-dispatch.yml" in path:
+                    return {"workflow_runs": []}
+                if "issues?state=open" in path:
+                    return []
+                if "actions/runs/999" in path:
+                    return {"id": 999, "status": "queued", "run_attempt": 2}
+            return []
+
+        with unittest.mock.patch.object(reconcile, "fetch_pipeline_runs", return_value=recent_failed_run), \
+                unittest.mock.patch.object(reconcile, "gh_json", side_effect=fake_gh_json_now_queued), \
+                unittest.mock.patch.object(reconcile, "download_channel_db", side_effect=lambda ch, t: make_db(t, {"omarchy": "4.6.3-1", "omarchy-settings": "4.6.3-1"})), \
+                unittest.mock.patch.object(
+                    reconcile, "catalog_evidence_revision",
+                    side_effect=lambda ch, *_: "omarchy-mac-4.6.3-rc-r1-2026.12.24-561ddf31a201" if ch == "rc" else "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215",
+                ), \
+                unittest.mock.patch.object(reconcile, "gh_run", side_effect=fake_gh_run_502), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            decisions, had_errors = reconcile.execute_reconcile(
+                "omacom/omarchy-mac-installer", "github-release", catalog.DEFAULT_TRUST_ROOT,
+                dry_run=False, max_attempts=3,
+            )
+        self.assertFalse(had_errors)
+        self.assertEqual(len(gh_calls), 1)  # Only the rerun call; NO duplicate workflow run!
+        stable_dec = [d for d in decisions if d["channel"] == "stable"][0]
+        self.assertEqual(stable_dec["action"], "wait")
+
+        # Case 3: Ambiguous 502 error while run remains completed -> defer (error) without duplicate dispatch.
+        gh_calls.clear()
+        with unittest.mock.patch.object(reconcile, "fetch_pipeline_runs", return_value=recent_failed_run), \
+                unittest.mock.patch.object(reconcile, "gh_json", side_effect=fake_gh_json_still_completed), \
+                unittest.mock.patch.object(reconcile, "download_channel_db", side_effect=lambda ch, t: make_db(t, {"omarchy": "4.6.3-1", "omarchy-settings": "4.6.3-1"})), \
+                unittest.mock.patch.object(
+                    reconcile, "catalog_evidence_revision",
+                    side_effect=lambda ch, *_: "omarchy-mac-4.6.3-rc-r1-2026.12.24-561ddf31a201" if ch == "rc" else "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215",
+                ), \
+                unittest.mock.patch.object(reconcile, "gh_run", side_effect=fake_gh_run_502), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            decisions, had_errors = reconcile.execute_reconcile(
+                "omacom/omarchy-mac-installer", "github-release", catalog.DEFAULT_TRUST_ROOT,
+                dry_run=False, max_attempts=3,
+            )
+        self.assertTrue(had_errors)
+        self.assertEqual(len(gh_calls), 1)
+        stable_dec = [d for d in decisions if d["channel"] == "stable"][0]
+        self.assertEqual(stable_dec["action"], "error")
 
 
 if __name__ == "__main__":
