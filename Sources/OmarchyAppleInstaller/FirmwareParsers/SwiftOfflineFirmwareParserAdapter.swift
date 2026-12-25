@@ -300,24 +300,29 @@
       }
 
       var kernelcachePath: URL?
+      var kernelcacheBytes: Data?
       if let ipswKernel = manifest.ipswInputs.kernelcache {
         let kcName = basename(of: ipswKernel.relativePath)
+        let data = try requireVerifiedData(ipswKernel.relativePath, from: verifiedFiles)
         try writeStagedFile(
           workFD: workFD,
           relativePath: "kernel/\(kcName)",
-          data: try requireVerifiedData(ipswKernel.relativePath, from: verifiedFiles)
+          data: data
         )
+        kernelcacheBytes = data
         kernelcachePath =
           workURL
           .appendingPathComponent("kernel", isDirectory: true)
           .appendingPathComponent(kcName, isDirectory: false)
       } else if let firstKernel = manifest.recoveryInputs.kernelFiles.first {
         let kcName = basename(of: firstKernel.relativePath)
+        let data = try requireVerifiedData(firstKernel.relativePath, from: verifiedFiles)
         try writeStagedFile(
           workFD: workFD,
           relativePath: "kernel/\(kcName)",
-          data: try requireVerifiedData(firstKernel.relativePath, from: verifiedFiles)
+          data: data
         )
+        kernelcacheBytes = data
         kernelcachePath =
           workURL
           .appendingPathComponent("kernel", isDirectory: true)
@@ -345,16 +350,46 @@
         recoveryWiFiMap = try uniqueDataMap(recoveryWiFiFiles, errorCode: "wifi_firmware_failed")
       }
 
+      // Prepare optional Apple N1 (Centauri) Wi-Fi/Bluetooth firmware early so
+      // Broadcom-only wlan_plist / radio checks can be bypassed iff Centauri
+      // personalization succeeds.
+      var centauriPrepared: (package: [String: Data], fallback: [String: Data])?
+      if !manifest.ipswInputs.centauriFiles.isEmpty {
+        let ticketRel = "ipsw_inputs/centauri/centauri.\(deviceClass).im4m"
+        let imageBytes = try requireVerifiedData(
+          "ipsw_inputs/centauri/ftab.bin", from: verifiedFiles)
+        let ticketBytes = try requireVerifiedData(ticketRel, from: verifiedFiles)
+        do {
+          let personalized = try CentauriFirmware.personalize(
+            image: imageBytes, ticket: ticketBytes)
+          centauriPrepared = (
+            package: [CentauriFirmware.firmwareName(machine: machine): personalized],
+            fallback: CentauriFirmware.fallback(
+              machine: machine,
+              image: imageBytes,
+              ticket: ticketBytes
+            )
+          )
+        } catch {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "centauri_firmware_skipped",
+              message: NativeCentauriFirmware.warningLine(String(describing: error))
+            )
+          )
+        }
+      }
+
       var broadcomBoard: String?
       var wlanBoardError: String?
-      if !isNeo, let wlanEntry = manifest.ioregSnapshots.wlanPlist {
+      if !isNeo && centauriPrepared == nil, let wlanEntry = manifest.ioregSnapshots.wlanPlist {
         let wlanData = try requireVerifiedData(wlanEntry.relativePath, from: verifiedFiles)
         do {
           broadcomBoard = try SwiftWiFiFirmwareParser.parseBroadcomBoard(fromIORegPlist: wlanData)
         } catch {
           wlanBoardError = "\(machine): \(error)"
         }
-      } else if !isNeo {
+      } else if !isNeo && centauriPrepared == nil {
         throw parserFailure(
           code: "wifi_firmware_failed",
           message: "required Broadcom wlan ioreg snapshot (wlan_plist) is missing"
@@ -366,7 +401,8 @@
       var selectedWiFiMap = recoveryWiFiMap
       var selectedWiFiFromSystem = false
 
-      let isAuthoritativeSealedWiFi = !isNeo && recoveryWiFiDir == nil && systemWiFiDir != nil
+      let isAuthoritativeSealedWiFi =
+        !isNeo && centauriPrepared == nil && recoveryWiFiDir == nil && systemWiFiDir != nil
       if isAuthoritativeSealedWiFi && (wlanBoardError != nil || broadcomBoard == nil) {
         let detail = wlanBoardError ?? "no Broadcom wlan board detected from wlan_plist"
         throw parserFailure(
@@ -505,7 +541,7 @@
       }
 
       // Enforce Broadcom Wi-Fi/BT requirement when ADT declares a Broadcom board.
-      if !isNeo {
+      if !isNeo && centauriPrepared == nil {
         if let wlanBoardError {
           throw parserFailure(
             code: "wifi_firmware_failed",
@@ -653,6 +689,43 @@
           kernelError = error
         }
       }
+      // 5b. ProRes init rows from stub kernelcache (independent of ASMedia extraction):
+      // T6031, T6032, T6040, T6041, T6050, T8132, T8142, T8152, incl. standalone tables.
+      if let rawKC = kernelcacheBytes,
+        host.chipID.hasPrefix("0x"),
+        let chipID = UInt64(host.chipID.dropFirst(2), radix: 16),
+        ProResInitFirmware.applies(toChipID: chipID)
+      {
+        do {
+          let decoded = try IMG4PayloadExtractor.extract(from: rawKC)
+          if decoded.type == "krnl" {
+            for standalone in [false, true] {
+              if let outName = ProResInitFirmware.name(
+                forChipID: chipID, standalone: standalone)
+              {
+                if let rows = try ProResInitFirmware.extract(
+                  from: decoded.data, chipID: chipID, standalone: standalone)
+                {
+                  try addFileToBuilder(
+                    &builder,
+                    name: outName,
+                    file: SwiftFirmwareFile(name: outName, data: rows)
+                  )
+                }
+              }
+            }
+          }
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "prores_init_skipped",
+              message: "ProRes initialization rows not collected: \(error)"
+            )
+          )
+        }
+      }
       if !asmediaCollected && !manifest.recoveryInputs.asmediaFiles.isEmpty {
         for entry in manifest.recoveryInputs.asmediaFiles {
           if basename(of: entry.relativePath) == "asm2214a-apple.bin" {
@@ -798,6 +871,137 @@
             file: SwiftFirmwareFile(name: packagePath, data: data)
           )
           fallbackMembers["\(NativeAudioTuningInputs.fallbackPrefix)\(sub)"] = data
+        }
+      }
+
+      // 7c. Built-in display calibration (stub IPSW tables, dven, factory ADCL/dCfg)
+      for entry in manifest.ipswInputs.displayCalibrationFiles.sorted(by: {
+        $0.relativePath < $1.relativePath
+      }) {
+        let base = try strippingPrefix("ipsw_inputs/display_calibration/", from: entry.relativePath)
+        let data = try requireVerifiedData(entry.relativePath, from: verifiedFiles)
+        guard data.count >= 12, data.prefix(4) == DisplayCalibrationFirmware.lcdaMagic else {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "display_calibration_skipped",
+              message: "Display calibration table \(base) lacks LCDA header."
+            )
+          )
+          continue
+        }
+        let pkgName = "apple/display/\(machine)/\(base)"
+        try addFileToBuilder(
+          &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: data))
+        fallbackMembers["display/\(machine)/\(base)"] = data
+      }
+      if let dvenEntry = manifest.ipswInputs.displayVendorCalibration {
+        let raw = try requireVerifiedData(dvenEntry.relativePath, from: verifiedFiles)
+        do {
+          let payload = try DisplayCalibrationFirmware.extractVendorCalibration(raw)
+          let pkgName = DisplayCalibrationFirmware.dvenPackageName(machine: machine)
+          try addFileToBuilder(
+            &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: payload))
+          fallbackMembers[DisplayCalibrationFirmware.dvenFallbackName(machine: machine)] = raw
+        } catch {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "display_vendor_calibration_skipped",
+              message: "Display vendor calibration not collected: \(error)"
+            )
+          )
+        }
+      }
+      if let adclEntry = manifest.iscFactory.adclRecord {
+        let raw = try requireVerifiedData(adclEntry.relativePath, from: verifiedFiles)
+        fallbackMembers["com.apple.factorydata/\(basename(of: adclEntry.relativePath))"] = raw
+        do {
+          let payload = try DisplayCalibrationFirmware.extractADCL(raw)
+          let pkgName = DisplayCalibrationFirmware.adclPackageName
+          try addFileToBuilder(
+            &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: payload))
+        } catch {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "display_adcl_skipped",
+              message: "Display ADCL calibration not collected: \(error)"
+            )
+          )
+        }
+      }
+      if let dcfgEntry = manifest.iscFactory.dcfgRecord {
+        let raw = try requireVerifiedData(dcfgEntry.relativePath, from: verifiedFiles)
+        fallbackMembers["com.apple.factorydata/\(basename(of: dcfgEntry.relativePath))"] = raw
+        do {
+          let payload = try DisplayCalibrationFirmware.extractDCfg(raw)
+          let pkgName = DisplayCalibrationFirmware.dcfgPackageName
+          try addFileToBuilder(
+            &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: payload))
+        } catch {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "display_dcfg_skipped",
+              message: "Display dCfg calibration not collected: \(error)"
+            )
+          )
+        }
+      }
+
+      // 7d. M3/M4 Bluetooth Taurus calibration (BWCl-* factory record)
+      if !isNeo, let bwclEntry = manifest.iscFactory.bwclRecord {
+        let raw = try requireVerifiedData(bwclEntry.relativePath, from: verifiedFiles)
+        let name = basename(of: bwclEntry.relativePath)
+        fallbackMembers["com.apple.factorydata/\(name)"] = raw
+        for (pkgName, data) in NativeBluetoothCalibrationInputs.files(factory: [name: raw]) {
+          try addFileToBuilder(
+            &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: data))
+        }
+      }
+
+      // 7e. Camera ISP/ANE networks (`ispane.afpp`)
+      if let ispEntry = manifest.ipswInputs.ispANEFile {
+        let data = try requireVerifiedData(ispEntry.relativePath, from: verifiedFiles)
+        let pkgName = "apple/ispane-\(machine).afpp"
+        try addFileToBuilder(
+          &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: data))
+        fallbackMembers["isp/afpp/\(machine)/\(ISPANESource.fileName)"] = data
+      }
+
+      // 7f. Apple N1 (Centauri) Wi-Fi/Bluetooth personalized FTAB
+      if let centauriPrepared {
+        for (pkgName, data) in centauriPrepared.package.sorted(by: { $0.key < $1.key }) {
+          try addFileToBuilder(
+            &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: data))
+        }
+        for (fbName, data) in centauriPrepared.fallback {
+          fallbackMembers[fbName] = data
+        }
+      }
+
+      // 7g. Optional Kiwi touchscreen firmware (`Ap,TouchASICFW` + optional `GpCD-*`)
+      if let touchEntry = manifest.ipswInputs.touchscreenFirmware {
+        let raw = try requireVerifiedData(touchEntry.relativePath, from: verifiedFiles)
+        var factoryMap = [String: Data]()
+        if let gpcdEntry = manifest.iscFactory.gpcdRecord {
+          let gpcdRaw = try requireVerifiedData(gpcdEntry.relativePath, from: verifiedFiles)
+          let gpcdName = basename(of: gpcdEntry.relativePath)
+          factoryMap[gpcdName] = gpcdRaw
+          fallbackMembers["com.apple.factorydata/\(gpcdName)"] = gpcdRaw
+        }
+        do {
+          let converted = try KiwiFirmware.convert(raw, machine: machine, factory: factoryMap)
+          for (pkgName, data) in converted.files.sorted(by: { $0.key < $1.key }) {
+            try addFileToBuilder(
+              &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: data))
+          }
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "kiwi_touchscreen_skipped",
+              message: "Touch screen firmware not converted: \(error)"
+            )
+          )
         }
       }
 
