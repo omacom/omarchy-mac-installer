@@ -259,12 +259,11 @@ class InspectionTest(unittest.TestCase):
         self.assertIn("15 MiB warning threshold", stderr.getvalue())
         self.assertTrue(report["confined_stage2"]["warning"])
         self.assertEqual(report["confined_stage2"]["headroom_bytes"], 1 << 20)
-        # Over 16 MiB: fails inspection.
-        over_max = b"\x00" * (inspection.CONFINED_STAGE2_MAX_BYTES + 1)
-        (self.root / "boot/efi/m1n1/boot.bin").write_bytes(over_max)
-        self.stage_confined(over_max)
-        with self.assertRaisesRegex(inspection.InspectionError, "over the 16 MiB slot"):
-            inspection.check_ctxr_uboot(self.root, candidates, {})
+        for size, message in ((0, "is empty"), ((16 << 20) + 1, "over the 16 MiB slot")):
+            (self.root / "boot/efi/m1n1/boot.bin").write_bytes(bytes(size))
+            self.stage_confined()
+            with self.assertRaisesRegex(inspection.InspectionError, message):
+                inspection.check_ctxr_uboot(self.root, candidates)
 
     def test_the_j700_boot_payloads_must_be_the_sets(self):
         for rel, data in (("boot/efi/aurora/stage1-j700.bin", b"another stage 1"),

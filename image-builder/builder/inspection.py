@@ -375,7 +375,8 @@ def check_ctxr_uboot(root: Path, candidates: Candidates, report: dict | None = N
     require(confined_bytes == (root / "boot/efi/m1n1/boot.bin").read_bytes(),
             "the confined Stage 2 does not match the inspected common bundle")
     size = len(confined_bytes)
-    require(0 < size <= CONFINED_STAGE2_MAX_BYTES,
+    require(size > 0, "m1n1/boot-ctxr.bin is empty")
+    require(size <= CONFINED_STAGE2_MAX_BYTES,
             f"m1n1/boot-ctxr.bin is {size} bytes, over the 16 MiB slot aura keeps for the confined Stage 2")
     require(candidates.loader["stage2"] == "aura",
             f"the image carries the confined Stage 2, but its Stage 2 comes from {candidates.loader['stage2']}, not aura")
@@ -405,10 +406,9 @@ def check_ctxr_uboot(root: Path, candidates: Candidates, report: dict | None = N
             f"{headroom} bytes remaining in aura's 16 MiB slot)",
             file=sys.stderr,
         )
-        return (f"U-Boot keeps Linux inside the CTXR window (aurora-silicon/u-boot#32); "
-                f"WARNING: confined Stage 2 is {size} bytes ({headroom} bytes left in 16 MiB slot)")
-    return (f"U-Boot keeps Linux inside the CTXR window (aurora-silicon/u-boot#32); "
-            f"confined Stage 2 is {size} bytes ({headroom} bytes left in 16 MiB slot)")
+    prefix = "WARNING: " if warning else ""
+    return ("U-Boot keeps Linux inside the CTXR window (aurora-silicon/u-boot#32); "
+            f"{prefix}confined Stage 2 is {size} bytes ({headroom} bytes left in 16 MiB slot)")
 
 
 def m1n1_stage2(root: Path, candidates: Candidates, report: dict) -> str:
