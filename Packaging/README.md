@@ -59,7 +59,7 @@ Build concurrency defaults to 10 workers so a 14-core Mac retains four cores for
 responsiveness. Override it with `OMARCHY_BUILD_JOBS`; the same value is exported
 as `CARGO_BUILD_JOBS` for nested Rust builds.
 
-The default signing identity is `-`, which creates an ad-hoc bundle for local testing. Assembly does not install the helper or authorize a physical installation. A named identity also requires its 10-character team identifier:
+The default signing identity is `-`, which creates an ad-hoc bundle for local testing. A named identity also requires its 10-character team identifier:
 
 ```sh
 OMARCHY_APP_SIGNING_IDENTITY="Apple Development: Name (TEAMID)" \
@@ -87,7 +87,7 @@ Packaging/make-download-zip.sh "/absolute/path/Omarchy Installer.app" /absolute/
 
 It refuses an app without a stapled ticket and checks that the zip holds only the app.
 
-After a completed removal, a helper the app installed itself with `SMJobBless` uninstalls itself: its job file, its binary in `/Library/PrivilegedHelperTools` and its state directory go, and the app sets it up again at the next authorization. A helper an installer package put in place (the package from `pkg/build-pkg.sh`, which runs it from inside the app in `/Applications`, or the private ad hoc package) stays registered after a removal; Remove followed by Install then works without running the package again. The helper tells the two apart by where it runs from and whether its build declares `SMAuthorizedClients`.
+After a completed removal, a helper installed by `SMJobBless` deletes its job file, binary and state directory. The app sets it up again at the next authorization. The helper only uninstalls itself if it runs from its expected path in `/Library/PrivilegedHelperTools` and declares `SMAuthorizedClients`. Ad-hoc helpers omit that declaration and stay registered whether installed by the app or by a package. The helper installed by `pkg/build-pkg.sh` also stays registered because it runs inside the app in `/Applications`. You can install again without rerunning the package.
 
 A helper that stays keeps its removal records. Before any install or removal it checks them: an unfinished removal blocks both until the record and disk layout are checked, and a completed removal whose install journals were not yet set aside (the helper stopped in between, or moving them failed) gets them set aside first, or the request is refused. If the app loses a removal's reply, it asks the kept helper whether the removal finished; the macOS container size alone only shows that macOS has its space back.
 
