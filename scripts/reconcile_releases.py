@@ -77,6 +77,11 @@ def expected_run_title(release_tag: str, final_tag_on_rc: bool) -> str:
     return f"Mac release pipeline ({release_tag}{suffix})"
 
 
+def override_run_title(release_tag: str, final_tag_on_rc: bool) -> str:
+    suffix = " on rc" if final_tag_on_rc else ""
+    return f"Mac release pipeline ({release_tag}{suffix}, override)"
+
+
 def parse_image_revision(channel: str, revision: str | None) -> VersionKey | None:
     """Parse an rc or stable evidenceRevision into a comparable version tuple
     (major, minor, patch, is_final, rc_num), returning None if it does not
@@ -218,10 +223,12 @@ def verify_catalog_matches_live(
 
 def catalog_evidence_revision(channel: str, host_spec: str, trust_root: Path) -> str | None:
     """The evidenceRevision served by the live signed catalog for CHANNEL, or
-    None ONLY when no catalog exists yet. Refuses invalid envelopes, wrong
-    declared channels, malformed client-schema model fields, empty models,
-    missing/non-string revisions, or multiple distinct revisions so a corrupt
-    existing catalog never looks absent or up-to-date."""
+    None ONLY when no catalog exists yet or the live signed catalog is a valid,
+    channel-bound empty catalog (`models: []`, the installer's 'No Mac release
+    yet' state). Refuses invalid envelopes, wrong declared channels, malformed
+    empty catalogs, malformed client-schema model fields, missing/non-string
+    revisions, or multiple distinct revisions so a corrupt existing catalog
+    never looks absent or up-to-date."""
     host = catalog_release.catalog_host(host_spec)
     data = host.fetch(channel)
     if data is None:
@@ -237,6 +244,21 @@ def catalog_evidence_revision(channel: str, host_spec: str, trust_root: Path) ->
         raise catalog_release.Refusal(
             f"live catalog at {host.describe(channel)} has malformed model entries: {'; '.join(model_errs)}"
         )
+    if document["models"] == []:
+        if not catalog_release._is_supported_schema(document.get("schemaVersion")):
+            raise catalog_release.Refusal(
+                f"live empty catalog at {host.describe(channel)} has missing or unsupported schemaVersion"
+            )
+        if not catalog_release._is_uint64_positive(document.get("sequence")):
+            raise catalog_release.Refusal(
+                f"live empty catalog at {host.describe(channel)} has missing or invalid sequence"
+            )
+        empty_errs = catalog_release.supported_models.catalog_errors(document, channel)
+        if empty_errs:
+            raise catalog_release.Refusal(
+                f"live empty catalog at {host.describe(channel)} is invalid: {'; '.join(empty_errs)}"
+            )
+        return None
     return _extract_catalog_revision(document)
 
 
@@ -306,12 +328,14 @@ def decide_action(
                 ),
             }
 
-    matching = [
+    override_title = override_run_title(live.release_tag, live.final_tag_on_rc)
+    all_matching = [
         run for run in pipeline_runs
-        if run.get("head_branch") == "main" and run.get("display_title") == live.expected_run_title
+        if run.get("head_branch") == "main"
+        and run.get("display_title") in (live.expected_run_title, override_title)
     ]
 
-    for run in matching:
+    for run in all_matching:
         if run.get("status") in ACTIVE_STATUSES:
             return {
                 "channel": live.channel,
@@ -332,7 +356,7 @@ def decide_action(
             "reason": "release-dispatch.yml is currently running",
         }
 
-    if not matching:
+    if not all_matching:
         return {
             "channel": live.channel,
             "release_tag": live.release_tag,
@@ -341,11 +365,27 @@ def decide_action(
             "reason": f"no pipeline run exists for {live.expected_run_title!r}; dispatching",
         }
 
-    latest = matching[0]
-    total_attempts = sum(int(run.get("run_attempt") or 1) for run in matching)
-    latest_conclusion = latest.get("conclusion")
+    latest = all_matching[0]
     latest_id = latest.get("id")
     latest_url = latest.get("html_url")
+    if latest.get("display_title") == override_title:
+        return {
+            "channel": live.channel,
+            "release_tag": live.release_tag,
+            "final_tag_on_rc": live.final_tag_on_rc,
+            "action": "alert",
+            "alert_kind": "manual-override",
+            "run_id": latest_id,
+            "run_url": latest_url,
+            "reason": (
+                f"latest pipeline run {latest_id} for {live.release_tag} used custom overrides "
+                f"(conclusion={latest.get('conclusion')}); refusing to rerun or replace it with a default run"
+            ),
+        }
+
+    matching = [run for run in all_matching if run.get("display_title") == live.expected_run_title]
+    total_attempts = sum(int(run.get("run_attempt") or 1) for run in matching)
+    latest_conclusion = latest.get("conclusion")
 
     if latest_conclusion == "success":
         return {
@@ -392,11 +432,11 @@ def decide_action(
             "run_id": latest_id,
             "run_attempt": int(latest.get("run_attempt") or 1),
             "run_url": latest_url,
-            "mac_revision": len(matching) + 1,
+            "mac_revision": len(all_matching) + 1,
             "reason": f"re-running failed jobs on run {latest_id} (attempt {total_attempts + 1}/{max_attempts})",
         }
 
-    next_rev = len(matching) + 1
+    next_rev = len(all_matching) + 1
     stale_note = f" (run SHA {str(latest.get('head_sha'))[:8]} lags main {main_sha[:8]})" if stale_sha else ""
     return {
         "channel": live.channel,

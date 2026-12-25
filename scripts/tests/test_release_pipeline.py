@@ -436,6 +436,10 @@ class Lanes(unittest.TestCase):
         self.assertIn(expected_forward, cat_text)
         self.assertNotIn("github.event_name == 'workflow_call'", cat_text)
         self.assertIn("require-approval: ${{ inputs.runner != '' || inputs.builder-ref != '' }}", jobs(PIPELINE)["catalog"])
+        self.assertIn(
+            "${{ (inputs.runner != '' || inputs.builder-ref != '' || (inputs.host != '' && inputs.host != 'r2')) && ', override' || '' }}",
+            text(PIPELINE).splitlines()[1],
+        )
 
         # Simulate GitHub Actions expression evaluation across all invocation paths
         # to verify automated pipeline runs skip approval and run pin checks while

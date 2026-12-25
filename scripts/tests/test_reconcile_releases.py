@@ -158,9 +158,36 @@ class LiveChannelReleaseTests(unittest.TestCase):
         with unittest.mock.patch.object(catalog, "catalog_host", return_value=FakeHost(None)):
             self.assertIsNone(reconcile.catalog_evidence_revision("stable", "github-release", catalog.DEFAULT_TRUST_ROOT))
 
-        # Every malformed existing catalog MUST refuse rather than returning None or looking up-to-date.
+        # Valid signed channel-bound empty catalog ("No Mac release yet") also returns None
+        # so the first real release can sign and publish cleanly.
+        valid_empty_doc = {
+            "schemaVersion": 4,
+            "sequence": 1,
+            "issuedAt": "2026-12-24T00:00:00Z",
+            "channel": "stable",
+            "installer": {
+                "minimumVersion": "2.4.0",
+                "latestVersion": "2.4.0",
+                "downloadURL": f"{catalog.identity()['INSTALLER_CATALOG_BASE']}/installer/2.4.0/installer-2.4.0.dmg",
+            },
+            "models": [],
+        }
+        with unittest.mock.patch.object(catalog, "catalog_host", return_value=FakeHost(b"{}")), \
+                unittest.mock.patch.object(catalog, "read_trust_root", return_value=b"k" * 32), \
+                unittest.mock.patch.object(catalog, "verify_envelope", return_value=valid_empty_doc):
+            self.assertIsNone(reconcile.catalog_evidence_revision("stable", "github-release", catalog.DEFAULT_TRUST_ROOT))
+            db_first = make_db(self.tmp / "stable-first.db", {"omarchy": "4.6.3-1", "omarchy-settings": "4.6.3-1"})
+            cand_first = self.tmp / "cand-first.json"
+            cand_first.write_text(json.dumps({"models": [{"evidenceRevision": "omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"}]}))
+            out_first = reconcile.verify_catalog_matches_live(
+                "stable", catalog_path=cand_first, db_path=db_first, host_spec="github-release"
+            )
+            self.assertIn("channel_current=stable v4.6.3", out_first)
+
+        # Every malformed existing catalog (including a malformed empty object) MUST refuse
+        # rather than returning None or looking up-to-date.
         for label, bad_doc in (
-            ("empty models", {"channel": "stable", "models": []}),
+            ("malformed empty models", {"channel": "stable", "models": []}),
             ("missing revision", {"channel": "stable", "models": [{}]}),
             ("non-string revision", {"channel": "stable", "models": [{"evidenceRevision": 123}]}),
             ("malformed deviceIdentifier", {"channel": "stable", "models": [{"deviceIdentifier": "BAD ID", "evidenceRevision": "omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"}]}),
@@ -273,6 +300,35 @@ class DecideActionTests(unittest.TestCase):
         )
         self.assertEqual(stale_decision["action"], "dispatch")
         self.assertEqual(stale_decision["mac_revision"], 2)
+
+        # Active manual override run waits; failed manual override run alerts rather than
+        # replacing custom overrides (and catalog-override approval) with a default dispatch.
+        active_override = [{
+            "id": 104, "head_branch": "main", "head_sha": "1" * 40,
+            "display_title": "Mac release pipeline (v4.6.3, override)",
+            "status": "waiting", "conclusion": None, "run_attempt": 1,
+        }]
+        self.assertEqual(
+            reconcile.decide_action(
+                self.live, "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215", active_override,
+                now=self.now, main_sha="2" * 40,
+            )["action"],
+            "wait",
+        )
+        failed_override = [{
+            "id": 105, "head_branch": "main", "head_sha": "1" * 40,
+            "display_title": "Mac release pipeline (v4.6.3, override)",
+            "status": "completed", "conclusion": "failure", "run_attempt": 1,
+            "created_at": "2026-12-24T20:00:00Z",
+            "html_url": "https://github.com/omacom/omarchy-mac-installer/actions/runs/105",
+        }]
+        override_decision = reconcile.decide_action(
+            self.live, "omarchy-mac-4.6.2-r1-2026.12.22-064ee5d14215", failed_override,
+            now=self.now, main_sha="2" * 40,
+        )
+        self.assertEqual(override_decision["action"], "alert")
+        self.assertEqual(override_decision["alert_kind"], "manual-override")
+        self.assertEqual(override_decision["run_id"], 105)
 
         # Recently completed release-dispatch.yml (within 120s) counts as active so async run creation never duplicates.
         self.assertTrue(reconcile._dispatch_recently_active([{"status": "completed", "updated_at": "2026-12-24T23:59:00Z"}], self.now))
