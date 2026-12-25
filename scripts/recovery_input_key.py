@@ -32,7 +32,25 @@ INPUT_PATHS = (
     ".github/workflows/recovery-app.yml",
 )
 
-DEVELOPER_DIR_RE = re.compile(r"^\s*DEVELOPER_DIR:\s*(\S+)\s*$", re.M)
+DEVELOPER_DIR_RE = re.compile(r"^\s*DEVELOPER_DIR:\s*(.+?)\s*$", re.M)
+
+
+def _parse_yaml_scalar(raw: str) -> str:
+    value = raw.strip()
+    if not value:
+        return ""
+    if value[0] in ("'", '"'):
+        quote = value[0]
+        end = value.find(quote, 1)
+        if end == -1:
+            raise RuntimeError(f"unterminated quoted DEVELOPER_DIR scalar: {raw!r}")
+        trailing = value[end + 1:].strip()
+        if trailing and not trailing.startswith("#"):
+            raise RuntimeError(f"unexpected trailing content in DEVELOPER_DIR: {raw!r}")
+        return value[1:end]
+    # Unquoted YAML scalar: strip inline comment preceded by whitespace.
+    value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+    return value
 
 
 def workflow_text_at_ref(repo: Path, ref: str) -> str:
@@ -50,7 +68,7 @@ def default_developer_dir(repo: Path = ROOT, ref: str = "HEAD") -> str:
     match = DEVELOPER_DIR_RE.search(workflow_text_at_ref(repo, ref))
     if match is None:
         raise RuntimeError(f"could not find DEVELOPER_DIR in {ref}:.github/workflows/recovery-app.yml")
-    return match.group(1)
+    return _parse_yaml_scalar(match.group(1))
 
 
 def git_object_id(repo: Path, ref: str, path: str) -> str:

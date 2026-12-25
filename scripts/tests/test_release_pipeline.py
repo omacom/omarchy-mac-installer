@@ -1016,9 +1016,9 @@ class NativeRecovery(unittest.TestCase):
         self.assertEqual(field(self.jobs["recovery"], "needs"), "[check, recovery-cache]")
         self.assertEqual(field(self.jobs["recovery"], "uses"), "./.github/workflows/recovery-app.yml")
         self.assertEqual(field(self.jobs["build"], "needs"), "[check, recovery-cache, recovery]")
-        self.assertIn("needs.recovery-cache.outputs.hit == 'true' && needs.recovery-cache.outputs.manifest-sha256 || needs.recovery.outputs.manifest-sha256",
+        self.assertIn("needs.recovery-cache.result == 'success' && needs.recovery-cache.outputs.hit == 'true' && needs.recovery-cache.outputs.manifest-sha256 || needs.recovery.outputs.manifest-sha256",
                       self.jobs["build"])
-        self.assertIn("needs.recovery-cache.outputs.hit == 'true' && needs.recovery-cache.outputs.artifact || needs.recovery.outputs.artifact",
+        self.assertIn("needs.recovery-cache.result == 'success' && needs.recovery-cache.outputs.hit == 'true' && needs.recovery-cache.outputs.artifact || needs.recovery.outputs.artifact",
                       self.jobs["build"])
         # Nothing builds for a run that builds no image, and no pull request starts either.
         for name in ("recovery-cache", "recovery", "build"):
@@ -1027,14 +1027,14 @@ class NativeRecovery(unittest.TestCase):
             self.assertIn("github.ref == 'refs/heads/main'", cond)
             self.assertIn("github.event_name != 'pull_request'", cond)
             self.assertIn("github.event_name != 'pull_request_target'", cond)
-        self.assertIn("needs.recovery-cache.outputs.hit != 'true'", condition(self.jobs["recovery"]))
+        self.assertIn("(needs.recovery-cache.result != 'success' || needs.recovery-cache.outputs.hit != 'true')",
+                      condition(self.jobs["recovery"]))
         self.assertIn("needs.check.result == 'success'", condition(self.jobs["build"]))
-        self.assertIn("needs.recovery-cache.result == 'success'", condition(self.jobs["build"]))
-        self.assertIn("(needs.recovery-cache.outputs.hit == 'true' || needs.recovery.result == 'success')",
+        self.assertIn("((needs.recovery-cache.result == 'success' && needs.recovery-cache.outputs.hit == 'true') || needs.recovery.result == 'success')",
                       condition(self.jobs["build"]))
-        # Attest job must explicitly handle skipped `recovery` ancestor on cache hits.
+        # Attest job must run on both cache hit (recovery skipped) and cache failure (fallback succeeded).
         attest_cond = condition(self.jobs["attest"])
-        self.assertIn("!failure() && !cancelled() && needs.build.result == 'success'", attest_cond)
+        self.assertIn("!cancelled() && needs.build.result == 'success'", attest_cond)
         self.assertRegex(self.jobs["recovery-cache"], r"(?m)^    permissions:\n      contents: read\n      attestations: read$")
         self.assertRegex(self.jobs["recovery"], r"(?m)^    permissions:\n      contents: read$")
         cache_script = step_script(IMAGE, "Download and verify pre-built Recovery app")
@@ -1052,27 +1052,36 @@ class NativeRecovery(unittest.TestCase):
         wf_jobs = jobs(publish_wf)
         self.assertEqual(list(wf_jobs), ["check", "build", "publish"])
         self.assertEqual(field(wf_jobs["build"], "uses"), "./.github/workflows/recovery-app.yml")
-        self.assertRegex(wf_jobs["check"], r"(?m)^    permissions:\n      contents: read$")
+        self.assertEqual(field(wf_jobs["publish"], "environment"), "publish")
+        self.assertRegex(wf_jobs["check"], r"(?m)^    permissions:\n      contents: read\n      attestations: read # [^\n]*$")
         self.assertRegex(wf_jobs["build"], r"(?m)^    permissions:\n      contents: read$")
         self.assertIn("contents: write", wf_jobs["publish"])
         self.assertIn("id-token: write", wf_jobs["publish"])
         self.assertIn("attestations: write", wf_jobs["publish"])
+        self.assertIn("--target main", wf_jobs["publish"])
         for job_name in ("check", "build", "publish"):
             self.assertIn("github.ref == 'refs/heads/main'", condition(wf_jobs[job_name]))
         self.assertIn("uses: actions/attest-build-provenance@", wf_jobs["publish"])
         self.assertIn("subject-path: ${{ runner.temp }}/native-recovery/native-recovery.tar", wf_jobs["publish"])
         self.assertIn("subject-path: ${{ runner.temp }}/native-recovery/source.txt", wf_jobs["publish"])
-        # Execute Publish immutable prerelease against complete vs incomplete existing release.
+        # Execute Publish immutable prerelease against complete vs incomplete/draft existing release.
         pub_script = step_script(publish_wf, "Publish immutable prerelease")
         for existing_json, expect_rc in (
-            ('{"draft":false,"assets":[{"name":"native-recovery.tar","state":"uploaded"},{"name":"source.txt","state":"uploaded"}]}', 0),
-            ('{"draft":false,"assets":[{"name":"native-recovery.tar","state":"uploaded"}]}', 1),
-            ('{"draft":true,"assets":[{"name":"native-recovery.tar","state":"uploaded"},{"name":"source.txt","state":"uploaded"}]}', 1),
+            ('{"tag_name":"recovery-0123456789abcdef","draft":false,"assets":[{"name":"native-recovery.tar","state":"uploaded"},{"name":"source.txt","state":"uploaded"}]}', 0),
+            ('{"tag_name":"recovery-0123456789abcdef","draft":false,"assets":[{"name":"native-recovery.tar","state":"uploaded"}]}', 1),
+            ('{"tag_name":"recovery-0123456789abcdef","draft":true,"assets":[{"name":"native-recovery.tar","state":"uploaded"},{"name":"source.txt","state":"uploaded"}]}', 1),
         ):
             stub_dir = Path(tempfile.mkdtemp(prefix="omarchy-pub-stub-"))
             self.addCleanup(shutil.rmtree, stub_dir)
             gh_stub = stub_dir / "gh"
-            gh_stub.write_text(f"#!/bin/bash\nif [[ $1 == api ]]; then printf '%s\\n' '{existing_json}'; exit 0; fi\nexit 99\n")
+            gh_stub.write_text(
+                "#!/bin/bash\n"
+                "if [[ $1 == api ]]; then\n"
+                f"  printf '%s\\n' '{existing_json}'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 99\n"
+            )
             gh_stub.chmod(0o755)
             env = {"PATH": f"{stub_dir}:{os.environ['PATH']}", "RUNNER_TEMP": str(stub_dir),
                    "GITHUB_REPOSITORY": "omacom/omarchy-mac-installer", "GITHUB_SHA": "a" * 40,

@@ -85,9 +85,19 @@ class RecoveryInputKeyTests(unittest.TestCase):
 
         # Historical --ref must read DEVELOPER_DIR from that ref, not from working tree.
         (tmp / ".github" / "workflows" / "recovery-app.yml").write_text(
-            "    env:\n      DEVELOPER_DIR: /Applications/Xcode_99.0.app/Contents/Developer\n"
+            "    env:\n      DEVELOPER_DIR: '/Applications/Xcode_99.0.app/Contents/Developer'  # pinned\n"
         )
+        git("-c", "user.name=t", "-c", "user.email=t@invalid", "commit", "-q", "-am", "quoted developer dir with comment")
+        self.assertEqual(rik.default_developer_dir(tmp, "HEAD"), "/Applications/Xcode_99.0.app/Contents/Developer")
         self.assertEqual(rik.compute_key(tmp, ref=first_commit)[0], base_key)
+        self.assertEqual(
+            rik._parse_yaml_scalar('"/Applications/Xcode_26.2.app/Contents/Developer" # inline'),
+            "/Applications/Xcode_26.2.app/Contents/Developer",
+        )
+        self.assertEqual(
+            rik._parse_yaml_scalar("/Applications/Xcode_26.2.app/Contents/Developer # inline"),
+            "/Applications/Xcode_26.2.app/Contents/Developer",
+        )
 
     def test_cli_outputs_github_output_lines(self):
         proc = subprocess.run(

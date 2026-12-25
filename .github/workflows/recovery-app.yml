@@ -58,12 +58,19 @@ jobs:
           source Packaging/identity.conf
           digest=$(shasum -a 256 "$out/template/omarchy-recovery-app.json" | cut -d' ' -f1)
           [[ $digest =~ ^[0-9a-f]{64}$ ]]
-          input_key=$(python3 -I scripts/recovery_input_key.py --developer-dir "$DEVELOPER_DIR")
-          [[ $input_key =~ ^[0-9a-f]{64}$ ]]
+          # Do not discard a completed macOS build on arbitrary branches (e.g.
+          # recovery-image.yml) if key calculation fails; recovery-app-publish.yml
+          # strictly verifies recovery_input_key in source.txt before publishing.
+          input_key=""
+          if computed=$(python3 -I scripts/recovery_input_key.py --developer-dir "$DEVELOPER_DIR" 2>&1) && [[ $computed =~ ^[0-9a-f]{64}$ ]]; then
+            input_key=$computed
+          else
+            echo "::warning::could not compute recovery input key ($computed); continuing without cache key"
+          fi
           {
             echo "source_commit=$(git rev-parse HEAD)"
             echo "recovery_tree=$(git rev-parse HEAD:Recovery)"
-            echo "recovery_input_key=$input_key"
+            [[ -z $input_key ]] || echo "recovery_input_key=$input_key"
             echo "recovery_app_manifest_sha256=$digest"
             sw_vers
             xcodebuild -version

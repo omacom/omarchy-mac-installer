@@ -42,6 +42,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      attestations: read # verify existing cache prereleases are actually usable
     outputs:
       key: ${{ steps.key.outputs.key }}
       tag: ${{ steps.key.outputs.tag }}
@@ -62,17 +63,36 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.key.outputs.tag }}
+          KEY: ${{ steps.key.outputs.key }}
         run: |
           set -euo pipefail
-          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '
-            select(.draft == false)
-            | ([.assets[] | select(.state == "uploaded") | .name] | index("native-recovery.tar") != null and index("source.txt") != null)
-          ' 2>/dev/null | grep -qx true; then
-            echo "::notice::$TAG is already published with uploaded native-recovery.tar and source.txt"
-            echo "exists=true" >>"$GITHUB_OUTPUT"
-          else
+          # Check all releases (including drafts) so an incomplete draft is
+          # caught instead of being silently ignored by releases/tags/<tag>.
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\")" | jq -s '.[0] // empty')
+          if [[ -z $existing ]]; then
             echo "exists=false" >>"$GITHUB_OUTPUT"
+            exit 0
           fi
+          if ! jq -e 'select(.draft == false) | ([.assets[] | select(.state == "uploaded") | .name] | index("native-recovery.tar") != null and index("source.txt") != null)' <<<"$existing" >/dev/null; then
+            echo "::error::$TAG already exists as a draft or with incomplete assets; resolve or delete it before re-running" >&2
+            exit 1
+          fi
+          work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/recovery-check.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern native-recovery.tar --pattern source.txt --dir "$work"
+          for file in native-recovery.tar source.txt; do
+            if ! gh attestation verify "$work/$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/recovery-app-publish.yml" \
+              --source-ref refs/heads/main --deny-self-hosted-runners; then
+              echo "::error::$TAG exists on GitHub but $file failed attestation verification; delete or replace $TAG so image builds can reuse it" >&2
+              exit 1
+            fi
+          done
+          grep -Fxq "recovery_input_key=$KEY" "$work/source.txt"
+          echo "::notice::$TAG is already published with complete, attested native-recovery.tar and source.txt"
+          echo "exists=true" >>"$GITHUB_OUTPUT"
 
   build:
     name: Build native Recovery app
@@ -94,6 +114,7 @@ jobs:
       needs.check.outputs.exists != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    environment: publish
     permissions:
       contents: write # publish immutable recovery-<key16> prerelease
       id-token: write # Sigstore attestation certificate
@@ -140,17 +161,23 @@ jobs:
         run: |
           set -euo pipefail
           work=$RUNNER_TEMP/native-recovery
-          if existing=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>/dev/null); then
+          # Query all releases (including drafts) so an interrupted draft from
+          # an earlier attempt is detected instead of creating a duplicate tag.
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\")" | jq -s '.[0] // empty')
+          if [[ -n $existing ]]; then
             if jq -e 'select(.draft == false) | ([.assets[] | select(.state == "uploaded") | .name] | index("native-recovery.tar") != null and index("source.txt") != null)' <<<"$existing" >/dev/null; then
               echo "::notice::$TAG was published concurrently with complete assets; leaving immutable release untouched"
               exit 0
             fi
-            echo "::error::$TAG already exists on GitHub but is a draft or missing uploaded native-recovery.tar / source.txt; resolve it by hand"
+            echo "::error::$TAG already exists on GitHub as a draft or missing uploaded native-recovery.tar / source.txt; resolve it by hand" >&2
             exit 1
           fi
+          # Target `main` rather than $GITHUB_SHA so concurrent commits to main
+          # during the macOS build do not trigger GitHub's workflow-scope error.
           gh release create "$TAG" "$work/native-recovery.tar" "$work/source.txt" \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
+            --target main \
             --prerelease \
             --latest=false \
             --title "Native Recovery app ($TAG)" \
