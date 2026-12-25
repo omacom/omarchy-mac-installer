@@ -3,7 +3,8 @@ name: Mac promote (parked)
 # PARKED: rc and stable promotion waits for the kernel work. Every run is a
 # dry run unless dry-run is off AND confirm is `promote-<channel>` AND
 # source-sha256 pins the source catalog; the owner then approves the run in
-# the promote environment and again in catalog-release, where the key is.
+# the promote environment and again in catalog-override before signing in
+# catalog-release.
 # Do not run a real promotion until the kernel work has landed and the owner
 # has unparked promotion (docs/catalog-release.md, "Promotion").
 #
@@ -169,6 +170,7 @@ jobs:
     uses: ./.github/workflows/mac-catalog-sign.yml
     permissions:
       contents: write # only its publish job, skipped in a dry run, uses it
+      attestations: read # mac-catalog-sign.yml declares attestations: read on sign
     with:
       channel: ${{ inputs.channel }}
       catalog-sha256: ${{ needs.prepare.outputs.catalog-sha256 }}

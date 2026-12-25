@@ -1,0 +1,59 @@
+name: Reconcile Mac releases
+
+# Periodically checks live pkgs.omarchy.org/{rc,stable}/aarch64/omarchy.db
+# against the live signed catalog-{rc,stable}.signed.json. If a package
+# release moved ahead of the Mac catalog, automatically retries failed
+# pipeline runs (up to 3 total attempts), recovers from dropped
+# repository_dispatch events, and opens/closes a `release-blocked` issue if
+# automatic retries are exhausted. Holds no credentials beyond github.token.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Print reconciliation decisions without dispatching, rerunning, or editing issues
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: mac-release-reconcile
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  reconcile:
+    name: Reconcile rc and stable catalogs
+    if: github.repository == 'omacom/omarchy-mac-installer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write # gh run rerun --failed / gh workflow run mac-release-pipeline.yml
+      issues: write # open/close release-blocked alert issues
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Reconcile rc and stable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          args=(reconcile --repo "$GITHUB_REPOSITORY" --host github-release)
+          [[ $DRY_RUN != true ]] || args+=(--dry-run)
+          python3 -I scripts/reconcile_releases.py "${args[@]}" | tee "$RUNNER_TEMP/reconcile.json"
+          {
+            echo "### Mac release reconciliation ($([[ $DRY_RUN == true ]] && echo dry run || echo live))"
+            echo '```json'
+            cat "$RUNNER_TEMP/reconcile.json"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"

@@ -118,6 +118,7 @@ class Triggers(unittest.TestCase):
         "mac-catalog.yml": {"workflow_call", "workflow_dispatch"},
         "edge-dispatch.yml": {"repository_dispatch"},
         "release-dispatch.yml": {"repository_dispatch"},
+        "mac-release-reconcile.yml": {"schedule", "workflow_dispatch"},
         "mac-mirror.yml": {"workflow_dispatch"},
         "mirror-dispatch.yml": {"push", "release", "workflow_dispatch"},
         "mac-pipeline-pins.yml": {"release", "workflow_dispatch"},
@@ -207,9 +208,13 @@ class Ordering(unittest.TestCase):
             build_job,
         )
         self.assertIn("dry-run: ${{ inputs.dry-run }}", build_job)
-        self.assertIn("cancel-in-progress: false", build_job)
+        self.assertIn("cancel-in-progress: ${{ needs.plan.outputs.lane == 'edge' && !inputs.dry-run }}", build_job)
         self.assertIn(
-            "group: mac-image-${{ inputs.lane || 'edge' }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
+            "group: mac-image-${{ github.workflow_ref == format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository) && format('pipeline-{0}', inputs.lane || 'edge') || (github.ref == 'refs/heads/main' && format('standalone-{0}', inputs.lane || 'edge') || format('branch-{0}', github.run_id)) }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
+            text(IMAGE),
+        )
+        self.assertIn(
+            "cancel-in-progress: ${{ github.workflow_ref == format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository) && (inputs.lane || 'edge') == 'edge' && !inputs.dry-run }}",
             text(IMAGE),
         )
         upload_job = self.jobs["upload"]
@@ -362,7 +367,10 @@ class Lanes(unittest.TestCase):
     def test_the_image_build_defaults_to_edge_and_reads_its_inputs_from_the_environment(self):
         image = text(IMAGE)
         self.assertEqual(image.count("        default: edge\n"), 2, "both triggers default to the edge lane")
-        self.assertIn("group: mac-image-${{ inputs.lane || 'edge' }}", image)
+        self.assertIn("group: mac-image-${{ github.workflow_ref ==", image)
+        self.assertIn("format('pipeline-{0}', inputs.lane || 'edge')", image)
+        self.assertIn("format('standalone-{0}', inputs.lane || 'edge')", image)
+        self.assertIn("format('branch-{0}', github.run_id)", image)
         self.assertIn("name: Build the ${{ inputs.lane || 'edge' }} image", image)
         for name, value in (("LANE", "${{ inputs.lane || 'edge' }}"), ("RELEASE_TAG", "${{ inputs.release-tag }}"),
                             ("MAC_REVISION", "${{ inputs.mac-revision }}")):
@@ -379,6 +387,106 @@ class Lanes(unittest.TestCase):
         sign = text(WORKFLOWS / "mac-catalog-sign.yml")
         self.assertIn("evidence:edge | evidence:rc | evidence:stable)", sign)
         self.assertIn("options: [edge, rc, stable]", text(WORKFLOWS / "mac-catalog.yml"))
+        self.assertIn("fetch-evidence --catalog", sign)
+        self.assertIn("download-payload --catalog", sign)
+        self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/mac-acceptance.yml"', sign)
+        self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/mac-image.yml"', sign)
+        self.assertIn("--source-ref refs/heads/main", sign)
+        self.assertIn("--deny-self-hosted-runners", sign)
+        self.assertIn("check-pipeline-pins", sign)
+        self.assertIn("--engine-lock", sign)
+        self.assertIn("--supported-models", sign)
+        self.assertIn('main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)', sign)
+        self.assertIn('repos/$GITHUB_REPOSITORY/contents/.github/mac-release-pipeline.json?ref=$main_sha', sign)
+        self.assertIn('repos/$GITHUB_REPOSITORY/contents/Engine/source-lock.json?ref=$main_sha', sign)
+        self.assertIn('repos/$GITHUB_REPOSITORY/contents/scripts/supported-models.json?ref=$main_sha', sign)
+        self.assertIn("verify-catalog-current", sign)
+        self.assertIn("--host github-release", sign)
+        # Live package currency check in sign must NOT be gated on ALLOW_ENGINE_DIGEST or REQUIRE_APPROVAL.
+        sign_block = sign.split("evidence:edge | evidence:rc | evidence:stable)", 1)[1].split("promotion:rc | promotion:stable)", 1)[0]
+        m_curr = re.search(r"if \[\[ \$CHANNEL == rc \|\| \$CHANNEL == stable \]\]; then\s+python3 -I scripts/reconcile_releases\.py verify-catalog-current\b", sign_block)
+        self.assertIsNotNone(m_curr, "verify-catalog-current must run unconditionally for rc and stable evidence runs")
+        # check-pipeline-pins must be closed with `fi` before the verify-catalog-current block starts.
+        m_pins = re.search(
+            r'if \[\[ \$REQUIRE_APPROVAL != true && -z \$ALLOW_ENGINE_DIGEST && \$WORKFLOW_REF == "\$GITHUB_REPOSITORY/\.github/workflows/mac-release-pipeline\.yml@refs/heads/main" \]\]; then.*?check-pipeline-pins.*?fi\s+if \[\[ \$CHANNEL == rc \|\| \$CHANNEL == stable \]\]; then',
+            sign_block, re.S,
+        )
+        self.assertIsNotNone(m_pins, "check-pipeline-pins must only gate automated pipeline runs and close before verify-catalog-current")
+
+        sign_jobs = jobs(WORKFLOWS / "mac-catalog-sign.yml")
+        self.assertEqual(list(sign_jobs), ["override-approval", "sign", "publish"])
+        self.assertEqual(field(sign_jobs["override-approval"], "environment"), "catalog-override")
+        override_cond = condition(sign_jobs["override-approval"])
+        sign_cond = condition(sign_jobs["sign"])
+        pipeline_ref_expr = "format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository)"
+        self.assertIn(f"github.workflow_ref != {pipeline_ref_expr}", override_cond)
+        self.assertIn(f"github.workflow_ref == {pipeline_ref_expr}", sign_cond)
+        self.assertEqual(field(sign_jobs["sign"], "needs"), "override-approval")
+        self.assertIn("attestations: read", sign_jobs["sign"])
+        self.assertIn("check-pipeline-pins", sign_jobs["publish"])
+        self.assertIn("verify-catalog-current", sign_jobs["publish"])
+        self.assertIn("--allow-superseded", sign_jobs["publish"])
+        acc_text = text(WORKFLOWS / "mac-acceptance.yml")
+        self.assertEqual(acc_text.count("overwrite: true"), 2)
+        self.assertIn("overwrite: true", text(WORKFLOWS / "mac-catalog.yml"))
+        self.assertEqual(text(WORKFLOWS / "mac-catalog-sign.yml").count("overwrite: true"), 2)
+        img_jobs = jobs(WORKFLOWS / "mac-image.yml")
+        self.assertIn("overwrite: true", img_jobs["recovery-cache"])
+        self.assertIn("overwrite: true", img_jobs["build"])
+
+        # mac-catalog.yml must use workflow_ref (not github.event_name == 'workflow_call',
+        # which stays 'workflow_dispatch' when invoked from mac-release-pipeline.yml)
+        # and format('{0}', ...) to avoid GitHub Actions null==false coercion.
+        cat_text = text(WORKFLOWS / "mac-catalog.yml")
+        expected_forward = (
+            "require-approval: ${{ !(format('{0}', inputs.require-approval) == 'false' && "
+            f"github.workflow_ref == {pipeline_ref_expr}) }}"
+        )
+        self.assertIn(expected_forward, cat_text)
+        self.assertNotIn("github.event_name == 'workflow_call'", cat_text)
+        self.assertIn("require-approval: ${{ inputs.runner != '' || inputs.builder-ref != '' }}", jobs(PIPELINE)["catalog"])
+        self.assertIn(
+            "${{ (inputs.runner != '' || inputs.builder-ref != '' || (inputs.host != '' && inputs.host != 'r2')) && ', override' || '' }}",
+            text(PIPELINE).splitlines()[1],
+        )
+
+        # Simulate GitHub Actions expression evaluation across all invocation paths
+        # to verify automated pipeline runs skip approval and run pin checks while
+        # direct dispatch, overrides, promotions, and other callers require approval.
+        repo = "omacom/omarchy-mac-installer"
+        pipeline_wf = f"{repo}/.github/workflows/mac-release-pipeline.yml@refs/heads/main"
+
+        def eval_chain(workflow_ref: str, cat_input_req, allow_engine: str = "", gate: str = "evidence"):
+            # On workflow_dispatch of mac-catalog.yml, cat_input_req is None -> format('{0}', None) == "".
+            formatted = "" if cat_input_req is None else ("true" if cat_input_req else "false")
+            forwarded_req = not (formatted == "false" and workflow_ref == pipeline_wf)
+            override_runs = forwarded_req or allow_engine != "" or gate == "promotion" or workflow_ref != pipeline_wf
+            pin_check_runs = (not forwarded_req) and allow_engine == "" and gate == "evidence" and workflow_ref == pipeline_wf
+            return forwarded_req, override_runs, pin_check_runs
+
+        # Automated edge/rc/stable from mac-release-pipeline.yml (even though event_name is workflow_dispatch).
+        self.assertEqual(eval_chain(pipeline_wf, False), (False, False, True))
+        # Direct workflow_dispatch on mac-catalog.yml (require-approval not defined -> None).
+        self.assertEqual(eval_chain(f"{repo}/.github/workflows/mac-catalog.yml@refs/heads/main", None), (True, True, False))
+        # Engine override from pipeline still requires approval and skips automated pin check.
+        self.assertEqual(eval_chain(pipeline_wf, False, allow_engine="sha256:" + "0" * 64), (False, True, False))
+        # Promotion from mac-promote.yml requires approval.
+        self.assertEqual(eval_chain(f"{repo}/.github/workflows/mac-promote.yml@refs/heads/main", True, gate="promotion"), (True, True, False))
+        # Any other caller workflow attempting require-approval: false is still forced through catalog-override.
+        self.assertEqual(eval_chain(f"{repo}/.github/workflows/other.yml@refs/heads/main", False), (True, True, False))
+        # Pipeline run on a non-main branch is forced through catalog-override (and blocked by ref check).
+        self.assertEqual(eval_chain(f"{repo}/.github/workflows/mac-release-pipeline.yml@refs/heads/other", False), (True, True, False))
+
+    def test_reconcile_workflow_runs_on_main_without_secrets(self):
+        rec = WORKFLOWS / "mac-release-reconcile.yml"
+        body = text(rec)
+        self.assertIn("\npermissions: {}\n", body)
+        self.assertNotIn("secrets.", "\n".join(lines(rec)))
+        rec_jobs = jobs(rec)
+        self.assertEqual(list(rec_jobs), ["reconcile"])
+        self.assertEqual(field(rec_jobs["reconcile"], "runs-on"), "ubuntu-24.04")
+        self.assertIn("github.ref == 'refs/heads/main'", condition(rec_jobs["reconcile"]))
+        self.assertIn("scripts/reconcile_releases.py", rec_jobs["reconcile"])
 
 
 class Secrets(unittest.TestCase):
@@ -577,7 +685,7 @@ class Secrets(unittest.TestCase):
 class Hardening(unittest.TestCase):
     PIPELINE_FILES = ("mac-release-pipeline.yml", "mac-acceptance.yml", "mac-image.yml", "recovery-app.yml",
                       "recovery-app-publish.yml", "mac-upload.yml", "mac-catalog.yml", "edge-dispatch.yml",
-                      "release-dispatch.yml", "mac-mirror.yml", "mirror-dispatch.yml")
+                      "release-dispatch.yml", "mac-release-reconcile.yml", "mac-mirror.yml", "mirror-dispatch.yml")
 
     def test_every_action_is_pinned_to_a_commit(self):
         for workflow in sorted(WORKFLOWS.glob("*.yml")):
