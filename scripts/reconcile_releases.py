@@ -247,8 +247,14 @@ def catalog_evidence_revision(channel: str, host_spec: str, trust_root: Path) ->
     if data is None:
         return None
     document = catalog_release.verify_envelope(data, catalog_release.read_trust_root(trust_root))
+    schema = document.get("schemaVersion")
     declared = document.get("channel")
-    if declared != channel:
+    if type(schema) is int and schema >= catalog_release.SCHEMA_5:
+        if declared != channel:
+            raise catalog_release.Refusal(
+                f"live catalog at {host.describe(channel)} declares channel {declared!r}, not {channel!r}"
+            )
+    elif declared not in (None, channel):
         raise catalog_release.Refusal(
             f"live catalog at {host.describe(channel)} declares channel {declared!r}, not {channel!r}"
         )

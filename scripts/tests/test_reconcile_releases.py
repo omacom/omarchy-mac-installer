@@ -190,11 +190,36 @@ class LiveChannelReleaseTests(unittest.TestCase):
                 unittest.mock.patch.object(catalog, "verify_envelope", return_value=valid_empty_with_expiry):
             self.assertIsNone(reconcile.catalog_evidence_revision("stable", "github-release", catalog.DEFAULT_TRUST_ROOT))
 
-        # Every malformed existing catalog (including empty catalogs with missing/invalid timestamps)
-        # MUST refuse rather than returning None or looking up-to-date.
+        # Real `scripts/publish-channels empty-catalog` output (Schema 4 without channel/installer)
+        # must also return None and permit the first real release to sign and publish.
+        publish_channels_empty = {
+            "schemaVersion": 4,
+            "sequence": 1700000000,
+            "issuedAt": "2026-12-24T00:00:00Z",
+            "models": [],
+        }
+        with unittest.mock.patch.object(catalog, "catalog_host", return_value=FakeHost(b"{}")), \
+                unittest.mock.patch.object(catalog, "read_trust_root", return_value=b"k" * 32), \
+                unittest.mock.patch.object(catalog, "verify_envelope", return_value=publish_channels_empty):
+            self.assertIsNone(reconcile.catalog_evidence_revision("stable", "github-release", catalog.DEFAULT_TRUST_ROOT))
+            db_first = make_db(self.tmp / "stable-empty-s4.db", {"omarchy": "4.6.3-1", "omarchy-settings": "4.6.3-1"})
+            cand_first = self.tmp / "cand-empty-s4.json"
+            cand_first.write_text(json.dumps({"models": [{"evidenceRevision": "omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"}]}))
+            out_s4 = reconcile.verify_catalog_matches_live(
+                "stable", catalog_path=cand_first, db_path=db_first, host_spec="github-release"
+            )
+            self.assertIn("channel_current=stable v4.6.3", out_s4)
+
+        # Every malformed existing catalog (including empty catalogs with missing/invalid timestamps,
+        # Schema 5 empty catalogs omitting channel, or wrong declared channels) MUST refuse
+        # rather than returning None or looking up-to-date.
         missing_issued_at = {k: v for k, v in valid_empty_doc.items() if k != "issuedAt"}
+        schema5_missing_channel = {**publish_channels_empty, "schemaVersion": 5}
+        schema4_wrong_channel = {**publish_channels_empty, "channel": "rc"}
         for label, bad_doc in (
             ("malformed empty models", {"channel": "stable", "models": []}),
+            ("empty schema 5 missing channel", schema5_missing_channel),
+            ("empty schema 4 wrong channel", schema4_wrong_channel),
             ("empty missing issuedAt", missing_issued_at),
             ("empty invalid issuedAt format", {**valid_empty_doc, "issuedAt": "not-a-timestamp"}),
             ("empty invalid issuedAt calendar", {**valid_empty_doc, "issuedAt": "2026-02-30T00:00:00Z"}),

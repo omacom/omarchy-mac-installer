@@ -345,6 +345,7 @@ jobs:
           name: acceptance-harness-logs
           path: ${{ env.ROOT }}/evidence/
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 30
 
       - name: Stop unless the image passed

@@ -426,7 +426,11 @@ class Lanes(unittest.TestCase):
         self.assertIn("check-pipeline-pins", sign_jobs["publish"])
         self.assertIn("verify-catalog-current", sign_jobs["publish"])
         self.assertIn("--allow-superseded", sign_jobs["publish"])
-        self.assertIn("overwrite: true", text(WORKFLOWS / "mac-acceptance.yml"))
+        acc_text = text(WORKFLOWS / "mac-acceptance.yml")
+        self.assertEqual(acc_text.count("overwrite: true"), 2)
+        self.assertIn("overwrite: true", text(WORKFLOWS / "mac-catalog.yml"))
+        self.assertEqual(text(WORKFLOWS / "mac-catalog-sign.yml").count("overwrite: true"), 2)
+        self.assertIn("overwrite: true", text(WORKFLOWS / "mac-image.yml"))
 
         # mac-catalog.yml must use workflow_ref (not github.event_name == 'workflow_call',
         # which stays 'workflow_dispatch' when invoked from mac-release-pipeline.yml)

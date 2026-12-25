@@ -230,6 +230,7 @@ jobs:
             ${{ runner.temp }}/native-recovery-cache/files/native-recovery.tar
             ${{ runner.temp }}/native-recovery-cache/files/source.txt
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   recovery:
@@ -446,6 +447,7 @@ jobs:
           name: mac-image-evidence
           path: ${{ runner.temp }}/mac-image/evidence/
           if-no-files-found: warn
+          overwrite: true
           retention-days: 14
 
   # Apart from the privileged build, so only this job can mint the Sigstore

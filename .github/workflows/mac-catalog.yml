@@ -257,6 +257,7 @@ jobs:
           name: catalog-unsigned
           path: ${{ runner.temp }}/catalog-inputs/
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   release:
