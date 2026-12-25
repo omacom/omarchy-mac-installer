@@ -2470,6 +2470,21 @@ class RetryAndMirrorCheckTests(unittest.TestCase):
         # Cloudflare 524 is retried.
         self.assertIn(524, release.RETRYABLE_HTTP_STATUS)
 
+        # --skip-engine probes only the installer DMG and .sha256 (for PRs bumping Engine/source-lock.json + pipeline config together).
+        seen_skip = []
+
+        def skip_open(url, timeout=60, headers=None, method="GET"):
+            seen_skip.append(url)
+            return HeadResp({"Content-Length": "1024"})
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=skip_open), \
+                unittest.mock.patch("sys.stdout", io.StringIO()):
+            release.check_mirrored_config(config_path, skip_engine=True)
+        self.assertEqual(
+            seen_skip,
+            [real_config["installer"]["downloadURL"], f"{real_config['installer']['downloadURL']}.sha256"],
+        )
+
         # Shared deadline across all 3 probes must bound total waiting time.
         clock = {"now": 1000.0}
         slept = []

@@ -78,10 +78,12 @@ def pinned_engine(expected_version: str = "") -> Artifact:
                     content_type="application/gzip")
 
 
-def published_app(version: str, repo: str, token: str) -> list[Artifact]:
+def published_app(version: str, repo: str, token: str, expected_sha256: str = "") -> list[Artifact]:
     """The dmg and its sidecar from the published vVERSION release."""
     if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is None:
         raise Refusal(f"an app version is X.Y.Z, not {version!r}")
+    if expected_sha256 and re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
+        raise Refusal(f"expected sha256 must be 64 lowercase hex digits, not {expected_sha256!r}")
     tag = f"v{version}"
     dmg = f"{catalog_release.identity()['INSTALLER_FILE_STEM']}-{version}.dmg"
     names = (dmg, f"{dmg}.sha256")
@@ -94,6 +96,8 @@ def published_app(version: str, repo: str, token: str) -> list[Artifact]:
         found[name] = Artifact(tag=tag, file_name=name, size=asset["size"], sha256=digest[7:],
                                key=f"{base_prefix()}installer/{version}/{name}",
                                content_type="application/x-apple-diskimage" if name == dmg else "text/plain; charset=utf-8")
+    if expected_sha256 and found[dmg].sha256 != expected_sha256:
+        raise Refusal(f"{dmg} on {tag} has sha256 {found[dmg].sha256}, not attested {expected_sha256}")
     sidecar = found[names[1]]
     with tempfile.TemporaryDirectory(prefix="mac-mirror-") as directory:
         path = Path(directory) / sidecar.file_name
@@ -263,7 +267,10 @@ def mirror(artifact: Artifact, endpoint: r2_s3.Endpoint, repo: str, token: str) 
 
 def main(argv: list[str]) -> int:
     valid_engine = argv == ["engine"] or (len(argv) == 3 and argv[0] == "engine" and argv[1] == "--expect-version")
-    valid_app = len(argv) == 2 and argv[0] == "app"
+    valid_app = (
+        (len(argv) == 2 and argv[0] == "app")
+        or (len(argv) == 4 and argv[0] == "app" and argv[2] == "--expect-sha256")
+    )
     if not (valid_engine or valid_app):
         print(__doc__.split("\n\n", 2)[1], file=sys.stderr)
         return 64
@@ -282,7 +289,8 @@ def main(argv: list[str]) -> int:
             expected = argv[2] if len(argv) == 3 else ""
             artifacts = [pinned_engine(expected)]
         else:
-            artifacts = published_app(argv[1], repo, token)
+            expected_sha = argv[3] if len(argv) == 4 else ""
+            artifacts = published_app(argv[1], repo, token, expected_sha256=expected_sha)
         for artifact in artifacts:
             mirror(artifact, endpoint, repo, token)
     except Refusal as refusal:

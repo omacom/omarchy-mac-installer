@@ -1392,7 +1392,7 @@ def probe_remote_url(
     print(f"mirrored_ok={label} {url}")
 
 
-def check_mirrored_config(config_path: Path, wait_seconds: int = 0) -> None:
+def check_mirrored_config(config_path: Path, wait_seconds: int = 0, *, skip_engine: bool = False) -> None:
     """Verify the engine and installer artifacts named by the pipeline config
     are already mirrored and reachable before spending CI compute, sharing one
     monotonic deadline across all probes."""
@@ -1401,7 +1401,8 @@ def check_mirrored_config(config_path: Path, wait_seconds: int = 0) -> None:
         raise Refusal(f"{config_path} must be a pipeline config object with an engine block")
     deadline = time.monotonic() + wait_seconds if wait_seconds > 0 else None
     engine = pipeline_engine(config["engine"])
-    probe_remote_url(engine["url"], "engine", expected_size=engine["sizeBytes"], deadline=deadline)
+    if not skip_engine:
+        probe_remote_url(engine["url"], "engine", expected_size=engine["sizeBytes"], deadline=deadline)
     installer = config.get("installer")
     if installer is None:
         raise Refusal(f"{config_path} names no app release (installer); set it before running a real release")
@@ -2236,7 +2237,7 @@ def command_public_key(arguments) -> None:
 
 
 def command_check_mirrored(arguments) -> None:
-    check_mirrored_config(arguments.config, wait_seconds=arguments.wait_seconds)
+    check_mirrored_config(arguments.config, wait_seconds=arguments.wait_seconds, skip_engine=arguments.skip_engine)
 
 
 def parse_arguments(argv: list[str]):
@@ -2315,6 +2316,8 @@ def parse_arguments(argv: list[str]):
                           help="Pipeline config JSON whose engine and installer URLs must be mirrored")
     mirrored.add_argument("--wait-seconds", type=int, default=0,
                           help="Wait up to N seconds for a 404 mirror to appear (for concurrent mirror jobs)")
+    mirrored.add_argument("--skip-engine", action="store_true",
+                          help="Check only the installer DMG and .sha256 (when Engine/source-lock.json is being bumped before merge)")
 
     for name in ("sign", "public-key"):
         command = commands.add_parser(name)

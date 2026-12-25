@@ -26,6 +26,10 @@ on:
         description: App version X.Y.Z (required for app) or expected locked engine version (optional for engine)
         type: string
         default: ''
+      expect-sha256:
+        description: Optional 64-hex sha256 that an app DMG must match (set by mirror-dispatch after attestation verification)
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -51,6 +55,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT: ${{ inputs.artifact }}
           VERSION: ${{ inputs.version }}
+          EXPECT_SHA256: ${{ inputs.expect-sha256 }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -62,7 +67,10 @@ jobs:
               args=(engine)
               [[ -z $VERSION ]] || args+=(--expect-version "$VERSION")
               ;;
-            app) args=(app "$VERSION") ;;
+            app)
+              args=(app "$VERSION")
+              [[ -z $EXPECT_SHA256 ]] || args+=(--expect-sha256 "$EXPECT_SHA256")
+              ;;
           esac
           python3 -I scripts/mirror_release_artifact.py "${args[@]}" | tee "$RUNNER_TEMP/mirror.log"
           {

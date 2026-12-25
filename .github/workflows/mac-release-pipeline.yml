@@ -184,7 +184,7 @@ jobs:
         if: inputs.dry-run == false
         run: |
           set -euo pipefail
-          python3 -I scripts/catalog_release.py check-mirrored --config "${PIPELINE_CONFIG:-.github/mac-release-pipeline.json}"
+          python3 -I scripts/catalog_release.py check-mirrored --config "${PIPELINE_CONFIG:-.github/mac-release-pipeline.json}" --wait-seconds 240
 
   build:
     name: Build

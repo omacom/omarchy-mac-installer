@@ -10,6 +10,7 @@ and run, and so is the evidence record writer.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -462,9 +463,10 @@ class Secrets(unittest.TestCase):
         self.assertIn("ref: main", job)
         self.assertIn("gh attestation verify", job)
         self.assertIn('gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=engine -f "version=$locked"', job)
-        self.assertIn('gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=app -f "version=$version"', job)
+        self.assertIn('gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=app -f "version=$version" -f "expect-sha256=$dmg_sha256"', job)
         mirror_job = jobs(WORKFLOWS / "mac-mirror.yml")["mirror"]
         self.assertIn("group: mac-mirror-${{ inputs.artifact }}-${{ inputs.version || 'lock' }}", mirror_job)
+        self.assertIn("--expect-sha256", mirror_job)
         # Execute the dispatcher step script against a stub gh binary.
         script = step_script(WORKFLOWS / "mirror-dispatch.yml", "Decide and dispatch mac-mirror")
         tmp = Path(tempfile.mkdtemp(prefix="omarchy-mirror-dispatch-"))
@@ -475,6 +477,8 @@ class Secrets(unittest.TestCase):
             '#!/bin/bash\n'
             f'printf "%s\\n" "$*" >>"{log}"\n'
             'if [[ $1 == release && $2 == view ]]; then\n'
+            '  if [[ ${STUB_VIEW_MODE:-ok} == 404 ]]; then echo "release not found" >&2; exit 1; fi\n'
+            '  if [[ ${STUB_VIEW_MODE:-ok} == 502 ]]; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi\n'
             '  echo "${STUB_DRAFT:-false}"\n'
             'elif [[ $1 == release && $2 == download ]]; then\n'
             '  dir=""; pat=""\n'
@@ -485,29 +489,36 @@ class Secrets(unittest.TestCase):
             'fi\n'
         )
         stub.chmod(0o755)
+        # Fast stub sleep for transient-error retry test.
+        sleep_stub = tmp / "sleep"
+        sleep_stub.write_text("#!/bin/bash\nexit 0\n")
+        sleep_stub.chmod(0o755)
         locked = json.loads((ROOT / "Engine" / "source-lock.json").read_text())["downstream_overlay"]["version"]
-        for event_name, tag, draft, want_dispatch in (
-            ("release", f"engine-{locked}", "false",
+        dmg_sha = hashlib.sha256(b"dmg").hexdigest()
+        for event_name, tag, draft, view_mode, want_rc, want_dispatch in (
+            ("release", f"engine-{locked}", "false", "ok", 0,
              f"workflow run mac-mirror.yml --repo omacom/omarchy-mac-installer --ref main -f artifact=engine -f version={locked}"),
-            ("release", "engine-v0.9.2-omarchy.other", "false", ""),
-            ("push", "", "false",
+            ("release", "engine-v0.9.2-omarchy.other", "false", "ok", 0, ""),
+            ("push", "", "false", "ok", 0,
              f"workflow run mac-mirror.yml --repo omacom/omarchy-mac-installer --ref main -f artifact=engine -f version={locked}"),
-            ("push", "", "true", ""),
-            ("release", "v2.4.2", "false",
-             "workflow run mac-mirror.yml --repo omacom/omarchy-mac-installer --ref main -f artifact=app -f version=2.4.2"),
-            ("release", "v2.4.2-rc1", "false", ""),
-            ("release", "catalog-stable", "false", ""),
+            ("push", "", "true", "ok", 0, ""),
+            ("push", "", "false", "404", 0, ""),
+            ("push", "", "false", "502", 1, ""),
+            ("release", "v2.4.2", "false", "ok", 0,
+             f"workflow run mac-mirror.yml --repo omacom/omarchy-mac-installer --ref main -f artifact=app -f version=2.4.2 -f expect-sha256={dmg_sha}"),
+            ("release", "v2.4.2-rc1", "false", "ok", 0, ""),
+            ("release", "catalog-stable", "false", "ok", 0, ""),
         ):
             log.write_text("")
             env = {"PATH": f"{tmp}:{os.environ['PATH']}", "GH_TOKEN": "t",
                    "REPOSITORY": "omacom/omarchy-mac-installer", "EVENT_NAME": event_name, "TAG": tag,
-                   "STUB_DRAFT": draft, "RUNNER_TEMP": str(tmp),
+                   "STUB_DRAFT": draft, "STUB_VIEW_MODE": view_mode, "RUNNER_TEMP": str(tmp),
                    "GITHUB_STEP_SUMMARY": str(tmp / "summary")}
             res = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=ROOT, env=env,
                                  stdin=subprocess.DEVNULL, capture_output=True, text=True)
-            self.assertEqual(res.returncode, 0, (event_name, tag, res.stdout, res.stderr))
+            self.assertEqual(res.returncode, want_rc, (event_name, tag, view_mode, res.stdout, res.stderr))
             lines_logged = [ln for ln in log.read_text().splitlines() if ln.startswith("workflow run ")]
-            self.assertEqual("\n".join(lines_logged), want_dispatch, (event_name, tag, draft))
+            self.assertEqual("\n".join(lines_logged), want_dispatch, (event_name, tag, draft, view_mode))
             if tag == "v2.4.2":
                 self.assertIn("attestation verify ", log.read_text())
                 self.assertIn("--signer-workflow omacom/omarchy-mac-installer/.github/workflows/mac-app-release.yml", log.read_text())
@@ -1199,6 +1210,7 @@ class Plan(unittest.TestCase):
         self.assertIn("DRY_RUN: ${{ inputs.dry-run }}", plan)
         self.assertIn("EVENT: ${{ github.event_name }}", plan)
         self.assertIn("scripts/catalog_release.py check-mirrored", plan)
+        self.assertIn("--wait-seconds 240", plan)
 
     def test_every_run_starts_only_from_main(self):
         # The image builds only from main: a dry run elsewhere would skip

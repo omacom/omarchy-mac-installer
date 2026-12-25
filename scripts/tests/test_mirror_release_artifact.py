@@ -284,6 +284,15 @@ class AppMirrorTests(unittest.TestCase):
         self.assertEqual(self.run_main(again), 0)
         self.assertEqual(again.puts, [prefix + self.dmg + ".sha256"], "the stored dmg is not written again")
 
+    def test_expect_sha256_pins_attested_dmg_digest(self) -> None:
+        dmg_sha = hashlib.sha256(self.DMG).hexdigest()
+        artifacts = mirror.published_app("2.4.0", REPO, "token", expected_sha256=dmg_sha)
+        self.assertEqual(artifacts[0].sha256, dmg_sha)
+        with self.assertRaisesRegex(mirror.Refusal, "not attested"):
+            mirror.published_app("2.4.0", REPO, "token", expected_sha256="0" * 64)
+        with self.assertRaisesRegex(mirror.Refusal, "64 lowercase hex digits"):
+            mirror.published_app("2.4.0", REPO, "token", expected_sha256="not-a-sha")
+
     def test_the_command_line_takes_engine_or_app_version(self) -> None:
         with unittest.mock.patch("sys.stderr", io.StringIO()):
             self.assertEqual(mirror.main([]), 64)
