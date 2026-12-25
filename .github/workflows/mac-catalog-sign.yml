@@ -293,7 +293,10 @@ jobs:
   publish:
     name: Publish the catalog
     needs: sign
-    if: ${{ success() && needs.sign.result == 'success' && !inputs.dry-run }}
+    # Use !cancelled() instead of success(): GitHub Actions' success() returns
+    # false whenever any transitive ancestor (override-approval on automated
+    # pipeline runs) was skipped.
+    if: ${{ !cancelled() && needs.sign.result == 'success' && !inputs.dry-run }}
     runs-on: ubuntu-24.04
     # Two hosts' readbacks, each at worst about 10 minutes.
     timeout-minutes: 25
