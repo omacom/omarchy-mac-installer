@@ -56,6 +56,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -79,6 +80,7 @@ GITHUB_PART_BYTES = 1992294400
 MAXIMUM_PART_COUNT = 16
 READ_BLOCK_BYTES = 8 * 1024 * 1024
 LISTING_ATTEMPTS = 6
+FETCH_ATTEMPTS = 6
 # The image name (image-builder/bin/mac-image-check name), which is also its
 # release's tag: lane, date, package set id and image id, the first 12 hex
 # digits of the zip's sha256. The image id makes each build's release its own:
@@ -528,6 +530,7 @@ class R2Destination:
         self.host = self.endpoint.host
         self.public_base = f"https://{public.hostname}/"
         self.prefix = f"dryrun/{release}/" if release.startswith(DRY_RUN_PREFIX) else f"v1/releases/{release}/"
+        self._last_request_retried = False
 
     def location(self) -> str:
         return f"r2://{self.bucket}/{self.prefix}"
@@ -535,13 +538,20 @@ class R2Destination:
     def download_base(self) -> str:
         return self.public_base + self.prefix
 
+    def _mark_retried(self, _attempt: int, _error: BaseException) -> None:
+        self._last_request_retried = True
+
     def _request(self, method: str, key: str, *, query: dict[str, str] | None = None,
                  headers: dict[str, str] | None = None, body: BinaryIO | None = None, size: int = 0,
-                 payload_sha256: str = EMPTY_SHA256):
+                 payload_sha256: str = EMPTY_SHA256, max_retries: int | None = None):
+        self._last_request_retried = False
         try:
             return self.endpoint.request(method, key, query=query, headers=headers, body=body, size=size,
-                                         payload_sha256=payload_sha256)
+                                         payload_sha256=payload_sha256, on_retry=self._mark_retried,
+                                         max_retries=max_retries)
         except r2_s3.R2Error as error:
+            if max_retries == 0:
+                raise
             raise Refusal(str(error)) from None
 
     def _refusal(self, action: str, error: urllib.error.HTTPError) -> Refusal:
@@ -580,6 +590,7 @@ class R2Destination:
             "If-None-Match": "*",
             "x-amz-meta-sha256": digest,
         }
+        self._last_request_retried = False
         with path.open("rb") as stream:
             try:
                 with self._request("PUT", self.prefix + name, headers=headers, body=stream, size=size,
@@ -588,16 +599,63 @@ class R2Destination:
             except urllib.error.HTTPError as error:
                 if error.code == 412:
                     error.close()
+                    if self._last_request_retried:
+                        # An earlier attempt hit a transient 5xx/network error after R2
+                        # persisted the object; verify exact bytes before accepting.
+                        sink = HashSink()
+                        self.fetch(name, sink)
+                        if sink.size == size and sink.hash.hexdigest() == digest:
+                            print(f"  already stored identically after retry: {name}")
+                            return
+                        raise Refusal(
+                            f"{name} already exists at {self.location()} with different bytes after retry"
+                        ) from error
                     raise Refusal(f"{name} already exists at {self.location()}") from error
                 raise self._refusal(f"store {name}", error) from error
 
     def fetch(self, name: str, sink: BinaryIO) -> None:
-        try:
-            with self._request("GET", self.prefix + name) as response:
-                while block := response.read(READ_BLOCK_BYTES):
-                    sink.write(block)
-        except urllib.error.HTTPError as error:
-            raise self._refusal(f"read {name} back", error) from error
+        offset = 0
+        expected_total: int | None = None
+        for attempt in range(FETCH_ATTEMPTS):
+            headers = {"Range": f"bytes={offset}-"} if offset else None
+            try:
+                # Opening and reading share one attempt budget, including range resumes.
+                with self._request("GET", self.prefix + name, headers=headers, max_retries=0) as response:
+                    if offset and getattr(response, "status", 206) != 206:
+                        raise Refusal(
+                            f"R2 ignored a resume request for {name} (HTTP {getattr(response, 'status', 'unknown')})"
+                        )
+                    resp_headers = getattr(response, "headers", None)
+                    if expected_total is None and resp_headers is not None:
+                        content_range = resp_headers.get("Content-Range")
+                        content_length = resp_headers.get("Content-Length")
+                        if content_range and "/" in content_range:
+                            total_str = content_range.rsplit("/", 1)[1].strip()
+                            if total_str.isdigit():
+                                expected_total = int(total_str)
+                        elif offset == 0 and content_length and content_length.strip().isdigit():
+                            expected_total = int(content_length.strip())
+                    while block := response.read(READ_BLOCK_BYTES):
+                        sink.write(block)
+                        offset += len(block)
+                if expected_total is not None and offset < expected_total:
+                    raise http.client.IncompleteRead(b"", expected_total - offset)
+                return
+            except urllib.error.HTTPError as error:
+                if error.code in r2_s3.RETRYABLE_HTTP_STATUS and attempt + 1 < FETCH_ATTEMPTS:
+                    retry_after = error.headers.get("Retry-After") if error.headers else None
+                    error.close()
+                    print(f"  r2 fetch {name} returned HTTP {error.code} at {offset} bytes; resuming", file=sys.stderr)
+                    time.sleep(r2_s3._retry_delay(attempt, retry_after))
+                    continue
+                raise self._refusal(f"read {name} back", error) from error
+            except (r2_s3.R2Error, http.client.HTTPException, OSError) as error:
+                if attempt + 1 == FETCH_ATTEMPTS:
+                    raise Refusal(
+                        f"R2 read of {name} stopped at {offset} bytes ({type(error).__name__})"
+                    ) from None
+                print(f"  r2 fetch {name} stopped at {offset} bytes ({type(error).__name__}); resuming", file=sys.stderr)
+                time.sleep(min(2 ** attempt, 16))
 
     def check_served(self, path: Path) -> None:
         url = self.download_base() + urllib.parse.quote(path.name, safe="-_.~")

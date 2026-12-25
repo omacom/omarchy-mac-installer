@@ -8,19 +8,27 @@ the account.
 """
 from __future__ import annotations
 
+import datetime
+import email.utils
 import hashlib
 import hmac
+import http.client
+import random
 import re
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import BinaryIO
+from typing import BinaryIO, Callable
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 S3_NAMESPACE = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 BUCKET = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
+RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
+RETRY_DELAYS = (2.0, 4.0, 8.0, 16.0)
+MAX_RETRY_AFTER_SECONDS = 60.0
 
 
 class R2Error(Exception):
@@ -72,6 +80,24 @@ def refusal_text(action: str, error: urllib.error.HTTPError) -> str:
     return f"R2 refused to {action} ({error.code}{f' {code}' if code else ''})"
 
 
+def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
+    if retry_after:
+        value = retry_after.strip()
+        if value.isdigit() and len(value) <= 6:
+            return min(float(int(value)), MAX_RETRY_AFTER_SECONDS)
+        try:
+            parsed = email.utils.parsedate_to_datetime(value)
+            if parsed is not None:
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+                delta = (parsed - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+                return max(0.0, min(delta, MAX_RETRY_AFTER_SECONDS))
+        except (TypeError, ValueError, OverflowError):
+            pass
+    base = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
+    return base + random.uniform(0.0, base * 0.25)
+
+
 @dataclass(frozen=True)
 class Endpoint:
     """An account's S3 endpoint and a bucket in it."""
@@ -97,28 +123,57 @@ class Endpoint:
 
     def request(self, method: str, key: str, *, query: dict[str, str] | None = None,
                 headers: dict[str, str] | None = None, body: BinaryIO | None = None, size: int = 0,
-                payload_sha256: str = EMPTY_SHA256, timeout: float = 600):
-        """One signed request for KEY ('' for the bucket). HTTP errors are raised
-        as urllib's HTTPError; an unreachable endpoint as R2Error."""
+                payload_sha256: str = EMPTY_SHA256, timeout: float = 600,
+                max_retries: int | None = None,
+                on_retry: Callable[[int, BaseException], None] | None = None):
+        """One signed request for KEY ('' for the bucket), retrying transient
+        5xx/429 and transport errors with bounded backoff. HTTP errors are
+        raised as urllib's HTTPError; an unreachable endpoint as R2Error."""
         path = f"/{self.bucket}/" + urllib.parse.quote(key, safe="/-_.~")
         query = query or {}
-        signed = sigv4_headers(method=method, host=self.host, path=path, query=query, headers=headers or {},
-                               payload_sha256=payload_sha256, access_key=self.access_key,
-                               secret_key=self.secret_key, region="auto",
-                               amz_date=time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
         url = f"https://{self.host}{path}"
         if query:
             url += "?" + urllib.parse.urlencode(sorted(query.items()), quote_via=urllib.parse.quote, safe="-_.~")
-        request = urllib.request.Request(url, data=body, method=method)
-        for name, value in signed.items():
-            if name != "host":
-                request.add_unredirected_header(name.title(), value)
-        if body is not None:
-            request.add_unredirected_header("Content-Length", str(size))
-        try:
-            return urllib.request.urlopen(request, timeout=timeout)
-        except urllib.error.HTTPError:
-            raise
-        except (urllib.error.URLError, OSError) as error:
-            reason = getattr(error, "reason", error)
-            raise R2Error(f"could not reach R2 for {method} {key or '/'}: {type(reason).__name__}") from None
+        can_retry = body is None or (hasattr(body, "seekable") and body.seekable())
+        start_pos = body.tell() if (body is not None and can_retry) else 0
+        retry_limit = (len(RETRY_DELAYS) if max_retries is None else max_retries) if can_retry else 0
+
+        for attempt in range(retry_limit + 1):
+            if attempt > 0 and body is not None:
+                body.seek(start_pos)
+            signed = sigv4_headers(method=method, host=self.host, path=path, query=query, headers=headers or {},
+                                   payload_sha256=payload_sha256, access_key=self.access_key,
+                                   secret_key=self.secret_key, region="auto",
+                                   amz_date=time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
+            request = urllib.request.Request(url, data=body, method=method)
+            for name, value in signed.items():
+                if name != "host":
+                    request.add_unredirected_header(name.title(), value)
+            if body is not None:
+                request.add_unredirected_header("Content-Length", str(size))
+            try:
+                return urllib.request.urlopen(request, timeout=timeout)
+            except urllib.error.HTTPError as error:
+                if error.code in RETRYABLE_HTTP_STATUS and attempt < retry_limit:
+                    retry_after = error.headers.get("Retry-After") if error.headers else None
+                    # Close immediately without reading a potentially stalled error body.
+                    error.close()
+                    print(f"r2_s3: {method} {key or '/'} returned HTTP {error.code}; "
+                          f"retrying ({attempt + 1}/{retry_limit})",
+                          file=sys.stderr)
+                    if on_retry is not None:
+                        on_retry(attempt + 1, error)
+                    time.sleep(_retry_delay(attempt, retry_after))
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError) as error:
+                reason = getattr(error, "reason", error)
+                if attempt < retry_limit:
+                    print(f"r2_s3: {method} {key or '/'} failed ({type(reason).__name__}); "
+                          f"retrying ({attempt + 1}/{retry_limit})", file=sys.stderr)
+                    if on_retry is not None:
+                        on_retry(attempt + 1, error)
+                    time.sleep(_retry_delay(attempt))
+                    continue
+                raise R2Error(f"could not reach R2 for {method} {key or '/'}: {type(reason).__name__}") from None
+        raise AssertionError("unreachable")

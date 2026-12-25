@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import urllib.error
 from pathlib import Path
 
@@ -1647,7 +1648,7 @@ class ReadBackTests(unittest.TestCase):
         def describe(self, channel: str) -> str:
             return f"host/catalog-{channel}.signed.json"
 
-        def fetch(self, channel: str, timeout: float = 60) -> bytes | None:
+        def fetch(self, channel: str, timeout: float = 60, retry: bool = True) -> bytes | None:
             self.fetches += 1
             self.timeouts.append(timeout)
             reply = self.replies.pop(0) if self.replies else b"stale"
@@ -2586,6 +2587,292 @@ class AutoSignVerificationTests(unittest.TestCase):
             )
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("does not follow the published", refused.stderr)
+
+
+class RetryAndMirrorCheckTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = Path(tempfile.mkdtemp(prefix="omarchy-catalog-retry-"))
+        self.addCleanup(shutil.rmtree, self.directory)
+        orig_sleep = release.time.sleep
+        release.time.sleep = lambda _s: None
+        self.addCleanup(setattr, release.time, "sleep", orig_sleep)
+
+    def test_remote_digest_retries_transient_502_and_resumes_but_fails_fast_on_404(self):
+        data = b"catalog payload chunk " * 100
+        calls = []
+
+        class Response(io.BytesIO):
+            def __init__(self, chunk: bytes, status: int):
+                super().__init__(chunk)
+                self.status = status
+
+        def fake_open(url, timeout=60, headers=None, method="GET"):
+            calls.append((url, headers))
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(url, 502, "Bad Gateway", None, io.BytesIO(b""))
+            if len(calls) == 2:
+                return Response(data[:50], 200)
+            if len(calls) == 3:
+                raise urllib.error.HTTPError(url, 503, "Service Unavailable", None, io.BytesIO(b""))
+            offset = int(headers["Range"].removeprefix("bytes=").removesuffix("-"))
+            return Response(data[offset:], 206)
+
+        catalog_base = release.identity()["INSTALLER_CATALOG_BASE"]
+        with unittest.mock.patch.object(release, "open_url", side_effect=fake_open), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            digest, size = release.remote_digest(f"{catalog_base}/releases/x/a.zip", len(data))
+        self.assertEqual((digest, size), (hashlib.sha256(data).hexdigest(), len(data)))
+        self.assertEqual(len(calls), 4)
+
+        not_found_calls = 0
+
+        def fail_404(url, timeout=60, headers=None, method="GET"):
+            nonlocal not_found_calls
+            not_found_calls += 1
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, io.BytesIO(b""))
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=fail_404):
+            with self.assertRaises(urllib.error.HTTPError):
+                release.remote_digest(f"{catalog_base}/releases/x/missing.zip", 10)
+        self.assertEqual(not_found_calls, 1)
+
+    def test_check_mirrored_config_validates_engine_and_installer_urls(self):
+        config_path = self.directory / "pipeline.json"
+        real_config = json.loads((release.ROOT / ".github" / "mac-release-pipeline.json").read_text())
+        config_path.write_text(json.dumps(real_config))
+        engine = release.pipeline_engine(real_config["engine"])
+        seen = []
+
+        class HeadResp(io.BytesIO):
+            def __init__(self, headers, body=b"", status=200):
+                super().__init__(body)
+                self.headers = headers
+                self.status = status
+
+        def ok_open(url, timeout=60, headers=None, method="GET"):
+            seen.append((method, url))
+            if url == engine["url"]:
+                return HeadResp({"Content-Length": str(engine["sizeBytes"])})
+            if method == "HEAD" and url.endswith(".dmg"):
+                raise urllib.error.HTTPError(url, 405, "Method Not Allowed", None, io.BytesIO(b""))
+            if url.endswith(".dmg"):
+                return HeadResp({"Content-Range": "bytes 0-0/1024"}, body=b"x", status=206)
+            return HeadResp({})
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=ok_open), \
+                unittest.mock.patch("sys.stdout", io.StringIO()):
+            release.check_mirrored_config(config_path)
+        self.assertEqual(
+            [url for _, url in seen],
+            [engine["url"], real_config["installer"]["downloadURL"],
+             real_config["installer"]["downloadURL"], f"{real_config['installer']['downloadURL']}.sha256"],
+        )
+
+        # Empty body or wrong Content-Range total on 405 fallback must refuse.
+        def empty_405(url, timeout=60, headers=None, method="GET"):
+            if method == "HEAD":
+                raise urllib.error.HTTPError(url, 405, "Method Not Allowed", None, io.BytesIO(b""))
+            return HeadResp({}, body=b"", status=206)
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=empty_405):
+            with self.assertRaisesRegex(release.Refusal, "empty body on Range GET"):
+                release.check_mirrored_config(config_path)
+
+        def wrong_range_405(url, timeout=60, headers=None, method="GET"):
+            if method == "HEAD":
+                raise urllib.error.HTTPError(url, 405, "Method Not Allowed", None, io.BytesIO(b""))
+            return HeadResp({"Content-Range": "bytes 0-0/999"}, body=b"x", status=206)
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=wrong_range_405):
+            with self.assertRaisesRegex(release.Refusal, "reports Content-Length 999"):
+                release.check_mirrored_config(config_path)
+
+        # Missing or wrong-offset Content-Range on HTTP 206 must refuse.
+        for bad_cr in ({}, {"Content-Range": f"bytes 5-5/{engine['sizeBytes']}"}):
+            def bad_206(url, timeout=60, headers=None, method="GET", hdrs=bad_cr):
+                if method == "HEAD":
+                    raise urllib.error.HTTPError(url, 405, "Method Not Allowed", None, io.BytesIO(b""))
+                return HeadResp(hdrs, body=b"x", status=206)
+            with unittest.mock.patch.object(release, "open_url", side_effect=bad_206):
+                with self.assertRaisesRegex(release.Refusal, "invalid Content-Range"):
+                    release.check_mirrored_config(config_path)
+
+        # Empty Content-Length 0 must refuse even for unpinned installer files.
+        def empty_installer(url, timeout=60, headers=None, method="GET"):
+            if url == engine["url"]:
+                return HeadResp({"Content-Length": str(engine["sizeBytes"])})
+            return HeadResp({"Content-Length": "0"})
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=empty_installer):
+            with self.assertRaisesRegex(release.Refusal, "empty Content-Length 0"):
+                release.check_mirrored_config(config_path)
+
+        # Short download (fewer bytes than declared Content-Length) in read_url_bytes_with_retry retries.
+        short_calls = 0
+
+        def short_then_full(url, timeout=60, headers=None):
+            nonlocal short_calls
+            short_calls += 1
+            if short_calls == 1:
+                return HeadResp({"Content-Length": "10"}, body=b"abc", status=200)
+            return HeadResp({"Content-Length": "10"}, body=b"0123456789", status=200)
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=short_then_full), \
+                unittest.mock.patch.object(release.time, "sleep"), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            got = release.read_url_bytes_with_retry("https://example.invalid/cat.json", 1024)
+        self.assertEqual(got, b"0123456789")
+        self.assertEqual(short_calls, 2)
+
+        # Cloudflare 524 is retried.
+        self.assertIn(524, release.RETRYABLE_HTTP_STATUS)
+
+        # --skip-engine probes only the installer DMG and .sha256 (for PRs bumping Engine/source-lock.json + pipeline config together).
+        seen_skip = []
+
+        def skip_open(url, timeout=60, headers=None, method="GET"):
+            seen_skip.append(url)
+            return HeadResp({"Content-Length": "1024"})
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=skip_open), \
+                unittest.mock.patch("sys.stdout", io.StringIO()):
+            release.check_mirrored_config(config_path, skip_engine=True)
+        self.assertEqual(
+            seen_skip,
+            [real_config["installer"]["downloadURL"], f"{real_config['installer']['downloadURL']}.sha256"],
+        )
+
+        # Shared deadline across all 3 probes must bound total waiting time.
+        clock = {"now": 1000.0}
+        slept = []
+
+        def fake_monotonic():
+            return clock["now"]
+
+        def fake_sleep(seconds):
+            slept.append(seconds)
+            clock["now"] += seconds
+
+        def always_404(url, timeout=60, headers=None, method="GET"):
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, io.BytesIO(b""))
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=always_404), \
+                unittest.mock.patch.object(release.time, "monotonic", side_effect=fake_monotonic), \
+                unittest.mock.patch.object(release.time, "sleep", side_effect=fake_sleep), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaisesRegex(release.Refusal, "answers HTTP 404; mirror it first"):
+                release.check_mirrored_config(config_path, wait_seconds=45)
+        self.assertLessEqual(sum(slept), 45.0)
+
+        # 404 on engine must refuse clearly.
+        def missing_engine(url, timeout=60, headers=None, method="GET"):
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, io.BytesIO(b""))
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=missing_engine):
+            with self.assertRaisesRegex(release.Refusal, "answers HTTP 404; mirror it first"):
+                release.check_mirrored_config(config_path)
+
+        # Content-Length mismatch on engine must refuse.
+        def wrong_size(url, timeout=60, headers=None, method="GET"):
+            return HeadResp({"Content-Length": "123"})
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=wrong_size):
+            with self.assertRaisesRegex(release.Refusal, "reports Content-Length 123"):
+                release.check_mirrored_config(config_path)
+
+    def test_read_back_does_not_multiply_retries_on_real_hosts(self):
+        gh_host = release.GitHubReleaseHost("omacom/omarchy-mac-installer")
+        calls = 0
+
+        def always_502(url, timeout=60, headers=None):
+            nonlocal calls
+            calls += 1
+            raise urllib.error.HTTPError(url, 502, "Bad Gateway", None, io.BytesIO(b""))
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=always_502), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaisesRegex(release.Refusal, "does not serve the catalog just published"):
+                release.read_back(gh_host, "stable", b"expected", sleep=lambda _s: None)
+        # Exactly 1 + len(READBACK_DELAYS) = 15 attempts, NEVER 15 * 5 = 75!
+        self.assertEqual(calls, 1 + len(release.READBACK_DELAYS))
+
+    def test_github_release_host_retries_transient_502_and_cleans_starter_asset(self):
+        host = release.GitHubReleaseHost("omacom/omarchy-mac-installer")
+        responses = iter([
+            subprocess.CompletedProcess(["gh"], 1, "", "HTTP 502: Bad Gateway"),
+            subprocess.CompletedProcess(["gh"], 0, json.dumps({"tag_name": "catalog-stable", "assets": []}), ""),
+        ])
+        with unittest.mock.patch("subprocess.run", side_effect=lambda *a, **k: next(responses)), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            found = host.release("catalog-stable")
+        self.assertEqual(found["tag_name"], "catalog-stable")
+
+        # 502 upload that leaves a broken `starter` asset cleans only that asset and retries.
+        env_path = self.directory / "cat.signed.json"
+        env_path.write_bytes(b"signed")
+        tag = "catalog-stable"
+        staged = "catalog-stable.signed.json.next"
+        state = {"assets": [], "upload_calls": 0, "deleted_ids": []}
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["gh", "api"] and f"releases/tags/{tag}" in cmd[2]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"tag_name": tag, "draft": False, "prerelease": True, "assets": list(state["assets"])}), ""
+                )
+            if cmd[:3] == ["gh", "release", "upload"]:
+                state["upload_calls"] += 1
+                if state["upload_calls"] == 1:
+                    state["assets"].append({"id": 77, "name": staged, "state": "starter"})
+                    return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502: Bad Gateway")
+                state["assets"].append({"id": 88, "name": staged, "state": "uploaded"})
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:4] == ["gh", "api", "-X", "DELETE"]:
+                asset_id = int(cmd[4].rsplit("/", 1)[1])
+                state["deleted_ids"].append(asset_id)
+                state["assets"] = [a for a in state["assets"] if a["id"] != asset_id]
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:4] == ["gh", "api", "-X", "PATCH"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"unexpected gh call: {cmd}")
+
+        with unittest.mock.patch("subprocess.run", side_effect=fake_run), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            host.publish("stable", env_path)
+        self.assertEqual(state["upload_calls"], 2)
+        self.assertEqual(state["deleted_ids"], [77])
+
+        # Lost HTTP response after GitHub already stored exact .next asset recovers without leaving .next stuck.
+        env_bytes = env_path.read_bytes()
+        env_sha = f"sha256:{hashlib.sha256(env_bytes).hexdigest()}"
+        lost_state = {"assets": [], "upload_calls": 0, "patched": False}
+
+        def fake_lost_response(cmd, **kwargs):
+            if cmd[:2] == ["gh", "api"] and f"releases/tags/{tag}" in cmd[2]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"tag_name": tag, "draft": False, "prerelease": True, "assets": list(lost_state["assets"])}), ""
+                )
+            if cmd[:3] == ["gh", "release", "upload"]:
+                lost_state["upload_calls"] += 1
+                lost_state["assets"].append({"id": 99, "name": staged, "state": "uploaded", "size": len(env_bytes), "digest": env_sha})
+                return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502: Bad Gateway")
+            if cmd[:4] == ["gh", "api", "-X", "PATCH"]:
+                lost_state["patched"] = True
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"unexpected gh call: {cmd}")
+
+        with unittest.mock.patch("subprocess.run", side_effect=fake_lost_response), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            host.publish("stable", env_path)
+        self.assertEqual(lost_state["upload_calls"], 1)
+        self.assertTrue(lost_state["patched"])
+
+        for digest in (None, "sha256:" + "0" * 64):
+            lost_state = {"assets": [], "upload_calls": 0, "patched": False}
+            env_sha = digest
+            with self.subTest(digest=digest), unittest.mock.patch("subprocess.run", side_effect=fake_lost_response):
+                with self.assertRaisesRegex(release.Refusal, "staged"):
+                    host.publish("stable", env_path)
+                self.assertFalse(lost_state["patched"])
 
 
 if __name__ == "__main__":

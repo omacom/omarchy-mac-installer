@@ -1,0 +1,121 @@
+name: Release mirror trigger
+
+# Automatically starts mac-mirror.yml on main whenever an engine release
+# (engine-<version>) or notarized app release (v<X.Y.Z>) is published on
+# GitHub, so R2 mirrors the artifact before pin PRs or release pipeline runs
+# reference it.
+#
+# Kept separate from mac-mirror.yml because mac-mirror.yml runs in the
+# `publish` environment (whose branch policy allows `main` only), whereas a
+# `release` event runs on the release's tag ref. This workflow holds no
+# secrets and dispatches mac-mirror.yml on `main`.
+
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths:
+      - Engine/source-lock.json
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: A published app (v<X.Y.Z>) or engine (engine-<version>) release tag
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: mirror-dispatch-${{ inputs.tag || github.event.release.tag_name || github.event_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  dispatch:
+    name: Dispatch R2 mirror
+    if: github.repository == 'omacom/omarchy-mac-installer'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read # verify mac-app-release.yml provenance on app DMGs
+      actions: write # gh workflow run mac-mirror.yml
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Decide and dispatch mac-mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ $EVENT_NAME == push && -z $TAG ]]; then
+            locked=$(python3 -c 'import json; print(json.load(open("Engine/source-lock.json"))["downstream_overlay"]["version"])')
+            tag="engine-$locked"
+            draft=""
+            for attempt in 1 2 3 4; do
+              err_file=$(mktemp)
+              if out=$(gh release view "$tag" --repo "$REPOSITORY" --json isDraft -q .isDraft 2>"$err_file"); then
+                rm -f "$err_file"
+                draft=$out
+                break
+              fi
+              err=$(<"$err_file")
+              rm -f "$err_file"
+              if (( attempt == 4 )); then
+                if [[ $err == *"release not found"* || $err == *"HTTP 404"* ]]; then
+                  echo "::notice::$tag is not yet a published release (404 after $attempt attempts); will mirror when $tag is published"
+                  exit 0
+                fi
+                echo "::error::Failed to look up $tag after $attempt attempts: $err" >&2
+                exit 1
+              fi
+              echo "Transient or not-yet-visible lookup for $tag (attempt $attempt/4): $err; retrying..." >&2
+              sleep $(( attempt * 5 ))
+            done
+            if [[ $draft == true ]]; then
+              echo "::notice::$tag is still a draft release; will mirror when $tag is published"
+              exit 0
+            fi
+            if [[ $draft != false ]]; then
+              echo "::error::Unexpected isDraft value for $tag: $draft" >&2
+              exit 1
+            fi
+            gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=engine -f "version=$locked"
+            echo "Dispatched mac-mirror.yml (artifact=engine, version=$locked) on main after lock update" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [[ $TAG =~ ^engine-v[0-9A-Za-z+._-]+$ ]]; then
+            locked=$(python3 -c 'import json; print(json.load(open("Engine/source-lock.json"))["downstream_overlay"]["version"])')
+            if [[ $TAG != "engine-$locked" ]]; then
+              echo "::notice::$TAG does not match main's Engine/source-lock.json (engine-$locked); will mirror once the lock PR merges to main"
+              exit 0
+            fi
+            gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=engine -f "version=$locked"
+            echo "Dispatched mac-mirror.yml (artifact=engine, version=$locked) on main for $TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [[ $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            version=${TAG#v}
+            # shellcheck source=Packaging/identity.conf
+            source Packaging/identity.conf
+            dmg_name="${INSTALLER_FILE_STEM}-${version}.dmg"
+            work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/mirror-verify.XXXXXX")
+            trap 'rm -rf "$work"' EXIT
+            gh release download "$TAG" --repo "$REPOSITORY" --pattern "$dmg_name" --dir "$work"
+            gh attestation verify "$work/$dmg_name" \
+              --repo "$REPOSITORY" \
+              --signer-workflow "$REPOSITORY/.github/workflows/mac-app-release.yml" \
+              --source-ref "refs/tags/$TAG" \
+              --deny-self-hosted-runners
+            dmg_sha256=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$work/$dmg_name")
+            gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=app -f "version=$version" -f "expect-sha256=$dmg_sha256"
+            echo "Dispatched mac-mirror.yml (artifact=app, version=$version, expect-sha256=$dmg_sha256) on main for attested $TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::notice::$TAG is not an app or engine release; skipping automatic mirror"
+          fi
