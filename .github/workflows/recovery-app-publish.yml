@@ -91,7 +91,15 @@ jobs:
             fi
           done
           grep -Fxq "recovery_input_key=$KEY" "$work/source.txt"
-          echo "::notice::$TAG is already published with complete, attested native-recovery.tar and source.txt"
+          digest=$(sed -n 's/^recovery_app_manifest_sha256=//p' "$work/source.txt" | head -n 1)
+          if [[ ! $digest =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::$TAG/source.txt has invalid recovery_app_manifest_sha256; delete or replace $TAG so image builds can reuse it" >&2
+            exit 1
+          fi
+          mkdir -p "$work/unpacked"
+          tar -xf "$work/native-recovery.tar" -C "$work/unpacked"
+          python3 -I image-builder/builder/recovery_app.py "$work/unpacked" --sha256 "$digest"
+          echo "::notice::$TAG is already published with complete, attested, inventory-verified native-recovery.tar and source.txt"
           echo "exists=true" >>"$GITHUB_OUTPUT"
 
   build:

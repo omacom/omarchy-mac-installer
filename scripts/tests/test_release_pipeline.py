@@ -1064,6 +1064,8 @@ class NativeRecovery(unittest.TestCase):
         self.assertIn("uses: actions/attest-build-provenance@", wf_jobs["publish"])
         self.assertIn("subject-path: ${{ runner.temp }}/native-recovery/native-recovery.tar", wf_jobs["publish"])
         self.assertIn("subject-path: ${{ runner.temp }}/native-recovery/source.txt", wf_jobs["publish"])
+        check_script = step_script(publish_wf, "Check existing prerelease")
+        self.assertIn('image-builder/builder/recovery_app.py "$work/unpacked" --sha256 "$digest"', check_script)
         # Execute Publish immutable prerelease against complete vs incomplete/draft existing release.
         pub_script = step_script(publish_wf, "Publish immutable prerelease")
         for existing_json, expect_rc in (
