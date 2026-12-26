@@ -2248,7 +2248,7 @@
       return results.sorted(by: { $0.0 < $1.0 })
     }
 
-    /// Scans symlink-free `fudFirmwareDirectory` (`j*/Multitouch.im4p`) via FD-confined `openat`/`O_NOFOLLOW`.
+    /// Scans symlink-free `fudFirmwareDirectory` (`[jk]<digits><suffix>/Multitouch.im4p`) via FD-confined `openat`/`O_NOFOLLOW`.
     public static func collect(
       from fudFirmwareDirectory: URL,
       reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
@@ -2287,7 +2287,9 @@
       var output: [(String, SwiftFirmwareFile)] = []
       var seenNames = Set<String>()
       for fname in entries {
-        guard fname.hasPrefix("j") else { continue }
+        guard fname.range(of: #"^[jk][0-9]+[a-z]*$"#, options: .regularExpression) != nil else {
+          continue
+        }
         var dirStat = stat()
         guard fstatat(rootFD, fname, &dirStat, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
         let fmt = dirStat.st_mode & S_IFMT

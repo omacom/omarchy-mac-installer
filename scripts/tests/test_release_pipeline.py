@@ -1485,9 +1485,15 @@ class Config(unittest.TestCase):
             catalog.pipeline_engine({**self.config["engine"], "version": "v0.9.2-omarchy.28"})
 
     def test_the_app_block_is_unset_or_one_the_catalog_takes(self):
-        self.assertEqual(set(self.config), {"engine", "installer"})
+        self.assertTrue({"engine", "installer"} <= set(self.config))
+        self.assertTrue(set(self.config) <= {"engine", "installer", "channelMinimumVersions"})
+        engine = catalog.pipeline_engine(self.config["engine"])
         if self.config["installer"] is not None:
-            catalog.check_installer(self.config["installer"])
+            for lane in catalog.CHANNELS:
+                resolved = catalog.pipeline_installer(self.config, lane, engine)
+                catalog.check_app_floor(resolved, lane)
+        else:
+            self.assertNotIn("channelMinimumVersions", self.config)
 
 
 
@@ -1502,16 +1508,23 @@ class CatalogInputs(unittest.TestCase):
         self.engine = json.loads(CONFIG.read_text())["engine"]
         self.pinned = catalog.pipeline_engine(self.engine)
 
-    def run_step(self, installer, dry_run: str, engine=None, lane: str = "stable") -> tuple[int, str]:
+    def run_step(self, installer, dry_run: str, engine=None, lane: str = "stable",
+                 channel_minimums=None, extra_keys=None) -> tuple[int, str]:
         config = self.directory / "config.json"
-        config.write_text(json.dumps({"engine": engine or self.engine, "installer": installer}))
+        document = {"engine": engine or self.engine, "installer": installer}
+        if channel_minimums is not None:
+            document["channelMinimumVersions"] = channel_minimums
+        if extra_keys:
+            document.update(extra_keys)
+        config.write_text(json.dumps(document))
         output = self.directory / "output"
         output.write_text("")
         env = {"PATH": os.environ["PATH"], "DRY_RUN": dry_run, "PIPELINE_CONFIG": str(config),
                "GITHUB_OUTPUT": str(output), "LANE": lane}
         result = subprocess.run(["bash", "--noprofile", "--norc", "-c", step_script(PIPELINE, "Read the engine and app blocks")],
                                 cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        return result.returncode, output.read_text() + result.stdout + result.stderr
+        self.github_output = output.read_text()
+        return result.returncode, self.github_output + result.stdout + result.stderr
 
     def installer(self) -> dict:
         return {"minimumVersion": "2.3.17", "latestVersion": "2.3.17",
@@ -1566,6 +1579,34 @@ class CatalogInputs(unittest.TestCase):
         lines = dict(line.split("=", 1) for line in output.splitlines() if "=" in line and not line.startswith("::"))
         self.assertEqual(json.loads(lines["engine"]), self.pinned)
         self.assertEqual(json.loads(lines["installer"]), self.installer())
+
+    def test_channel_minimum_versions_raises_only_the_configured_lane(self):
+        installer = {"minimumVersion": "2.3.17", "latestVersion": "2.4.3",
+                     "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.4.3/app.dmg"}
+        overrides = {"edge": "2.4.3"}
+
+        status, output = self.run_step(installer, "false", lane="edge", channel_minimums=overrides)
+        self.assertEqual(status, 0, output)
+        edge_lines = dict(line.split("=", 1) for line in self.github_output.splitlines() if "=" in line)
+        self.assertEqual(json.loads(edge_lines["engine"]), self.pinned)
+        self.assertEqual(json.loads(edge_lines["installer"]), {**installer, "minimumVersion": "2.4.3"})
+
+        for lane in ("rc", "stable"):
+            status, output = self.run_step(installer, "false", lane=lane, channel_minimums=overrides)
+            self.assertEqual(status, 0, output)
+            lane_lines = dict(line.split("=", 1) for line in self.github_output.splitlines() if "=" in line)
+            self.assertEqual(json.loads(lane_lines["installer"]), installer)
+
+        # Invalid channelMinimumVersions or unknown top-level config keys stop every lane before upload.
+        for bad in ({"edge": "2.4.4"}, {"edge": "2.3.16"}, {"developer": "2.4.3"},
+                    {"edge": "not-a-version"}, {"edge": 243}, []):
+            with self.subTest(bad=bad):
+                self.assertNotEqual(self.run_step(installer, "false", lane="stable", channel_minimums=bad)[0], 0)
+                self.assertEqual(self.github_output, "")
+        self.assertNotEqual(self.run_step(None, "true", lane="edge", channel_minimums=overrides)[0], 0)
+        self.assertEqual(self.github_output, "")
+        self.assertNotEqual(self.run_step(installer, "false", lane="edge", extra_keys={"unexpected": True})[0], 0)
+        self.assertEqual(self.github_output, "")
 
 if __name__ == "__main__":
     unittest.main()

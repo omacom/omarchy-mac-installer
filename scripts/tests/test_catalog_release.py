@@ -2437,8 +2437,18 @@ class AutoSignVerificationTests(unittest.TestCase):
             release.download_catalog_payload(catalog, out_file)
 
     def test_check_catalog_pipeline_pins_enforces_main_engine_and_installer(self):
-        cfg_path = release.ROOT / ".github" / "mac-release-pipeline.json"
-        cfg = json.loads(cfg_path.read_text())
+        real_cfg = json.loads((release.ROOT / ".github" / "mac-release-pipeline.json").read_text())
+        cfg = {
+            "engine": real_cfg["engine"],
+            "installer": {
+                "minimumVersion": "2.3.17",
+                "latestVersion": "2.4.2",
+                "downloadURL": f"{release.identity()['INSTALLER_CATALOG_BASE']}/installer/2.4.2/"
+                               f"{release.identity()['INSTALLER_FILE_STEM']}-2.4.2.dmg",
+            },
+        }
+        cfg_path = self.directory / "plain-pipeline.json"
+        cfg_path.write_text(json.dumps(cfg))
         eng = release.check_engine(release.pipeline_engine(cfg["engine"]))
         good_catalog = {
             "installer": cfg["installer"],
@@ -2477,6 +2487,136 @@ class AutoSignVerificationTests(unittest.TestCase):
         lock_file.write_text(json.dumps(newer_lock))
         with self.assertRaisesRegex(release.Refusal, "engine pin does not match"):
             release.check_catalog_pipeline_pins(good_catalog, cfg_path, engine_lock_path=lock_file)
+
+    def test_check_catalog_pipeline_pins_enforces_channel_minimum_versions(self):
+        real_cfg = json.loads((release.ROOT / ".github" / "mac-release-pipeline.json").read_text())
+        names = release.identity()
+        cfg = {
+            "engine": real_cfg["engine"],
+            "installer": {
+                "minimumVersion": "2.3.17",
+                "latestVersion": "2.4.3",
+                "downloadURL": f"{names['INSTALLER_CATALOG_BASE']}/installer/2.4.3/"
+                               f"{names['INSTALLER_FILE_STEM']}-2.4.3.dmg",
+            },
+            "channelMinimumVersions": {"edge": "2.4.3", "rc": "2.4.1"},
+        }
+        cfg_file = self.directory / "channel-floor-pipeline.json"
+        cfg_file.write_text(json.dumps(cfg))
+        eng = release.check_engine(release.pipeline_engine(cfg["engine"]))
+
+        def make_catalog(channel: str | None, minimum_version: str, schema_version: int = 4) -> dict:
+            boards = release.supported_models.boards_for(channel) if channel else ["apple,j314s"]
+            notes = release.supported_models.notes()
+            minimums = release.supported_models.app_minimums()
+            models = []
+            for ident in boards:
+                model = {
+                    "deviceIdentifier": ident,
+                    "status": "enabled",
+                    "engineVersion": eng["version"],
+                    "engineDigest": f"sha256:{eng['artifact']['sha256']}",
+                    "downstreamRevision": eng["downstreamRevision"],
+                    "asahiInstallerTag": eng["asahiInstallerTag"],
+                    "asahiInstallerRevision": eng["asahiInstallerRevision"],
+                    "asahiInstallerDataRevision": eng["asahiInstallerDataRevision"],
+                    "engineArtifact": {
+                        "sourceURL": eng["artifact"]["url"],
+                        "fileName": eng["artifact"]["fileName"],
+                        "sizeBytes": eng["artifact"]["sizeBytes"],
+                    },
+                }
+                if schema_version >= 5 and ident in minimums:
+                    model["minimumInstallerVersion"] = minimums[ident]
+                if channel == "edge" and ident in notes:
+                    model["previewNote"] = notes[ident]
+                models.append(model)
+            doc = {
+                "schemaVersion": schema_version,
+                "installer": {**cfg["installer"], "minimumVersion": minimum_version},
+                "models": models,
+            }
+            if channel is not None:
+                doc["channel"] = channel
+            return doc
+
+        # Edge requires 2.4.3, rc requires 2.4.1, and stable stays at 2.3.17 (both Schema 4 and Schema 5).
+        for schema_version in (4, 5):
+            with self.subTest(schema_version=schema_version):
+                self.assertIn("pipeline_pins=verified", release.check_catalog_pipeline_pins(make_catalog("edge", "2.4.3", schema_version), cfg_file))
+                self.assertIn("pipeline_pins=verified", release.check_catalog_pipeline_pins(make_catalog("rc", "2.4.1", schema_version), cfg_file))
+                self.assertIn("pipeline_pins=verified", release.check_catalog_pipeline_pins(make_catalog("stable", "2.3.17", schema_version), cfg_file))
+
+                with self.assertRaisesRegex(release.Refusal, "installer block does not match"):
+                    release.check_catalog_pipeline_pins(make_catalog("edge", "2.3.17", schema_version), cfg_file)
+                with self.assertRaisesRegex(release.Refusal, "installer block does not match"):
+                    release.check_catalog_pipeline_pins(make_catalog("rc", "2.3.17", schema_version), cfg_file)
+                with self.assertRaisesRegex(release.Refusal, "installer block does not match"):
+                    release.check_catalog_pipeline_pins(make_catalog("stable", "2.4.3", schema_version), cfg_file)
+
+        # A channel-less catalog cannot bypass channelMinimumVersions.
+        with self.assertRaisesRegex(release.Refusal, "declares no channel"):
+            release.check_catalog_pipeline_pins(make_catalog(None, "2.3.17"), cfg_file)
+
+        # Empty channelMinimumVersions behaves like an unconfigured map.
+        empty_cfg_file = self.directory / "empty-channel-floor-pipeline.json"
+        empty_cfg_file.write_text(json.dumps({**cfg, "channelMinimumVersions": {}}))
+        self.assertIn("pipeline_pins=verified", release.check_catalog_pipeline_pins(make_catalog("stable", "2.3.17"), empty_cfg_file))
+
+    def test_pipeline_installer_and_check_channel_minimum_versions_validation(self):
+        real_cfg = json.loads((release.ROOT / ".github" / "mac-release-pipeline.json").read_text())
+        names = release.identity()
+        cfg = {
+            "engine": real_cfg["engine"],
+            "installer": {
+                "minimumVersion": "2.3.17",
+                "latestVersion": "2.4.3",
+                "downloadURL": f"{names['INSTALLER_CATALOG_BASE']}/installer/2.4.3/"
+                               f"{names['INSTALLER_FILE_STEM']}-2.4.3.dmg",
+            },
+            "channelMinimumVersions": {"edge": "2.4.3", "rc": "2.4.1"},
+        }
+        engine = release.pipeline_engine(cfg["engine"])
+        self.assertEqual(release.pipeline_installer(cfg, "edge", engine)["minimumVersion"], "2.4.3")
+        self.assertEqual(release.pipeline_installer(cfg, "rc", engine)["minimumVersion"], "2.4.1")
+        self.assertEqual(release.pipeline_installer(cfg, "stable", engine)["minimumVersion"], "2.3.17")
+        self.assertEqual(release.pipeline_installer({**cfg, "channelMinimumVersions": {}}, "edge", engine)["minimumVersion"], "2.3.17")
+        # Original config dict must not be mutated.
+        self.assertEqual(cfg["installer"]["minimumVersion"], "2.3.17")
+
+        for bad, pattern in (
+            (None, "JSON object"),
+            (["edge"], "JSON object"),
+            ({"developer": "2.4.3"}, "unknown channel"),
+            ({"edge": "2.4"}, "X.Y.Z"),
+            ({"edge": 243}, "X.Y.Z"),
+            ({"edge": True}, "X.Y.Z"),
+            ({"edge": None}, "X.Y.Z"),
+            ({"edge": "2.3.16"}, "older than installer.minimumVersion"),
+            ({"edge": "2.4.4"}, "newer than installer.latestVersion"),
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(release.Refusal, pattern):
+                release.pipeline_installer({**cfg, "channelMinimumVersions": bad}, "edge", engine)
+
+        with self.assertRaisesRegex(release.Refusal, "unknown keys"):
+            release.pipeline_installer({**cfg, "unexpected": 1}, "edge", engine)
+
+        # check_mirrored_config validates channelMinimumVersions as well.
+        mirrored_good = self.directory / "mirrored-good.json"
+        mirrored_good.write_text(json.dumps(cfg))
+        probed = []
+        original_probe = release.probe_remote_url
+        try:
+            release.probe_remote_url = lambda url, label, expected_size=None, deadline=None: probed.append((label, url))
+            release.check_mirrored_config(mirrored_good)
+            self.assertEqual([label for label, _ in probed], ["engine", "installer", "installer.sha256"])
+
+            mirrored_bad = self.directory / "mirrored-bad.json"
+            mirrored_bad.write_text(json.dumps({**cfg, "channelMinimumVersions": {"edge": "2.4.4"}}))
+            with self.assertRaisesRegex(release.Refusal, "newer than installer.latestVersion"):
+                release.check_mirrored_config(mirrored_bad)
+        finally:
+            release.probe_remote_url = original_probe
 
     def test_allow_superseded_succeeds_only_on_edge_and_refuses_rc_or_stable(self):
         key, trust_root = generate_key(self.directory)
