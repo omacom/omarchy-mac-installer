@@ -794,6 +794,12 @@
       ]
     )
 
+    /// Exact Apple CDN URLs of compiled-in `.zip` OTA entries (macOS 14.8.3
+    /// for M3 Macs), derived directly from `FirmwareCatalog.current`.
+    public static let compiledOTAURLs: Set<String> = Set(
+      current.ipswVersions.map(\.url).filter { $0.lowercased().hasSuffix(".zip") }
+    )
+
     public func isSupported(
       host: HostFirmwareProfile,
       expert: Bool = false

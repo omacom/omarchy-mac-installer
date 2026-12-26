@@ -1151,6 +1151,7 @@
         sfrRestoreVersion: "25.7.83.0.0,0",
         boardID: 0x06
       ),
+      supportedFirmware: [String] = ["13.5", "26.6.2"],
       includeNativeRecoveryInPayload: Bool = true,
       customPayloadRecoveryEntries: [PayloadZIPArchiveTests.SyntheticZIPEntry]? = nil,
       useLiveCodesignForPayloadRecovery: Bool = false,
@@ -1225,7 +1226,7 @@
         "next_object": "m1n1/boot.bin",
         "icon": "omarchy-volume.icns",
         "package": "omarchy-test.zip",
-        "supported_fw": ["13.5", "26.6.2"],
+        "supported_fw": supportedFirmware,
         "partitions": [
           [
             "name": "EFI", "type": "EFI", "size": "500MB", "format": "fat",
@@ -4180,6 +4181,71 @@
       )
       XCTAssertTrue(skipLog.contains("display range fetch failed"))
       XCTAssertTrue(skipLog.contains("isp range fetch failed"))
+    }
+
+    func testM3On1483OTAPassesPreflightAndSetsIsOTA() async throws {
+      let m3Host = HostFirmwareProfile(
+        deviceClass: "j514sap",
+        chipID: 0x6030,
+        systemFirmwareVersion: "mBoot-20457.41.3",
+        macOSVersion: "27.2",
+        sfrRestoreVersion: "26.2.123.0.0,0",
+        boardID: 0x08
+      )
+      let s = try buildScenario(
+        candidateKind: "free",
+        hostFirmware: m3Host,
+        supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"]
+      )
+      defer { try? FileManager.default.removeItem(at: s.workDir) }
+
+      let transcript = try await s.executor.execute(
+        s.package, authorization: s.authorization, operation: .install)
+      XCTAssertEqual(s.fallback.callCount, 0)
+
+      let validated = try AppleInstallerTrustCore().validateEngineTranscript(transcript)
+      XCTAssertEqual(validated.completion, .awaitingRecovery)
+
+      let stubRequest = try XCTUnwrap(s.stubBuilder.lastRequest)
+      XCTAssertEqual(stubRequest.ipsw.version, "14.8.3")
+      XCTAssertTrue(stubRequest.ipsw.isOTA)
+      XCTAssertTrue(stubRequest.ipsw.url.path.hasSuffix(".zip"))
+      XCTAssertNil(stubRequest.expectedPin)
+      XCTAssertEqual(
+        FirmwareCatalog.compiledOTAURLs,
+        [stubRequest.ipsw.url.absoluteString]
+      )
+    }
+
+    func testSelectedRestoreURLAllowlistRejectsUntrustedOrQueryZIPs() throws {
+      let compiledOTARaw = try XCTUnwrap(
+        FirmwareCatalog.current.ipswVersions.first { $0.version == "14.8.3" }?.url
+      )
+      let compiledOTAURL = try XCTUnwrap(URL(string: compiledOTARaw))
+      XCTAssertTrue(NativeStage1InstallExecutor.isAllowedSelectedRestoreURL(compiledOTAURL))
+      XCTAssertFalse(CompiledHardwareCapabilityCeiling.isAllowedIPSWURL(compiledOTAURL))
+
+      let rejected = [
+        compiledOTARaw.replacingOccurrences(
+          of: "https://updates.cdn-apple.com/",
+          with: "https://evil.example.com/"
+        ),
+        "\(compiledOTARaw)?token=abc",
+        "\(compiledOTARaw)#frag",
+        compiledOTARaw.replacingOccurrences(of: "https://", with: "http://"),
+        compiledOTARaw.replacingOccurrences(
+          of: "/2025FallFCS/",
+          with: "/2025FallFCS/../2025FallFCS/"
+        ),
+        "https://updates.cdn-apple.com/2026FallFCS/ota/uncompiled.zip",
+      ]
+      for raw in rejected {
+        let url = try XCTUnwrap(URL(string: raw))
+        XCTAssertFalse(
+          NativeStage1InstallExecutor.isAllowedSelectedRestoreURL(url),
+          "Expected preflight restore URL check to refuse \(raw)"
+        )
+      }
     }
   }
 #endif
