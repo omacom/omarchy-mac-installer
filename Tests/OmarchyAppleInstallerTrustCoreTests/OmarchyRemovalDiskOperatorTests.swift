@@ -79,6 +79,301 @@
       XCTAssertEqual(fake.log[opened + 1], ["info", "-plist", "disk0s4"], "and after it is read")
     }
 
+    func testExecuteWindowInstallWithBootCtxrOnESPAndInstallDataStage1IsPlanned() throws {
+      let model = F.neoMacos26()
+      let fake = FakeDiskutil(model)
+      let files = F.files(for: F.convergedInstall, in: model)
+      let auraStage1 = OmarchyRemovalTests.auraBootObject(
+        esp: F.convergedInstall.esp.lowercased())
+      fake.espFiles = files
+      fake.espBootFilename = "boot-ctxr.bin"
+      fake.onMount = { _, path in
+        let stub = URL(fileURLWithPath: path)
+        try self.writeStubFile(
+          Data(#"{"bootMode":"macho"}"#.utf8), under: stub,
+          path: "Aurora/Recovery/InstallData/install-config.json")
+        try self.writeStubFile(
+          auraStage1, under: stub,
+          path: "Aurora/Recovery/InstallData/AuraPayloads/macho/aura-boot.macho")
+        try self.writeStubFile(
+          Data("stub".utf8), under: stub,
+          path: "System/Library/CoreServices/SystemVersion.plist")
+      }
+      let plan = try OmarchyRemovalPlan(disks: fake.makeOperator())
+      XCTAssertEqual(plan.kind, .installation)
+      XCTAssertEqual(plan.installation?.name, "Omarchy")
+      XCTAssertEqual(
+        plan.members.map(\.uuid),
+        [F.convergedInstall.stub, F.convergedInstall.esp] + F.convergedInstall.linux)
+    }
+
+    func testRawInstallWithInstallDataStage1FallbackIsPlanned() throws {
+      let model = F.converged()
+      let rawStage1 = OmarchyRemovalTests.auroraStage1(
+        esp: F.convergedInstall.esp.lowercased())
+      for config in [#"{"bootMode":"raw"}"#, #"{}"#] {
+        let fake = FakeDiskutil(model)
+        let files = F.files(for: F.convergedInstall, in: model)
+        fake.espFiles = files
+        fake.onMount = { _, path in
+          let stub = URL(fileURLWithPath: path)
+          try self.writeStubFile(
+            Data(config.utf8), under: stub,
+            path: "Aurora/Recovery/InstallData/install-config.json")
+          try self.writeStubFile(
+            rawStage1, under: stub,
+            path: "Aurora/Recovery/InstallData/AuraPayloads/raw/aura-raw.bin")
+          try self.writeStubFile(
+            Data("stub".utf8), under: stub,
+            path: "System/Library/CoreServices/SystemVersion.plist")
+        }
+        let plan = try OmarchyRemovalPlan(disks: fake.makeOperator())
+        XCTAssertEqual(plan.kind, .installation, config)
+        XCTAssertEqual(plan.installation?.name, "Omarchy", config)
+        XCTAssertEqual(
+          plan.members.map(\.uuid),
+          [F.convergedInstall.stub, F.convergedInstall.esp] + F.convergedInstall.linux,
+          config)
+      }
+    }
+
+    func testLegacyBootBinTakesPrecedenceOverInstallDataStage1() throws {
+      let model = F.neoMacos26()
+      let validStage1 = OmarchyRemovalTests.auraBootObject(
+        esp: F.convergedInstall.esp.lowercased())
+      let wrongStage1 = OmarchyRemovalTests.auraBootObject(
+        esp: F.id(77).lowercased())
+
+      let validLegacy = FakeDiskutil(model)
+      let files = F.files(for: F.convergedInstall, in: model)
+      validLegacy.espFiles = files
+      validLegacy.espBootFilename = "boot-ctxr.bin"
+      validLegacy.onMount = { _, path in
+        let stub = URL(fileURLWithPath: path)
+        try self.writeStubFile(
+          validStage1, under: stub,
+          path: "Finish Installation.app/Contents/Resources/boot.bin")
+        try self.writeStubFile(
+          Data(#"{"bootMode":"macho"}"#.utf8), under: stub,
+          path: "Aurora/Recovery/InstallData/install-config.json")
+        try self.writeStubFile(
+          wrongStage1, under: stub,
+          path: "Aurora/Recovery/InstallData/AuraPayloads/macho/aura-boot.macho")
+        try self.writeStubFile(
+          Data("stub".utf8), under: stub,
+          path: "System/Library/CoreServices/SystemVersion.plist")
+      }
+      let planned = try OmarchyRemovalPlan(disks: validLegacy.makeOperator())
+      XCTAssertEqual(planned.kind, .installation)
+
+      let wrongLegacy = FakeDiskutil(model)
+      wrongLegacy.espFiles = files
+      wrongLegacy.espBootFilename = "boot-ctxr.bin"
+      wrongLegacy.onMount = { _, path in
+        let stub = URL(fileURLWithPath: path)
+        try self.writeStubFile(
+          wrongStage1, under: stub,
+          path: "Finish Installation.app/Contents/Resources/boot.bin")
+        try self.writeStubFile(
+          Data(#"{"bootMode":"macho"}"#.utf8), under: stub,
+          path: "Aurora/Recovery/InstallData/install-config.json")
+        try self.writeStubFile(
+          validStage1, under: stub,
+          path: "Aurora/Recovery/InstallData/AuraPayloads/macho/aura-boot.macho")
+        try self.writeStubFile(
+          Data("stub".utf8), under: stub,
+          path: "System/Library/CoreServices/SystemVersion.plist")
+      }
+      XCTAssertThrowsError(try OmarchyRemovalPlan(disks: wrongLegacy.makeOperator())) { error in
+        let message = (error as? RemovalFailure)?.message ?? "\(error)"
+        XCTAssertTrue(message.contains("doesn’t point to this EFI partition"), message)
+      }
+    }
+
+    func testInstallDataMissingConfigUnknownBootModeOrMissingStage1Refuses() throws {
+      let model = F.neoMacos26()
+      let files = F.files(for: F.convergedInstall, in: model)
+      let rawStage1 = OmarchyRemovalTests.auroraStage1(
+        esp: F.convergedInstall.esp.lowercased())
+
+      let cases: [(String, (URL) throws -> Void)] = [
+        (
+          "missing install-config.json",
+          { stub in
+            try self.writeStubFile(
+              rawStage1, under: stub,
+              path: "Aurora/Recovery/InstallData/AuraPayloads/raw/aura-raw.bin")
+          }
+        ),
+        (
+          "unknown bootMode",
+          { stub in
+            try self.writeStubFile(
+              Data(#"{"bootMode":"unknown"}"#.utf8), under: stub,
+              path: "Aurora/Recovery/InstallData/install-config.json")
+            try self.writeStubFile(
+              rawStage1, under: stub,
+              path: "Aurora/Recovery/InstallData/AuraPayloads/raw/aura-raw.bin")
+          }
+        ),
+        (
+          "valid config with no Stage 1",
+          { stub in
+            try self.writeStubFile(
+              Data(#"{"bootMode":"macho"}"#.utf8), under: stub,
+              path: "Aurora/Recovery/InstallData/install-config.json")
+            try self.writeStubFile(
+              rawStage1, under: stub,
+              path: "Aurora/Recovery/InstallData/AuraPayloads/raw/aura-raw.bin")
+          }
+        ),
+        (
+          "null bootMode",
+          { stub in
+            try self.writeStubFile(
+              Data(#"{"bootMode":null}"#.utf8), under: stub,
+              path: "Aurora/Recovery/InstallData/install-config.json")
+            try self.writeStubFile(
+              rawStage1, under: stub,
+              path: "Aurora/Recovery/InstallData/AuraPayloads/raw/aura-raw.bin")
+          }
+        ),
+      ]
+
+      for (label, populate) in cases {
+        let fake = FakeDiskutil(model)
+        fake.espFiles = files
+        fake.espBootFilename = "boot-ctxr.bin"
+        fake.onMount = { _, path in
+          let stub = URL(fileURLWithPath: path)
+          try populate(stub)
+          try self.writeStubFile(
+            Data("stub".utf8), under: stub,
+            path: "System/Library/CoreServices/SystemVersion.plist")
+        }
+        XCTAssertThrowsError(try OmarchyRemovalPlan(disks: fake.makeOperator()), label) { error in
+          let message = (error as? RemovalFailure)?.message ?? "\(error)"
+          XCTAssertTrue(
+            message.contains(
+              "its startup container has no m1n1 boot object (Finish Installation.app or Aurora/Recovery/InstallData)"
+            ),
+            "\(label): \(message)")
+        }
+      }
+    }
+
+    func testOversizedOrWrongTypeInstallDataStage1ThrowsWithoutFallingBack() throws {
+      let model = F.neoMacos26()
+      let files = F.files(for: F.convergedInstall, in: model)
+      let rawStage1 = OmarchyRemovalTests.auroraStage1(
+        esp: F.convergedInstall.esp.lowercased())
+
+      let oversized = FakeDiskutil(model)
+      oversized.espFiles = files
+      oversized.espBootFilename = "boot-ctxr.bin"
+      oversized.onMount = { _, path in
+        let stub = URL(fileURLWithPath: path)
+        try self.writeStubFile(
+          Data(#"{"bootMode":"macho"}"#.utf8), under: stub,
+          path: "Aurora/Recovery/InstallData/install-config.json")
+        try self.writeStubFile(
+          rawStage1, under: stub,
+          path: "Aurora/Recovery/InstallData/AuraPayloads/raw/aura-raw.bin")
+        let machoURL = stub.appendingPathComponent(
+          "Aurora/Recovery/InstallData/AuraPayloads/macho/aura-boot.macho")
+        try FileManager.default.createDirectory(
+          at: machoURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: machoURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: machoURL)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: UInt64(RecoveryBootMode.maxStage1PayloadBytes + 1))
+        try self.writeStubFile(
+          Data("stub".utf8), under: stub,
+          path: "System/Library/CoreServices/SystemVersion.plist")
+      }
+      XCTAssertThrowsError(try OmarchyRemovalPlan(disks: oversized.makeOperator())) { error in
+        let message = (error as? RemovalFailure)?.message ?? ""
+        XCTAssertTrue(message.contains("couldn’t be read safely"), message)
+      }
+
+      let directory = FakeDiskutil(model)
+      directory.espFiles = files
+      directory.espBootFilename = "boot-ctxr.bin"
+      directory.onMount = { _, path in
+        let stub = URL(fileURLWithPath: path)
+        try self.writeStubFile(
+          Data(#"{"bootMode":"macho"}"#.utf8), under: stub,
+          path: "Aurora/Recovery/InstallData/install-config.json")
+        try self.writeStubFile(
+          rawStage1, under: stub,
+          path: "Aurora/Recovery/InstallData/AuraPayloads/raw/aura-raw.bin")
+        try FileManager.default.createDirectory(
+          at: stub.appendingPathComponent(
+            "Aurora/Recovery/InstallData/AuraPayloads/macho/aura-boot.macho"),
+          withIntermediateDirectories: true)
+        try self.writeStubFile(
+          Data("stub".utf8), under: stub,
+          path: "System/Library/CoreServices/SystemVersion.plist")
+      }
+      XCTAssertThrowsError(try OmarchyRemovalPlan(disks: directory.makeOperator())) { error in
+        let message = (error as? RemovalFailure)?.message ?? ""
+        XCTAssertTrue(message.contains("couldn’t be read safely"), message)
+      }
+    }
+
+    func testCorruptOrDirectoryESPBootBinThrowsWithoutFallingBackToBootCtxr() throws {
+      let model = F.neoMacos26()
+      let files = F.files(for: F.convergedInstall, in: model)
+      let validBoot = try XCTUnwrap(files.espBootObject)
+
+      let corrupt = FakeDiskutil(model)
+      corrupt.espFiles = files
+      corrupt.espBootFilename = "boot.bin"
+      corrupt.extraM1n1Entries = [("boot-ctxr.bin", .file(validBoot))]
+      corrupt.corruptESP = true
+      corrupt.onMount = { _, path in
+        try self.write(files, esp: nil, stub: URL(fileURLWithPath: path))
+      }
+      XCTAssertThrowsError(try OmarchyRemovalPlan(disks: corrupt.makeOperator())) { error in
+        let message = (error as? RemovalFailure)?.message ?? ""
+        XCTAssertTrue(message.contains("m1n1/boot.bin couldn’t be read safely"), message)
+      }
+
+      let directory = FakeDiskutil(model)
+      var noPrimary = files
+      noPrimary.espBootObject = nil
+      directory.espFiles = noPrimary
+      directory.extraM1n1Entries = [
+        ("boot.bin", .directory([])),
+        ("boot-ctxr.bin", .file(validBoot)),
+      ]
+      directory.onMount = { _, path in
+        try self.write(files, esp: nil, stub: URL(fileURLWithPath: path))
+      }
+      XCTAssertThrowsError(try OmarchyRemovalPlan(disks: directory.makeOperator())) { error in
+        let message = (error as? RemovalFailure)?.message ?? ""
+        XCTAssertTrue(message.contains("m1n1/boot.bin couldn’t be read safely"), message)
+      }
+    }
+
+    func testStage1LargerThan64MiBIsReadFromStub() throws {
+      let model = F.neoMacos26()
+      let fake = FakeDiskutil(model)
+      var files = F.files(for: F.convergedInstall, in: model)
+      var largeAuraStage1 = OmarchyRemovalTests.auraBootObject(
+        esp: F.convergedInstall.esp.lowercased())
+      largeAuraStage1.append(Data(count: (65 << 20) - largeAuraStage1.count))
+      files.stubBootObject = largeAuraStage1
+      fake.espFiles = files
+      fake.espBootFilename = "boot-ctxr.bin"
+      fake.onMount = { _, path in
+        try self.write(files, esp: nil, stub: URL(fileURLWithPath: path))
+      }
+      let plan = try OmarchyRemovalPlan(disks: fake.makeOperator())
+      XCTAssertEqual(plan.kind, .installation)
+      XCTAssertEqual(plan.installation?.name, "Omarchy")
+    }
+
     func testUnreadableEFIPartitionOrStubRefusesWithoutMountingTheEFIPartition() throws {
       let model = F.alarm()
       let files = F.files(for: F.alarmInstall, in: model)
@@ -856,6 +1151,13 @@
       try RemovalFileTree(descriptor: open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW))
     }
 
+    private func writeStubFile(_ data: Data, under root: URL, path: String) throws {
+      let url = root.appendingPathComponent(path)
+      try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try data.write(to: url)
+    }
+
     private func write(_ files: RemovalInstallFiles, esp: URL?, stub: URL?) throws {
       let manager = FileManager.default
       func put(_ data: Data?, _ root: URL, _ path: String) throws {
@@ -916,6 +1218,8 @@
     /// The EFI partition's files, served from a FAT32 image read in place of
     /// its raw device; nil makes opening it fail.
     var espFiles: RemovalInstallFiles?
+    var espBootFilename = "boot.bin"
+    var extraM1n1Entries: [(String, FATImageBuilder.Node)] = []
     var dirtyESP = false
     /// Points m1n1/boot.bin's cluster chain back at itself.
     var corruptESP = false
@@ -971,8 +1275,12 @@
           defer { self.lock.unlock() }
           self.log.append(["openFAT", device, "\(blockSize)", "\(size)"])
           guard let files = self.espFiles else { throw RemovalFailure(message: "no device") }
-          var image = FATImageBuilder.esp(files, dirty: self.dirtyESP)
-          if self.corruptESP, let first = image.firstCluster["m1n1/boot.bin"] {
+          var image = FATImageBuilder.esp(
+            files,
+            dirty: self.dirtyESP,
+            espBootFilename: self.espBootFilename,
+            extraM1n1Entries: self.extraM1n1Entries)
+          if self.corruptESP, let first = image.firstCluster["m1n1/\(self.espBootFilename)"] {
             image.setFAT(first, first)
           }
           return try OmarchyRemovalFATVolumeTests.volume(image.data)
