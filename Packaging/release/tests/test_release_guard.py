@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 GUARD = Path(__file__).resolve().parents[1] / "release-guard"
 
@@ -37,6 +38,36 @@ DECODER_ID = VALUES["INSTALLER_RESTORE_IMAGE_IDENTIFIER"]
 
 def team_requirement(identifier: str) -> str:
     return f'anchor apple generic and identifier "{identifier}" and certificate leaf[subject.OU] = "{TEAM}"'
+
+
+def macho(sections: dict[tuple[str, str], bytes] | None = None, libraries: tuple[str, ...] = ()) -> bytes:
+    """A minimal thin arm64 Mach-O: one LC_SEGMENT_64 holding the sections,
+    then one LC_LOAD_DYLIB per library."""
+    import struct
+    sections = sections or {}
+    commands = []
+    segment_size = 72 + 80 * len(sections)
+    dylib_sizes = [(24 + len(name) + 1 + 7) // 8 * 8 for name in libraries]
+    data_at = 32 + segment_size + sum(dylib_sizes)
+    entries, payload = b"", b""
+    for (segment, section), body in sections.items():
+        entries += struct.pack("<16s16sQQIIIIIIII", section.encode(), segment.encode(), 0, len(body),
+                               data_at + len(payload), 0, 0, 0, 0, 0, 0, 0)
+        payload += body
+    commands.append(struct.pack("<II16sQQQQiiII", 0x19, segment_size, b"__TEXT", 0, 0, 0, 0, 0, 0,
+                                len(sections), 0) + entries)
+    for name, size in zip(libraries, dylib_sizes):
+        commands.append(struct.pack("<IIIIII", 0xC, size, 24, 0, 0, 0) + name.encode().ljust(size - 24, b"\0"))
+    body = b"".join(commands)
+    header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, len(commands), len(body), 0, 0)
+    return header + body + payload
+
+
+def blessed_helper(environment: dict[str, str] | None) -> bytes:
+    job = {"Label": "helper", "MachServices": {"helper": True}, "UserName": "root"}
+    if environment is not None:
+        job["EnvironmentVariables"] = environment
+    return macho({("__TEXT", "__launchd_plist"): plistlib.dumps(job, fmt=plistlib.FMT_XML)})
 
 
 class ReleaseGuardTest(unittest.TestCase):
@@ -64,7 +95,8 @@ class ReleaseGuardTest(unittest.TestCase):
             "EnvironmentVariables": {"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": team_requirement(APP_ID)},
         })
         (contents / "MacOS/OmarchyAppleInstallerApp").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64 + b"app code")
-        (contents / f"Library/LaunchServices/{HELPER_ID}").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64)
+        (contents / f"Library/LaunchServices/{HELPER_ID}").write_bytes(
+            blessed_helper({"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": team_requirement(APP_ID)}))
         (contents / "Helpers/omarchy-restore-image").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 64 + b"decoder")
         self.set_trust_root(trust_root or bytes(range(1, 33)))
         self.write_engine({"installer/main.py": b"print('engine')\n"})
@@ -126,12 +158,134 @@ class ReleaseGuardTest(unittest.TestCase):
             "OmarchyRecoveryBuildMode": "recovery",
             "OmarchyRecoveryDataLayout": "external-install-data-v1",
         })
-        (app / "Contents/MacOS/OmarchyRecovery").write_bytes(b'recovery executable fixture')
+        (app / "Contents/MacOS/OmarchyRecovery").write_bytes(macho())
         return app
 
     def test_public_app_can_bundle_its_native_recovery_template(self):
         self.recovery_template()
         self.assertEqual(self.findings(), [])
+
+    def test_a_blessed_helper_must_carry_the_client_requirement_in_its_embedded_job(self):
+        # 2.3.0 to 2.3.2: right in the package's daemon plist, missing from
+        # the job SMJobBless runs, so DMG installs could not stage Recovery.
+        helper = self.app / f"Contents/Library/LaunchServices/{HELPER_ID}"
+        for environment in (None, {}, {"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": f'identifier "{APP_ID}"'}):
+            helper.write_bytes(blessed_helper(environment))
+            self.assertRefused("embedded job does not pin the Developer ID client")
+
+    def test_a_helper_without_an_embedded_job_is_refused(self):
+        (self.app / f"Contents/Library/LaunchServices/{HELPER_ID}").write_bytes(macho())
+        self.assertRefused("no embedded __launchd_plist")
+        (self.app / f"Contents/Library/LaunchServices/{HELPER_ID}").write_bytes(
+            macho({("__TEXT", "__launchd_plist"): b"<plist><dict>"}))
+        self.assertRefused("embedded __launchd_plist is unreadable")
+        (self.app / f"Contents/Library/LaunchServices/{HELPER_ID}").unlink()
+        self.assertRefused("the helper, is missing")
+
+    def test_a_pinned_template_requirement_must_be_a_code_hash(self):
+        helper = self.app / f"Contents/Library/LaunchServices/{HELPER_ID}"
+        client = {"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": team_requirement(APP_ID)}
+        helper.write_bytes(blessed_helper({**client, "OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT": 'cdhash H"' + "a" * 40 + '"'}))
+        self.assertEqual(self.findings(), [])
+        helper.write_bytes(blessed_helper({**client, "OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT": "anchor apple"}))
+        self.assertRefused("Recovery-template requirement 'anchor apple' is malformed")
+
+    def test_the_signed_template_must_also_satisfy_an_embedded_pin(self):
+        template = self.recovery_template()
+        helper = self.app / f"Contents/Library/LaunchServices/{HELPER_ID}"
+        pin = 'cdhash H"' + "a" * 40 + '"'
+        helper.write_bytes(blessed_helper({
+            "OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": team_requirement(APP_ID),
+            "OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT": pin,
+        }))
+
+        def codesign(args, **kwargs):
+            if "-R=" + pin in args:
+                self.assertEqual(args[-1], str(template))
+                return subprocess.CompletedProcess(args, mismatch)
+            return subprocess.CompletedProcess(args, 0, stdout=b"")
+
+        with patch.object(guard.Guard, "developer_id_signed", return_value=True), patch.object(subprocess, "run", codesign):
+            mismatch = 0
+            self.assertEqual(self.findings(), [])
+            mismatch = 1
+            self.assertRefused("embedded Recovery-template pin")
+
+    def test_a_fat_helper_is_read_slice_by_slice(self):
+        import struct
+        thin = blessed_helper({"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": team_requirement(APP_ID)})
+        helper = self.app / f"Contents/Library/LaunchServices/{HELPER_ID}"
+        first = struct.pack(">IIIII", 0x01000007, 3, 4096, len(thin), 12)
+        for second in (thin, blessed_helper(None)):
+            fat = struct.pack(">II", 0xCAFEBABE, 2) + first + struct.pack(">IIIII", 0x0100000C, 0, 8192, len(second), 12)
+            helper.write_bytes(fat.ljust(4096, b"\0") + thin.ljust(4096, b"\0") + second)
+            if second == thin:
+                self.assertEqual(self.findings(), [])
+            else:
+                self.assertRefused("embedded job does not pin the Developer ID client")
+
+    def test_a_fat_entry_must_point_to_a_thin_image(self):
+        import struct
+        helper = self.app / f"Contents/Library/LaunchServices/{HELPER_ID}"
+        helper.write_bytes(struct.pack(">7I", 0xCAFEBABE, 1, 0x0100000C, 0, 0, 28, 0))
+        self.assertRefused("not a readable Mach-O")
+
+    def test_an_embedded_decoder_override_must_match_the_derived_requirement(self):
+        helper = self.app / f"Contents/Library/LaunchServices/{HELPER_ID}"
+        helper.write_bytes(blessed_helper({
+            "OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": team_requirement(APP_ID),
+            "OMARCHY_RESTORE_IMAGE_REQUIREMENT": "never",
+        }))
+        self.assertRefused("embedded decoder requirement")
+
+    def test_a_developer_id_app_requires_both_component_signatures(self):
+        template = self.recovery_template()
+        decoder = self.app / "Contents/Helpers/omarchy-restore-image"
+        requirements = {str(template): guard.developer_id_requirement(guard.RECOVERY_IDENTIFIER, TEAM),
+                        str(decoder): guard.developer_id_requirement(DECODER_ID, TEAM)}
+
+        def codesign(args, **kwargs):
+            if "--display" in args:
+                signature = "Authority=Developer ID Application: Fixture" if args[-1] == signed else "Signature=adhoc"
+                return subprocess.CompletedProcess(args, 0, stderr=signature)
+            if "--verify" in args:
+                self.assertIn("-R=" + requirements[args[-1]], args)
+                return subprocess.CompletedProcess(args, int(args[-1] in rejected))
+            return subprocess.CompletedProcess(args, 0, stdout=b"")
+
+        with patch.object(shutil, "which", return_value="codesign"), patch.object(subprocess, "run", codesign):
+            signed, rejected = str(self.app), set()
+            self.assertEqual(self.findings(), [])
+            rejected = set(requirements)
+            findings = self.findings()
+            for component in ("Recovery template", "restore-image decoder"):
+                self.assertTrue(any(f"{component} does not satisfy" in finding for finding in findings), findings)
+            signed = None
+            self.assertEqual(self.findings(), [])
+
+    def test_the_recovery_template_may_not_link_cryptokit(self):
+        # #103: older M1/M2 Recovery stubs cannot load CryptoTokenKit.
+        app = self.recovery_template()
+        executable = app / "Contents/MacOS/OmarchyRecovery"
+        executable.write_bytes(b"unreadable")
+        self.assertRefused("Recovery executable is not a readable Mach-O")
+        executable.write_bytes(macho(libraries=("/usr/lib/libSystem.B.dylib",)))
+        self.assertEqual(self.findings(), [])
+        for framework in ("CryptoKit", "CryptoTokenKit"):
+            executable.write_bytes(macho(libraries=(
+                "/usr/lib/libSystem.B.dylib", f"/System/Library/Frameworks/{framework}.framework/Versions/A/{framework}")))
+            self.assertRefused(f"the Recovery executable links {framework}")
+
+    def test_the_derived_requirements_match_the_helper(self):
+        # RestoreImageHelper.developerIDRequirement and RecoveryTemplateIdentity.developerIDRequirement.
+        sources = GUARD.parents[2] / "Sources/OmarchyAppleInstaller"
+        swift = (sources / "RecoveryAccountHandoff.swift").read_text()
+        identity = (sources / "HelperCodeSigningIdentity.swift").read_text()
+        self.assertIn(f'static let identifier = "{guard.RECOVERY_IDENTIFIER}"', swift)
+        for field in ("certificate 1[field.1.2.840.113635.100.6.2.6]",
+                      "certificate leaf[field.1.2.840.113635.100.6.1.13]"):
+            self.assertIn(field, guard.developer_id_requirement("x", TEAM))
+            self.assertIn(field, identity)
 
     def test_recovery_preview_or_foreign_bundle_is_rejected(self):
         app = self.recovery_template()
