@@ -116,28 +116,13 @@ def stub_size(
     default_size,
     macos26_size,
 ):
-    """A stub made from macOS 26 firmware needs the larger size.
+    """Every new install allocates the 6 GB startup stub partition.
 
-    That is every Mac whose chip needs macOS 26, and any other Mac whose
-    payload makes macOS 26 firmware the default choice.
+    A 2.5 GB stub cannot later upgrade in-place to macOS 26/27.2 firmware
+    without relocating the encrypted Linux container (aurora-silicon/apfs#167).
+    Sizing every new stub to 6 GB up front avoids that relocation while keeping
+    13.5/14.8.3/26.6.2 firmware selection unchanged.
     """
-    chip_min = chip_min_versions.get(sysinfo.chip_id, "0")
-    if version_key(chip_min) >= version_key(MACOS26):
-        return macos26_size
-    try:
-        ipsw = default_ipsw(
-            ipsw_versions,
-            chip_min_versions,
-            sysinfo,
-            device,
-            metadata,
-            version_key,
-        )
-    except (AttributeError, TypeError, ValueError):
-        # An unreadable firmware version (upstream reads a missing SFR
-        # RestoreVersion.plist as None) keeps the size this Mac always had;
-        # choose_ipsw reports the problem when the install needs firmware.
-        ipsw = None
-    if ipsw is not None and version_key(ipsw.version) >= version_key(MACOS26):
-        return macos26_size
-    return default_size
+    _ = (ipsw_versions, chip_min_versions, sysinfo, device, metadata,
+         version_key, default_size)
+    return macos26_size

@@ -136,15 +136,15 @@
       }
     }
 
-    func testStableAndRCPayloadsWithout272RemainOnLegacyStubs() throws {
+    func testStableAndRCPayloadsWithout272UseLegacyFirmwareWithUniversal6GBStubs() throws {
       let catalog = FirmwareCatalog.current
       let matrix: [(String, String, UInt64)] = [
-        ("j314sap", "13.5", FirmwareCatalog.defaultStubSizeBytes),
-        ("j413ap", "13.5", FirmwareCatalog.defaultStubSizeBytes),
-        ("j433ap", "14.8.3", FirmwareCatalog.defaultStubSizeBytes),
-        ("j514sap", "14.8.3", FirmwareCatalog.defaultStubSizeBytes),
-        ("j613ap", "14.8.3", FirmwareCatalog.defaultStubSizeBytes),
-        ("j615ap", "14.8.3", FirmwareCatalog.defaultStubSizeBytes),
+        ("j314sap", "13.5", FirmwareCatalog.macOS26StubSizeBytes),
+        ("j413ap", "13.5", FirmwareCatalog.macOS26StubSizeBytes),
+        ("j433ap", "14.8.3", FirmwareCatalog.macOS26StubSizeBytes),
+        ("j514sap", "14.8.3", FirmwareCatalog.macOS26StubSizeBytes),
+        ("j613ap", "14.8.3", FirmwareCatalog.macOS26StubSizeBytes),
+        ("j615ap", "14.8.3", FirmwareCatalog.macOS26StubSizeBytes),
         ("j700ap", "26.6.2", FirmwareCatalog.macOS26StubSizeBytes),
         ("j616sap", "26.6.2", FirmwareCatalog.macOS26StubSizeBytes),
         ("j815ap", "26.6.2", FirmwareCatalog.macOS26StubSizeBytes),
@@ -178,7 +178,7 @@
       XCTAssertEqual(selected?.version, "14.8.3")
       XCTAssertEqual(
         catalog.stubSizeBytes(host: host, supportedFirmware: nil),
-        FirmwareCatalog.defaultStubSizeBytes
+        FirmwareCatalog.macOS26StubSizeBytes
       )
     }
 
