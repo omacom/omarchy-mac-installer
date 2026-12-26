@@ -308,6 +308,7 @@ struct OnePageInstallerView: View {
       if let notice = session.allocationNotice {
         CautionCallout(text: notice)
       }
+      ProMotionPanel(isSimulation: session.isSimulation, isBusy: session.isBusy)
       acknowledgement(acknowledged, resizesMacOS: plan.fixedMacOSBytes == nil)
         .padding(.top, Space.xs)
 
