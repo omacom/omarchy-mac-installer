@@ -1290,8 +1290,8 @@
           inventory: cleanFallbackOutput.validated.inventory
         )
       ) { error in
-        guard case NativePlanningError.unreadableOSContainerPermissionDenied = error else {
-          return XCTFail("Expected unreadableOSContainerPermissionDenied, got \(error)")
+        guard case NativePlanningError.unverifiedUnmountedOSContainer = error else {
+          return XCTFail("Expected unverifiedUnmountedOSContainer, got \(error)")
         }
       }
     }
