@@ -1659,6 +1659,803 @@
       }
     }
 
+    func testAppleCDNRangeArchiveRetriesTransientErrorsAndCutoffBodiesWithoutDuplicateWrites()
+      throws
+    {
+      // 192 KiB stored member (3 x 64 KiB ranges) with unique byte patterns per chunk.
+      var payload = Data(capacity: 3 * 65_536)
+      for index in 0..<(3 * 65_536) {
+        payload.append(UInt8((index &* 31 &+ (index >> 8)) & 0xFF))
+      }
+      let zipBytes = try Self.makeZIPArchive([("ExclaveOS.dmg.aea", payload, false)])
+      let url = try XCTUnwrap(
+        URL(string: "https://updates.cdn-apple.com/2026WinterFCS/fullrestores/000-00001/Test.ipsw")
+      )
+
+      final class ScriptState: @unchecked Sendable {
+        private let lock = NSLock()
+        var headAttempts = 0
+        var rangeAttemptsByHeader: [String: Int] = [:]
+        var sleepDelays: [UInt64] = []
+
+        func nextHead() -> Int {
+          lock.withLock {
+            headAttempts += 1
+            return headAttempts
+          }
+        }
+
+        func nextRange(_ header: String) -> Int {
+          lock.withLock {
+            let n = (rangeAttemptsByHeader[header] ?? 0) + 1
+            rangeAttemptsByHeader[header] = n
+            return n
+          }
+        }
+
+        func recordSleep(_ ns: UInt64) {
+          lock.withLock { sleepDelays.append(ns) }
+        }
+      }
+
+      let state = ScriptState()
+      // Data offset of the first stored member in `makeZIPArchive`: 30 + len("ExclaveOS.dmg.aea").
+      let chunk2Start = 30 + "ExclaveOS.dmg.aea".utf8.count + 65_536
+      let chunk2Range = "bytes=\(chunk2Start)-\(chunk2Start + 65_536 - 1)"
+      let chunk3Start = chunk2Start + 65_536
+      let chunk3Range = "bytes=\(chunk3Start)-\(chunk3Start + 65_536 - 1)"
+
+      // Default retry budget matches legacy Python (~55 s across 10 attempts).
+      XCTAssertEqual(AppleCDNRangeIPSWArchive.defaultMaxAttempts, 10)
+      XCTAssertEqual(
+        AppleCDNRangeIPSWArchive.retryDelaysNanoseconds.reduce(0, +),
+        55_500_000_000
+      )
+
+      MockAppleCDNURLProtocol.install { request in
+        if request.httpMethod == "HEAD" {
+          let attempt = state.nextHead()
+          if attempt == 1 {
+            return .error(URLError(.dnsLookupFailed))
+          }
+          if attempt == 2 {
+            return .http(url: url, statusCode: 503, headers: [:], body: Data())
+          }
+          return .http(
+            url: url,
+            statusCode: 200,
+            headers: ["Content-Length": String(zipBytes.count)],
+            body: Data()
+          )
+        }
+        guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+          let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+        else {
+          return .http(url: url, statusCode: 400, headers: [:], body: Data())
+        }
+        let attempt = state.nextRange(rangeHeader)
+        let slice = zipBytes.subdata(in: start..<(end + 1))
+        let headers = [
+          "Content-Range": "bytes \(start)-\(end)/\(zipBytes.count)",
+          "Content-Length": String(slice.count),
+        ]
+        if rangeHeader == chunk2Range {
+          switch attempt {
+          case 1:
+            return .error(URLError(.networkConnectionLost))
+          case 2:
+            return .http(url: url, statusCode: 408, headers: [:], body: Data())
+          case 3:
+            // Cut-off body: valid 206 + Content-Range + Content-Length, truncated payload.
+            return .http(
+              url: url,
+              statusCode: 206,
+              headers: headers,
+              body: slice.prefix(slice.count / 2)
+            )
+          default:
+            return .http(url: url, statusCode: 206, headers: headers, body: slice)
+          }
+        }
+        if rangeHeader == chunk3Range && attempt == 1 {
+          return .error(URLError(.cannotFindHost))
+        }
+        if rangeHeader == chunk3Range && attempt == 2 {
+          return .http(url: url, statusCode: 429, headers: [:], body: Data())
+        }
+        return .http(url: url, statusCode: 206, headers: headers, body: slice)
+      }
+      defer { MockAppleCDNURLProtocol.reset() }
+
+      let config = URLSessionConfiguration.ephemeral
+      config.protocolClasses = [MockAppleCDNURLProtocol.self]
+      let archive = try AppleCDNRangeIPSWArchive(
+        url: url,
+        isOTA: false,
+        sessionConfiguration: config,
+        maxAttempts: 4,
+        retrySleep: { state.recordSleep($0) }
+      )
+
+      let outputURL = tempRoot.appendingPathComponent(
+        "streamed-exclave.dmg.aea", isDirectory: false)
+      try StubFilesystemGuard.atomicWriteStream(to: outputURL, mode: 0o600) { fd in
+        try archive.streamEntry(at: "ExclaveOS.dmg.aea", chunkSize: 65_536) { chunk in
+          try StubFilesystemGuard.writeAll(fd: fd, data: chunk, operation: "write(test)")
+        }
+      }
+
+      let written = try Data(contentsOf: outputURL)
+      XCTAssertEqual(written.count, payload.count, "Retry must never write duplicate bytes")
+      XCTAssertEqual(written, payload)
+      XCTAssertEqual(
+        state.sleepDelays,
+        [
+          500_000_000, 1_000_000_000,
+          500_000_000, 1_000_000_000, 2_000_000_000,
+          500_000_000, 1_000_000_000,
+        ]
+      )
+
+      // Persistent 503 exhausts exactly maxAttempts (4 tries, 3 sleeps) and fails.
+      let exhaustState = ScriptState()
+      MockAppleCDNURLProtocol.install { _ in
+        _ = exhaustState.nextHead()
+        return .http(url: url, statusCode: 503, headers: [:], body: Data())
+      }
+      XCTAssertThrowsError(
+        try AppleCDNRangeIPSWArchive(
+          url: url,
+          isOTA: false,
+          sessionConfiguration: config,
+          maxAttempts: 4,
+          retrySleep: { exhaustState.recordSleep($0) }
+        )
+      )
+      XCTAssertEqual(exhaustState.headAttempts, 4)
+      XCTAssertEqual(exhaustState.sleepDelays, [500_000_000, 1_000_000_000, 2_000_000_000])
+
+      // Cancellation during the retry wait aborts immediately after attempt 1.
+      let cancelState = ScriptState()
+      MockAppleCDNURLProtocol.install { _ in
+        _ = cancelState.nextHead()
+        return .http(url: url, statusCode: 503, headers: [:], body: Data())
+      }
+      XCTAssertThrowsError(
+        try AppleCDNRangeIPSWArchive(
+          url: url,
+          isOTA: false,
+          sessionConfiguration: config,
+          maxAttempts: 4,
+          retrySleep: { _ in throw CancellationError() }
+        )
+      ) { error in
+        XCTAssertTrue(error is CancellationError, "Expected CancellationError, got \(error)")
+      }
+      XCTAssertEqual(cancelState.headAttempts, 1)
+    }
+
+    func testAppleCDNRangeArchiveNeverRetriesNonTransientHostCertCancel4xxSizeOrHashErrors() throws
+    {
+      let payload = Data(repeating: 0xAB, count: 65_536)
+      let zipBytes = try Self.makeZIPArchive([("ExclaveOS.dmg.aea", payload, false)])
+      let url = try XCTUnwrap(
+        URL(string: "https://updates.cdn-apple.com/2026WinterFCS/fullrestores/000-00001/Test.ipsw")
+      )
+      let badHostURL = try XCTUnwrap(URL(string: "https://untrusted.example/Test.ipsw"))
+      let config = URLSessionConfiguration.ephemeral
+      config.protocolClasses = [MockAppleCDNURLProtocol.self]
+
+      final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        var requests = 0
+        var sleeps = 0
+        func incRequests() { lock.withLock { requests += 1 } }
+        func incSleeps() { lock.withLock { sleeps += 1 } }
+      }
+
+      // 1. Non-retryable HEAD failures: 404, 403, badURL, certificate, cancel, disallowed host.
+      let headCases: [(String, MockAppleCDNURLProtocol.Response)] = [
+        ("HTTP 404", .http(url: url, statusCode: 404, headers: [:], body: Data())),
+        ("HTTP 403", .http(url: url, statusCode: 403, headers: [:], body: Data())),
+        ("badURL", .error(URLError(.badURL))),
+        ("serverCertificateUntrusted", .error(URLError(.serverCertificateUntrusted))),
+        ("cancelled", .error(URLError(.cancelled))),
+        (
+          "disallowed final host",
+          .http(
+            url: badHostURL,
+            statusCode: 200,
+            headers: ["Content-Length": String(zipBytes.count)],
+            body: Data()
+          )
+        ),
+      ]
+      for (label, scripted) in headCases {
+        let counter = Counter()
+        MockAppleCDNURLProtocol.install { _ in
+          counter.incRequests()
+          return scripted
+        }
+        XCTAssertThrowsError(
+          try AppleCDNRangeIPSWArchive(
+            url: url,
+            isOTA: false,
+            sessionConfiguration: config,
+            maxAttempts: 4,
+            retrySleep: { _ in counter.incSleeps() }
+          ),
+          "Expected failure for \(label)"
+        )
+        XCTAssertEqual(counter.requests, 1, "\(label) must not retry")
+        XCTAssertEqual(counter.sleeps, 0, "\(label) must not sleep")
+      }
+
+      // 2. Pinned size mismatch -> 1 HEAD, 0 retries.
+      let pinCounter = Counter()
+      MockAppleCDNURLProtocol.install { _ in
+        pinCounter.incRequests()
+        return .http(
+          url: url,
+          statusCode: 200,
+          headers: ["Content-Length": String(zipBytes.count)],
+          body: Data()
+        )
+      }
+      let wrongPin = FirmwarePin(
+        build: "26B123",
+        sourceBytes: UInt64(zipBytes.count + 1),
+        manifestSHA256: "sha256:" + String(repeating: "a", count: 64)
+      )
+      XCTAssertThrowsError(
+        try AppleCDNRangeIPSWArchive(
+          url: url,
+          isOTA: false,
+          expectedPin: wrongPin,
+          sessionConfiguration: config,
+          maxAttempts: 4,
+          retrySleep: { _ in pinCounter.incSleeps() }
+        )
+      )
+      XCTAssertEqual(pinCounter.requests, 1)
+      XCTAssertEqual(pinCounter.sleeps, 0)
+
+      // 3. Range header/size mismatch (wrong Content-Range / wrong Content-Length) and
+      //    CRC32 hash mismatch inside streamEntry -> never retried.
+      let dataOffset = 30 + "ExclaveOS.dmg.aea".utf8.count
+      let dataRange = "bytes=\(dataOffset)-\(dataOffset + payload.count - 1)"
+      for mode in ["wrongRange", "wrongLength", "corruptCRC"] {
+        let counter = Counter()
+        MockAppleCDNURLProtocol.install { request in
+          if request.httpMethod == "HEAD" {
+            return .http(
+              url: url,
+              statusCode: 200,
+              headers: ["Content-Length": String(zipBytes.count)],
+              body: Data()
+            )
+          }
+          guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+            let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+          else {
+            return .http(url: url, statusCode: 400, headers: [:], body: Data())
+          }
+          let slice = zipBytes.subdata(in: start..<(end + 1))
+          if rangeHeader == dataRange {
+            counter.incRequests()
+            switch mode {
+            case "wrongRange":
+              return .http(
+                url: url,
+                statusCode: 206,
+                headers: [
+                  "Content-Range": "bytes 0-\(slice.count - 1)/\(zipBytes.count)",
+                  "Content-Length": String(slice.count),
+                ],
+                body: slice
+              )
+            case "wrongLength":
+              return .http(
+                url: url,
+                statusCode: 206,
+                headers: [
+                  "Content-Range": "bytes \(start)-\(end)/\(zipBytes.count)",
+                  "Content-Length": String(slice.count + 1),
+                ],
+                body: slice
+              )
+            default:
+              var corrupted = slice
+              corrupted[0] ^= 0xFF
+              return .http(
+                url: url,
+                statusCode: 206,
+                headers: [
+                  "Content-Range": "bytes \(start)-\(end)/\(zipBytes.count)",
+                  "Content-Length": String(corrupted.count),
+                ],
+                body: corrupted
+              )
+            }
+          }
+          return .http(
+            url: url,
+            statusCode: 206,
+            headers: [
+              "Content-Range": "bytes \(start)-\(end)/\(zipBytes.count)",
+              "Content-Length": String(slice.count),
+            ],
+            body: slice
+          )
+        }
+        let archive = try AppleCDNRangeIPSWArchive(
+          url: url,
+          isOTA: false,
+          sessionConfiguration: config,
+          maxAttempts: 4,
+          retrySleep: { _ in counter.incSleeps() }
+        )
+        XCTAssertThrowsError(
+          try archive.streamEntry(at: "ExclaveOS.dmg.aea", chunkSize: 65_536) { _ in },
+          "Expected failure for \(mode)"
+        )
+        XCTAssertEqual(counter.requests, 1, "\(mode) must not retry")
+        XCTAssertEqual(counter.sleeps, 0, "\(mode) must not sleep")
+      }
+      MockAppleCDNURLProtocol.reset()
+    }
+
+    func testAppleCDNRangeArchiveEnforcesWholeDownloadRetryCountAndTimeBudgetWithFakeClock() throws
+    {
+      let chunkSize = 65_536
+      let url = try XCTUnwrap(
+        URL(string: "https://updates.cdn-apple.com/2026WinterFCS/fullrestores/000-00001/Test.ipsw")
+      )
+      let config = URLSessionConfiguration.ephemeral
+      config.protocolClasses = [MockAppleCDNURLProtocol.self]
+      let memberName = "ExclaveOS.dmg.aea"
+      let dataOffset = 30 + memberName.utf8.count
+
+      func makeFixture(rangeCount: Int) throws -> (payload: Data, zipBytes: Data, ranges: [String])
+      {
+        var payload = Data(capacity: rangeCount * chunkSize)
+        for index in 0..<(rangeCount * chunkSize) {
+          payload.append(UInt8((index &* 17 &+ (index >> 7)) & 0xFF))
+        }
+        let zipBytes = try Self.makeZIPArchive([(memberName, payload, false)])
+        let ranges = (0..<rangeCount).map { idx in
+          let start = dataOffset + idx * chunkSize
+          return "bytes=\(start)-\(start + chunkSize - 1)"
+        }
+        return (payload, zipBytes, ranges)
+      }
+
+      final class FakeClockAndState: @unchecked Sendable {
+        private let lock = NSLock()
+        var nowNanoseconds: UInt64 = 1_000_000_000
+        var attemptsByRange: [String: Int] = [:]
+        var sleepCount = 0
+
+        func now() -> UInt64 {
+          lock.withLock { nowNanoseconds }
+        }
+
+        func advance(by ns: UInt64) {
+          lock.withLock { nowNanoseconds += ns }
+        }
+
+        func nextAttempt(for range: String) -> Int {
+          lock.withLock {
+            let n = (attemptsByRange[range] ?? 0) + 1
+            attemptsByRange[range] = n
+            return n
+          }
+        }
+
+        func recordSleep(_ ns: UInt64) {
+          lock.withLock {
+            sleepCount += 1
+            nowNanoseconds += ns
+          }
+        }
+
+        func totalSleeps() -> Int {
+          lock.withLock { sleepCount }
+        }
+      }
+
+      defer { MockAppleCDNURLProtocol.reset() }
+
+      // Default whole-download and per-stretch caps match documented limits.
+      XCTAssertEqual(AppleCDNRangeIPSWArchive.defaultMaxTotalRetries, 200)
+      XCTAssertEqual(
+        AppleCDNRangeIPSWArchive.defaultMaxRetryStreakDurationNanoseconds,
+        180_000_000_000
+      )
+      XCTAssertEqual(AppleCDNRangeIPSWArchive.defaultResetSuccessThreshold, 4)
+
+      // 1. Four 45 s stalls, 50 good ranges apart (total 182 s > 180 s):
+      //    each run of clean ranges resets the stretch budget so the download
+      //    completes cleanly with all 4 stalls recovered.
+      let fourStall = try makeFixture(rangeCount: 205)
+      let stallRanges: Set<String> = [
+        fourStall.ranges[0],
+        fourStall.ranges[51],
+        fourStall.ranges[102],
+        fourStall.ranges[153],
+      ]
+      let fourStallState = FakeClockAndState()
+      MockAppleCDNURLProtocol.install { request in
+        if request.httpMethod == "HEAD" {
+          return .http(
+            url: url,
+            statusCode: 200,
+            headers: ["Content-Length": String(fourStall.zipBytes.count)],
+            body: Data()
+          )
+        }
+        guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+          let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+        else {
+          return .http(url: url, statusCode: 400, headers: [:], body: Data())
+        }
+        if stallRanges.contains(rangeHeader), fourStallState.nextAttempt(for: rangeHeader) == 1 {
+          fourStallState.advance(by: 45_000_000_000)
+          return .error(URLError(.timedOut))
+        }
+        let slice = fourStall.zipBytes.subdata(in: start..<(end + 1))
+        return .http(
+          url: url,
+          statusCode: 206,
+          headers: [
+            "Content-Range": "bytes \(start)-\(end)/\(fourStall.zipBytes.count)",
+            "Content-Length": String(slice.count),
+          ],
+          body: slice
+        )
+      }
+      let fourStallArchive = try AppleCDNRangeIPSWArchive(
+        url: url,
+        isOTA: false,
+        sessionConfiguration: config,
+        maxAttempts: 10,
+        retrySleep: { fourStallState.recordSleep($0) },
+        nowNanoseconds: { fourStallState.now() }
+      )
+      var fourStallCollected = Data()
+      try fourStallArchive.streamEntry(at: memberName, chunkSize: chunkSize) { chunk in
+        fourStallCollected.append(chunk)
+      }
+      XCTAssertEqual(fourStallCollected, fourStall.payload)
+      XCTAssertEqual(fourStallState.totalSleeps(), 4)
+
+      // 2a. Single 300 s timeout (> 180 s stretch cap) still gets at least one
+      //     retry and completes when the retry succeeds.
+      let small = try makeFixture(rangeCount: 10)
+      let singleTimeoutState = FakeClockAndState()
+      MockAppleCDNURLProtocol.install { request in
+        if request.httpMethod == "HEAD" {
+          return .http(
+            url: url,
+            statusCode: 200,
+            headers: ["Content-Length": String(small.zipBytes.count)],
+            body: Data()
+          )
+        }
+        guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+          let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+        else {
+          return .http(url: url, statusCode: 400, headers: [:], body: Data())
+        }
+        if rangeHeader == small.ranges[0], singleTimeoutState.nextAttempt(for: rangeHeader) == 1 {
+          singleTimeoutState.advance(by: 300_000_000_000)
+          return .error(URLError(.timedOut))
+        }
+        let slice = small.zipBytes.subdata(in: start..<(end + 1))
+        return .http(
+          url: url,
+          statusCode: 206,
+          headers: [
+            "Content-Range": "bytes \(start)-\(end)/\(small.zipBytes.count)",
+            "Content-Length": String(slice.count),
+          ],
+          body: slice
+        )
+      }
+      let singleTimeoutArchive = try AppleCDNRangeIPSWArchive(
+        url: url,
+        isOTA: false,
+        sessionConfiguration: config,
+        maxAttempts: 10,
+        retrySleep: { singleTimeoutState.recordSleep($0) },
+        nowNanoseconds: { singleTimeoutState.now() }
+      )
+      var timeoutCollected = Data()
+      try singleTimeoutArchive.streamEntry(at: memberName, chunkSize: chunkSize) { chunk in
+        timeoutCollected.append(chunk)
+      }
+      XCTAssertEqual(timeoutCollected, small.payload)
+      XCTAssertEqual(singleTimeoutState.totalSleeps(), 1)
+
+      // 2b. Single 300 s timeout followed by another 45 s timeout stops after
+      //     that 1 retry and reports the real retry count (1), real seconds
+      //     (346 s), limit (180 s), and underlying error (-1001).
+      let doubleTimeoutState = FakeClockAndState()
+      MockAppleCDNURLProtocol.install { request in
+        if request.httpMethod == "HEAD" {
+          return .http(
+            url: url,
+            statusCode: 200,
+            headers: ["Content-Length": String(small.zipBytes.count)],
+            body: Data()
+          )
+        }
+        guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+          let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+        else {
+          return .http(url: url, statusCode: 400, headers: [:], body: Data())
+        }
+        if rangeHeader == small.ranges[0] {
+          let attempt = doubleTimeoutState.nextAttempt(for: rangeHeader)
+          doubleTimeoutState.advance(by: attempt == 1 ? 300_000_000_000 : 45_000_000_000)
+          return .error(URLError(.timedOut))
+        }
+        let slice = small.zipBytes.subdata(in: start..<(end + 1))
+        return .http(
+          url: url,
+          statusCode: 206,
+          headers: [
+            "Content-Range": "bytes \(start)-\(end)/\(small.zipBytes.count)",
+            "Content-Length": String(slice.count),
+          ],
+          body: slice
+        )
+      }
+      let doubleTimeoutArchive = try AppleCDNRangeIPSWArchive(
+        url: url,
+        isOTA: false,
+        sessionConfiguration: config,
+        maxAttempts: 10,
+        retrySleep: { doubleTimeoutState.recordSleep($0) },
+        nowNanoseconds: { doubleTimeoutState.now() }
+      )
+      XCTAssertThrowsError(
+        try doubleTimeoutArchive.streamEntry(at: memberName, chunkSize: chunkSize) { _ in }
+      ) { error in
+        let text = String(describing: error)
+        XCTAssertTrue(text.contains("1 retry"), "Expected 1 retry in error, got \(text)")
+        XCTAssertTrue(text.contains("346 s"), "Expected 346 s in error, got \(text)")
+        XCTAssertTrue(text.contains("limit 180 s"), "Expected 180 s limit in error, got \(text)")
+        XCTAssertTrue(text.contains("-1001"), "Expected underlying URLError -1001, got \(text)")
+      }
+      XCTAssertEqual(doubleTimeoutState.totalSleeps(), 1)
+
+      // 3. Dead connection: every attempt stalls 45 s and times out -> stops
+      //    in bounded time after 3 retries (184 s spent, limit 180 s) before a
+      //    4th sleep, reporting the real count, seconds, and underlying error.
+      let deadState = FakeClockAndState()
+      MockAppleCDNURLProtocol.install { request in
+        if request.httpMethod == "HEAD" {
+          return .http(
+            url: url,
+            statusCode: 200,
+            headers: ["Content-Length": String(small.zipBytes.count)],
+            body: Data()
+          )
+        }
+        guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+          let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+        else {
+          return .http(url: url, statusCode: 400, headers: [:], body: Data())
+        }
+        if rangeHeader == small.ranges[0] {
+          _ = deadState.nextAttempt(for: rangeHeader)
+          deadState.advance(by: 45_000_000_000)
+          return .error(URLError(.timedOut))
+        }
+        let slice = small.zipBytes.subdata(in: start..<(end + 1))
+        return .http(
+          url: url,
+          statusCode: 206,
+          headers: [
+            "Content-Range": "bytes \(start)-\(end)/\(small.zipBytes.count)",
+            "Content-Length": String(slice.count),
+          ],
+          body: slice
+        )
+      }
+      let deadArchive = try AppleCDNRangeIPSWArchive(
+        url: url,
+        isOTA: false,
+        sessionConfiguration: config,
+        maxAttempts: 10,
+        retrySleep: { deadState.recordSleep($0) },
+        nowNanoseconds: { deadState.now() }
+      )
+      XCTAssertThrowsError(
+        try deadArchive.streamEntry(at: memberName, chunkSize: chunkSize) { _ in }
+      ) { error in
+        let text = String(describing: error)
+        XCTAssertTrue(text.contains("3 retries"), "Expected 3 retries in error, got \(text)")
+        XCTAssertTrue(text.contains("184 s"), "Expected 184 s in error, got \(text)")
+        XCTAssertTrue(text.contains("limit 180 s"), "Expected 180 s limit in error, got \(text)")
+        XCTAssertTrue(text.contains("-1001"), "Expected underlying URLError -1001, got \(text)")
+      }
+      XCTAssertEqual(deadState.totalSleeps(), 3)
+
+      // 4a. Alternating good/bad ranges (slow bad ranges): every even range
+      //     stalls 45 s with HTTP 503 before recovering; every odd range is
+      //     clean. Single good ranges (< 4) never reset the stretch timer, so
+      //     the download stops in bounded time after 3 retries (182 s).
+      let alternating = try makeFixture(rangeCount: 20)
+      let alternatingBadRanges = Set(
+        alternating.ranges.enumerated().compactMap {
+          $0.offset.isMultiple(of: 2) ? $0.element : nil
+        }
+      )
+      let slowAltState = FakeClockAndState()
+      MockAppleCDNURLProtocol.install { request in
+        if request.httpMethod == "HEAD" {
+          return .http(
+            url: url,
+            statusCode: 200,
+            headers: ["Content-Length": String(alternating.zipBytes.count)],
+            body: Data()
+          )
+        }
+        guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+          let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+        else {
+          return .http(url: url, statusCode: 400, headers: [:], body: Data())
+        }
+        if alternatingBadRanges.contains(rangeHeader),
+          slowAltState.nextAttempt(for: rangeHeader) == 1
+        {
+          slowAltState.advance(by: 45_000_000_000)
+          return .http(url: url, statusCode: 503, headers: [:], body: Data())
+        }
+        let slice = alternating.zipBytes.subdata(in: start..<(end + 1))
+        return .http(
+          url: url,
+          statusCode: 206,
+          headers: [
+            "Content-Range": "bytes \(start)-\(end)/\(alternating.zipBytes.count)",
+            "Content-Length": String(slice.count),
+          ],
+          body: slice
+        )
+      }
+      let slowAltArchive = try AppleCDNRangeIPSWArchive(
+        url: url,
+        isOTA: false,
+        sessionConfiguration: config,
+        maxAttempts: 10,
+        retrySleep: { slowAltState.recordSleep($0) },
+        nowNanoseconds: { slowAltState.now() }
+      )
+      XCTAssertThrowsError(
+        try slowAltArchive.streamEntry(at: memberName, chunkSize: chunkSize) { _ in }
+      ) { error in
+        let text = String(describing: error)
+        XCTAssertTrue(text.contains("3 retries"), "Expected 3 retries in error, got \(text)")
+        XCTAssertTrue(text.contains("182 s"), "Expected 182 s in error, got \(text)")
+        XCTAssertTrue(text.contains("limit 180 s"), "Expected 180 s limit in error, got \(text)")
+        XCTAssertTrue(text.contains("HTTP 503"), "Expected HTTP 503 in error, got \(text)")
+      }
+      XCTAssertEqual(slowAltState.totalSleeps(), 3)
+
+      // 4b. Alternating good/bad ranges (fast 503 failures): overall
+      //     maxTotalRetries cap still bounds the whole download.
+      let fastAltState = FakeClockAndState()
+      MockAppleCDNURLProtocol.install { request in
+        if request.httpMethod == "HEAD" {
+          return .http(
+            url: url,
+            statusCode: 200,
+            headers: ["Content-Length": String(alternating.zipBytes.count)],
+            body: Data()
+          )
+        }
+        guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+          let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+        else {
+          return .http(url: url, statusCode: 400, headers: [:], body: Data())
+        }
+        if alternatingBadRanges.contains(rangeHeader),
+          fastAltState.nextAttempt(for: rangeHeader) == 1
+        {
+          return .http(url: url, statusCode: 503, headers: [:], body: Data())
+        }
+        let slice = alternating.zipBytes.subdata(in: start..<(end + 1))
+        return .http(
+          url: url,
+          statusCode: 206,
+          headers: [
+            "Content-Range": "bytes \(start)-\(end)/\(alternating.zipBytes.count)",
+            "Content-Length": String(slice.count),
+          ],
+          body: slice
+        )
+      }
+      let fastAltArchive = try AppleCDNRangeIPSWArchive(
+        url: url,
+        isOTA: false,
+        sessionConfiguration: config,
+        maxAttempts: 4,
+        maxTotalRetries: 4,
+        retrySleep: { fastAltState.recordSleep($0) },
+        nowNanoseconds: { fastAltState.now() }
+      )
+      XCTAssertThrowsError(
+        try fastAltArchive.streamEntry(at: memberName, chunkSize: chunkSize) { _ in }
+      ) { error in
+        let text = String(describing: error)
+        XCTAssertTrue(text.contains("4 retries"), "Expected 4 retries in error, got \(text)")
+        XCTAssertTrue(text.contains("2 s"), "Expected 2 s in error, got \(text)")
+        XCTAssertTrue(
+          text.contains("limit 4 retries"),
+          "Expected total retry limit in error, got \(text)"
+        )
+        XCTAssertTrue(text.contains("HTTP 503"), "Expected HTTP 503 in error, got \(text)")
+      }
+      XCTAssertEqual(fastAltState.totalSleeps(), 4)
+
+      // 5. Healthy slow download does NOT consume retry time: 10 ranges each
+      //    take 30 s of healthy transfer (300 s total > 100 s stretch budget),
+      //    plus one quick transient 503 on the last range -> succeeds cleanly.
+      let slowHealthyState = FakeClockAndState()
+      let dataRanges = Set(small.ranges)
+      let lastRange = small.ranges[small.ranges.count - 1]
+      MockAppleCDNURLProtocol.install { request in
+        if request.httpMethod == "HEAD" {
+          return .http(
+            url: url,
+            statusCode: 200,
+            headers: ["Content-Length": String(small.zipBytes.count)],
+            body: Data()
+          )
+        }
+        guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+          let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+        else {
+          return .http(url: url, statusCode: 400, headers: [:], body: Data())
+        }
+        if rangeHeader == lastRange, slowHealthyState.nextAttempt(for: rangeHeader) == 1 {
+          slowHealthyState.advance(by: 1_000_000_000)
+          return .http(url: url, statusCode: 503, headers: [:], body: Data())
+        }
+        if dataRanges.contains(rangeHeader) {
+          slowHealthyState.advance(by: 30_000_000_000)
+        }
+        let slice = small.zipBytes.subdata(in: start..<(end + 1))
+        return .http(
+          url: url,
+          statusCode: 206,
+          headers: [
+            "Content-Range": "bytes \(start)-\(end)/\(small.zipBytes.count)",
+            "Content-Length": String(slice.count),
+          ],
+          body: slice
+        )
+      }
+      let slowHealthyArchive = try AppleCDNRangeIPSWArchive(
+        url: url,
+        isOTA: false,
+        sessionConfiguration: config,
+        maxAttempts: 4,
+        maxTotalRetries: 40,
+        maxRetryStreakDurationNanoseconds: 100_000_000_000,
+        retrySleep: { slowHealthyState.recordSleep($0) },
+        nowNanoseconds: { slowHealthyState.now() }
+      )
+      var collected = Data()
+      try slowHealthyArchive.streamEntry(at: memberName, chunkSize: chunkSize) { chunk in
+        collected.append(chunk)
+      }
+      XCTAssertEqual(collected, small.payload)
+      XCTAssertEqual(slowHealthyState.totalSleeps(), 1)
+    }
+
     func testZIP64ParsingAndOutOfBoundsOffsetRejection() throws {
       let payload = Data(String(repeating: "ZIP64-Omarchy-Entry\n", count: 120).utf8)
       let zip64Bytes = try Self.makeZIP64Archive([("manifest/test.plist", payload, true)])
@@ -4193,5 +4990,63 @@
     private func encodePlist(_ object: Any) throws -> Data {
       try PropertyListSerialization.data(fromPropertyList: object, format: .xml, options: 0)
     }
+  }
+
+  private final class MockAppleCDNURLProtocol: URLProtocol, @unchecked Sendable {
+    enum Response: Sendable {
+      case http(url: URL, statusCode: Int, headers: [String: String], body: Data)
+      case error(any Error)
+    }
+
+    private static let lock = NSLock()
+    // Guarded by `lock`.
+    nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) -> Response)?
+
+    static func install(_ newHandler: @escaping @Sendable (URLRequest) -> Response) {
+      lock.withLock { handler = newHandler }
+    }
+
+    static func reset() {
+      lock.withLock { handler = nil }
+    }
+
+    static func parseByteRange(_ header: String) -> (Int, Int)? {
+      guard header.hasPrefix("bytes=") else { return nil }
+      let parts = header.dropFirst("bytes=".count).split(separator: "-")
+      guard parts.count == 2, let start = Int(parts[0]), let end = Int(parts[1]), start <= end
+      else {
+        return nil
+      }
+      return (start, end)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+      let current = Self.lock.withLock { Self.handler }
+      guard let current else {
+        client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+        return
+      }
+      switch current(request) {
+      case .error(let error):
+        client?.urlProtocol(self, didFailWithError: error)
+      case .http(let url, let statusCode, let headers, let body):
+        let response = HTTPURLResponse(
+          url: url,
+          statusCode: statusCode,
+          httpVersion: "HTTP/1.1",
+          headerFields: headers
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !body.isEmpty {
+          client?.urlProtocol(self, didLoad: body)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+      }
+    }
+
+    override func stopLoading() {}
   }
 #endif

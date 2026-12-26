@@ -1577,6 +1577,167 @@
     }
 
     public static let maxInMemoryReadBytes: UInt64 = 256 * 1_024 * 1_024
+    /// Matches the legacy Python `urlcache.py` budget (~55 s of backoff across
+    /// 10 attempts per range) so brief Wi-Fi/DNS drops do not abort Stage 1.
+    public static let defaultMaxAttempts = 10
+    /// Total retry cap across the whole download (HEAD, ZIP central directory,
+    /// and all streamed ranges). At 1 MiB per range, a 1–1.5 GiB Stage 1
+    /// download needs ~1,024–1,536 ranges; 200 total retries lets a slow,
+    /// flaky but progressing home connection absorb ~13–20% single-retry range
+    /// drops (or ~20–40 recovered multi-retry dropouts) while still capping
+    /// fast alternating good/bad ranges at ~100 s of minimum backoff.
+    public static let defaultMaxTotalRetries = 200
+    /// Wall-clock retry time allowed for one unrecovered failure stretch
+    /// (failed attempt duration plus backoff waits): 3 minutes. Resets after
+    /// `defaultResetSuccessThreshold` consecutive clean (first-attempt)
+    /// successes, and every fresh failure stretch gets at least one retry even
+    /// after a single long (e.g. 300 s) timeout.
+    public static let defaultMaxRetryStreakDurationNanoseconds: UInt64 = 180_000_000_000
+    /// Consecutive clean (first-attempt, zero-retry) requests required to
+    /// treat a failure stretch as recovered and reset the stretch time budget.
+    public static let defaultResetSuccessThreshold = 4
+    static let retryDelaysNanoseconds: [UInt64] = [
+      500_000_000,
+      1_000_000_000,
+      2_000_000_000,
+      4_000_000_000,
+      6_000_000_000,
+      8_000_000_000,
+      10_000_000_000,
+      12_000_000_000,
+      12_000_000_000,
+    ]
+    /// Transient transport/DNS failures on already-allowlisted Apple CDN hosts.
+    /// Disallowed hosts are rejected before network I/O and on every redirect
+    /// by `StubIPSWURLValidator.validateRemoteURL`, so they are never retried.
+    private static let retryableURLErrorCodes: Set<URLError.Code> = [
+      .timedOut,
+      .networkConnectionLost,
+      .cannotConnectToHost,
+      .cannotFindHost,
+      .dnsLookupFailed,
+      .notConnectedToInternet,
+      .resourceUnavailable,
+    ]
+
+    private enum ResponseRetryDisposition {
+      case accept
+      case retry
+      case failImmediately
+    }
+
+    final class DownloadRetryBudget: @unchecked Sendable {
+      private let lock = NSLock()
+      let maxTotalRetries: Int
+      let maxRetryStreakDurationNanoseconds: UInt64
+      let resetSuccessThreshold: Int
+      private let nowNanoseconds: @Sendable () -> UInt64
+      private var totalRetries = 0
+      private var totalRetryDurationNanoseconds: UInt64 = 0
+      private var streakRetries = 0
+      private var streakRetryDurationNanoseconds: UInt64 = 0
+      private var consecutiveCleanSuccesses = 0
+
+      init(
+        maxTotalRetries: Int,
+        maxRetryStreakDurationNanoseconds: UInt64,
+        resetSuccessThreshold: Int = AppleCDNRangeIPSWArchive.defaultResetSuccessThreshold,
+        nowNanoseconds: @escaping @Sendable () -> UInt64
+      ) {
+        self.maxTotalRetries = max(0, maxTotalRetries)
+        self.maxRetryStreakDurationNanoseconds = maxRetryStreakDurationNanoseconds
+        self.resetSuccessThreshold = max(1, resetSuccessThreshold)
+        self.nowNanoseconds = nowNanoseconds
+      }
+
+      func currentNanoseconds() -> UInt64 {
+        nowNanoseconds()
+      }
+
+      /// Records a completed request. A run of `resetSuccessThreshold`
+      /// consecutive clean (first-attempt) successes marks any earlier failure
+      /// stretch as recovered and resets the stretch time and retry counters.
+      func recordSuccess(hadRetries: Bool) {
+        lock.withLock {
+          if hadRetries {
+            consecutiveCleanSuccesses = 0
+            return
+          }
+          consecutiveCleanSuccesses += 1
+          if consecutiveCleanSuccesses >= resetSuccessThreshold {
+            streakRetries = 0
+            streakRetryDurationNanoseconds = 0
+          }
+        }
+      }
+
+      /// Charges one retry (failed attempt elapsed time + planned wait) against
+      /// the whole-download retry count cap and the current failure-stretch time
+      /// cap. Every fresh failure stretch gets at least one retry (when
+      /// `totalRetries < maxTotalRetries`) even if a single failed attempt
+      /// exceeded `maxRetryStreakDurationNanoseconds`. Throws an honest
+      /// `ipswArchiveError` before sleeping if either cap would be exceeded.
+      func consumeRetry(
+        failedAttemptStartNanoseconds: UInt64,
+        plannedDelayNanoseconds: UInt64,
+        lastError: String
+      ) throws {
+        let now = nowNanoseconds()
+        let attemptElapsed =
+          now >= failedAttemptStartNanoseconds ? now - failedAttemptStartNanoseconds : 0
+        try lock.withLock {
+          consecutiveCleanSuccesses = 0
+          let (actualTotalDuration, totalElapsedOverflow) =
+            totalRetryDurationNanoseconds.addingReportingOverflow(attemptElapsed)
+          let (actualStreakDuration, streakElapsedOverflow) =
+            streakRetryDurationNanoseconds.addingReportingOverflow(attemptElapsed)
+          let actualTotal = totalElapsedOverflow ? UInt64.max : actualTotalDuration
+          let actualStreak = streakElapsedOverflow ? UInt64.max : actualStreakDuration
+
+          if totalRetries >= maxTotalRetries {
+            let totalSeconds = Self.wholeSeconds(actualTotal)
+            let retryWord = totalRetries == 1 ? "retry" : "retries"
+            throw AppleStubBuilderError.ipswArchiveError(
+              "Apple CDN download stopped after \(totalRetries) \(retryWord) "
+                + "(\(totalSeconds) s spent on failed attempts and backoff, "
+                + "limit \(maxTotalRetries) retries across the download); "
+                + "last error: \(lastError); check your network connection and try again"
+            )
+          }
+
+          let (projectedStreakDuration, streakDelayOverflow) =
+            actualStreak.addingReportingOverflow(plannedDelayNanoseconds)
+          let streakExceeded =
+            streakElapsedOverflow || streakDelayOverflow
+            || projectedStreakDuration > maxRetryStreakDurationNanoseconds
+          if streakRetries >= 1 && streakExceeded {
+            let streakSeconds = Self.wholeSeconds(actualStreak)
+            let limitSeconds = Self.wholeSeconds(maxRetryStreakDurationNanoseconds)
+            let retryWord = streakRetries == 1 ? "retry" : "retries"
+            throw AppleStubBuilderError.ipswArchiveError(
+              "Apple CDN download stopped after \(streakRetries) \(retryWord) "
+                + "in the current failure stretch (\(streakSeconds) s spent on failed attempts "
+                + "and backoff, limit \(limitSeconds) s; \(totalRetries) total across the "
+                + "download); last error: \(lastError); check your network connection and try again"
+            )
+          }
+
+          let (nextTotalDuration, nextTotalOverflow) = actualTotal.addingReportingOverflow(
+            plannedDelayNanoseconds
+          )
+          totalRetries += 1
+          totalRetryDurationNanoseconds = nextTotalOverflow ? UInt64.max : nextTotalDuration
+          streakRetries += 1
+          streakRetryDurationNanoseconds =
+            streakDelayOverflow ? UInt64.max : projectedStreakDuration
+        }
+      }
+
+      private static func wholeSeconds(_ nanoseconds: UInt64) -> UInt64 {
+        let (rounded, overflow) = nanoseconds.addingReportingOverflow(500_000_000)
+        return (overflow ? UInt64.max : rounded) / 1_000_000_000
+      }
+    }
 
     public let isOTA: Bool
     private let url: URL
@@ -1585,24 +1746,76 @@
     private let entries: [String: ZIPCentralDirectoryRecord]
     private let orderedPaths: [String]
     private let session: URLSession
+    private let maxAttempts: Int
+    private let retrySleep: @Sendable (UInt64) throws -> Void
+    private let retryBudget: DownloadRetryBudget
 
-    public init(url: URL, isOTA: Bool, expectedPin: FirmwarePin? = nil) throws {
+    public convenience init(url: URL, isOTA: Bool, expectedPin: FirmwarePin? = nil) throws {
+      try self.init(
+        url: url,
+        isOTA: isOTA,
+        expectedPin: expectedPin,
+        sessionConfiguration: nil,
+        maxAttempts: Self.defaultMaxAttempts,
+        maxTotalRetries: Self.defaultMaxTotalRetries,
+        maxRetryStreakDurationNanoseconds: Self.defaultMaxRetryStreakDurationNanoseconds,
+        resetSuccessThreshold: Self.defaultResetSuccessThreshold,
+        retrySleep: Self.defaultRetrySleep,
+        nowNanoseconds: { DispatchTime.now().uptimeNanoseconds }
+      )
+    }
+
+    init(
+      url: URL,
+      isOTA: Bool,
+      expectedPin: FirmwarePin? = nil,
+      sessionConfiguration: URLSessionConfiguration? = nil,
+      maxAttempts: Int = AppleCDNRangeIPSWArchive.defaultMaxAttempts,
+      maxTotalRetries: Int = AppleCDNRangeIPSWArchive.defaultMaxTotalRetries,
+      maxRetryStreakDurationNanoseconds: UInt64 =
+        AppleCDNRangeIPSWArchive.defaultMaxRetryStreakDurationNanoseconds,
+      resetSuccessThreshold: Int = AppleCDNRangeIPSWArchive.defaultResetSuccessThreshold,
+      retrySleep: @escaping @Sendable (UInt64) throws -> Void =
+        AppleCDNRangeIPSWArchive.defaultRetrySleep,
+      nowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+    ) throws {
       try StubIPSWURLValidator.validateRemoteURL(url)
+      let effectiveMaxAttempts = max(1, maxAttempts)
+      let budget = DownloadRetryBudget(
+        maxTotalRetries: maxTotalRetries,
+        maxRetryStreakDurationNanoseconds: maxRetryStreakDurationNanoseconds,
+        resetSuccessThreshold: resetSuccessThreshold,
+        nowNanoseconds: nowNanoseconds
+      )
       self.url = url
       self.isOTA = isOTA
+      self.maxAttempts = effectiveMaxAttempts
+      self.retrySleep = retrySleep
+      self.retryBudget = budget
 
-      let config = URLSessionConfiguration.ephemeral
-      config.httpCookieStorage = nil
-      config.urlCache = nil
-      config.timeoutIntervalForRequest = 45
-      config.timeoutIntervalForResource = 300
+      let config: URLSessionConfiguration
+      if let sessionConfiguration {
+        config = sessionConfiguration
+      } else {
+        config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 300
+      }
       let createdSession = URLSession(
         configuration: config,
         delegate: AllowlistedRedirectDelegate(),
         delegateQueue: nil
       )
       do {
-        let fetchedSize = try Self.fetchContentLength(url: url, session: createdSession)
+        let fetchedSize = try Self.fetchContentLength(
+          url: url,
+          session: createdSession,
+          maxAttempts: effectiveMaxAttempts,
+          retrySleep: retrySleep,
+          retryBudget: budget
+        )
         if let expectedPin, fetchedSize != expectedPin.sourceBytes {
           throw AppleStubBuilderError.pinnedSourceMismatch(
             build: expectedPin.build,
@@ -1618,7 +1831,10 @@
             session: createdSession,
             offset: offset,
             length: length,
-            totalSize: fetchedSize
+            totalSize: fetchedSize,
+            maxAttempts: effectiveMaxAttempts,
+            retrySleep: retrySleep,
+            retryBudget: budget
           )
         }
         var map = [String: ZIPCentralDirectoryRecord]()
@@ -1688,18 +1904,78 @@
             session: self.session,
             offset: offset,
             length: length,
-            totalSize: self.totalSize
+            totalSize: self.totalSize,
+            maxAttempts: self.maxAttempts,
+            retrySleep: self.retrySleep,
+            retryBudget: self.retryBudget
           )
         },
         consumer: consumer
       )
     }
 
-    private static func fetchContentLength(url: URL, session: URLSession) throws -> UInt64 {
+    private static func defaultRetrySleep(_ nanoseconds: UInt64) throws {
+      // Sleep in short slices so task cancellation stays responsive during
+      // longer Wi-Fi/DNS backoff waits.
+      var remaining = nanoseconds
+      let sliceMax: UInt64 = 100_000_000
+      while remaining > 0 {
+        try Task.checkCancellation()
+        let slice = min(remaining, sliceMax)
+        var req = timespec(
+          tv_sec: Int(slice / 1_000_000_000),
+          tv_nsec: Int(slice % 1_000_000_000)
+        )
+        var rem = timespec(tv_sec: 0, tv_nsec: 0)
+        while nanosleep(&req, &rem) == -1 && errno == EINTR {
+          try Task.checkCancellation()
+          req = rem
+        }
+        remaining -= slice
+      }
+      try Task.checkCancellation()
+    }
+
+    private static func retryDelayNanoseconds(afterAttempt attempt: Int) -> UInt64 {
+      let index = min(max(0, attempt - 1), retryDelaysNanoseconds.count - 1)
+      return retryDelaysNanoseconds[index]
+    }
+
+    private static func isRetryableHTTPStatus(_ statusCode: Int) -> Bool {
+      statusCode == 408 || statusCode == 429 || (500...599).contains(statusCode)
+    }
+
+    private static func isRetryableTransportError(_ error: any Error) -> Bool {
+      if error is CancellationError {
+        return false
+      }
+      if let urlError = error as? URLError {
+        return retryableURLErrorCodes.contains(urlError.code)
+      }
+      let nsError = error as NSError
+      if nsError.domain == NSURLErrorDomain {
+        return retryableURLErrorCodes.contains(URLError.Code(rawValue: nsError.code))
+      }
+      return false
+    }
+
+    private static func fetchContentLength(
+      url: URL,
+      session: URLSession,
+      maxAttempts: Int,
+      retrySleep: @Sendable (UInt64) throws -> Void,
+      retryBudget: DownloadRetryBudget
+    ) throws -> UInt64 {
       var request = URLRequest(url: url)
       request.httpMethod = "HEAD"
       request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-      let (_, response) = try performSynchronousRequest(request, session: session)
+      let (_, response) = try performSynchronousRequest(
+        request,
+        session: session,
+        maxAttempts: maxAttempts,
+        retrySleep: retrySleep,
+        retryBudget: retryBudget
+      )
       guard response.statusCode == 200,
         let rawLength = response.value(forHTTPHeaderField: "Content-Length"),
         let length = UInt64(rawLength),
@@ -1717,7 +1993,10 @@
       session: URLSession,
       offset: UInt64,
       length: Int,
-      totalSize: UInt64
+      totalSize: UInt64,
+      maxAttempts: Int,
+      retrySleep: @Sendable (UInt64) throws -> Void,
+      retryBudget: DownloadRetryBudget
     ) throws -> Data {
       guard length >= 0 else {
         throw AppleStubBuilderError.ipswArchiveError("negative ZIP range length")
@@ -1732,11 +2011,35 @@
       request.httpMethod = "GET"
       request.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
       request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-      let (data, response) = try performSynchronousRequest(request, session: session)
+      let expectedRange = "bytes \(offset)-\(end)/\(totalSize)"
+      let (data, response) = try performSynchronousRequest(
+        request,
+        session: session,
+        maxAttempts: maxAttempts,
+        retrySleep: retrySleep,
+        retryBudget: retryBudget
+      ) { body, httpResponse in
+        let contentEncoding = (httpResponse.value(forHTTPHeaderField: "Content-Encoding") ?? "")
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+          .lowercased()
+        let headersMatch =
+          httpResponse.statusCode == 206
+          && httpResponse.value(forHTTPHeaderField: "Content-Range") == expectedRange
+          && httpResponse.value(forHTTPHeaderField: "Content-Length") == String(length)
+          && (contentEncoding.isEmpty || contentEncoding == "identity")
+        guard headersMatch else {
+          return .failImmediately
+        }
+        if body.count == length {
+          return .accept
+        }
+        // Only retry a cut-off body (fewer bytes than the validated Content-Length);
+        // the partial buffer is discarded so a retry never writes duplicate bytes.
+        return body.count < length ? .retry : .failImmediately
+      }
       let contentEncoding = (response.value(forHTTPHeaderField: "Content-Encoding") ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
         .lowercased()
-      let expectedRange = "bytes \(offset)-\(end)/\(totalSize)"
       guard response.statusCode == 206,
         data.count == length,
         response.value(forHTTPHeaderField: "Content-Range") == expectedRange,
@@ -1750,7 +2053,7 @@
       return data
     }
 
-    private static func performSynchronousRequest(
+    private static func performSingleSynchronousAttempt(
       _ request: URLRequest,
       session: URLSession
     ) throws -> (Data, HTTPURLResponse) {
@@ -1764,9 +2067,7 @@
       sem.wait()
       let (data, response, error) = box.load()
       if let error {
-        throw AppleStubBuilderError.ipswArchiveError(
-          "Apple CDN request failed: \(error.localizedDescription)"
-        )
+        throw error
       }
       guard let httpResponse = response as? HTTPURLResponse else {
         throw AppleStubBuilderError.ipswArchiveError("non-HTTP response from Apple CDN")
@@ -1775,6 +2076,92 @@
         try StubIPSWURLValidator.validateRemoteURL(finalURL)
       }
       return (data ?? Data(), httpResponse)
+    }
+
+    private static func describeRetryableError(_ error: any Error) -> String {
+      if let urlError = error as? URLError {
+        return "\(urlError.localizedDescription) (URLError \(urlError.code.rawValue))"
+      }
+      return error.localizedDescription
+    }
+
+    private static func performSynchronousRequest(
+      _ request: URLRequest,
+      session: URLSession,
+      maxAttempts: Int = AppleCDNRangeIPSWArchive.defaultMaxAttempts,
+      retrySleep: @Sendable (UInt64) throws -> Void =
+        AppleCDNRangeIPSWArchive.defaultRetrySleep,
+      retryBudget: DownloadRetryBudget,
+      validateResponse: ((Data, HTTPURLResponse) -> ResponseRetryDisposition)? = nil
+    ) throws -> (Data, HTTPURLResponse) {
+      let attempts = max(1, maxAttempts)
+      for attempt in 1...attempts {
+        try Task.checkCancellation()
+        let attemptStart = retryBudget.currentNanoseconds()
+        let data: Data
+        let response: HTTPURLResponse
+        do {
+          (data, response) = try performSingleSynchronousAttempt(request, session: session)
+        } catch {
+          if attempt < attempts && isRetryableTransportError(error) {
+            let delay = retryDelayNanoseconds(afterAttempt: attempt)
+            try retryBudget.consumeRetry(
+              failedAttemptStartNanoseconds: attemptStart,
+              plannedDelayNanoseconds: delay,
+              lastError: describeRetryableError(error)
+            )
+            try retrySleep(delay)
+            continue
+          }
+          if error is AppleStubBuilderError || error is CancellationError {
+            throw error
+          }
+          throw AppleStubBuilderError.ipswArchiveError(
+            "Apple CDN request failed: \(error.localizedDescription)"
+          )
+        }
+
+        if isRetryableHTTPStatus(response.statusCode) {
+          if attempt < attempts {
+            let delay = retryDelayNanoseconds(afterAttempt: attempt)
+            try retryBudget.consumeRetry(
+              failedAttemptStartNanoseconds: attemptStart,
+              plannedDelayNanoseconds: delay,
+              lastError: "HTTP \(response.statusCode)"
+            )
+            try retrySleep(delay)
+            continue
+          }
+          return (data, response)
+        }
+
+        if let validateResponse {
+          switch validateResponse(data, response) {
+          case .accept:
+            retryBudget.recordSuccess(hadRetries: attempt > 1)
+            return (data, response)
+          case .failImmediately:
+            return (data, response)
+          case .retry:
+            if attempt < attempts {
+              let delay = retryDelayNanoseconds(afterAttempt: attempt)
+              try retryBudget.consumeRetry(
+                failedAttemptStartNanoseconds: attemptStart,
+                plannedDelayNanoseconds: delay,
+                lastError: "truncated response body (\(data.count) bytes received)"
+              )
+              try retrySleep(delay)
+              continue
+            }
+            return (data, response)
+          }
+        }
+        if (200...299).contains(response.statusCode) {
+          retryBudget.recordSuccess(hadRetries: attempt > 1)
+        }
+        return (data, response)
+      }
+      throw AppleStubBuilderError.ipswArchiveError("Apple CDN request failed after retries")
     }
   }
 
