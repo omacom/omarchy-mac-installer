@@ -511,7 +511,7 @@
         0x6034: "14.8.3",  // T6034, M3 Max (14-core)
         0x6040: "26.6",  // T6040, M4 Pro
         0x6041: "26.6",  // T6041, M4 Max
-        0x6050: "27.2",  // T6050, M5 Pro
+        0x6050: "27.2",  // T6050, M5 Pro/Max/Ultra
         0x8132: "26.6",  // T8132, M4
         0x8142: "26.5.1",  // T8142, M5
         0x8140: "26.6",  // T8140, A18 Pro
@@ -564,20 +564,26 @@
           minimumVersion: "27.0", defaultMinimumVersion: "27.2"),
         "j775dap": FirmwareDeviceEntry(
           minimumVersion: "27.0", defaultMinimumVersion: "27.2"),
-        "j804ap": FirmwareDeviceEntry(minimumVersion: "27.2"),
+        "j804ap": FirmwareDeviceEntry(
+          minimumVersion: "27.2", requiredDefaultBuild: "26B7124"),
         "j813ap": FirmwareDeviceEntry(
           minimumVersion: "26.3.1", defaultMinimumVersion: "27.2"),
         "j815ap": FirmwareDeviceEntry(
           minimumVersion: "26.5.1", defaultMinimumVersion: "27.2"),
-        "j833ctap": FirmwareDeviceEntry(minimumVersion: "27.2"),
+        "j833ctap": FirmwareDeviceEntry(
+          minimumVersion: "27.2", requiredDefaultBuild: "26B7124"),
         "j873gap": FirmwareDeviceEntry(
           minimumVersion: "27.0", defaultMinimumVersion: "27.2"),
         "j873sap": FirmwareDeviceEntry(
           minimumVersion: "27.0", defaultMinimumVersion: "27.2"),
-        "k114cap": FirmwareDeviceEntry(minimumVersion: "27.2"),
-        "k114sap": FirmwareDeviceEntry(minimumVersion: "27.2"),
-        "k116cap": FirmwareDeviceEntry(minimumVersion: "27.2"),
-        "k116sap": FirmwareDeviceEntry(minimumVersion: "27.2"),
+        "k114cap": FirmwareDeviceEntry(
+          minimumVersion: "27.2", requiredDefaultBuild: "26B8125"),
+        "k114sap": FirmwareDeviceEntry(
+          minimumVersion: "27.2", requiredDefaultBuild: "26B8125"),
+        "k116cap": FirmwareDeviceEntry(
+          minimumVersion: "27.2", requiredDefaultBuild: "26B8125"),
+        "k116sap": FirmwareDeviceEntry(
+          minimumVersion: "27.2", requiredDefaultBuild: "26B8125"),
         // Upstream M1 family
         "j274ap": FirmwareDeviceEntry(
           minimumVersion: "11.0", requiredDefaultBuild: "26B123"),
@@ -724,8 +730,6 @@
           url:
             "https://updates.cdn-apple.com/2025FallFCS/patches/089-71124/49AD260A-D47F-4B5E-A793-30446187196E/com_apple_MobileAsset_MacSoftwareUpdate/f6d1ac9149f6a06401ff87fae5b262c420bfc5f7.zip"
         ),
-        // Unpinned until verified BuildManifest SHA-256 digests are published;
-        // neither board is admitted in scripts/supported-models.json.
         FirmwareIPSWEntry(
           version: "27.2",
           minimumMacOS: "27.0",
@@ -733,10 +737,14 @@
           minimumSFR: "26.2.124.7.0,0",
           devices: ["j804ap", "j833ctap"],
           url:
-            "https://updates.cdn-apple.com/2026FallFCS/04f50f4e-1485-4efb-bd81-f3d743fdff4a/UniversalMac_27.2_26B7124_Restore.ipsw"
+            "https://updates.cdn-apple.com/2026FallFCS/04f50f4e-1485-4efb-bd81-f3d743fdff4a/UniversalMac_27.2_26B7124_Restore.ipsw",
+          pin: FirmwarePin(
+            build: "26B7124",
+            sourceBytes: 20_867_518_362,
+            manifestSHA256:
+              "sha256:dae2da742c988127b02cd5273c0ac070d89779bb738fb7331dfef5a9874fc6e3"
+          )
         ),
-        // Unpinned until verified BuildManifest SHA-256 digests are published;
-        // none of these boards are admitted in scripts/supported-models.json.
         FirmwareIPSWEntry(
           version: "27.2",
           minimumMacOS: "27.0",
@@ -744,7 +752,13 @@
           minimumSFR: "26.2.125.8.0,0",
           devices: ["k114cap", "k114sap", "k116cap", "k116sap"],
           url:
-            "https://updates.cdn-apple.com/2026FallFCS/b83bb963-ebd8-4608-8b5d-fdc70cb24927/UniversalMac_27.2_26B8125_Restore.ipsw"
+            "https://updates.cdn-apple.com/2026FallFCS/b83bb963-ebd8-4608-8b5d-fdc70cb24927/UniversalMac_27.2_26B8125_Restore.ipsw",
+          pin: FirmwarePin(
+            build: "26B8125",
+            sourceBytes: 20_928_022_286,
+            manifestSHA256:
+              "sha256:9316576826c0fc69beb12b45fffa5657f003b63b4a9d44248634fc042cecd5a2"
+          )
         ),
         FirmwareIPSWEntry(
           version: "27.2",

@@ -1718,12 +1718,24 @@
               ]
             )
           } else {
-            stubWiFiFiles = []
-            skipHostWiFiRead = false
-            pendingWiFiProvenance = (
-              seconds: 0,
-              fields: ["wifi_source": "stub:recovery"]
+            let centauriResolution = NativeCentauriFirmware.resolve(
+              identity: stubResult.selectedIdentity
             )
+            if centauriResolution.plan != nil || centauriResolution.problem != nil {
+              stubWiFiFiles = []
+              skipHostWiFiRead = true
+              pendingWiFiProvenance = (
+                seconds: 0,
+                fields: ["wifi_source": "stub:centauri"]
+              )
+            } else {
+              stubWiFiFiles = []
+              skipHostWiFiRead = false
+              pendingWiFiProvenance = (
+                seconds: 0,
+                fields: ["wifi_source": "stub:recovery"]
+              )
+            }
           }
         }
 
@@ -1809,7 +1821,14 @@
         // Record actual Wi-Fi provenance only after acquisition & parsing succeed.
         if let pendingWiFiProvenance {
           var fields = pendingWiFiProvenance.fields
-          if !skipHostWiFiRead {
+          if fields["wifi_source"] == "stub:centauri" {
+            let centauriUnavailable =
+              acquiredBundle.manifest.ipswInputs.centauriFiles.isEmpty
+              || parsedFirmware.warnings.contains { $0.code == "centauri_firmware_skipped" }
+            if centauriUnavailable {
+              fields["wifi_source"] = "stub:centauri-unavailable"
+            }
+          } else if !skipHostWiFiRead {
             switch parsedFirmware.selectedWiFiFromSystem {
             case true?:
               fields["wifi_source"] = "host:system-wifi"
