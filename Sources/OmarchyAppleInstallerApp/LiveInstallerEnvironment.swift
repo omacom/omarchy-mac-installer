@@ -533,7 +533,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
             expectedDigest: stagedEngine.artifact.expectedDigest,
             expectedSizeBytes: stagedEngine.artifact.expectedSizeBytes
           )
-          signedInspection = try await EngineInspectionRunner().inspect(archive)
+          let pythonInspection = try await EngineInspectionRunner().inspect(archive)
           // Re-probe immediately after Python fallback mounted secondary OS
           // volumes: if any volume is now root-only (`EACCES`/`EPERM`) or still
           // unverified, fail closed so unprivileged `PermissionError` inside
@@ -543,15 +543,28 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           }.value
           try NativeInstallPlanner.validatePostFallbackTopology(
             postFallbackTopology,
-            inventory: signedInspection.validated.inventory
+            inventory: pythonInspection.validated.inventory
+          )
+          // Re-inspect natively on the now-mounted topology using the staged
+          // metadata and universal 6 GB stub sizing so an older catalog Python
+          // engine (still sizing 2.5 GB stubs) cannot produce an inventory or
+          // plan that the native helper later rejects.
+          signedInspection = try EngineInspectionRunner().inspectNative(
+            topology: postFallbackTopology,
+            firmware: firmware,
+            metadata: metadata,
+            signedHardwareProfile: signedHardwareProfile,
+            requireFirmwareEligibility: true
           )
           activeTopology = postFallbackTopology
           planCoordinator = InstallerPlanPreparationCoordinator(
-            planner: PinnedAsahiEngineExecutor()
+            nativePlanner: NativeInstallPlanner(signedHardwareProfile: signedHardwareProfile)
           )
-          effectiveRecognition = postFallbackTopology.recognizeForInstall(
-            osLabel: metadata.defaultOSName
-          )
+          effectiveRecognition =
+            signedInspection.recognition
+            ?? postFallbackTopology.recognizeForInstall(
+              osLabel: metadata.defaultOSName
+            )
         } catch {
           if let notice = NativeInstallPlanner.engineFailureNotice(for: error) {
             throw EngineXPCSubmissionError.engineFailed(notice)

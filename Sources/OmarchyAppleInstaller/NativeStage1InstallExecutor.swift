@@ -956,11 +956,20 @@
         )
         defer { preflight.recoveryTemplate.remove() }
 
+        let resumeStubSizeBytes = try Self.resolveCommittedResumeStubSizeBytes(
+          checkpointStubSizeBytes: apfsEvidence.sizeBytes,
+          preflightStubSizeBytes: preflight.stubSizeBytes,
+          selectedIPSWVersion: preflight.selectedIPSW.version
+        )
         let targetPlan = try buildTargetPartitionPlan(
           request: request,
           recordedInventory: recordedInventory,
-          stubSizeBytes: preflight.stubSizeBytes,
+          stubSizeBytes: resumeStubSizeBytes,
           fullMetadata: fullMetadata
+        )
+        try Self.validateCommittedResumePartitionFit(
+          targetPlan: targetPlan,
+          actualStubSizeBytes: liveStubPart.sizeBytes
         )
         let preparedStub = PreparedStubTarget(
           planDigest: request.planDigest,
@@ -2602,6 +2611,60 @@
         osName: fullMetadata.defaultOSName,
         osPartitions: fullMetadata.toOSPartitionSpecs()
       )
+    }
+
+    /// Resolves the stub partition size for a committed `.apfsTargetPrepared` resume.
+    ///
+    /// A resume whose checkpointed stub already satisfies the current preflight
+    /// stub tolerance (6 GB) keeps `preflightStubSizeBytes`. An older installer
+    /// run that prepared a legacy 2.5 GB stub partition for pre-macOS-26 firmware
+    /// (`< 26.0`) resumes with `FirmwareCatalog.defaultStubSizeBytes` so upgrading
+    /// the app mid-resume does not fail after writing `stub_and_esp_started`. Any
+    /// incompatible stub geometry fails closed before recording mutation intent.
+    public static func resolveCommittedResumeStubSizeBytes(
+      checkpointStubSizeBytes: UInt64,
+      preflightStubSizeBytes: UInt64,
+      selectedIPSWVersion: String
+    ) throws -> UInt64 {
+      let currentTolerance = try NativeTargetPartitioner.stubSizeToleranceRange(
+        for: preflightStubSizeBytes
+      )
+      if currentTolerance.contains(checkpointStubSizeBytes) {
+        return preflightStubSizeBytes
+      }
+      let legacyTolerance = try NativeTargetPartitioner.stubSizeToleranceRange(
+        for: FirmwareCatalog.defaultStubSizeBytes
+      )
+      if legacyTolerance.contains(checkpointStubSizeBytes),
+        let selectedKey = try? FirmwareVersionKey(selectedIPSWVersion),
+        let macOS26Key = try? FirmwareVersionKey(FirmwareCatalog.macOS26Threshold),
+        let comparison = try? FirmwareVersionKey.compare(selectedKey, macOS26Key),
+        comparison == .orderedAscending
+      {
+        return FirmwareCatalog.defaultStubSizeBytes
+      }
+      throw NativeStage1JournalError.preparedResumeMismatch(
+        "prepared stub partition size \(checkpointStubSizeBytes)B is incompatible with \(selectedIPSWVersion)"
+      )
+    }
+
+    /// Validates that the checkpointed live APFS stub partition leaves enough
+    /// space within the approved extent for all OS partitions BEFORE Stage 2
+    /// records `stub_and_esp_started`.
+    public static func validateCommittedResumePartitionFit(
+      targetPlan: TargetPartitionPlan,
+      actualStubSizeBytes: UInt64
+    ) throws {
+      do {
+        _ = try NativeTargetPartitioner.computeOSPartitionAllocations(
+          for: targetPlan,
+          actualStubSizeBytes: actualStubSizeBytes
+        )
+      } catch let error as TargetPartitioningError {
+        throw NativeStage1JournalError.preparedResumeMismatch(
+          "prepared stub partition leaves insufficient space for OS partitions: \(error)"
+        )
+      }
     }
 
     private func verifyCompletedCheckpoints(

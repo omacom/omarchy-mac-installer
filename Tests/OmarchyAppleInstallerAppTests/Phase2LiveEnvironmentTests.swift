@@ -209,8 +209,10 @@
     }
 
     func testPythonFallbackRefusesWhenAnyInventoryAffectingMetadataFieldDrifts() throws {
-      // 1. M3 Air (`j613ap`): bundled `["13.5", "14.8.3"]` selects 2.5 GB stub while staged
-      //    `["26.6.2"]` selects 6 GB stub -> fallback MUST refuse!
+      // 1. With universal 6 GB stubs, M3 Air (`j613ap`) and M4 Pro (`j616sap`)
+      //    resolve to the same 6 GB stub size under both bundled `["13.5", "14.8.3"]`
+      //    and staged `["26.6.2"]` metadata, so Python fallback remains available
+      //    when partition specs match.
       let m3Air = HostFirmwareProfile(
         deviceClass: "j613ap",
         chipID: 0x8122,
@@ -223,19 +225,27 @@
         supportedFirmware: ["26.6.2"],
         partitions: InstallerPayloadMetadata.bundledDefault.partitions
       )
-      XCTAssertThrowsError(
+      XCTAssertNoThrow(
         try LiveInstallerEnvironment.validatePythonFallbackMetadataParity(
           firmware: m3Air,
           stagedMetadata: macOS26OnlyMeta
         )
-      ) { error in
-        guard case NativePlanningError.metadataDriftOnFallback(let detail) = error else {
-          return XCTFail("Expected metadataDriftOnFallback, got \(error)")
-        }
-        XCTAssertTrue(detail.contains("stubSize"))
-      }
+      )
+      let m4Pro = HostFirmwareProfile(
+        deviceClass: "j616sap",
+        chipID: 0x6040,
+        systemFirmwareVersion: "mBoot-18000.161.10",
+        macOSVersion: "26.6.2",
+        sfrRestoreVersion: "25.7.83.0.0,0"
+      )
+      XCTAssertNoThrow(
+        try LiveInstallerEnvironment.validatePythonFallbackMetadataParity(
+          firmware: m4Pro,
+          stagedMetadata: macOS26OnlyMeta
+        )
+      )
 
-      // 2. M1 Pro (`j314sap`): same 2.5 GB stub, but staged Root partition grew by +2 GiB
+      // 2. M1 Pro (`j314sap`): same 6 GB universal stub, but staged Root partition grew by +2 GiB
       //    -> changes candidate eligibility and MUST refuse fallback!
       let m1Pro = HostFirmwareProfile(
         deviceClass: "j314sap",
@@ -820,8 +830,8 @@
         XCTAssertTrue(detail.contains("j999zap"))
       }
 
-      // 2. J613 signed-profile stub divergence (`compiledStaged` 2.5 GB vs
-      //    `enrichedStaged` 6 GB on `supported_fw = ["14.8.3", "26.6.2"]`) is caught.
+      // 2. J613 signed-profile firmware selection divergence (`compiledStaged` 14.8.3 vs
+      //    `enrichedStaged` 26.6.2 on `supported_fw = ["14.8.3", "26.6.2"]`) is caught.
       let j613Host = HostFirmwareProfile(
         deviceClass: "j613ap",
         chipID: 0x8122,
@@ -855,9 +865,9 @@
       ) { error in
         XCTAssertEqual(
           error as? NativePlanningError,
-          .signedProfileStubSizeDivergence(
-            compiledBytes: FirmwareCatalog.defaultStubSizeBytes,
-            profileBytes: FirmwareCatalog.macOS26StubSizeBytes
+          .signedProfileFirmwareSelectionDivergence(
+            compiledVersion: "14.8.3",
+            profileVersion: "26.6.2"
           )
         )
       }

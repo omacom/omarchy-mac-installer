@@ -1111,29 +1111,17 @@
       return nil
     }
 
-    /// Exact port of `omarchy_firmware.stub_size`.
+    /// Exact port of `omarchy_firmware.stub_size`: every new install allocates
+    /// the 6 GB startup stub partition so Macs installed on 13.5/14.8.3/26.6.2
+    /// can upgrade to macOS 27.2 stubs later without relocating an encrypted
+    /// Linux container (`aurora-silicon/apfs#167`). Existing 2.5 GB stubs
+    /// remain recognized by `StorageTopology` and `OmarchyRemovalRecognition`.
     public func stubSizeBytes(
       host: HostFirmwareProfile,
       supportedFirmware: [String]?
     ) -> UInt64 {
-      let chipMin = chipMinimumVersions[host.chipID] ?? "0"
-      if let chipMinKey = try? FirmwareVersionKey(chipMin),
-        let threshold = try? FirmwareVersionKey(Self.macOS26Threshold),
-        let comparison = try? FirmwareVersionKey.compare(chipMinKey, threshold),
-        comparison != .orderedAscending
-      {
-        return macOS26StubSizeBytes
-      }
-      let ipsw = try? defaultIPSW(host: host, supportedFirmware: supportedFirmware)
-      if let ipsw,
-        let versionKey = try? FirmwareVersionKey(ipsw.version),
-        let threshold = try? FirmwareVersionKey(Self.macOS26Threshold),
-        let comparison = try? FirmwareVersionKey.compare(versionKey, threshold),
-        comparison != .orderedAscending
-      {
-        return macOS26StubSizeBytes
-      }
-      return defaultStubSizeBytes
+      _ = (host, supportedFirmware)
+      return macOS26StubSizeBytes
     }
 
     /// Narrowly applies a signed Schema-5 `ResolvedBoardHardwareProfile` within
