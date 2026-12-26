@@ -474,6 +474,21 @@
     public static let qualifiedDefaultCap = "27.2"
     public static let minimumHostMacOSVersion = "13.5"
 
+    /// Multi-firmware boards explicitly opted into macOS 27.2 as their default
+    /// stub firmware when the image lists `"27.2"` in `supported_fw`.
+    /// Boards with no non-27.2 IPSW at or above their hardware minimum always
+    /// allow 27.2 without being listed here.
+    public static let default272DeviceClasses: Set<String> = [
+      "j815ap"
+    ]
+
+    /// Boards blocked from selecting macOS 27.2 in every mode (normal,
+    /// relaxed, and expert), including `26B123`: the kernel can't drive the
+    /// 14-core M3 Max's display and graphics on 27.2 yet.
+    public static let forbidden272DeviceClasses: Set<String> = [
+      "j514map", "j516map",
+    ]
+
     public let chipMinimumVersions: [UInt32: String]
     public let devices: [String: FirmwareDeviceEntry]
     public let ipswVersions: [FirmwareIPSWEntry]
@@ -647,14 +662,12 @@
           minimumVersion: "14.8.3", requiredDefaultBuild: "26B123"),
         "j514cap": FirmwareDeviceEntry(
           minimumVersion: "14.8.3", defaultMinimumVersion: "27.2"),
-        "j514map": FirmwareDeviceEntry(
-          minimumVersion: "14.8.3", requiredDefaultBuild: "26B123"),
+        "j514map": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
         "j516sap": FirmwareDeviceEntry(
           minimumVersion: "14.8.3", defaultMinimumVersion: "27.2"),
         "j516cap": FirmwareDeviceEntry(
           minimumVersion: "14.8.3", defaultMinimumVersion: "27.2"),
-        "j516map": FirmwareDeviceEntry(
-          minimumVersion: "14.8.3", requiredDefaultBuild: "26B123"),
+        "j516map": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
       ],
       // Preserves exact patched table order so `available.last` picks the exact
       // same default IPSW as Python `omarchy_firmware.default_ipsw`.
@@ -774,7 +787,7 @@
             "j456ap", "j457ap",
             "j473ap", "j474sap", "j475cap", "j475dap",
             "j493ap", "j504ap",
-            "j514cap", "j514map", "j514sap", "j516cap", "j516map", "j516sap",
+            "j514cap", "j514sap", "j516cap", "j516sap",
             "j575cap", "j575dap",
             "j604ap", "j613ap", "j614cap", "j614sap", "j615ap", "j616cap", "j616sap",
             "j623ap", "j624ap",
@@ -795,6 +808,12 @@
       ]
     )
 
+    /// Exact Apple CDN URLs of compiled-in `.zip` OTA entries (macOS 14.8.3
+    /// for M3 Macs), derived directly from `FirmwareCatalog.current`.
+    public static let compiledOTAURLs: Set<String> = Set(
+      current.ipswVersions.map(\.url).filter { $0.lowercased().hasSuffix(".zip") }
+    )
+
     public func isSupported(
       host: HostFirmwareProfile,
       expert: Bool = false
@@ -807,12 +826,61 @@
       return !device.expertOnly || expert
     }
 
-    /// Evaluates eligible and boot-compatible IPSWs. When
-    /// `enforceDefaultPolicy` is true and `supportedFirmware` admits a board's
-    /// `requiredDefaultBuild` / `defaultMinimumVersion` (e.g. `"27.2"` on edge
-    /// payloads), selects the pinned build capped at `qualifiedDefaultCap`.
-    /// When `supportedFirmware` omits `"27.2"` (e.g. current `rc`/`stable`),
-    /// default behavior stays on `13.5`/`14.8.3`/`26.6.2`.
+    private func effectiveFloorMin(
+      chipID: UInt32,
+      device: FirmwareDeviceEntry
+    ) -> FirmwareVersionKey? {
+      guard let chipMin = try? FirmwareVersionKey(chipMinimumVersions[chipID] ?? "0"),
+        let deviceMin = try? FirmwareVersionKey(device.minimumVersion),
+        let cmp = try? FirmwareVersionKey.compare(chipMin, deviceMin)
+      else {
+        return nil
+      }
+      return cmp == .orderedDescending ? chipMin : deviceMin
+    }
+
+    private func allowsDefault272(
+      for deviceClass: String,
+      floorMin: FirmwareVersionKey
+    ) -> Bool {
+      let normalized = deviceClass.lowercased()
+      if Self.forbidden272DeviceClasses.contains(normalized) {
+        return false
+      }
+      if Self.default272DeviceClasses.contains(normalized) {
+        return true
+      }
+      let hasNon272IPSW = ipswVersions.contains { ipsw in
+        guard ipsw.version != Self.qualifiedDefaultCap,
+          !ipsw.expertOnly,
+          ipsw.devices?.contains(normalized) ?? true,
+          let ipswKey = try? FirmwareVersionKey(ipsw.version),
+          let cmp = try? FirmwareVersionKey.compare(ipswKey, floorMin)
+        else {
+          return false
+        }
+        return cmp != .orderedAscending
+      }
+      return !hasNon272IPSW
+    }
+
+    /// Returns whether this host is allowed to select macOS 27.2 as its default
+    /// stub firmware when the image lists `"27.2"` in `supported_fw`.
+    public func allowsDefault272(for host: HostFirmwareProfile) -> Bool {
+      let normalized = host.deviceClass.lowercased()
+      guard let device = devices[normalized],
+        let floorMin = effectiveFloorMin(chipID: host.chipID, device: device)
+      else {
+        return false
+      }
+      return allowsDefault272(for: normalized, floorMin: floorMin)
+    }
+
+    /// Evaluates eligible and boot-compatible IPSWs. When `supportedFirmware`
+    /// includes `"27.2"`, boards with no older eligible IPSW and boards listed
+    /// in `default272DeviceClasses` select `"27.2"`; other multi-firmware
+    /// boards stay on `13.5`/`14.8.3`/`26.6.2` in both normal and relaxed
+    /// modes, and `forbidden272DeviceClasses` never select `"27.2"`.
     public func availableIPSWs(
       host: HostFirmwareProfile,
       supportedFirmware: [String]?,
@@ -838,7 +906,10 @@
       let activeRequiredDefaultBuild: String?
       let activeDefaultCap: FirmwareVersionKey? =
         expert ? nil : try FirmwareVersionKey(Self.qualifiedDefaultCap)
-      let explicitlyAllows272 = supportedFirmware?.contains(Self.qualifiedDefaultCap) == true
+      let payloadAllows272 = supportedFirmware?.contains(Self.qualifiedDefaultCap) == true
+      let explicitlyAllows272 =
+        payloadAllows272 && !Self.forbidden272DeviceClasses.contains(deviceClass)
+        && (expert || allowsDefault272(for: deviceClass, floorMin: floorMin))
       if enforceDefaultPolicy && !expert {
         if let defaultMin = device.defaultMinimumVersion,
           (defaultMin == Self.qualifiedDefaultCap && explicitlyAllows272)
