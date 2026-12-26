@@ -30,33 +30,56 @@ M4_BOARDS = {
     f"apple,{board}"
     for board in ("j604", "j623", "j624", "j713", "j715", "j773g", "j614s", "j616s", "j773s", "j614c", "j616c", "j575c")
 }
+NEW_272_EDGE_BOARDS = {
+    f"apple,{board}"
+    for board in (
+        "j575d",
+        "j704", "j813", "j815",
+        "j714s", "j714c", "j716s", "j716c",
+        "k114s", "k114c", "k116s", "k116c",
+        "j873s", "j775c", "j775d",
+        "j873g", "j804",
+    )
+}
+EDGE_ONLY_BOARDS = M4_BOARDS | NEW_272_EDGE_BOARDS
 
 
 class TodaysManifestTests(unittest.TestCase):
-    def test_edge_offers_every_m4_and_rc_and_stable_do_not(self) -> None:
+    def test_edge_offers_every_runnable_m3_ultra_m4_m5_m6_and_rc_and_stable_do_not(self) -> None:
         sets = {channel: supported_models.boards_for(channel) for channel in ("edge", "rc", "stable")}
         self.assertEqual(len(sets["stable"]), 35)
         self.assertEqual(sets["rc"], sets["stable"])
-        self.assertEqual(set(sets["edge"]) - set(sets["stable"]), M4_BOARDS)
+        self.assertEqual(set(sets["edge"]) - set(sets["stable"]), EDGE_ONLY_BOARDS)
+        self.assertEqual(len(sets["edge"]), 64)
         self.assertTrue(set(sets["stable"]) <= set(sets["rc"]) <= set(sets["edge"]))
 
-    def test_every_m4_names_the_app_that_can_enrol_a_macho_stage_1(self) -> None:
-        # Older apps have no AuraStage1 in their native Recovery or Mach-O
-        # removal recognition, so a catalog that admits one may not offer
-        # execute-window boards (M4, the A18 Pro MacBook Neo, and M5 Air).
-        # The M5 bring-up boards need the same app for the same reason, and they
-        # are developer boards, which no channel offers.
-        macho_edge = M4_BOARDS | {"apple,j700"}
-        self.assertEqual(
-            supported_models.app_minimums(),
-            dict.fromkeys(macho_edge | {"apple,j815", "apple,j714s"}, "2.3.17"),
-        )
+    def test_every_m4_and_272_board_names_its_required_app_minimum(self) -> None:
+        # Older apps (< 2.3.17) lack AuraStage1 in native Recovery for M4 and
+        # Neo. The 17 newly enabled M3 Ultra / M5 / M6 edge boards and the M6
+        # iMac developer board need the Wave 1+2 native Swift installer (2.4.3).
+        floor_2317 = M4_BOARDS | {"apple,j700"}
+        floor_243 = NEW_272_EDGE_BOARDS | {"apple,j833ct"}
+        expected_minimums = {
+            **dict.fromkeys(floor_2317, "2.3.17"),
+            **dict.fromkeys(floor_243, "2.4.3"),
+        }
+        self.assertEqual(supported_models.app_minimums(), expected_minimums)
         self.assertEqual(
             supported_models.app_minimum_errors("2.3.16", supported_models.boards_for("edge")),
-            [f"{board} needs app 2.3.17 or newer, but the catalog admits 2.3.16" for board in sorted(macho_edge)],
+            [
+                f"{board} needs app {expected_minimums[board]} or newer, but the catalog admits 2.3.16"
+                for board in sorted(floor_2317 | NEW_272_EDGE_BOARDS)
+            ],
         )
         self.assertEqual(
-            supported_models.app_minimum_errors("2.3.17", supported_models.boards_for("edge")), []
+            supported_models.app_minimum_errors("2.4.2", supported_models.boards_for("edge")),
+            [
+                f"{board} needs app 2.4.3 or newer, but the catalog admits 2.4.2"
+                for board in sorted(NEW_272_EDGE_BOARDS)
+            ],
+        )
+        self.assertEqual(
+            supported_models.app_minimum_errors("2.4.3", supported_models.boards_for("edge")), []
         )
         # rc and stable offer the MacBook Neo, so they require 2.3.17 as well.
         self.assertEqual(
@@ -68,18 +91,17 @@ class TodaysManifestTests(unittest.TestCase):
         )
 
     def test_the_remaining_bring_up_boards_are_in_no_channel_and_the_refused_stay_out(self) -> None:
-        self.assertEqual(set(supported_models.developer_boards()), {"apple,j815", "apple,j714s"})
+        self.assertEqual(set(supported_models.developer_boards()), {"apple,j833ct"})
         for channel in ("edge", "rc", "stable"):
             offered = supported_models.boards_for(channel)
-            for identifier in ("apple,j815", "apple,j714s", "apple,j575d"):
-                self.assertNotIn(identifier, offered, f"{identifier} in {channel}")
-        self.assertEqual(set(supported_models.refused()), {"apple,j575d"})
+            self.assertNotIn("apple,j833ct", offered, f"apple,j833ct in {channel}")
+        self.assertEqual(set(supported_models.refused()), set())
 
     def test_only_the_edge_boards_carry_a_note(self) -> None:
-        self.assertEqual(set(supported_models.notes()), M4_BOARDS)
+        self.assertEqual(set(supported_models.notes()), EDGE_ONLY_BOARDS)
 
     def test_the_manifest_on_disk_loads(self) -> None:
-        self.assertEqual(len(supported_models.load(MANIFEST)), 50)
+        self.assertEqual(len(supported_models.load(MANIFEST)), 65)
 
 
 class LadderTests(unittest.TestCase):

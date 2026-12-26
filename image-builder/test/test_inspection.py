@@ -278,7 +278,7 @@ class InspectionTest(unittest.TestCase):
             "another m1n1": dict(m1n1=b"some other m1n1 build"),
             "a missing device tree": dict(dtbs=sorted(["s8000-n66", *fixtures.MODELS], key=str.encode)[:-1]),
             "device trees out of C order": dict(dtbs=sorted(["s8000-n66", *fixtures.MODELS], key=str.encode, reverse=True)),
-            "an extra device tree": dict(dtbs=[*sorted(["s8000-n66", *fixtures.MODELS], key=str.encode), "t8152-j804"]),
+            "an extra device tree": dict(dtbs=[*sorted(["s8000-n66", *fixtures.MODELS], key=str.encode), "t8152-j833ct"]),
             "another U-Boot": dict(uboot=b"stock asahi u-boot"),
             "trailing bytes": dict(tail=b"\x00\x01binary"),
             "options the image does not set": dict(tail=b"chosen.bootargs=init=/bin/sh\n"),
@@ -333,18 +333,18 @@ class InspectionTest(unittest.TestCase):
         self.assertFails("boot-maintenance", "Limine loader")
 
     def test_mac_without_an_aurora_device_tree(self):
-        policy = dict(fixtures.POLICY, device_trees=[*fixtures.POLICY["device_trees"], "t8152-j804"])
+        policy = dict(fixtures.POLICY, device_trees=[*fixtures.POLICY["device_trees"], "t8152-j833ct"])
         report = {}
-        with self.assertRaisesRegex(inspection.InspectionError, "t8152-j804"):
+        with self.assertRaisesRegex(inspection.InspectionError, "t8152-j833ct"):
             inspection.check_supported_models(self.root, inspection.Candidates(self.candidates), report, policy)
 
     def test_an_edge_only_device_tree_is_required_on_edge_alone(self):
-        policy = dict(fixtures.POLICY, edge_device_trees=["t8152-j804"])
+        policy = dict(fixtures.POLICY, edge_device_trees=["t8152-j833ct"])
         candidates = inspection.Candidates(self.candidates)
         for channel in (None, "rc", "stable"):
             with self.subTest(channel):
                 inspection.check_supported_models(self.root, candidates, {}, policy, channel)
-        with self.assertRaisesRegex(inspection.InspectionError, "t8152-j804"):
+        with self.assertRaisesRegex(inspection.InspectionError, "t8152-j833ct"):
             inspection.check_supported_models(self.root, candidates, {}, policy, "edge")
 
     def test_limine_loader_menu_and_uki(self):
