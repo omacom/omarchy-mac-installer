@@ -3265,10 +3265,15 @@
         }
       }
 
-      let forbidReadPaths: Set<String> =
-        isOTA
-        ? ["AssetData/payloadv2/basesystem_patches/arm64eBaseSystem.dmg"]
-        : []
+      var forbidReadPaths: Set<String> = [
+        mapped("ExclaveOS.dmg.aea"),
+        mapped("BootabilityBundle/Restore/Bootability/Bootability.dmg"),
+      ]
+      if isOTA {
+        forbidReadPaths.insert("AssetData/payloadv2/basesystem_patches/arm64eBaseSystem.dmg")
+      } else {
+        forbidReadPaths.insert("094-00001.dmg")
+      }
       return InMemoryStubIPSWArchive(
         isOTA: isOTA,
         files: files,

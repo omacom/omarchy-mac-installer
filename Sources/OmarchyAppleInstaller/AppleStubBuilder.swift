@@ -5126,12 +5126,18 @@
       let parentURL = parentComponents.reduce(root) {
         $0.appendingPathComponent($1, isDirectory: true)
       }
-      let data = try archive.readEntry(at: memberPath)
-      try StubFilesystemGuard.atomicWriteFile(
-        data,
+      try StubFilesystemGuard.atomicWriteStream(
         to: parentURL.appendingPathComponent(fileName, isDirectory: false),
         mode: mode
-      )
+      ) { fd in
+        try archive.streamEntry(at: memberPath, chunkSize: 1_048_576) { chunk in
+          try StubFilesystemGuard.writeAll(
+            fd: fd,
+            data: chunk,
+            operation: "write(archive_extract)"
+          )
+        }
+      }
     }
 
     private static func extractArchiveTree(
@@ -5629,6 +5635,16 @@
     }
 
     static func atomicWriteFile(_ data: Data, to destination: URL, mode: mode_t) throws {
+      try atomicWriteStream(to: destination, mode: mode) { fd in
+        try writeAll(fd: fd, data: data, operation: "write(atomic_temp)")
+      }
+    }
+
+    static func atomicWriteStream(
+      to destination: URL,
+      mode: mode_t,
+      write: (Int32) throws -> Void
+    ) throws {
       let standardized = destination.standardizedFileURL
       let fileName = standardized.lastPathComponent
       guard !fileName.isEmpty, fileName != ".", fileName != "..", !fileName.contains("/") else {
@@ -5667,7 +5683,7 @@
         if !published { _ = unlinkat(parentFD, tempName, 0) }
       }
 
-      try writeAll(fd: fd, data: data, operation: "write(atomic_temp)")
+      try write(fd)
       guard fchmod(fd, mode) == 0 else {
         throw AppleStubBuilderError.ioFailed(operation: "fchmod", detail: "errno \(errno)")
       }
