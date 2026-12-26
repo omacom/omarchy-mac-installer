@@ -280,14 +280,14 @@ def check_artifact(document: object, field: str, allow_parts: bool = False) -> d
     return document
 
 
-def check_engine(document: object) -> dict:
+def check_engine(document: object, source_lock: Path = SOURCE_LOCK) -> dict:
     fields = {"version", "downstreamRevision"}
     asahi = {"asahiInstallerTag", "asahiInstallerRevision", "asahiInstallerDataRevision"}
     document = check_keys(document, "engine", {"url", "fileName", "sizeBytes", "sha256"} | fields, asahi)
     artifact = check_artifact({key: document[key] for key in ("url", "fileName", "sizeBytes", "sha256")}, "engine")
     if not isinstance(document["version"], str) or not ENGINE_VERSION.fullmatch(document["version"]):
         raise Refusal(f"engine.version is not an engine version: {document['version']}")
-    lock = json.loads(SOURCE_LOCK.read_text())
+    lock = json.loads(source_lock.read_text())
     resolved = {
         "version": document["version"],
         "downstreamRevision": document["downstreamRevision"],
@@ -306,7 +306,7 @@ def check_engine(document: object) -> dict:
     return resolved
 
 
-def pipeline_engine(document: object) -> dict:
+def pipeline_engine(document: object, source_lock: Path = SOURCE_LOCK) -> dict:
     """The engine block for .github/mac-release-pipeline.json's run: the pin
     from Engine/source-lock.json, the only place the engine is pinned, plus the
     config's downstreamRevision. The archive is served from the catalog base's
@@ -314,7 +314,7 @@ def pipeline_engine(document: object) -> dict:
     engine-<version> release; --verify-remote refuses a catalog whose engine
     was never mirrored."""
     document = check_keys(document, "engine", {"downstreamRevision"})
-    lock = json.loads(SOURCE_LOCK.read_text())
+    lock = json.loads(source_lock.read_text())
     version = lock["downstream_overlay"]["version"]
     artifact = lock["validation_artifact"]
     engine = {
@@ -325,7 +325,7 @@ def pipeline_engine(document: object) -> dict:
         "sha256": artifact["sha256"],
         "downstreamRevision": document["downstreamRevision"],
     }
-    check_engine(engine)
+    check_engine(engine, source_lock=source_lock)
     return engine
 
 
@@ -333,13 +333,13 @@ def version_tuple(value: str) -> tuple[int, ...]:
     return tuple(int(part) for part in value.split("."))
 
 
-def engine_app_floor(engine: dict | None) -> tuple[int, ...]:
+def engine_app_floor(engine: dict | None, source_lock: Path = SOURCE_LOCK) -> tuple[int, ...]:
     """The oldest app ENGINE runs under. Engine/source-lock.json records it for
     the engine it pins (downstream_overlay.minimum_app_version), matched by the
     archive's digest, not its name: engines from that pin on carry no decoder
     and run the app's signed Contents/Helpers copy, which older apps lack.
     Every other engine needs app 2.1.0, the floor of every catalog."""
-    lock = json.loads(SOURCE_LOCK.read_text())
+    lock = json.loads(source_lock.read_text())
     # A raw engine block carries its digest at the top; check_engine moves it under artifact.
     digest = None if engine is None else engine.get("sha256", engine.get("artifact", {}).get("sha256"))
     if digest == lock["validation_artifact"]["sha256"]:
@@ -347,7 +347,7 @@ def engine_app_floor(engine: dict | None) -> tuple[int, ...]:
     return (2, 1, 0)
 
 
-def check_installer(document: object, engine: dict | None = None) -> dict:
+def check_installer(document: object, engine: dict | None = None, source_lock: Path = SOURCE_LOCK) -> dict:
     document = check_keys(document, "installer", {"minimumVersion", "latestVersion", "downloadURL"})
     for key in ("minimumVersion", "latestVersion"):
         if not supported_models.is_valid_installer_version(document[key]):
@@ -358,7 +358,7 @@ def check_installer(document: object, engine: dict | None = None) -> dict:
     # and later decode, so every catalog turns older apps away.
     if version_tuple(document["minimumVersion"]) < (2, 1, 0):
         raise Refusal("every catalog needs app 2.1.0 or later: installer.minimumVersion must be at least 2.1.0")
-    floor = engine_app_floor(engine)
+    floor = engine_app_floor(engine, source_lock=source_lock)
     if version_tuple(document["minimumVersion"]) < floor:
         wanted = ".".join(map(str, floor))
         raise Refusal(f"this engine needs app {wanted} or later: installer.minimumVersion must be at least {wanted}")
@@ -1908,11 +1908,17 @@ def command_prepare(arguments) -> None:
         trust_root = read_trust_root(arguments.trust_root)
         live = live_sequence(catalog_host(arguments.host), channel, trust_root, find_openssl())
         if catalog["sequence"] <= live:
+            if arguments.allow_superseded and channel == "edge":
+                print("superseded=true")
+                print(f"sequence={catalog['sequence']}")
+                print(f"live_sequence={live}")
+                return
             raise Refusal(f"sequence {catalog['sequence']} does not follow the published {live}")
     data = catalog_bytes(catalog)
     arguments.out.mkdir(parents=True, exist_ok=True)
     output = arguments.out / f"catalog-{channel}.json"
     output.write_bytes(data)
+    print("superseded=false")
     print(f"catalog={output}")
     print(f"catalog_sha256={hashlib.sha256(data).hexdigest()}")
     print(f"sequence={catalog['sequence']}")
@@ -2149,6 +2155,11 @@ def command_publish(arguments) -> None:
             continue
         host.preflight(channel)
         live = live_sequence(host, channel, trust_root, openssl)
+        if document["sequence"] < live and getattr(arguments, "allow_superseded", False) and channel == "edge":
+            print("superseded=true")
+            print(f"sequence={document['sequence']}")
+            print(f"live_sequence={live}")
+            return
         if document["sequence"] <= live:
             raise Refusal(f"sequence {document['sequence']} does not follow the published {live} at {host.describe(channel)}")
         pending.append((host, live))
@@ -2229,6 +2240,205 @@ def command_tombstone(arguments) -> None:
     print(f"models={len(tombstone['models'])}")
 
 
+MAXIMUM_EVIDENCE_BYTES = 262_144
+
+
+def catalog_evidence_url(catalog: dict) -> tuple[str, str]:
+    """Derive the immutable release URL for acceptance-evidence.json from CATALOG
+    and return (evidence_url, payload_sha256)."""
+    digest = catalog_payload_digest(catalog)
+    models = catalog.get("models")
+    if not isinstance(models, list) or not models:
+        raise Refusal("catalog has no models")
+    urls: set[str] = set()
+    for model in models:
+        artifact = model.get("payloadArtifact") if isinstance(model, dict) else None
+        source_url = artifact.get("sourceURL") if isinstance(artifact, dict) else None
+        if not isinstance(source_url, str) or "/" not in source_url:
+            raise Refusal("catalog model has invalid payloadArtifact.sourceURL")
+        urls.add(source_url)
+    if len(urls) != 1:
+        raise Refusal(f"catalog models disagree on payloadArtifact.sourceURL ({len(urls)} distinct URLs)")
+    payload_url = next(iter(urls))
+    check_url(payload_url, "payloadArtifact.sourceURL", artifact_bases())
+    evidence_url = payload_url.rsplit("/", 1)[0] + "/acceptance-evidence.json"
+    check_url(evidence_url, "attested_evidence.url", artifact_bases(), "acceptance-evidence.json")
+    return evidence_url, digest
+
+
+def command_fetch_evidence(arguments) -> None:
+    check_repository()
+    catalog = load_json(arguments.catalog, "catalog")
+    if not isinstance(catalog, dict):
+        raise Refusal("catalog must be a JSON object")
+    evidence_url, payload_sha256 = catalog_evidence_url(catalog)
+    try:
+        data = read_url_bytes_with_retry(evidence_url, MAXIMUM_EVIDENCE_BYTES, timeout=60, headers=NO_CACHE)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise Refusal(f"attested evidence at {evidence_url} answered HTTP {error.code}") from None
+    except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError, OSError) as error:
+        raise Refusal(f"could not fetch attested evidence at {evidence_url}: {type(error).__name__}") from None
+    if not data or len(data) > MAXIMUM_EVIDENCE_BYTES:
+        raise Refusal(f"attested evidence at {evidence_url} has invalid size ({len(data)} bytes)")
+    arguments.out.parent.mkdir(parents=True, exist_ok=True)
+    arguments.out.write_bytes(data)
+    print(f"evidence_url={evidence_url}")
+    print(f"payload_sha256={payload_sha256}")
+    print(f"evidence_path={arguments.out}")
+
+
+def download_catalog_payload(catalog: dict, out_path: Path) -> tuple[str, int]:
+    """Download the catalog's pinned payload (whole file or parts joined) into
+    OUT_PATH, verifying every part's and the whole payload's exact size and
+    SHA-256, so the signing job can cryptographically verify the image's build
+    provenance attestation with `gh attestation verify`."""
+    expected_sha256 = catalog_payload_digest(catalog)
+    models = catalog.get("models")
+    if not isinstance(models, list) or not models:
+        raise Refusal("catalog has no models")
+    artifacts: list[dict] = []
+    for model in models:
+        artifact = model.get("payloadArtifact") if isinstance(model, dict) else None
+        if not isinstance(artifact, dict):
+            raise Refusal("catalog model has no payloadArtifact")
+        artifacts.append(artifact)
+    first = json.dumps(artifacts[0], sort_keys=True)
+    if any(json.dumps(item, sort_keys=True) != first for item in artifacts[1:]):
+        raise Refusal("catalog models disagree on payloadArtifact")
+
+    payload = check_artifact(
+        from_catalog("payload", artifacts[0], f"sha256:{expected_sha256}", True),
+        "payload",
+        allow_parts=True,
+    )
+    pieces = payload.get("parts") or [payload]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    whole = hashlib.sha256()
+    total_size = 0
+    with out_path.open("wb") as stream:
+        for piece in pieces:
+            piece_digest = hashlib.sha256()
+            piece_size = 0
+            url = piece["url"]
+            expected_piece_size = piece["sizeBytes"]
+            for attempt in range(REMOTE_READ_ATTEMPTS):
+                headers = {"Range": f"bytes={piece_size}-"} if piece_size else None
+                try:
+                    with (open_url(url, headers=headers) if headers else open_url(url)) as response:
+                        if piece_size and response.status != 206:
+                            raise Refusal(f"{url} ignored a resume request (HTTP {response.status})")
+                        while block := response.read(8 * 1024 * 1024):
+                            piece_size += len(block)
+                            if piece_size > expected_piece_size:
+                                raise Refusal(f"{url} serves more than its pinned {expected_piece_size} bytes")
+                            stream.write(block)
+                            piece_digest.update(block)
+                            whole.update(block)
+                    if piece_size < expected_piece_size:
+                        raise http.client.IncompleteRead(b"", expected_piece_size - piece_size)
+                    break
+                except urllib.error.HTTPError as error:
+                    if error.code not in RETRYABLE_HTTP_STATUS or attempt + 1 == REMOTE_READ_ATTEMPTS:
+                        error.close()
+                        raise Refusal(f"payload download {url} answered HTTP {error.code}") from None
+                    retry_after = error.headers.get("Retry-After") if error.headers else None
+                    error.close()
+                    time.sleep(max(5.0, r2_s3._retry_delay(attempt, retry_after)))
+                except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError) as error:
+                    if piece_size == expected_piece_size:
+                        break
+                    if attempt + 1 == REMOTE_READ_ATTEMPTS:
+                        raise Refusal(f"payload download {url} failed: {type(error).__name__}") from None
+                    time.sleep(5)
+            if (piece_digest.hexdigest(), piece_size) != (piece["sha256"], expected_piece_size):
+                raise Refusal(
+                    f"payload {url} served sha256 {piece_digest.hexdigest()} ({piece_size} bytes), "
+                    f"not pinned {piece['sha256']} ({expected_piece_size} bytes)"
+                )
+            total_size += piece_size
+    if whole.hexdigest() != expected_sha256 or total_size != payload["sizeBytes"]:
+        raise Refusal(
+            f"downloaded payload sha256 {whole.hexdigest()} ({total_size} bytes) does not match "
+            f"pinned {expected_sha256} ({payload['sizeBytes']} bytes)"
+        )
+    return expected_sha256, total_size
+
+
+def command_download_payload(arguments) -> None:
+    check_repository()
+    catalog = load_json(arguments.catalog, "catalog")
+    if not isinstance(catalog, dict):
+        raise Refusal("catalog must be a JSON object")
+    digest, size = download_catalog_payload(catalog, arguments.out)
+    print(f"payload_sha256={digest}")
+    print(f"payload_size={size}")
+    print(f"payload_path={arguments.out}")
+
+
+def check_catalog_pipeline_pins(
+    catalog: dict,
+    config_path: Path,
+    engine_lock_path: Path = SOURCE_LOCK,
+    supported_models_path: Path = supported_models.MANIFEST,
+) -> str:
+    """Verify CATALOG's installer block, every model's engine pin, and the
+    channel's board coverage match main's .github/mac-release-pipeline.json,
+    Engine/source-lock.json, and scripts/supported-models.json. Enforced for
+    automated (non-override) signing and publishing so stale or withdrawn
+    pins/boards cannot ship."""
+    config = load_json(config_path, str(config_path))
+    if not isinstance(config, dict) or "engine" not in config or not isinstance(config.get("installer"), dict):
+        raise Refusal(f"{config_path} must declare engine and installer blocks")
+    expected_engine = check_engine(pipeline_engine(config["engine"], source_lock=engine_lock_path), source_lock=engine_lock_path)
+    expected_installer = check_installer(config["installer"], expected_engine, source_lock=engine_lock_path)
+    if catalog.get("installer") != expected_installer:
+        raise Refusal("catalog installer block does not match main's .github/mac-release-pipeline.json")
+    expected_artifact = {
+        "sourceURL": expected_engine["artifact"]["url"],
+        "fileName": expected_engine["artifact"]["fileName"],
+        "sizeBytes": expected_engine["artifact"]["sizeBytes"],
+    }
+    expected_digest = f"sha256:{expected_engine['artifact']['sha256']}"
+    models = catalog.get("models")
+    if not isinstance(models, list) or not models:
+        raise Refusal("catalog has no models")
+    for model in models:
+        ident = model.get("deviceIdentifier")
+        if (
+            model.get("engineVersion") != expected_engine["version"]
+            or model.get("engineDigest") != expected_digest
+            or model.get("downstreamRevision") != expected_engine["downstreamRevision"]
+            or model.get("asahiInstallerTag") != expected_engine["asahiInstallerTag"]
+            or model.get("asahiInstallerRevision") != expected_engine["asahiInstallerRevision"]
+            or model.get("asahiInstallerDataRevision") != expected_engine["asahiInstallerDataRevision"]
+            or model.get("engineArtifact") != expected_artifact
+        ):
+            raise Refusal(f"model {ident} engine pin does not match main's Engine/source-lock.json and pipeline config")
+    channel = catalog.get("channel")
+    if channel is not None:
+        board_errors = supported_models.catalog_errors(catalog, channel, path=supported_models_path)
+        if board_errors:
+            raise Refusal("catalog does not match main's scripts/supported-models.json: " + "; ".join(board_errors))
+    return f"pipeline_pins=verified engine={expected_engine['version']} installer={expected_installer['latestVersion']}"
+
+
+def command_check_pipeline_pins(arguments) -> None:
+    if (arguments.catalog is None) == (arguments.envelope is None):
+        raise Refusal("pass exactly one of --catalog or --envelope")
+    if arguments.envelope is not None:
+        if not arguments.envelope.is_file() or arguments.envelope.is_symlink():
+            raise Refusal(f"missing or unsafe envelope: {arguments.envelope}")
+        catalog = verify_envelope(arguments.envelope.read_bytes(), read_trust_root(arguments.trust_root))
+    else:
+        catalog = load_json(arguments.catalog, "catalog")
+    if not isinstance(catalog, dict):
+        raise Refusal("catalog must be a JSON object")
+    print(check_catalog_pipeline_pins(
+        catalog, arguments.config, arguments.engine_lock, arguments.supported_models
+    ))
+
+
 def command_public_key(arguments) -> None:
     seed = load_private_key(arguments.key_env, arguments.key_file)
     public_key = openssl_public_key(find_openssl(), seed)
@@ -2254,6 +2464,8 @@ def parse_arguments(argv: list[str]):
     prepare.add_argument("--installer", type=Path, required=True)
     prepare.add_argument("--verify-remote", action="store_true")
     prepare.add_argument("--check-live", action="store_true")
+    prepare.add_argument("--allow-superseded", action="store_true",
+                         help="On edge, exit 0 with superseded=true when a newer sequence is already live")
     prepare.add_argument("--host", default="github-release")
     prepare.add_argument("--trust-root", type=Path, default=DEFAULT_TRUST_ROOT)
     prepare.add_argument("--now", help="YYYY-MM-DDTHH:MM:SSZ (tests only)")
@@ -2306,6 +2518,23 @@ def parse_arguments(argv: list[str]):
     evidence.add_argument("--catalog", type=Path, required=True)
     evidence.add_argument("--evidence", type=Path)
 
+    fetch_ev = commands.add_parser("fetch-evidence")
+    fetch_ev.add_argument("--catalog", type=Path, required=True)
+    fetch_ev.add_argument("--out", type=Path, required=True)
+
+    dl_payload = commands.add_parser("download-payload")
+    dl_payload.add_argument("--catalog", type=Path, required=True)
+    dl_payload.add_argument("--out", type=Path, required=True)
+
+    check_pins = commands.add_parser("check-pipeline-pins")
+    pins_src = check_pins.add_mutually_exclusive_group(required=True)
+    pins_src.add_argument("--catalog", type=Path)
+    pins_src.add_argument("--envelope", type=Path)
+    check_pins.add_argument("--trust-root", type=Path, default=DEFAULT_TRUST_ROOT)
+    check_pins.add_argument("--config", type=Path, default=ROOT / ".github" / "mac-release-pipeline.json")
+    check_pins.add_argument("--engine-lock", type=Path, default=SOURCE_LOCK)
+    check_pins.add_argument("--supported-models", type=Path, default=supported_models.MANIFEST)
+
     engine = commands.add_parser("check-engine")
     engine.add_argument("--catalog", type=Path, required=True)
     engine.add_argument("--allow-engine-digest", default="",
@@ -2347,6 +2576,8 @@ def parse_arguments(argv: list[str]):
     publish.add_argument("--envelope", type=Path, required=True)
     publish.add_argument("--host", required=True)
     publish.add_argument("--trust-root", type=Path, default=DEFAULT_TRUST_ROOT)
+    publish.add_argument("--allow-superseded", action="store_true",
+                         help="On edge, exit 0 with superseded=true if a strictly newer sequence is already live")
     publish.add_argument("--tombstone", action="store_true",
                          help="Publish a Schema-4 stopgap tombstone preserving a subset of valid models")
     return parser.parse_args(argv)
@@ -2357,6 +2588,9 @@ def main(argv: list[str]) -> int:
     handler = {
         "prepare": command_prepare,
         "check-evidence": command_check_evidence,
+        "fetch-evidence": command_fetch_evidence,
+        "download-payload": command_download_payload,
+        "check-pipeline-pins": command_check_pipeline_pins,
         "check-engine": command_check_engine,
         "check-mirrored": command_check_mirrored,
         "promote": command_promote,

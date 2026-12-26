@@ -8,17 +8,34 @@ name: Mac catalog sign
 #   mac-promote.yml  an rc or stable catalog re-signing a published catalog's
 #                    exact pins (gate: promotion; parked)
 #
-# Two jobs, so the catalog key and a write token never share a job:
+# Three jobs, so the catalog key and a write token never share a job, and
+# manual overrides/promotions stay behind an explicit owner approval gate:
 #
-#   sign     the catalog-release environment (main only, the owner approves
-#            each run): checks the catalog is the one the caller prepared,
-#            re-runs the caller's gate, signs with CATALOG_SIGNING_KEY and
-#            verifies the envelope against Release/trust-root.ed25519.pub. A
-#            dry run then publishes to a scratch directory and stops.
-#   publish  contents: write, no key: replaces the catalog on each host in
-#            catalog-hosts (R2, the catalog base, first; then the GitHub
-#            stopgap that released apps read) and reads each back. With r2 it
-#            runs in the publish environment, for the R2 key.
+#   override-approval  the catalog-override environment (main only, owner
+#                      approval, no secrets): runs whenever require-approval is
+#                      true (direct mac-catalog.yml dispatch or any caller other
+#                      than mac-release-pipeline.yml@refs/heads/main),
+#                      allow-engine-digest is set (lane hold / rollback), or
+#                      gate == promotion. Normal automated pipeline releases
+#                      skip this job.
+#   sign               the catalog-release environment (main only): checks the
+#                      catalog is the one the caller prepared, independently
+#                      downloads both acceptance-evidence.json and the pinned
+#                      payload zip (joining parts and checking every sha256),
+#                      cryptographically verifies BOTH Sigstore attestations
+#                      (mac-acceptance.yml and mac-image.yml on main,
+#                      --deny-self-hosted-runners), re-runs check-evidence,
+#                      check-pipeline-pins against live main (for automated
+#                      runs), check-engine, and live pkgs.omarchy.org package
+#                      pair agreement + release-tag currency (for rc/stable
+#                      evidence runs; human-approved promotion runs are exempt
+#                      because edge->rc promotions carry edge revisions), signs
+#                      with CATALOG_SIGNING_KEY and verifies the envelope
+#                      against Release/trust-root.ed25519.pub.
+#   publish            contents: write, no key: re-checks live pkgs.omarchy.org
+#                      release-tag currency for rc/stable evidence runs,
+#                      replaces the catalog on each host in catalog-hosts, and
+#                      reads each back.
 #
 # The caller uploads the artifact catalog-unsigned holding `channel`,
 # catalog-<channel>.json and its gate's inputs (evidence.json, or
@@ -56,6 +73,10 @@ on:
         description: github-release, or r2,github-release (the catalog base, then the stopgap apps read)
         type: string
         default: github-release
+      require-approval:
+        description: Require owner approval in catalog-override before signing (default true; only mac-release-pipeline sets false)
+        type: boolean
+        default: true
     secrets:
       # An environment secret of catalog-release. GitHub still needs the
       # caller to pass it (`secrets: inherit`); otherwise it resolves to empty
@@ -77,16 +98,45 @@ defaults:
     shell: bash
 
 jobs:
+  override-approval:
+    name: Approve override or promotion
+    if: >-
+      github.repository == 'omacom/omarchy-mac-installer' &&
+      github.ref == 'refs/heads/main' &&
+      (inputs.require-approval || inputs.allow-engine-digest != '' || inputs.gate == 'promotion' || github.workflow_ref != format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: catalog-override
+    permissions: {}
+    steps:
+      - name: Record approved override
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          GATE: ${{ inputs.gate }}
+          ALLOW_ENGINE_DIGEST: ${{ inputs.allow-engine-digest }}
+          REQUIRE_APPROVAL: ${{ inputs.require-approval }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          CATALOG_SHA256: ${{ inputs.catalog-sha256 }}
+        run: |
+          set -euo pipefail
+          echo "approved $GATE for $CHANNEL (require-approval=$REQUIRE_APPROVAL, workflow-ref=$WORKFLOW_REF, allow-engine-digest=${ALLOW_ENGINE_DIGEST:-none}, catalog=$CATALOG_SHA256)" | tee -a "$GITHUB_STEP_SUMMARY"
+
   sign:
     name: Sign the catalog
+    needs: override-approval
     # This repository's main only; the environment's branch rule says the
     # same, this keeps it if that rule is ever loosened.
-    if: ${{ github.repository == 'omacom/omarchy-mac-installer' && github.ref == 'refs/heads/main' }}
+    if: >-
+      !failure() && !cancelled() &&
+      github.repository == 'omacom/omarchy-mac-installer' &&
+      github.ref == 'refs/heads/main' &&
+      ((!inputs.require-approval && inputs.allow-engine-digest == '' && inputs.gate != 'promotion' && github.workflow_ref == format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository)) || needs.override-approval.result == 'success')
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     environment: catalog-release
     permissions:
       contents: read
+      attestations: read
     concurrency:
       group: mac-catalog-sign-${{ inputs.channel }}
       cancel-in-progress: false
@@ -102,11 +152,14 @@ jobs:
 
       - name: Check the catalog is the one prepared and its gate passes
         env:
+          GH_TOKEN: ${{ github.token }}
           CHANNEL: ${{ inputs.channel }}
           EXPECTED: ${{ inputs.catalog-sha256 }}
           GATE: ${{ inputs.gate }}
           SOURCE_SHA256: ${{ inputs.source-sha256 }}
           ALLOW_ENGINE_DIGEST: ${{ inputs.allow-engine-digest }}
+          REQUIRE_APPROVAL: ${{ inputs.require-approval }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
           set -euo pipefail
           inputs=$RUNNER_TEMP/catalog-inputs
@@ -118,10 +171,53 @@ jobs:
           # commands refuse others too).
           case "$GATE:$CHANNEL" in
             evidence:edge | evidence:rc | evidence:stable)
-              python3 scripts/catalog_release.py check-evidence --catalog "$catalog" --evidence "$inputs/evidence.json"
+              # Never trust caller-supplied evidence JSON or prepare's hash check
+              # alone: independently download acceptance-evidence.json AND the
+              # payload zip, cryptographically verify BOTH Sigstore attestations
+              # via `gh attestation verify --deny-self-hosted-runners`, bind the
+              # catalog to the attested evidence, verify live main's pipeline
+              # pins for automated runs, and check live package-pair agreement +
+              # release-tag currency for rc/stable.
+              python3 -I scripts/catalog_release.py fetch-evidence --catalog "$catalog" \
+                --out "$inputs/attested-evidence.json"
+              gh attestation verify "$inputs/attested-evidence.json" \
+                --repo "$GITHUB_REPOSITORY" \
+                --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/mac-acceptance.yml" \
+                --source-ref refs/heads/main \
+                --deny-self-hosted-runners
+              python3 -I scripts/catalog_release.py check-evidence --catalog "$catalog" \
+                --evidence "$inputs/attested-evidence.json"
+              trap 'rm -f "$inputs/payload.zip"' EXIT
+              python3 -I scripts/catalog_release.py download-payload --catalog "$catalog" \
+                --out "$inputs/payload.zip"
+              gh attestation verify "$inputs/payload.zip" \
+                --repo "$GITHUB_REPOSITORY" \
+                --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/mac-image.yml" \
+                --source-ref refs/heads/main \
+                --deny-self-hosted-runners
+              rm -f "$inputs/payload.zip"
+              if [[ $REQUIRE_APPROVAL != true && -z $ALLOW_ENGINE_DIGEST && $WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/mac-release-pipeline.yml@refs/heads/main" ]]; then
+                mkdir -p "$RUNNER_TEMP/main-pins"
+                main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)
+                gh api "repos/$GITHUB_REPOSITORY/contents/.github/mac-release-pipeline.json?ref=$main_sha" \
+                  -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins/mac-release-pipeline.json"
+                gh api "repos/$GITHUB_REPOSITORY/contents/Engine/source-lock.json?ref=$main_sha" \
+                  -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins/source-lock.json"
+                gh api "repos/$GITHUB_REPOSITORY/contents/scripts/supported-models.json?ref=$main_sha" \
+                  -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins/supported-models.json"
+                python3 -I scripts/catalog_release.py check-pipeline-pins \
+                  --catalog "$catalog" \
+                  --config "$RUNNER_TEMP/main-pins/mac-release-pipeline.json" \
+                  --engine-lock "$RUNNER_TEMP/main-pins/source-lock.json" \
+                  --supported-models "$RUNNER_TEMP/main-pins/supported-models.json"
+              fi
+              if [[ $CHANNEL == rc || $CHANNEL == stable ]]; then
+                python3 -I scripts/reconcile_releases.py verify-catalog-current \
+                  --channel "$CHANNEL" --catalog "$catalog" --host github-release
+              fi
               ;;
             promotion:rc | promotion:stable)
-              python3 scripts/catalog_release.py check-promotion --channel "$CHANNEL" \
+              python3 -I scripts/catalog_release.py check-promotion --channel "$CHANNEL" \
                 --source-channel "$(<"$inputs/source-channel")" --catalog "$catalog" \
                 --source "$inputs/source.signed.json" --source-sha256 "$SOURCE_SHA256"
               ;;
@@ -182,6 +278,7 @@ jobs:
         with:
           name: catalog-dry-run-log
           path: ${{ runner.temp }}/catalog-inputs/sign.log
+          overwrite: true
           retention-days: 14
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -190,12 +287,16 @@ jobs:
           name: catalog-signed
           path: ${{ runner.temp }}/catalog-signed/
           if-no-files-found: error
+          overwrite: true
           retention-days: 90
 
   publish:
     name: Publish the catalog
     needs: sign
-    if: ${{ success() && needs.sign.result == 'success' && !inputs.dry-run }}
+    # Use !cancelled() instead of success(): GitHub Actions' success() returns
+    # false whenever any transitive ancestor (override-approval on automated
+    # pipeline runs) was skipped.
+    if: ${{ !cancelled() && needs.sign.result == 'success' && !inputs.dry-run }}
     runs-on: ubuntu-24.04
     # Two hosts' readbacks, each at worst about 10 minutes.
     timeout-minutes: 25
@@ -220,8 +321,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CHANNEL: ${{ inputs.channel }}
+          GATE: ${{ inputs.gate }}
           EXPECTED: ${{ inputs.catalog-sha256 }}
           HOSTS: ${{ inputs.catalog-hosts }}
+          REQUIRE_APPROVAL: ${{ inputs.require-approval }}
+          ALLOW_ENGINE_DIGEST: ${{ inputs.allow-engine-digest }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
           R2_ENDPOINT: ${{ contains(inputs.catalog-hosts, 'r2') && secrets.R2_ENDPOINT || '' }}
           R2_ACCESS_KEY_ID: ${{ contains(inputs.catalog-hosts, 'r2') && secrets.R2_ACCESS_KEY_ID || '' }}
           R2_SECRET_ACCESS_KEY: ${{ contains(inputs.catalog-hosts, 'r2') && secrets.R2_SECRET_ACCESS_KEY || '' }}
@@ -234,8 +339,29 @@ jobs:
           esac
           envelope=$RUNNER_TEMP/catalog-signed/catalog-$CHANNEL.signed.json
           python3 scripts/catalog_release.py verify-envelope --envelope "$envelope" --expect-sha256 "$EXPECTED"
+          if [[ $GATE == evidence && $REQUIRE_APPROVAL != true && -z $ALLOW_ENGINE_DIGEST && $WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/mac-release-pipeline.yml@refs/heads/main" ]]; then
+            mkdir -p "$RUNNER_TEMP/main-pins-publish"
+            main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)
+            gh api "repos/$GITHUB_REPOSITORY/contents/.github/mac-release-pipeline.json?ref=$main_sha" \
+              -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins-publish/mac-release-pipeline.json"
+            gh api "repos/$GITHUB_REPOSITORY/contents/Engine/source-lock.json?ref=$main_sha" \
+              -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins-publish/source-lock.json"
+            gh api "repos/$GITHUB_REPOSITORY/contents/scripts/supported-models.json?ref=$main_sha" \
+              -H "Accept: application/vnd.github.raw" >"$RUNNER_TEMP/main-pins-publish/supported-models.json"
+            python3 -I scripts/catalog_release.py check-pipeline-pins \
+              --envelope "$envelope" \
+              --config "$RUNNER_TEMP/main-pins-publish/mac-release-pipeline.json" \
+              --engine-lock "$RUNNER_TEMP/main-pins-publish/source-lock.json" \
+              --supported-models "$RUNNER_TEMP/main-pins-publish/supported-models.json"
+          fi
+          if [[ $GATE == evidence && ($CHANNEL == rc || $CHANNEL == stable) ]]; then
+            python3 -I scripts/reconcile_releases.py verify-catalog-current \
+              --channel "$CHANNEL" --envelope "$envelope" --host github-release
+          fi
+          extra=()
+          [[ $CHANNEL != edge ]] || extra=(--allow-superseded)
           python3 scripts/catalog_release.py publish --channel "$CHANNEL" --envelope "$envelope" \
-            --host "$HOSTS" | tee "$RUNNER_TEMP/publish.log"
+            --host "$HOSTS" "${extra[@]}" | tee "$RUNNER_TEMP/publish.log"
           {
             echo '### Published'
             echo '```'

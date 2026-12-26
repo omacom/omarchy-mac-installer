@@ -1167,6 +1167,10 @@
       fsyncFileOverride: (@Sendable (Int32) -> Int32)? = nil,
       rollbackFsyncDirOverride: (@Sendable (Int32) -> Int32)? = nil,
       neoWarningsToEmit: [String] = [],
+      audioTuningOverride: NativeAudioTuningInputs.PreparedAudioTuning? = nil,
+      displayCalibrationOverride: NativeDisplayCalibrationInputs.PreparedDisplayCalibration? =
+        nil,
+      ispANEOverride: NativeISPANEInputs.PreparedISPANE? = nil,
       repairManifestURL: URL? = nil
     ) throws -> Scenario {
       let workDir = FileManager.default.temporaryDirectory
@@ -1428,6 +1432,30 @@
               )
             ]
           )
+        },
+        prepareAudioTuning: { _ in
+          audioTuningOverride
+            ?? NativeAudioTuningInputs.PreparedAudioTuning(
+              build: nil,
+              files: [],
+              skippedReason: "test fixture"
+            )
+        },
+        prepareDisplayCalibration: { _, _, _ in
+          displayCalibrationOverride
+            ?? NativeDisplayCalibrationInputs.PreparedDisplayCalibration(
+              build: nil,
+              files: [],
+              skippedReason: nil
+            )
+        },
+        prepareISPANE: { _, _, _ in
+          ispANEOverride
+            ?? NativeISPANEInputs.PreparedISPANE(
+              build: nil,
+              file: nil,
+              skippedReason: nil
+            )
         },
         firmwareInputReaderFactory: { _ in MockFirmwareReader() },
         offlineFirmwareParser: offlineParserOverride ?? MockOfflineFirmwareParser(),
@@ -3966,6 +3994,9 @@
         prepareNeo25G83Radio: helperScenario.dependencies.prepareNeo25G83Radio,
         prepareNeo26B123Radio: helperScenario.dependencies.prepareNeo26B123Radio,
         prepareStubWiFi: helperScenario.dependencies.prepareStubWiFi,
+        prepareAudioTuning: helperScenario.dependencies.prepareAudioTuning,
+        prepareDisplayCalibration: helperScenario.dependencies.prepareDisplayCalibration,
+        prepareISPANE: helperScenario.dependencies.prepareISPANE,
         firmwareInputReaderFactory: helperScenario.dependencies.firmwareInputReaderFactory,
         offlineFirmwareParser: helperScenario.dependencies.offlineFirmwareParser,
         rawDeviceOpener: helperScenario.dependencies.rawDeviceOpener,
@@ -4032,6 +4063,123 @@
         }
       }
       XCTAssertEqual(helperScenario.blesser.callCount, 3)
+    }
+
+    func testExecutorRecordsAudioTuningProvenanceAndNonBlockingSkipWarning() async throws {
+      // 1. Collected audio tuning records source + count in the Stage 1 journal.
+      let collected = NativeAudioTuningInputs.PreparedAudioTuning(
+        build: "26B123",
+        files: [
+          LiveCapturedFileSource(
+            relativePath: "manifest.json",
+            data: Data("{\"schema\":2}".utf8)
+          ),
+          LiveCapturedFileSource(
+            relativePath: "lsm2-mask-lattice.bin",
+            data: Data(repeating: 0x01, count: NativeLSM2Lattice.size)
+          ),
+        ],
+        skippedReason: nil
+      )
+      let okScenario = try buildScenario(audioTuningOverride: collected)
+      defer { try? FileManager.default.removeItem(at: okScenario.workDir) }
+      _ = try await okScenario.executor.execute(
+        okScenario.package, authorization: okScenario.authorization, operation: .install)
+      let okJournal = try NativeStage1ExecutionJournal(
+        workingDirectory: okScenario.workDir, bindingDigest: okScenario.package.bindingDigest)
+      let okPerfText = try String(contentsOf: okJournal.performanceLogURL, encoding: .utf8)
+      XCTAssertTrue(
+        okPerfText.contains("\"phase\":\"audio_tuning_firmware\""),
+        "missing phase in performance log"
+      )
+      XCTAssertTrue(
+        okPerfText.contains("\"audio_tuning_source\":\"ipsw:26B123\""),
+        "missing provenance in performance log"
+      )
+      XCTAssertTrue(
+        okPerfText.contains("\"audio_tuning_files\":\"2\""),
+        "missing file count in performance log"
+      )
+
+      // 2. Skipped audio tuning does not block install and records a visible warning.
+      let skipped = NativeAudioTuningInputs.PreparedAudioTuning(
+        build: nil,
+        files: [],
+        skippedReason: "this Mac's device tree reported no audio acoustic-id"
+      )
+      let skipScenario = try buildScenario(audioTuningOverride: skipped)
+      defer { try? FileManager.default.removeItem(at: skipScenario.workDir) }
+      _ = try await skipScenario.executor.execute(
+        skipScenario.package, authorization: skipScenario.authorization, operation: .install)
+      let skipJournal = try NativeStage1ExecutionJournal(
+        workingDirectory: skipScenario.workDir, bindingDigest: skipScenario.package.bindingDigest)
+      let skipPerfText = try String(contentsOf: skipJournal.performanceLogURL, encoding: .utf8)
+      XCTAssertTrue(
+        skipPerfText.contains("\"warning_code\":\"speaker_tuning_skipped\""),
+        "missing warning code in performance log"
+      )
+      XCTAssertTrue(
+        skipPerfText.contains("no audio acoustic-id"),
+        "missing skip reason in performance log"
+      )
+      let skipInstallerLogURL = skipScenario.disk.espMountURL.appendingPathComponent(
+        "asahi/installer.log")
+      let skipInstallerLog = try String(contentsOf: skipInstallerLogURL, encoding: .utf8)
+      XCTAssertTrue(
+        skipInstallerLog.contains("no audio acoustic-id"),
+        "missing skip warning in asahi/installer.log"
+      )
+    }
+
+    func testExecutorRecordsDisplayCalibrationAndISPANETelemetryAndSkipWarnings() async throws {
+      let lcda = Data("LCDA".utf8) + Data(repeating: 0x02, count: 16)
+      let okDisplay = NativeDisplayCalibrationInputs.PreparedDisplayCalibration(
+        build: "26B123",
+        files: [LiveCapturedFileSource(relativePath: "238-od.bin", data: lcda)],
+        skippedReason: nil
+      )
+      let okISP = NativeISPANEInputs.PreparedISPANE(
+        build: "26B123",
+        file: LiveCapturedFileSource(relativePath: "ispane.afpp", data: Data("AFPP".utf8)),
+        skippedReason: nil
+      )
+      let okScenario = try buildScenario(
+        displayCalibrationOverride: okDisplay,
+        ispANEOverride: okISP
+      )
+      defer { try? FileManager.default.removeItem(at: okScenario.workDir) }
+      _ = try await okScenario.executor.execute(
+        okScenario.package, authorization: okScenario.authorization, operation: .install)
+      let okJournal = try NativeStage1ExecutionJournal(
+        workingDirectory: okScenario.workDir, bindingDigest: okScenario.package.bindingDigest)
+      let okPerf = try String(contentsOf: okJournal.performanceLogURL, encoding: .utf8)
+      XCTAssertTrue(okPerf.contains("\"phase\":\"display_calibration_firmware\""))
+      XCTAssertTrue(okPerf.contains("\"display_calibration_source\":\"ipsw:26B123\""))
+      XCTAssertTrue(okPerf.contains("\"phase\":\"isp_ane_firmware\""))
+      XCTAssertTrue(okPerf.contains("\"isp_ane_source\":\"ipsw:26B123\""))
+
+      let skipScenario = try buildScenario(
+        displayCalibrationOverride: NativeDisplayCalibrationInputs.PreparedDisplayCalibration(
+          build: nil, files: [], skippedReason: "display range fetch failed"
+        ),
+        ispANEOverride: NativeISPANEInputs.PreparedISPANE(
+          build: nil, file: nil, skippedReason: "isp range fetch failed"
+        )
+      )
+      defer { try? FileManager.default.removeItem(at: skipScenario.workDir) }
+      _ = try await skipScenario.executor.execute(
+        skipScenario.package, authorization: skipScenario.authorization, operation: .install)
+      let skipJournal = try NativeStage1ExecutionJournal(
+        workingDirectory: skipScenario.workDir, bindingDigest: skipScenario.package.bindingDigest)
+      let skipPerf = try String(contentsOf: skipJournal.performanceLogURL, encoding: .utf8)
+      XCTAssertTrue(skipPerf.contains("\"warning_code\":\"display_calibration_skipped\""))
+      XCTAssertTrue(skipPerf.contains("\"warning_code\":\"isp_ane_skipped\""))
+      let skipLog = try String(
+        contentsOf: skipScenario.disk.espMountURL.appendingPathComponent("asahi/installer.log"),
+        encoding: .utf8
+      )
+      XCTAssertTrue(skipLog.contains("display range fetch failed"))
+      XCTAssertTrue(skipLog.contains("isp range fetch failed"))
     }
   }
 #endif

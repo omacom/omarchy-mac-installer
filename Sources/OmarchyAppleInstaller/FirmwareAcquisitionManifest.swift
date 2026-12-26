@@ -255,6 +255,10 @@
     public let trustObject: FirmwareCapturedFile?
     public let trustObjectCurrent: FirmwareCapturedFile?
     public let hmcaRecords: [FirmwareCapturedFile]
+    public let bwclRecord: FirmwareCapturedFile?
+    public let adclRecord: FirmwareCapturedFile?
+    public let dcfgRecord: FirmwareCapturedFile?
+    public let gpcdRecord: FirmwareCapturedFile?
 
     enum CodingKeys: String, CaseIterable, CodingKey {
       case mesaCalibrationRecord = "mesa_calibration_record"
@@ -262,6 +266,10 @@
       case trustObject = "trust_object"
       case trustObjectCurrent = "trust_object_current"
       case hmcaRecords = "hmca_records"
+      case bwclRecord = "bwcl_record"
+      case adclRecord = "adcl_record"
+      case dcfgRecord = "dcfg_record"
+      case gpcdRecord = "gpcd_record"
     }
 
     public init(
@@ -269,13 +277,21 @@
       sealRecord: FirmwareCapturedFile? = nil,
       trustObject: FirmwareCapturedFile? = nil,
       trustObjectCurrent: FirmwareCapturedFile? = nil,
-      hmcaRecords: [FirmwareCapturedFile] = []
+      hmcaRecords: [FirmwareCapturedFile] = [],
+      bwclRecord: FirmwareCapturedFile? = nil,
+      adclRecord: FirmwareCapturedFile? = nil,
+      dcfgRecord: FirmwareCapturedFile? = nil,
+      gpcdRecord: FirmwareCapturedFile? = nil
     ) {
       self.mesaCalibrationRecord = mesaCalibrationRecord
       self.sealRecord = sealRecord
       self.trustObject = trustObject
       self.trustObjectCurrent = trustObjectCurrent
       self.hmcaRecords = hmcaRecords
+      self.bwclRecord = bwclRecord
+      self.adclRecord = adclRecord
+      self.dcfgRecord = dcfgRecord
+      self.gpcdRecord = gpcdRecord
     }
 
     public init(from decoder: any Decoder) throws {
@@ -310,6 +326,43 @@
         context: "isc_factory"
       )
       hmcaRecords = try container.decode([FirmwareCapturedFile].self, forKey: .hmcaRecords)
+      bwclRecord = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .bwclRecord,
+        context: "isc_factory"
+      )
+      adclRecord = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .adclRecord,
+        context: "isc_factory"
+      )
+      dcfgRecord = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .dcfgRecord,
+        context: "isc_factory"
+      )
+      gpcdRecord = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .gpcdRecord,
+        context: "isc_factory"
+      )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encodeIfPresent(mesaCalibrationRecord, forKey: .mesaCalibrationRecord)
+      try container.encodeIfPresent(sealRecord, forKey: .sealRecord)
+      try container.encodeIfPresent(trustObject, forKey: .trustObject)
+      try container.encodeIfPresent(trustObjectCurrent, forKey: .trustObjectCurrent)
+      try container.encode(hmcaRecords, forKey: .hmcaRecords)
+      try container.encodeIfPresent(bwclRecord, forKey: .bwclRecord)
+      try container.encodeIfPresent(adclRecord, forKey: .adclRecord)
+      try container.encodeIfPresent(dcfgRecord, forKey: .dcfgRecord)
+      try container.encodeIfPresent(gpcdRecord, forKey: .gpcdRecord)
     }
 
     public var allFiles: [FirmwareCapturedFile] {
@@ -319,6 +372,10 @@
       if let trustObject { list.append(trustObject) }
       if let trustObjectCurrent { list.append(trustObjectCurrent) }
       list.append(contentsOf: hmcaRecords)
+      if let bwclRecord { list.append(bwclRecord) }
+      if let adclRecord { list.append(adclRecord) }
+      if let dcfgRecord { list.append(dcfgRecord) }
+      if let gpcdRecord { list.append(gpcdRecord) }
       return list
     }
   }
@@ -518,21 +575,45 @@
     public let fudFirmwareFiles: [FirmwareCapturedFile]
     public let kernelcache: FirmwareCapturedFile?
     public let pinnedRadio25G83Files: [FirmwareCapturedFile]
+    public let audioTuningFiles: [FirmwareCapturedFile]
+    public let displayCalibrationFiles: [FirmwareCapturedFile]
+    public let displayVendorCalibration: FirmwareCapturedFile?
+    public let ispANEFile: FirmwareCapturedFile?
+    public let centauriFiles: [FirmwareCapturedFile]
+    public let touchscreenFirmware: FirmwareCapturedFile?
 
     enum CodingKeys: String, CaseIterable, CodingKey {
       case fudFirmwareFiles = "fud_firmware_files"
       case kernelcache = "kernelcache"
       case pinnedRadio25G83Files = "pinned_radio_25g83_files"
+      case audioTuningFiles = "audio_tuning_files"
+      case displayCalibrationFiles = "display_calibration_files"
+      case displayVendorCalibration = "display_vendor_calibration"
+      case ispANEFile = "isp_ane_file"
+      case centauriFiles = "centauri_files"
+      case touchscreenFirmware = "touchscreen_firmware"
     }
 
     public init(
       fudFirmwareFiles: [FirmwareCapturedFile] = [],
       kernelcache: FirmwareCapturedFile? = nil,
-      pinnedRadio25G83Files: [FirmwareCapturedFile] = []
+      pinnedRadio25G83Files: [FirmwareCapturedFile] = [],
+      audioTuningFiles: [FirmwareCapturedFile] = [],
+      displayCalibrationFiles: [FirmwareCapturedFile] = [],
+      displayVendorCalibration: FirmwareCapturedFile? = nil,
+      ispANEFile: FirmwareCapturedFile? = nil,
+      centauriFiles: [FirmwareCapturedFile] = [],
+      touchscreenFirmware: FirmwareCapturedFile? = nil
     ) {
       self.fudFirmwareFiles = fudFirmwareFiles
       self.kernelcache = kernelcache
       self.pinnedRadio25G83Files = pinnedRadio25G83Files
+      self.audioTuningFiles = audioTuningFiles
+      self.displayCalibrationFiles = displayCalibrationFiles
+      self.displayVendorCalibration = displayVendorCalibration
+      self.ispANEFile = ispANEFile
+      self.centauriFiles = centauriFiles
+      self.touchscreenFirmware = touchscreenFirmware
     }
 
     public init(from decoder: any Decoder) throws {
@@ -556,12 +637,76 @@
         [FirmwareCapturedFile].self,
         forKey: .pinnedRadio25G83Files
       )
+      audioTuningFiles =
+        try StrictJSONKeyValidator.decodeOptionalNoNull(
+          [FirmwareCapturedFile].self,
+          from: container,
+          forKey: .audioTuningFiles,
+          context: "ipsw_inputs"
+        ) ?? []
+      displayCalibrationFiles =
+        try StrictJSONKeyValidator.decodeOptionalNoNull(
+          [FirmwareCapturedFile].self,
+          from: container,
+          forKey: .displayCalibrationFiles,
+          context: "ipsw_inputs"
+        ) ?? []
+      displayVendorCalibration = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .displayVendorCalibration,
+        context: "ipsw_inputs"
+      )
+      ispANEFile = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .ispANEFile,
+        context: "ipsw_inputs"
+      )
+      centauriFiles =
+        try StrictJSONKeyValidator.decodeOptionalNoNull(
+          [FirmwareCapturedFile].self,
+          from: container,
+          forKey: .centauriFiles,
+          context: "ipsw_inputs"
+        ) ?? []
+      touchscreenFirmware = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .touchscreenFirmware,
+        context: "ipsw_inputs"
+      )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(fudFirmwareFiles, forKey: .fudFirmwareFiles)
+      try container.encodeIfPresent(kernelcache, forKey: .kernelcache)
+      try container.encode(pinnedRadio25G83Files, forKey: .pinnedRadio25G83Files)
+      if !audioTuningFiles.isEmpty {
+        try container.encode(audioTuningFiles, forKey: .audioTuningFiles)
+      }
+      if !displayCalibrationFiles.isEmpty {
+        try container.encode(displayCalibrationFiles, forKey: .displayCalibrationFiles)
+      }
+      try container.encodeIfPresent(displayVendorCalibration, forKey: .displayVendorCalibration)
+      try container.encodeIfPresent(ispANEFile, forKey: .ispANEFile)
+      if !centauriFiles.isEmpty {
+        try container.encode(centauriFiles, forKey: .centauriFiles)
+      }
+      try container.encodeIfPresent(touchscreenFirmware, forKey: .touchscreenFirmware)
     }
 
     public var allFiles: [FirmwareCapturedFile] {
       var list = fudFirmwareFiles
       if let kernelcache { list.append(kernelcache) }
       list.append(contentsOf: pinnedRadio25G83Files)
+      list.append(contentsOf: audioTuningFiles)
+      list.append(contentsOf: displayCalibrationFiles)
+      if let displayVendorCalibration { list.append(displayVendorCalibration) }
+      if let ispANEFile { list.append(ispANEFile) }
+      list.append(contentsOf: centauriFiles)
+      if let touchscreenFirmware { list.append(touchscreenFirmware) }
       return list
     }
   }
@@ -1122,6 +1267,30 @@
         )
       }
 
+      let wave2FactorySpecs: [(FirmwareCapturedFile?, String, String)] = [
+        (iscFactory.bwclRecord, "BWCl-", "isc_factory.bwcl_record"),
+        (iscFactory.adclRecord, "ADCL-", "isc_factory.adcl_record"),
+        (iscFactory.dcfgRecord, "dCfg-", "isc_factory.dcfg_record"),
+        (iscFactory.gpcdRecord, "GpCD-", "isc_factory.gpcd_record"),
+      ]
+      for (entry, prefix, sectionName) in wave2FactorySpecs {
+        guard let file = entry else { continue }
+        let base = Self.basename(of: file.relativePath)
+        guard file.relativePath == "isc_factory/factory/\(base)",
+          Self.isAllowlistedWave2FactoryName(base, prefix: prefix)
+        else {
+          throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+            section: sectionName,
+            path: file.relativePath
+          )
+        }
+        try record(
+          file,
+          expectedCategory: .iscFactory,
+          maxFileBytes: UInt64(DisplayCalibrationFirmware.maximumRecordBytes)
+        )
+      }
+
       // 2. ioregSnapshots
       for plist in [
         ioregSnapshots.chosenPlist,
@@ -1325,6 +1494,146 @@
           )
         }
         try record(file, expectedCategory: .ipswInput)
+      }
+
+      if !ipswInputs.audioTuningFiles.isEmpty {
+        guard ipswInputs.audioTuningFiles.count <= NativeAudioTuningInputs.maximumFiles else {
+          throw FirmwareAcquisitionManifestError.fileCountExceeded(
+            count: ipswInputs.audioTuningFiles.count,
+            limit: NativeAudioTuningInputs.maximumFiles
+          )
+        }
+        var audioBytes: UInt64 = 0
+        var audioPaths = Set<String>()
+        for file in ipswInputs.audioTuningFiles {
+          guard Self.isAllowlistedAudioTuningRelativePath(file.relativePath) else {
+            throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+              section: "ipsw_inputs.audio_tuning_files",
+              path: file.relativePath
+            )
+          }
+          let (sum, overflow) = audioBytes.addingReportingOverflow(file.sizeBytes)
+          if overflow || sum > UInt64(NativeAudioTuningInputs.maximumBytes) {
+            throw FirmwareAcquisitionManifestError.categoryByteLimitExceeded(
+              category: .ipswInput,
+              bytes: overflow ? UInt64.max : sum,
+              limit: UInt64(NativeAudioTuningInputs.maximumBytes)
+            )
+          }
+          audioBytes = sum
+          audioPaths.insert(file.relativePath)
+          try record(file, expectedCategory: .ipswInput)
+        }
+        let requiredAudio: Set<String> = [
+          "ipsw_inputs/audio_tuning/\(NativeAudioTuningInputs.manifestName)",
+          "ipsw_inputs/audio_tuning/\(NativeLSM2Lattice.bundleName)",
+          "ipsw_inputs/audio_tuning/\(NativeAudioTuningInputs.databaseName)",
+        ]
+        guard requiredAudio.isSubset(of: audioPaths),
+          audioPaths.contains(where: {
+            $0.hasPrefix("ipsw_inputs/audio_tuning/Config/AID") && $0.hasSuffix(".plist")
+          })
+        else {
+          throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+            section: "ipsw_inputs.audio_tuning_files",
+            path: requiredAudio.subtracting(audioPaths).sorted().first ?? "Config/AID*.plist"
+          )
+        }
+      }
+
+      if !ipswInputs.displayCalibrationFiles.isEmpty {
+        guard
+          ipswInputs.displayCalibrationFiles.count <= NativeDisplayCalibrationInputs.maximumFiles
+        else {
+          throw FirmwareAcquisitionManifestError.fileCountExceeded(
+            count: ipswInputs.displayCalibrationFiles.count,
+            limit: NativeDisplayCalibrationInputs.maximumFiles
+          )
+        }
+        var displayBytes: UInt64 = 0
+        for file in ipswInputs.displayCalibrationFiles {
+          guard Self.isAllowlistedDisplayCalibrationRelativePath(file.relativePath) else {
+            throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+              section: "ipsw_inputs.display_calibration_files",
+              path: file.relativePath
+            )
+          }
+          let (sum, overflow) = displayBytes.addingReportingOverflow(file.sizeBytes)
+          if overflow || sum > UInt64(NativeDisplayCalibrationInputs.maximumTotalBytes) {
+            throw FirmwareAcquisitionManifestError.categoryByteLimitExceeded(
+              category: .ipswInput,
+              bytes: overflow ? UInt64.max : sum,
+              limit: UInt64(NativeDisplayCalibrationInputs.maximumTotalBytes)
+            )
+          }
+          displayBytes = sum
+          try record(
+            file,
+            expectedCategory: .ipswInput,
+            maxFileBytes: UInt64(DisplayCalibrationFirmware.maximumRecordBytes)
+          )
+        }
+      }
+
+      if let dven = ipswInputs.displayVendorCalibration {
+        guard dven.relativePath == "ipsw_inputs/display_calibration/dven.im4p" else {
+          throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+            section: "ipsw_inputs.display_vendor_calibration",
+            path: dven.relativePath
+          )
+        }
+        try record(
+          dven,
+          expectedCategory: .ipswInput,
+          maxFileBytes: UInt64(DisplayCalibrationFirmware.maximumRecordBytes)
+        )
+      }
+
+      if let ispANE = ipswInputs.ispANEFile {
+        guard ispANE.relativePath == "ipsw_inputs/isp_ane/ispane.afpp" else {
+          throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+            section: "ipsw_inputs.isp_ane_file",
+            path: ispANE.relativePath
+          )
+        }
+        try record(
+          ispANE,
+          expectedCategory: .ipswInput,
+          maxFileBytes: UInt64(NativeISPANEInputs.maximumBytes)
+        )
+      }
+
+      if !ipswInputs.centauriFiles.isEmpty {
+        let expectedTicket = "ipsw_inputs/centauri/centauri.\(host.deviceClass).im4m"
+        let expectedSet: Set<String> = ["ipsw_inputs/centauri/ftab.bin", expectedTicket]
+        let actualSet = Set(ipswInputs.centauriFiles.map(\.relativePath))
+        guard ipswInputs.centauriFiles.count == 2, actualSet == expectedSet else {
+          throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+            section: "ipsw_inputs.centauri_files",
+            path: ipswInputs.centauriFiles.first?.relativePath ?? "centauri_files"
+          )
+        }
+        for file in ipswInputs.centauriFiles {
+          let limit =
+            file.relativePath == expectedTicket
+            ? UInt64(CentauriFirmware.maximumTicketBytes)
+            : UInt64(CentauriFirmware.maximumBytes)
+          try record(file, expectedCategory: .ipswInput, maxFileBytes: limit)
+        }
+      }
+
+      if let touch = ipswInputs.touchscreenFirmware {
+        guard touch.relativePath == "ipsw_inputs/touchscreen/touch_asic_fw.im4p" else {
+          throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+            section: "ipsw_inputs.touchscreen_firmware",
+            path: touch.relativePath
+          )
+        }
+        try record(
+          touch,
+          expectedCategory: .ipswInput,
+          maxFileBytes: 64 << 20
+        )
       }
 
       // 5. installedSystemWiFi
@@ -2035,6 +2344,70 @@
         return false
       }
       return true
+    }
+
+    public var hasWave2SwiftOnlySections: Bool {
+      !ipswInputs.audioTuningFiles.isEmpty
+        || !ipswInputs.displayCalibrationFiles.isEmpty
+        || ipswInputs.displayVendorCalibration != nil
+        || ipswInputs.ispANEFile != nil
+        || !ipswInputs.centauriFiles.isEmpty
+        || ipswInputs.touchscreenFirmware != nil
+        || iscFactory.bwclRecord != nil
+        || iscFactory.adclRecord != nil
+        || iscFactory.dcfgRecord != nil
+        || iscFactory.gpcdRecord != nil
+    }
+
+    public static func isAllowlistedWave2FactoryName(_ name: String, prefix: String) -> Bool {
+      guard name.hasPrefix(prefix),
+        !name.hasSuffix("-current"),
+        !name.hasPrefix("."),
+        name.count > prefix.count,
+        name.count <= 128,
+        !isForbiddenKeyPath(name)
+      else {
+        return false
+      }
+      return isSafeFilenameCharacters(name)
+    }
+
+    public static func isAllowlistedDisplayCalibrationRelativePath(_ relativePath: String) -> Bool {
+      let prefix = "ipsw_inputs/display_calibration/"
+      guard relativePath.hasPrefix(prefix),
+        (try? validateRelativeBundlePath(
+          relativePath,
+          requiredPrefix: FirmwareCaptureCategory.ipswInput.directoryPrefix
+        )) != nil,
+        !isForbiddenKeyPath(relativePath)
+      else {
+        return false
+      }
+      let subpath = String(relativePath.dropFirst(prefix.count))
+      return NativeDisplayCalibrationInputs.isAllowedFileName(subpath)
+    }
+
+    public static func isAllowlistedCentauriRelativePath(
+      _ relativePath: String,
+      deviceClass: String
+    ) -> Bool {
+      relativePath == "ipsw_inputs/centauri/ftab.bin"
+        || relativePath == "ipsw_inputs/centauri/centauri.\(deviceClass).im4m"
+    }
+
+    public static func isAllowlistedAudioTuningRelativePath(_ relativePath: String) -> Bool {
+      let prefix = "ipsw_inputs/audio_tuning/"
+      guard relativePath.hasPrefix(prefix),
+        (try? validateRelativeBundlePath(
+          relativePath,
+          requiredPrefix: FirmwareCaptureCategory.ipswInput.directoryPrefix
+        )) != nil,
+        !isForbiddenKeyPath(relativePath)
+      else {
+        return false
+      }
+      let subpath = String(relativePath.dropFirst(prefix.count))
+      return NativeAudioTuningInputs.admittedBundlePath(subpath)
     }
 
     public static func isLowercaseSHA256Hex(_ value: String) -> Bool {

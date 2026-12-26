@@ -2033,7 +2033,12 @@
         }
       }
 
-      if host.deviceClass != "j700ap" {
+      let machine =
+        host.deviceClass.hasSuffix("ap") ? String(host.deviceClass.dropLast(2)) : host.deviceClass
+      let hasCentauriOutput =
+        !bundle.manifest.ipswInputs.centauriFiles.isEmpty
+        && names.contains(CentauriFirmware.firmwareName(machine: machine))
+      if host.deviceClass != "j700ap" && !hasCentauriOutput {
         guard bundle.manifest.ioregSnapshots.wlanPlist != nil else {
           throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
             peripheral: required.contains(.bluetooth) && !required.contains(.wifi)
@@ -2042,7 +2047,7 @@
           )
         }
       }
-      if required.contains(.wifi) && host.deviceClass != "j700ap" {
+      if required.contains(.wifi) && host.deviceClass != "j700ap" && !hasCentauriOutput {
         let hasWiFi = names.contains { $0.hasPrefix("brcm/brcmfmac") && $0.hasSuffix(".bin") }
         if !hasWiFi {
           throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
@@ -2051,7 +2056,7 @@
           )
         }
       }
-      if required.contains(.bluetooth) && host.deviceClass != "j700ap" {
+      if required.contains(.bluetooth) && host.deviceClass != "j700ap" && !hasCentauriOutput {
         let hasBT = names.contains { $0.hasPrefix("brcm/brcmbt") && $0.hasSuffix(".bin") }
         if !hasBT {
           throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
@@ -2299,6 +2304,14 @@
           pinned25G83RadioPins: pinned25G83RadioPins
         )
       defer { Darwin.close(bundleRootFD) }
+
+      if revalidatedBundle.manifest.hasWave2SwiftOnlySections {
+        throw OfflineFirmwareParserError.invalidPythonConfiguration(
+          "Wave 2 peripheral firmware sections require SwiftOfflineFirmwareParserAdapter "
+            + "(Engine/overlay/src/omarchy_offline_firmware_worker.py is hash-locked in "
+            + "Engine/source-lock.json)"
+        )
+      }
 
       // 2. Validate python executable and module search paths.
       guard pythonExecutableURL.isFileURL,
