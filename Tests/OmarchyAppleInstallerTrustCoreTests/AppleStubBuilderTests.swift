@@ -809,6 +809,182 @@
       }
     }
 
+    func testValidateAndClassifyContainerRolesAllowsSingleUngroupedUpdateAndRejectsInvalid() throws
+    {
+      let withSingleUpdate = [
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s1", uuid: "U1", name: "Omarchy - Data", roles: ["Data"]),
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s2", uuid: "U2", name: "Omarchy", roles: ["System"]),
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s3", uuid: "U3", name: "Preboot", roles: ["Preboot"]),
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s4", uuid: "U4", name: "Recovery", roles: ["Recovery"]),
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s5", uuid: "U5", name: "Update", roles: ["Update"]),
+      ]
+      let classified = try AppleStubBuilder.validateAndClassifyContainerRoles(withSingleUpdate)
+      XCTAssertEqual(classified.update?.deviceIdentifier, "disk4s5")
+
+      // Empty role strings are dropped consistently (`[""]` -> unroled,
+      // `["", "Update"]` -> Update).
+      let withEmptyRoleStrings = [
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s5", uuid: "U5", name: "Update", roles: ["", "Update"]),
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s1", uuid: "U1", name: "Omarchy", roles: [""]),
+      ]
+      let classifiedEmptyStrings = try AppleStubBuilder.validateAndClassifyContainerRoles(
+        withEmptyRoleStrings
+      )
+      XCTAssertEqual(classifiedEmptyStrings.update?.deviceIdentifier, "disk4s5")
+      XCTAssertEqual(classifiedEmptyStrings.unroled.map(\.deviceIdentifier), ["disk4s1"])
+
+      let twoUpdates =
+        withSingleUpdate + [
+          APFSContainerVolumeRecord(
+            deviceIdentifier: "disk4s6", uuid: "U6", name: "Update 2", roles: ["Update"])
+        ]
+      XCTAssertThrowsError(try AppleStubBuilder.validateAndClassifyContainerRoles(twoUpdates)) {
+        error in
+        XCTAssertEqual(
+          error as? AppleStubBuilderError,
+          .duplicateAPFSVolumeRole(role: "Update", volumes: ["disk4s5", "disk4s6"])
+        )
+      }
+
+      let groupedUpdate = [
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s5",
+          uuid: "U5",
+          name: "Update",
+          roles: ["Update"],
+          volumeGroupUUID: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+        )
+      ]
+      XCTAssertThrowsError(try AppleStubBuilder.validateAndClassifyContainerRoles(groupedUpdate)) {
+        error in
+        XCTAssertEqual(
+          error as? AppleStubBuilderError,
+          .ambiguousAPFSVolumeRoles(volume: "disk4s5", roles: ["Update"])
+        )
+      }
+
+      let unexpectedRole = [
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s5", uuid: "U5", name: "VM", roles: ["VM"])
+      ]
+      XCTAssertThrowsError(try AppleStubBuilder.validateAndClassifyContainerRoles(unexpectedRole)) {
+        error in
+        XCTAssertEqual(
+          error as? AppleStubBuilderError,
+          .ambiguousAPFSVolumeRoles(volume: "disk4s5", roles: ["VM"])
+        )
+      }
+    }
+
+    func testBuildStubAcceptsSingleUngroupedUpdateVolumeAndRefusesTwoOrGrouped() async throws {
+      let ungroupedUpdate: [String: Any] = [
+        "DeviceIdentifier": "disk4s5",
+        "APFSVolumeUUID": "44444444-5555-4555-8555-000000000005",
+        "Name": "Update",
+        "Roles": ["Update"],
+        "CapacityInUse": NSNumber(value: 40_960 as UInt64),
+        "FileVault": false,
+        "Locked": false,
+      ]
+      let okFixture = try makeStubTestFixture(
+        host: neoHost,
+        aeaEncryptedRecovery: true,
+        extraTargetVolumes: [ungroupedUpdate],
+        extraTargetVolumeInfo: [
+          "disk4s5": [
+            "DeviceIdentifier": "disk4s5",
+            "FileVault": false,
+            "Locked": false,
+          ]
+        ]
+      )
+      let okResult = try await okFixture.builder.buildStub(okFixture.request)
+      XCTAssertFalse(okResult.volumeGroupUUID.isEmpty)
+
+      // Empty role strings in `Roles` (`[""]` and `["", "Update"]`) are normalized
+      // identically in empty-target admission and post-preparation role checks.
+      let updateWithEmptyRoleString: [String: Any] = [
+        "DeviceIdentifier": "disk4s5",
+        "APFSVolumeUUID": "44444444-5555-4555-8555-000000000005",
+        "Name": "Update",
+        "Roles": ["", "Update"],
+        "CapacityInUse": NSNumber(value: 40_960 as UInt64),
+        "FileVault": false,
+        "Locked": false,
+      ]
+      let normalizedFixture = try makeStubTestFixture(
+        host: neoHost,
+        aeaEncryptedRecovery: true,
+        targetRoles: [""],
+        extraTargetVolumes: [updateWithEmptyRoleString],
+        extraTargetVolumeInfo: [
+          "disk4s5": [
+            "DeviceIdentifier": "disk4s5",
+            "FileVault": false,
+            "Locked": false,
+          ]
+        ]
+      )
+      let normalizedResult = try await normalizedFixture.builder.buildStub(
+        normalizedFixture.request
+      )
+      XCTAssertFalse(normalizedResult.volumeGroupUUID.isEmpty)
+
+      // Two Update volumes in a fresh container -> refused before mutating.
+      let secondUpdate: [String: Any] = [
+        "DeviceIdentifier": "disk4s6",
+        "APFSVolumeUUID": "44444444-6666-4666-8666-000000000006",
+        "Name": "Update",
+        "Roles": ["Update"],
+        "CapacityInUse": NSNumber(value: 40_960 as UInt64),
+        "FileVault": false,
+        "Locked": false,
+      ]
+      let twoUpdatesFixture = try makeStubTestFixture(
+        host: neoHost,
+        extraTargetVolumes: [ungroupedUpdate, secondUpdate]
+      )
+      do {
+        _ = try await twoUpdatesFixture.builder.buildStub(twoUpdatesFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty for two Update volumes")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty = error else {
+          return XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+        }
+      }
+      XCTAssertTrue(twoUpdatesFixture.diskRunner.recordedActions.isEmpty)
+
+      // Update volume inside a volume group -> refused before mutating.
+      let groupedUpdateFixture = try makeStubTestFixture(
+        host: neoHost,
+        extraTargetVolumes: [ungroupedUpdate],
+        extraTargetVolumeInfo: [
+          "disk4s5": [
+            "DeviceIdentifier": "disk4s5",
+            "APFSVolumeGroupID": "99999999-9999-4999-8999-999999999999",
+            "FileVault": false,
+            "Locked": false,
+          ]
+        ]
+      )
+      do {
+        _ = try await groupedUpdateFixture.builder.buildStub(groupedUpdateFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty for grouped Update volume")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty = error else {
+          return XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+        }
+      }
+      XCTAssertTrue(groupedUpdateFixture.diskRunner.recordedActions.isEmpty)
+    }
+
     // MARK: - 3. Admission Safety Tests (Overlap, Non-Empty, AdminUserRecoveryInfo)
 
     func testBuildStubRefusesSourceTargetContainerOverlapWithoutMutating() async throws {
@@ -3770,7 +3946,10 @@
       isOTA: Bool = false,
       omitBaseSystemMember: Bool = false,
       omitBootabilityTree: Bool = false,
-      logoIconData: Data? = Data("icns-fake-logo".utf8)
+      logoIconData: Data? = Data("icns-fake-logo".utf8),
+      targetRoles: [String] = [],
+      extraTargetVolumes: [[String: Any]] = [],
+      extraTargetVolumeInfo: [String: [String: Any]] = [:]
     ) throws -> StubTestFixture {
       let fm = FileManager.default
       let fixtureRoot = tempRoot.appendingPathComponent(
@@ -3855,7 +4034,10 @@
         stubSystemMount: stubSystem.path,
         stubDataMount: stubData.path,
         stubPrebootMount: stubPreboot.path,
-        stubRecoveryMount: stubRecovery.path
+        stubRecoveryMount: stubRecovery.path,
+        targetRoles: targetRoles,
+        extraTargetVolumes: extraTargetVolumes,
+        extraTargetVolumeInfo: extraTargetVolumeInfo
       )
 
       let mountController = MockStubMountController()
@@ -4576,6 +4758,7 @@
     let stubDataMount: String
     let stubPrebootMount: String
     let stubRecoveryMount: String
+    let extraTargetVolumeInfo: [String: [String: Any]]
 
     var recordedActions: [[String]] = []
     private var targetVolumes: [[String: Any]]
@@ -4616,7 +4799,10 @@
       stubSystemMount: String,
       stubDataMount: String,
       stubPrebootMount: String,
-      stubRecoveryMount: String
+      stubRecoveryMount: String,
+      targetRoles: [String] = [],
+      extraTargetVolumes: [[String: Any]] = [],
+      extraTargetVolumeInfo: [String: [String: Any]] = [:]
     ) {
       self.sourceVGID = sourceVGID
       self.sourcePrebootMount = sourcePrebootMount
@@ -4650,6 +4836,7 @@
       self.stubDataMount = stubDataMount
       self.stubPrebootMount = stubPrebootMount
       self.stubRecoveryMount = stubRecoveryMount
+      self.extraTargetVolumeInfo = extraTargetVolumeInfo
 
       // Matches real macOS `diskutil apfs list -plist`, which omits `MountPoint`
       // and `APFSVolumeGroupID` (those are queried via `diskutil info -plist`).
@@ -4657,7 +4844,7 @@
         "DeviceIdentifier": "disk4s1",
         "APFSVolumeUUID": stubDataUUID,
         "Name": "Omarchy",
-        "Roles": [String](),
+        "Roles": targetRoles,
         "CapacityInUse": NSNumber(value: targetCapacityInUseBytes),
         "Encryption": targetEncrypted,
       ]
@@ -4669,7 +4856,7 @@
       case .value(let raw):
         targetVolEntry["FileVault"] = raw
       }
-      self.targetVolumes = [targetVolEntry]
+      self.targetVolumes = [targetVolEntry] + extraTargetVolumes
     }
 
     func runDiskutilPlist(_ arguments: [String]) throws -> Data {
@@ -4877,6 +5064,9 @@
             dict["MountPoint"] = targetInitialMount
           }
           return try encodePlist(dict)
+        }
+        if let extraInfo = extraTargetVolumeInfo[arguments[2]] {
+          return try encodePlist(extraInfo)
         }
         let mountByDev: [String: String] = [
           "disk4s2": stubSystemMount,

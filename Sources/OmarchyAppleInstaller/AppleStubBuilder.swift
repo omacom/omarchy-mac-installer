@@ -212,6 +212,33 @@
     }
   }
 
+  /// Shared APFS volume-role normalization helpers used consistently across
+  /// role classification and empty-target admission.
+  enum APFSBareStubVolumeRule {
+    /// Drops empty role strings so every caller treats `[]` and `[""]`
+    /// identically (and `["", "Update"]` identically to `["Update"]`).
+    static func normalizedRoles(_ roles: [String]) -> [String] {
+      roles.filter { !$0.isEmpty }
+    }
+
+    static func isUnroled(_ roles: [String]) -> Bool {
+      normalizedRoles(roles).isEmpty
+    }
+
+    static func isUpdateOnly(_ roles: [String]) -> Bool {
+      normalizedRoles(roles) == ["Update"]
+    }
+
+    static func isUngrouped(_ volumeGroupUUID: String?) -> Bool {
+      guard let volumeGroupUUID else { return true }
+      return volumeGroupUUID.isEmpty
+    }
+
+    static func isUngroupedUpdate(roles: [String], volumeGroupUUID: String?) -> Bool {
+      isUpdateOnly(roles) && isUngrouped(volumeGroupUUID)
+    }
+  }
+
   /// Result of validating and classifying APFS volumes by critical role,
   /// explicitly fixing upstream `.28/stub.py:61-69`'s tuple-vs-string duplicate
   /// role lookup bug.
@@ -220,6 +247,7 @@
     public let recovery: APFSContainerVolumeRecord?
     public let data: APFSContainerVolumeRecord?
     public let system: APFSContainerVolumeRecord?
+    public let update: APFSContainerVolumeRecord?
     public let unroled: [APFSContainerVolumeRecord]
 
     public init(
@@ -227,12 +255,14 @@
       recovery: APFSContainerVolumeRecord?,
       data: APFSContainerVolumeRecord?,
       system: APFSContainerVolumeRecord?,
+      update: APFSContainerVolumeRecord? = nil,
       unroled: [APFSContainerVolumeRecord]
     ) {
       self.preboot = preboot
       self.recovery = recovery
       self.data = data
       self.system = system
+      self.update = update
       self.unroled = unroled
     }
   }
@@ -3101,10 +3131,11 @@
       _ volumes: [APFSContainerVolumeRecord]
     ) throws -> ClassifiedAPFSContainerRoles {
       var byRole: [String: [APFSContainerVolumeRecord]] = [:]
+      var updateVolumes = [APFSContainerVolumeRecord]()
       var unroled = [APFSContainerVolumeRecord]()
 
       for volume in volumes {
-        let normalizedRoles = volume.roles.filter { !$0.isEmpty }
+        let normalizedRoles = APFSBareStubVolumeRule.normalizedRoles(volume.roles)
         if normalizedRoles.isEmpty {
           unroled.append(volume)
           continue
@@ -3120,6 +3151,15 @@
         for role in criticalHits {
           byRole[role, default: []].append(volume)
         }
+        if normalizedRoles == ["Update"] {
+          if !APFSBareStubVolumeRule.isUngrouped(volume.volumeGroupUUID) {
+            throw AppleStubBuilderError.ambiguousAPFSVolumeRoles(
+              volume: volume.deviceIdentifier,
+              roles: normalizedRoles
+            )
+          }
+          updateVolumes.append(volume)
+        }
       }
 
       for role in criticalAPFSRoles {
@@ -3132,11 +3172,21 @@
         }
       }
 
+      if updateVolumes.count > 1 {
+        throw AppleStubBuilderError.duplicateAPFSVolumeRole(
+          role: "Update",
+          volumes: updateVolumes.map(\.deviceIdentifier).sorted()
+        )
+      }
+
       for volume in volumes {
-        let normalizedRoles = volume.roles.filter { !$0.isEmpty }
+        let normalizedRoles = APFSBareStubVolumeRule.normalizedRoles(volume.roles)
+        if normalizedRoles.isEmpty || normalizedRoles == ["Update"] {
+          continue
+        }
         let uniqueRoles = Set(normalizedRoles)
         let criticalHits = criticalAPFSRoles.filter { uniqueRoles.contains($0) }
-        if criticalHits.count > 1 || (!criticalHits.isEmpty && uniqueRoles.count > 1) {
+        if criticalHits.count != 1 || uniqueRoles.count > 1 {
           throw AppleStubBuilderError.ambiguousAPFSVolumeRoles(
             volume: volume.deviceIdentifier,
             roles: normalizedRoles
@@ -3149,6 +3199,7 @@
         recovery: byRole["Recovery"]?.first,
         data: byRole["Data"]?.first,
         system: byRole["System"]?.first,
+        update: updateVolumes.first,
         unroled: unroled
       )
     }
@@ -4820,6 +4871,10 @@
       }
 
       // Empty target verification (omarchy_stub_worker.py:3608-3675).
+      // macOS 27.2 may spontaneously create one ungrouped Update-role volume in
+      // a fresh APFS container. Accept at most one unroled volume plus at most
+      // one ungrouped Update volume; refuse two Update volumes, any grouped
+      // Update volume, or any other unexpected volume.
       let targetVolumes = Self.parseContainerVolumes(from: targetContainerDict)
       let targetVGsData = try diskRunner.runDiskutilPlist([
         "apfs", "listVolumeGroups", targetContainerRef, "-plist",
@@ -4830,13 +4885,72 @@
           "target APFS container already contains a volume group"
         )
       }
-      if targetVolumes.count > 1 {
+      let unroledTargetVolumes = targetVolumes.filter {
+        APFSBareStubVolumeRule.isUnroled($0.roles)
+      }
+      let updateTargetVolumes = targetVolumes.filter {
+        APFSBareStubVolumeRule.isUpdateOnly($0.roles)
+      }
+      let unexpectedTargetVolumes = targetVolumes.filter {
+        !APFSBareStubVolumeRule.isUnroled($0.roles)
+          && !APFSBareStubVolumeRule.isUpdateOnly($0.roles)
+      }
+      if !unexpectedTargetVolumes.isEmpty {
+        throw AppleStubBuilderError.targetPartitionNotEmpty(
+          "target APFS container already holds role-assigned volumes"
+        )
+      }
+      if updateTargetVolumes.count > 1 {
+        throw AppleStubBuilderError.targetPartitionNotEmpty(
+          "target APFS container already holds multiple Update volumes"
+        )
+      }
+      if unroledTargetVolumes.count > 1 {
         throw AppleStubBuilderError.targetPartitionNotEmpty(
           "target APFS container already holds multiple volumes"
         )
       }
-      for vol in targetVolumes {
-        if !vol.roles.isEmpty {
+      for updateVol in updateTargetVolumes {
+        if updateVol.hasMalformedEncryptionMetadata {
+          throw AppleStubBuilderError.targetPartitionNotEmpty(
+            "target APFS Update volume encryption metadata is malformed or unverifiable"
+          )
+        }
+        if updateVol.isFileVault == true || updateVol.isLocked == true {
+          throw AppleStubBuilderError.targetPartitionNotEmpty(
+            "target APFS Update volume is FileVault-protected or locked"
+          )
+        }
+        let updateInfo = try fetchVolumeInfoPlist(updateVol.deviceIdentifier)
+        let observedUpdateVGID =
+          ((updateInfo["APFSVolumeGroupID"] as? String) ?? updateVol.volumeGroupUUID)?.uppercased()
+        if !APFSBareStubVolumeRule.isUngrouped(observedUpdateVGID), let vg = observedUpdateVGID {
+          if vg == validated.sourceOSVolumeGroupUUID {
+            throw AppleStubBuilderError.targetOverlapsSource(
+              "target APFS Update volume belongs to source macOS volume group"
+            )
+          }
+          throw AppleStubBuilderError.targetPartitionNotEmpty(
+            "target APFS Update volume already belongs to volume group \(vg)"
+          )
+        }
+        for key in ["Encryption", "FileVault", "Locked"] {
+          if let raw = updateInfo[key], Self.strictBoolValue(raw) == nil {
+            throw AppleStubBuilderError.targetPartitionNotEmpty(
+              "target APFS Update volume encryption metadata is malformed or unverifiable"
+            )
+          }
+        }
+        if Self.strictBoolValue(updateInfo["FileVault"]) == true
+          || Self.strictBoolValue(updateInfo["Locked"]) == true
+        {
+          throw AppleStubBuilderError.targetPartitionNotEmpty(
+            "target APFS Update volume is FileVault-protected or locked"
+          )
+        }
+      }
+      for vol in unroledTargetVolumes {
+        if !APFSBareStubVolumeRule.isUnroled(vol.roles) {
           throw AppleStubBuilderError.targetPartitionNotEmpty(
             "target APFS container already holds role-assigned volumes"
           )
@@ -5092,7 +5206,8 @@
       // Refresh and verify exact volume group readiness (.28/stub.py:98-112).
       volumes = try fetchContainerVolumes(containerReference: containerReference)
       classified = try Self.validateAndClassifyContainerRoles(volumes)
-      guard let systemVol = classified.system,
+      guard classified.unroled.isEmpty,
+        let systemVol = classified.system,
         let finalDataVol = classified.data,
         let prebootVol = classified.preboot,
         let recoveryVol = classified.recovery
@@ -5102,6 +5217,17 @@
         )
       }
 
+      if let updateVol = classified.update {
+        let updateInfo = try fetchVolumeInfoPlist(updateVol.deviceIdentifier)
+        let observedUpdateVGID =
+          ((updateInfo["APFSVolumeGroupID"] as? String) ?? updateVol.volumeGroupUUID)?.uppercased()
+        if !APFSBareStubVolumeRule.isUngrouped(observedUpdateVGID), let vg = observedUpdateVGID {
+          throw AppleStubBuilderError.invalidVolumeGroupState(
+            "stub APFS Update volume \(updateVol.deviceIdentifier) unexpectedly belongs to volume group \(vg)"
+          )
+        }
+      }
+
       let vgData = try diskRunner.runDiskutilPlist([
         "apfs", "listVolumeGroups", containerReference, "-plist",
       ])
@@ -5109,7 +5235,10 @@
       guard vgs.count == 1,
         let vg = vgs.first,
         vg.systemDeviceIdentifier == systemVol.deviceIdentifier,
-        vg.dataDeviceIdentifier == finalDataVol.deviceIdentifier
+        vg.dataDeviceIdentifier == finalDataVol.deviceIdentifier,
+        vg.memberDeviceIdentifiers.count == 2,
+        Set(vg.memberDeviceIdentifiers)
+          == Set([systemVol.deviceIdentifier, finalDataVol.deviceIdentifier])
       else {
         throw AppleStubBuilderError.invalidVolumeGroupState(
           "expected 1 APFS volume group in \(containerReference) binding \(systemVol.deviceIdentifier) and \(finalDataVol.deviceIdentifier)"
@@ -5645,6 +5774,7 @@
       let uuid: String
       let systemDeviceIdentifier: String?
       let dataDeviceIdentifier: String?
+      let memberDeviceIdentifiers: [String]
     }
 
     private static func strictBoolValue(_ raw: Any?) -> Bool? {
@@ -5722,11 +5852,13 @@
           let dataDevs = members.compactMap { entry -> String? in
             (entry["Role"] as? String) == "Data" ? (entry["DeviceIdentifier"] as? String) : nil
           }
+          let memberDevs = members.compactMap { $0["DeviceIdentifier"] as? String }
           result.append(
             ParsedAPFSVolumeGroup(
               uuid: canonical,
               systemDeviceIdentifier: systemDevs.count == 1 ? systemDevs[0] : nil,
-              dataDeviceIdentifier: dataDevs.count == 1 ? dataDevs[0] : nil
+              dataDeviceIdentifier: dataDevs.count == 1 ? dataDevs[0] : nil,
+              memberDeviceIdentifiers: memberDevs
             )
           )
         }
