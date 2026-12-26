@@ -257,27 +257,32 @@ jobs:
             exit 1
           fi
           # The engine is the one Engine/source-lock.json pins; the config adds
-          # only its downstreamRevision. The catalog's own checks run on both
-          # blocks, so a malformed one stops here too.
-          engine=$(python3 -I - "$config" "$LANE" <<'PY'
+          # only its downstreamRevision. Any channelMinimumVersions override for
+          # this lane raises the emitted installer.minimumVersion without
+          # affecting other lanes. The catalog's own checks run on both blocks,
+          # so a malformed one stops here too.
+          python3 -I - "$config" "$LANE" <<'PY' | tee -a "$GITHUB_OUTPUT"
           import importlib.util, json, sys
           spec = importlib.util.spec_from_file_location("catalog_release", "scripts/catalog_release.py")
           release = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(release)
           config = json.load(open(sys.argv[1]))
+          lane = sys.argv[2]
           try:
               engine = release.pipeline_engine(config["engine"])
-              if config["installer"] is not None:
-                  release.check_installer(config["installer"], engine)
+              base_installer, _ = release.check_pipeline_config(
+                  config, engine, allow_null_installer=True
+              )
+              installer = None
+              if base_installer is not None:
+                  installer = release.pipeline_installer(config, lane, engine)
                   # A Mac this lane offers needs its app floor before the upload, not at signing.
-                  release.check_app_floor(config["installer"], sys.argv[2])
+                  release.check_app_floor(installer, lane)
           except (release.Refusal, KeyError, TypeError) as error:
               sys.exit(f"::error::{sys.argv[1]}: {error}")
-          print(json.dumps(engine, separators=(",", ":")))
+          print("engine=" + json.dumps(engine, separators=(",", ":")))
+          print("installer=" + json.dumps(installer, separators=(",", ":")))
           PY
-          )
-          echo "engine=$engine" | tee -a "$GITHUB_OUTPUT"
-          echo "installer=$(jq -c .installer "$config")" | tee -a "$GITHUB_OUTPUT"
 
   upload:
     name: Upload
