@@ -364,6 +364,14 @@ class ChannelBuildDirectoryTest(unittest.TestCase):
         self.confined_payload(**{"esp/aurora/stage1.macho": self.boot_object(
             extra_segments=(("__TEXT_BOOT_EXEC", 0),))})
         check.check_payload("edge", self.out / NAME, self.out / "installer_data.json")
+        # A confined Stage 2 at >= 15 MiB and <= 16 MiB passes with a headroom warning.
+        import contextlib
+        import io
+        stderr = io.StringIO()
+        self.confined_payload(**{"esp/m1n1/boot-ctxr.bin": bytes(15 << 20)})
+        with contextlib.redirect_stderr(stderr):
+            check.check_payload("edge", self.out / NAME, self.out / "installer_data.json")
+        self.assertIn("15 MiB warning threshold", stderr.getvalue())
 
     def test_the_m4_boot_payloads_are_refused_unless_matched_and_well_formed(self):
         self.build()
