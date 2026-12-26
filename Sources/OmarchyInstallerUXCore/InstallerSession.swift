@@ -198,6 +198,8 @@
       case .unsupported(let failure):
         if failure.isBlockedModel { return false }
         return failure.device?.supported == true ? true : nil
+      case .failed(let failure) where failure.isBlockedModel:
+        return false
       default:
         return true
       }
