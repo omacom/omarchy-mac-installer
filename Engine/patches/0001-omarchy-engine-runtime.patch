@@ -119,16 +119,16 @@ index 88dd2ab..47aad7c 100644
 +          "j614sap", "j614cap", "j616sap", "j616cap", "j773sap", "j575cap",
 +          "j815ap"],
 +         "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"),
-+    # The J714s (MacBook Pro 14-inch, M5 Pro, T6050) installs on macOS 27.2 (26B123).
-+    # Source: aurora-silicon/aurora-installer asahi_firmware/restore-images.json (03d8c976be17)
-+    # and macOS/scripts/restore-image-firmware.json (12fa96a48b21): build 26B123, 25,595,669,503
-+    # bytes, BuildManifest.plist sha256 0fbfae04175cde81ef36d273aa280d39ffe5a54eacba8494b45a59daca462510.
++    # The J714s (M5 Pro, T6050) installs on macOS 27.2 (26B123); development payloads
++    # also offer it to the J516c (16-inch M3 Max, the firmware its 27.2 kernel work targets).
++    # Source: aurora-silicon/aurora-installer asahi_firmware/restore-images.json (03d8c976be17),
++    # build 26B123, 25,595,669,503 bytes, BuildManifest.plist sha256 0fbfae04175cde81ef36d273aa280d39ffe5a54eacba8494b45a59daca462510.
 +    IPSW("27.2",
 +         "27.2",
 +         "mBoot-20457.41.3",
 +         "26.2.123.0.0,0",
 +         False,
-+         ["j714sap"],
++         ["j714sap", "j516cap"],
 +         "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw"),
      IPSW("12.3.1",
           "12.1",
