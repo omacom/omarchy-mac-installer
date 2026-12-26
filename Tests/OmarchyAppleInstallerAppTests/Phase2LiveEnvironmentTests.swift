@@ -205,7 +205,44 @@
       let partialReason = LiveInstallerEnvironment.incompleteInstallBlockingReason(
         for: partialRecognition
       )
-      XCTAssertTrue(partialReason?.contains("Remove Omarchy") == true)
+      XCTAssertTrue(partialReason?.contains("can’t clean up this partial layout yet") == true)
+      XCTAssertFalse(partialReason?.contains("Choose Installation → Remove Omarchy") == true)
+
+      let otherAPFS = StoragePartition(
+        identifier: "disk0s4",
+        uuid: "44444444-4444-4444-4444-444444444444",
+        contentType: "Apple_APFS",
+        offsetBytes: stub.offsetBytes + stub.sizeBytes,
+        sizeBytes: 20_000_000_000
+      )
+      let stubAndOtherAPFSReason = LiveInstallerEnvironment.incompleteInstallBlockingReason(
+        for: .partialInstall(partitions: [stub, otherAPFS])
+      )
+      XCTAssertTrue(stubAndOtherAPFSReason?.contains("Disk Utility") == true)
+      XCTAssertFalse(
+        stubAndOtherAPFSReason?.contains("Choose Installation → Remove Omarchy") == true
+      )
+
+      let espPartition = StoragePartition(
+        identifier: "disk0s4",
+        uuid: "44444444-4444-4444-4444-444444444444",
+        contentType: "EFI",
+        offsetBytes: stub.offsetBytes + stub.sizeBytes,
+        sizeBytes: 500_000_000
+      )
+      let stubAndESPReason = LiveInstallerEnvironment.incompleteInstallBlockingReason(
+        for: .partialInstall(partitions: [stub, espPartition])
+      )
+      XCTAssertTrue(stubAndESPReason?.contains("Choose Installation → Remove Omarchy") == true)
+
+      let refusedByRemovalReason = LiveInstallerEnvironment.incompleteInstallBlockingReason(
+        for: .partialInstall(partitions: [stub, espPartition]),
+        removalCanAcceptLayout: false
+      )
+      XCTAssertTrue(refusedByRemovalReason?.contains("Disk Utility") == true)
+      XCTAssertFalse(
+        refusedByRemovalReason?.contains("Choose Installation → Remove Omarchy") == true
+      )
     }
 
     func testPythonFallbackRefusesWhenAnyInventoryAffectingMetadataFieldDrifts() throws {
@@ -682,6 +719,331 @@
       )
       XCTAssertTrue(deniedNotice.diskUnchanged)
       XCTAssertTrue(deniedNotice.summary.contains("disk0s3"))
+
+      let unmountedNotice = try XCTUnwrap(
+        NativeInstallPlanner.engineFailureNotice(
+          for: NativePlanningError.unverifiedUnmountedOSContainer(
+            partitionIdentifier: "disk0s3"
+          )
+        )
+      )
+      XCTAssertTrue(unmountedNotice.diskUnchanged)
+      XCTAssertTrue(unmountedNotice.summary.contains("unmounted"))
+      XCTAssertTrue(unmountedNotice.summary.contains("disk0s3"))
+    }
+
+    func testDisplayPrioritizesIncompleteInstallReasonOverRawEngineFailure() throws {
+      let stubPart = StoragePartition(
+        identifier: "disk0s3",
+        uuid: "33333333-3333-3333-3333-333333333333",
+        contentType: "Apple_APFS",
+        offsetBytes: 400 * Self.gib,
+        sizeBytes: FirmwareCatalog.defaultStubSizeBytes
+      )
+      let storage = APFSStorageInspection(
+        containerIdentifier: "disk3",
+        physicalStoreIdentifier: "disk0s2",
+        isInternal: true,
+        containerSizeBytes: 500 * Self.gib,
+        containerFreeBytes: 300 * Self.gib,
+        minimumPreferredSizeBytes: 200 * Self.gib,
+        physicalStoreSizeBytes: 500 * Self.gib,
+        containerCeilingBytes: 500 * Self.gib
+      )
+      let eligibleHost = AppleSiliconHostInspection(
+        identity: AppleMacIdentity(
+          model: "MacBookPro18,3",
+          chip: "Apple M1 Pro",
+          deviceIdentifier: "apple,j314s"
+        ),
+        eligibility: .requiresSignedCatalog,
+        macOSVersion: "Version 15.6",
+        powerSource: .ac,
+        fileVaultEnabled: true,
+        storage: storage
+      )
+      let rawEngineFailure =
+        "The disk compatibility check failed. Installation is unavailable. Details: unverifiedUnmountedOSContainer(partitionIdentifier: \"disk0s3\")"
+      let expectedIncomplete = try XCTUnwrap(
+        LiveInstallerEnvironment.incompleteInstallBlockingReason(
+          for: .partialInstall(partitions: [stubPart])
+        )
+      )
+
+      // 1. Both incompleteReason and raw engineFailure present -> incompleteReason wins.
+      let partialDisplay = LiveInstallerEnvironment.display(
+        host: eligibleHost,
+        topology: nil,
+        recognition: .partialInstall(partitions: [stubPart]),
+        engine: nil,
+        engineFailure: rawEngineFailure,
+        unsupportedModel: nil
+      )
+      XCTAssertFalse(partialDisplay.supported)
+      XCTAssertEqual(partialDisplay.blockingReason, expectedIncomplete)
+
+      // 2. Clean recognition with raw engineFailure -> engineFailure still shown.
+      let cleanFailureDisplay = LiveInstallerEnvironment.display(
+        host: eligibleHost,
+        topology: nil,
+        recognition: .clean,
+        engine: nil,
+        engineFailure: rawEngineFailure,
+        unsupportedModel: nil
+      )
+      XCTAssertFalse(cleanFailureDisplay.supported)
+      XCTAssertEqual(cleanFailureDisplay.blockingReason, rawEngineFailure)
+
+      // 3. Host eligibility .blocked still takes precedence over both.
+      let blockedHost = AppleSiliconHostInspection(
+        identity: eligibleHost.identity,
+        eligibility: .blocked(reason: "This Mac isn’t supported."),
+        macOSVersion: eligibleHost.macOSVersion,
+        powerSource: eligibleHost.powerSource,
+        fileVaultEnabled: eligibleHost.fileVaultEnabled,
+        storage: storage
+      )
+      let blockedDisplay = LiveInstallerEnvironment.display(
+        host: blockedHost,
+        topology: nil,
+        recognition: .partialInstall(partitions: [stubPart]),
+        engine: nil,
+        engineFailure: rawEngineFailure,
+        unsupportedModel: nil
+      )
+      XCTAssertFalse(blockedDisplay.supported)
+      XCTAssertEqual(blockedDisplay.blockingReason, "This Mac isn’t supported.")
+
+      // 4. Real topology with a half-made 4-volume Omarchy stub plus another
+      //    leftover APFS partition: Welcome must NOT send the user to Remove
+      //    because `RemovalLayout.recognize` refuses the foreign APFS partition.
+      let isc = StoragePartition(
+        identifier: "disk0s1",
+        uuid: "11111111-1111-4111-8111-111111111111",
+        contentType: "Apple_APFS_ISC",
+        offsetBytes: 24_576,
+        sizeBytes: 524_288_000
+      )
+      let macOSPart = StoragePartition(
+        identifier: "disk0s2",
+        uuid: "22222222-2222-4222-8222-222222222222",
+        contentType: "Apple_APFS",
+        offsetBytes: isc.endBytes,
+        sizeBytes: 500 * Self.gib
+      )
+      let halfStub = StoragePartition(
+        identifier: "disk0s3",
+        uuid: "33333333-3333-4333-8333-333333333333",
+        contentType: "Apple_APFS",
+        offsetBytes: macOSPart.endBytes,
+        sizeBytes: FirmwareCatalog.macOS26StubSizeBytes
+      )
+      let extraAPFS = StoragePartition(
+        identifier: "disk0s4",
+        uuid: "44444444-4444-4444-8444-444444444444",
+        contentType: "Apple_APFS",
+        offsetBytes: halfStub.endBytes,
+        sizeBytes: 20 * Self.gib
+      )
+      let recoveryPart = StoragePartition(
+        identifier: "disk0s5",
+        uuid: "55555555-5555-4555-8555-555555555555",
+        contentType: "Apple_APFS_Recovery",
+        offsetBytes: 994_000_000_000,
+        sizeBytes: 5_368_664_064
+      )
+      let macOSContainer = StorageAPFSContainer(
+        containerReference: "disk3",
+        containerUUID: "CCCCCCCC-CCCC-4CCC-8CCC-CCCCCCCCCCCC",
+        physicalStoreIdentifier: macOSPart.identifier,
+        physicalStoreUUID: macOSPart.uuid,
+        capacityCeilingBytes: macOSPart.sizeBytes,
+        capacityFreeBytes: 300 * Self.gib,
+        volumes: [
+          StorageAPFSVolume(
+            identifier: "disk3s1",
+            uuid: "D1111111-1111-4111-8111-111111111111",
+            name: "Macintosh HD",
+            roles: ["System"],
+            volumeGroupUUID: "E1111111-1111-4111-8111-111111111111"
+          ),
+          StorageAPFSVolume(
+            identifier: "disk3s5",
+            uuid: "D2222222-2222-4222-8222-222222222222",
+            name: "Data",
+            roles: ["Data"],
+            volumeGroupUUID: "E1111111-1111-4111-8111-111111111111"
+          ),
+        ]
+      )
+      let halfStubContainer = StorageAPFSContainer(
+        containerReference: "disk4",
+        containerUUID: "66666666-6666-4666-8666-666666666666",
+        physicalStoreIdentifier: halfStub.identifier,
+        physicalStoreUUID: halfStub.uuid,
+        capacityCeilingBytes: halfStub.sizeBytes,
+        capacityFreeBytes: halfStub.sizeBytes - 20_000_000,
+        volumes: [
+          StorageAPFSVolume(
+            identifier: "disk4s1",
+            uuid: "71111111-1111-4111-8111-111111111111",
+            name: "Omarchy",
+            roles: ["System"],
+            volumeGroupUUID: "77777777-7777-4777-8777-777777777777"
+          ),
+          StorageAPFSVolume(
+            identifier: "disk4s2",
+            uuid: "72222222-2222-4222-8222-222222222222",
+            name: "Omarchy - Data",
+            roles: ["Data"],
+            volumeGroupUUID: "77777777-7777-4777-8777-777777777777"
+          ),
+          StorageAPFSVolume(
+            identifier: "disk4s3",
+            uuid: "73333333-3333-4333-8333-333333333333",
+            name: "Preboot",
+            roles: ["Preboot"]
+          ),
+          StorageAPFSVolume(
+            identifier: "disk4s4",
+            uuid: "74444444-4444-4444-8444-444444444444",
+            name: "Recovery",
+            roles: ["Recovery"]
+          ),
+        ],
+        osInstallations: [
+          StorageAPFSOSInstallation(
+            volumeGroupUUID: "77777777-7777-4777-8777-777777777777",
+            label: "Omarchy",
+            isStub: false,
+            version: nil,
+            systemVolumeIdentifier: "disk4s1",
+            dataVolumeIdentifier: "disk4s2",
+            inspectionState: .unreadablePermissionDenied
+          )
+        ]
+      )
+      let extraAPFSContainer = StorageAPFSContainer(
+        containerReference: "disk5",
+        containerUUID: "88888888-8888-4888-8888-888888888888",
+        physicalStoreIdentifier: extraAPFS.identifier,
+        physicalStoreUUID: extraAPFS.uuid,
+        capacityCeilingBytes: extraAPFS.sizeBytes,
+        capacityFreeBytes: extraAPFS.sizeBytes - 10_000_000,
+        volumes: [
+          StorageAPFSVolume(
+            identifier: "disk5s1",
+            uuid: "81111111-1111-4111-8111-111111111111",
+            name: "Scratch",
+            roles: []
+          )
+        ]
+      )
+      func makeTestTopology(
+        middle: [StoragePartition],
+        extraContainers: [StorageAPFSContainer]
+      ) -> StorageTopology {
+        StorageTopology(
+          diskIdentifier: "disk0",
+          deviceTreePath: "IODeviceTree:/arm-io/ans",
+          diskSizeBytes: 1_000_000_000_000,
+          isInternal: true,
+          fileVaultEnabled: true,
+          macOSContainerIdentifier: macOSContainer.containerReference,
+          macOSContainerUUID: macOSContainer.containerUUID,
+          macOSPhysicalStoreIdentifier: macOSPart.identifier,
+          macOSPhysicalStoreUUID: macOSPart.uuid,
+          macOSContainerSizeBytes: macOSPart.sizeBytes,
+          macOSContainerCeilingBytes: macOSPart.sizeBytes,
+          macOSContainerFreeBytes: 300 * Self.gib,
+          macOSPhysicalStoreSizeBytes: macOSPart.sizeBytes,
+          macOSResizeLimits: APFSResizeLimits(minimumPreferredSizeBytes: 200 * Self.gib),
+          partitions: [isc, macOSPart] + middle + [recoveryPart],
+          containers: [macOSContainer] + extraContainers
+        )
+      }
+      let halfStubPlusExtraTopology = makeTestTopology(
+        middle: [halfStub, extraAPFS],
+        extraContainers: [halfStubContainer, extraAPFSContainer]
+      )
+      XCTAssertFalse(halfStubPlusExtraTopology.removalCanAcceptIncompleteLayout)
+      let halfStubPlusExtraDisplay = LiveInstallerEnvironment.display(
+        host: eligibleHost,
+        topology: halfStubPlusExtraTopology,
+        recognition: nil,
+        engine: nil,
+        engineFailure: rawEngineFailure,
+        unsupportedModel: nil
+      )
+      XCTAssertFalse(halfStubPlusExtraDisplay.supported)
+      XCTAssertTrue(halfStubPlusExtraDisplay.blockingReason?.contains("Disk Utility") == true)
+      XCTAssertFalse(
+        halfStubPlusExtraDisplay.blockingReason?.contains("Choose Installation → Remove Omarchy")
+          == true
+      )
+
+      // 5. Real topology with a bare stub + EFI (Remove refuses bare stub + EFI
+      //    as foreign): Welcome must NOT send the user to Remove either.
+      let bareStubContainer = StorageAPFSContainer(
+        containerReference: "disk4",
+        containerUUID: "66666666-6666-4666-8666-666666666666",
+        physicalStoreIdentifier: halfStub.identifier,
+        physicalStoreUUID: halfStub.uuid,
+        capacityCeilingBytes: halfStub.sizeBytes,
+        capacityFreeBytes: halfStub.sizeBytes - 10_000_000,
+        volumes: [
+          StorageAPFSVolume(
+            identifier: "disk4s1",
+            uuid: "71111111-1111-4111-8111-111111111111",
+            name: "Omarchy",
+            roles: []
+          )
+        ]
+      )
+      let espPart = StoragePartition(
+        identifier: "disk0s4",
+        uuid: "44444444-4444-4444-8444-444444444444",
+        contentType: "EFI",
+        offsetBytes: halfStub.endBytes,
+        sizeBytes: 524_288_000,
+        volumeName: StorageTopology.replaceESPLabel
+      )
+      let bareStubPlusESPTopology = makeTestTopology(
+        middle: [halfStub, espPart],
+        extraContainers: [bareStubContainer]
+      )
+      XCTAssertFalse(bareStubPlusESPTopology.removalCanAcceptIncompleteLayout)
+      let bareStubPlusESPDisplay = LiveInstallerEnvironment.display(
+        host: eligibleHost,
+        topology: bareStubPlusESPTopology,
+        recognition: nil,
+        engine: nil,
+        engineFailure: rawEngineFailure,
+        unsupportedModel: nil
+      )
+      XCTAssertTrue(bareStubPlusESPDisplay.blockingReason?.contains("Disk Utility") == true)
+      XCTAssertFalse(
+        bareStubPlusESPDisplay.blockingReason?.contains("Choose Installation → Remove Omarchy")
+          == true
+      )
+
+      // 6. Single bare stub alone IS accepted by Remove -> Welcome directs to Remove.
+      let singleBareTopology = makeTestTopology(
+        middle: [halfStub],
+        extraContainers: [bareStubContainer]
+      )
+      XCTAssertTrue(singleBareTopology.removalCanAcceptIncompleteLayout)
+      let singleBareDisplay = LiveInstallerEnvironment.display(
+        host: eligibleHost,
+        topology: singleBareTopology,
+        recognition: nil,
+        engine: nil,
+        engineFailure: rawEngineFailure,
+        unsupportedModel: nil
+      )
+      XCTAssertTrue(
+        singleBareDisplay.blockingReason?.contains("Choose Installation → Remove Omarchy") == true
+      )
     }
 
     // MARK: - B5: LiveInstallerEnvironment Execution Authorization Wiring

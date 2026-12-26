@@ -248,7 +248,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         )
       }
 
-      return display(
+      return Self.display(
         host: host, topology: probedTopology, recognition: effectiveRecognition,
         engine: engine, engineFailure: engineFailure,
         unsupportedModel: unsupportedModel)
@@ -957,7 +957,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   // MARK: Display mapping
 
-  private func display(
+  static func display(
     host: AppleSiliconHostInspection,
     topology: StorageTopology?,
     recognition: StorageInstallRecognition?,
@@ -975,7 +975,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let effectiveRecognition = recognition ?? topology?.recognizeForInstall()
     let existing = Self.existingInstalls(in: engine, recognition: effectiveRecognition)
     let incompleteReason =
-      existing.isEmpty ? Self.incompleteInstallBlockingReason(for: effectiveRecognition) : nil
+      existing.isEmpty
+      ? Self.incompleteInstallBlockingReason(
+        for: effectiveRecognition,
+        removalCanAcceptLayout: topology?.removalCanAcceptIncompleteLayout
+      )
+      : nil
     let space =
       existing.isEmpty && incompleteReason == nil
       ? Self.spaceCheck(engine: engine, host: host, topology: topology) : nil
@@ -999,7 +1004,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         && engine?.support == .supported,
       blockingReason: blockingReason(
         host: host,
-        engineFailure: engineFailure ?? incompleteReason ?? metricsBlockingReason
+        engineFailure: incompleteReason ?? engineFailure ?? metricsBlockingReason
       ),
       existingInstalls: existing,
       spaceShortfall: space?.shortfall,
@@ -1213,18 +1218,32 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   /// Distinct Welcome-screen blocking copy for bare stubs and partial Omarchy
-  /// remnants recognized by `StorageInstallRecognition`, directing the owner to
-  /// `Installation → Remove Omarchy…` without conflating them with a complete
-  /// installed system.
+  /// remnants recognized by `StorageInstallRecognition`. Directs the owner to
+  /// `Installation → Remove Omarchy…` only when `RemovalLayout.recognize`
+  /// accepts the layout; otherwise asks the owner to review it in Disk Utility.
   static func incompleteInstallBlockingReason(
-    for recognition: StorageInstallRecognition?
+    for recognition: StorageInstallRecognition?,
+    removalCanAcceptLayout: Bool? = nil
   ) -> String? {
     switch recognition {
     case .bareStub(let partition, let volumeName):
+      if removalCanAcceptLayout == false {
+        return
+          "An unfinished “\(volumeName)” startup container (\(partition.identifier), \(PlainLanguage.bytes(partition.sizeBytes))) was found on this Mac, but Remove Omarchy can’t clean up this layout automatically. Review the partition in Disk Utility before starting a new installation."
+      }
       return
         "An unfinished “\(volumeName)” startup container (\(partition.identifier), \(PlainLanguage.bytes(partition.sizeBytes))) was found on this Mac. Choose Installation → Remove Omarchy… from the menu bar to clean it up before starting a new installation."
     case .partialInstall(let partitions):
       let identifiers = partitions.map(\.identifier).joined(separator: ", ")
+      let canRemove = removalCanAcceptLayout ?? Self.partialLayoutShapeLooksRemovable(partitions)
+      if !canRemove {
+        if partitions.count == 1, partitions[0].contentType == "Apple_APFS" {
+          return
+            "An unfinished Omarchy startup container (\(identifiers)) was found on this Mac without an EFI partition. Remove Omarchy can’t clean up this partial layout yet; review the partition in Disk Utility before starting a new installation."
+        }
+        return
+          "An incomplete Omarchy layout (\(identifiers)) was found on this Mac, but Remove Omarchy can’t clean up this partition layout automatically. Review those partitions in Disk Utility before starting a new installation."
+      }
       return
         "An incomplete Omarchy installation (\(identifiers)) was found on this Mac. Choose Installation → Remove Omarchy… from the menu bar to inspect and clean it up before starting a new installation."
     case .clean, .trappedContainer, .completeInstalls, nil:
@@ -1232,7 +1251,22 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
   }
 
-  private func blockingReason(
+  /// Conservative structural fallback used only when no `StorageTopology` was
+  /// supplied to evaluate `RemovalLayout.recognize`: Remove only accepts
+  /// `stub + EFI` with 0–2 trailing Linux partitions.
+  private static func partialLayoutShapeLooksRemovable(_ partitions: [StoragePartition]) -> Bool {
+    guard partitions.count >= 2, partitions.count <= 4,
+      partitions[0].contentType == "Apple_APFS",
+      partitions[1].contentType == "EFI"
+    else {
+      return false
+    }
+    return partitions.dropFirst(2).allSatisfy {
+      $0.contentType == StorageTopology.linuxFilesystemType
+    }
+  }
+
+  private static func blockingReason(
     host: AppleSiliconHostInspection,
     engineFailure: String?
   ) -> String? {

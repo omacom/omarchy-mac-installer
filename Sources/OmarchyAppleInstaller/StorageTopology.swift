@@ -501,7 +501,8 @@
         let matchingStubs = container.osInstallations.filter { install in
           let matchesStub =
             install.isVerifiedStub
-            || (includeUnmountedStubCandidates && install.isUnmountedUnverified)
+            || (includeUnmountedStubCandidates
+              && (install.isUnmountedUnverified || install.isUnreadablePermissionDenied))
           return matchesStub && install.label == osLabel
         }
         guard matchingStubs.count == 1 else {
@@ -592,7 +593,8 @@
         }
         if let container = container(forPhysicalStore: partition.identifier) {
           if container.osInstallations.contains(where: {
-            ($0.isVerifiedStub || $0.isUnmountedUnverified) && $0.label == osLabel
+            ($0.isVerifiedStub || $0.isUnmountedUnverified || $0.isUnreadablePermissionDenied)
+              && $0.label == osLabel
           }) {
             return true
           }
@@ -653,6 +655,22 @@
         macOSContainerCeiling: macOSContainerCeilingBytes,
         macOSContainerFree: macOSContainerFreeBytes
       )
+    }
+
+    /// Whether `RemovalLayout.recognize` accepts this topology as a removable
+    /// installation or bare stub rather than refusing it as foreign or partial.
+    public var removalCanAcceptIncompleteLayout: Bool {
+      guard let snapshot = removalSnapshot(),
+        let layout = try? RemovalLayout.recognize(snapshot)
+      else {
+        return false
+      }
+      switch layout {
+      case .installation, .bareStub:
+        return true
+      case .freeSpace, .trappedSpace:
+        return false
+      }
     }
 
     private func bareStubVolumeName(
