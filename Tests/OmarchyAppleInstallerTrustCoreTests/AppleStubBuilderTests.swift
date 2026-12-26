@@ -4626,7 +4626,8 @@
     }
 
     private static let lock = NSLock()
-    private static var handler: (@Sendable (URLRequest) -> Response)?
+    // Guarded by `lock`.
+    nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) -> Response)?
 
     static func install(_ newHandler: @escaping @Sendable (URLRequest) -> Response) {
       lock.withLock { handler = newHandler }

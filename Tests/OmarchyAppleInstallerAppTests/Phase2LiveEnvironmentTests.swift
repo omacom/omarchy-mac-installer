@@ -208,8 +208,15 @@
       XCTAssertTrue(partialReason?.contains("can’t clean up this partial layout yet") == true)
       XCTAssertFalse(partialReason?.contains("Choose Installation → Remove Omarchy") == true)
 
+      let espPartition = StoragePartition(
+        identifier: "disk0s4",
+        uuid: "44444444-4444-4444-4444-444444444444",
+        contentType: "EFI",
+        offsetBytes: stub.offsetBytes + stub.sizeBytes,
+        sizeBytes: 500_000_000
+      )
       let stubAndESPReason = LiveInstallerEnvironment.incompleteInstallBlockingReason(
-        for: .partialInstall(partitions: [stub, esp])
+        for: .partialInstall(partitions: [stub, espPartition])
       )
       XCTAssertTrue(stubAndESPReason?.contains("Choose Installation → Remove Omarchy") == true)
     }
