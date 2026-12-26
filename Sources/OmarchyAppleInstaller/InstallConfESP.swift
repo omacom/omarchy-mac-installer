@@ -1,6 +1,7 @@
 #if os(macOS)
   import Darwin
   import Foundation
+  import OSLog
   import OmarchyInstallerSystem
 
   public enum InstallConfESPError: Error, Equatable, Sendable {
@@ -240,6 +241,13 @@
     /// Returns a verified mount-root descriptor, owned by the caller.
     func mount(_ identifier: String, at mountPoint: URL) throws -> Int32
     func unmount(_ identifier: String) throws
+    func unmountAfterWrite(_ identifier: String) throws
+  }
+
+  extension InstallConfESPDiskOperating {
+    func unmountAfterWrite(_ identifier: String) throws {
+      try unmount(identifier)
+    }
   }
 
   /// Reuse the identified ESP's verified mount, or mount it privately, then
@@ -309,9 +317,13 @@
       }
       // This closes every descriptor before diskutil unmount, including errors.
       try writeAndVerify(conf, on: descriptor)
+      // Hand off unmount responsibility to the explicit post-write unmount so
+      // `defer` never runs a second unmount (or second Spotlight restart) on a
+      // persistent failure, nor unmounts silently while `write()` throws
+      // `.unmountFailed`.
+      mounted = false
       do {
-        try disks.unmount(identity.partitionIdentifier)
-        mounted = false
+        try disks.unmountAfterWrite(identity.partitionIdentifier)
       } catch {
         throw InstallConfESPError.unmountFailed
       }
@@ -789,9 +801,23 @@
     }
   }
 
+  enum DiskutilCommandError: Error, Equatable, Sendable {
+    case nonZeroExit(status: Int32, stdout: String, stderr: String)
+  }
+
   struct DiskutilInstallConfESPOperator: InstallConfESPDiskOperating {
+    private static let logger = Logger(
+      subsystem: InstallerProductIdentity.appIdentifier, category: "esp-handoff")
+    static let diskutilTimeout: TimeInterval = 30
+    static let spotlightRestartTimeout: TimeInterval = 10
+    static let defaultRetryDelays: [TimeInterval] = [0.25, 0.5, 1.0]
+
     var commands: @Sendable ([String]) throws -> Data = Self.systemRun
     var openMount: @Sendable (String, URL) throws -> Int32 = Self.openVerifiedMount
+    var restartSpotlightServer: (@Sendable () -> Bool)? = nil
+    var retryDelays: [TimeInterval] = Self.defaultRetryDelays
+    var sleep: @Sendable (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)
+    var log: @Sendable (String) -> Void = Self.defaultLog
 
     func partitions(on storeIdentifier: String) throws -> [InstallConfESPPartition] {
       let listing = try plist(["list", "-plist", storeIdentifier])
@@ -881,13 +907,158 @@
       return descriptor
     }
 
+    /// Plain normal unmount used for mount-failure and write-error cleanups.
+    /// Never restarts Spotlight.
     func unmount(_ identifier: String) throws {
-      _ = try run(["unmount", identifier])
+      do {
+        _ = try run(["unmount", identifier])
+      } catch let error as InstallConfESPError {
+        throw error
+      } catch {
+        throw InstallConfESPError.unmountFailed
+      }
+    }
+
+    /// Normal post-write unmount, with one Spotlight restart and bounded
+    /// settle/retry waits only when `diskutil unmount` reports a busy refusal.
+    ///
+    /// On macOS 27 the Spotlight server that watched the engine create and
+    /// remount the new EFI can keep descriptors on its root after approving
+    /// the unmount and closing its index, so the kernel refuses every normal
+    /// unmount. A restarted server releases the volume when asked. Retries use
+    /// the same normal unmount; nothing is forced.
+    func unmountAfterWrite(_ identifier: String) throws {
+      do {
+        _ = try run(["unmount", identifier])
+        return
+      } catch {
+        guard Self.isBusyUnmountError(error) else {
+          throw InstallConfESPError.unmountFailed
+        }
+      }
+      let restarted = restartSpotlightServer?() ?? Self.restartSystemSpotlightServer(log: log)
+      guard restarted else {
+        throw InstallConfESPError.unmountFailed
+      }
+      for delay in retryDelays {
+        if delay > 0 {
+          sleep(delay)
+        }
+        do {
+          _ = try run(["unmount", identifier])
+          return
+        } catch {
+          guard Self.isBusyUnmountError(error) else {
+            throw InstallConfESPError.unmountFailed
+          }
+        }
+      }
+      throw InstallConfESPError.unmountFailed
+    }
+
+    static func isBusyUnmountError(_ error: Error) -> Bool {
+      switch error {
+      case DiskutilCommandError.nonZeroExit(_, let stdout, let stderr):
+        return isBusyUnmountDiagnostic(stderr: stderr, stdout: stdout)
+      case BoundedProcessError.nonZeroExit(_, let stderrLastLine):
+        return isBusyUnmountDiagnostic(stderr: stderrLastLine ?? "", stdout: "")
+      default:
+        return false
+      }
+    }
+
+    static func isBusyUnmountDiagnostic(stderr: String, stdout: String = "") -> Bool {
+      let combined = "\(stderr)\n\(stdout)".lowercased()
+      guard !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        return false
+      }
+      if combined.contains("already unmounted")
+        || combined.contains("not mounted")
+        || combined.contains("unable to find disk")
+        || combined.contains("permission denied")
+        || combined.contains("operation not permitted")
+        || combined.contains("input/output error")
+        || combined.range(
+          of: #"\bkdareturn(?!busy\b)[a-z]+\b"#, options: .regularExpression) != nil
+        || combined.range(
+          of: #"\b0xf8da(?!0002\b)[0-9a-f]{4}\b"#, options: .regularExpression) != nil
+      {
+        return false
+      }
+      if combined.contains("resource busy")
+        || combined.contains("device busy")
+        || combined.contains("kdareturnbusy")
+        || combined.range(of: #"\bebusy\b"#, options: .regularExpression) != nil
+        || combined.range(of: #"\bin use\b"#, options: .regularExpression) != nil
+        || combined.range(of: #"\b0xf8da0002\b"#, options: .regularExpression) != nil
+        || combined.range(
+          of: #"\bfailed[ \t]+to[ \t]+unmount:[ \t]*dissented[ \t]+by[ \t]+pid[ \t]+[0-9]+\b"#,
+          options: .regularExpression) != nil
+        || combined.range(
+          of:
+            #"\b(?:status|error|code)\b[ \t]*(?::|=|\bis\b)?[ \t]*0x0*(?:10|c010)\b"#,
+          options: .regularExpression) != nil
+        || combined.range(
+          of:
+            #"(?:\bdissenter[ \t]+(?:code|status)\b|\b(?:status|error|code)\b)[ \t]*(?::|=|\bis\b)?[ \t]*49168\b"#,
+          options: .regularExpression) != nil
+      {
+        return true
+      }
+      return false
+    }
+
+    /// Restarts Spotlight's server once under a bounded timeout and logs any
+    /// launch error, timeout, or non-zero exit (such as a SIP refusal).
+    /// launchd starts the server again at once; its indexes are kept.
+    static func restartSystemSpotlightServer(
+      runProcess: @Sendable (String, [String], TimeInterval?) throws -> BoundedProcessResult = {
+        try BoundedProcessRunner.runCapturingResult(
+          executable: $0, arguments: $1, timeout: $2, outputLimit: 16_384, errorLimit: 16_384)
+      },
+      log: @Sendable (String) -> Void = Self.defaultLog
+    ) -> Bool {
+      do {
+        let result = try runProcess(
+          "/bin/launchctl",
+          ["kickstart", "-k", "system/com.apple.metadata.mds"],
+          spotlightRestartTimeout
+        )
+        guard result.exitedNormally, result.terminationStatus == 0 else {
+          let detail = result.stderrLastLine ?? result.stderrText
+          let suffix = detail.isEmpty ? "" : ": \(detail.prefix(300))"
+          let reason =
+            result.exitedNormally
+            ? "exit status \(result.terminationStatus)"
+            : "signal \(result.terminationStatus)"
+          log("Spotlight restart failed (\(reason))\(suffix)")
+          return false
+        }
+        return true
+      } catch BoundedProcessError.timedOut(let seconds) {
+        log("Spotlight restart timed out after \(Int(seconds))s")
+        return false
+      } catch {
+        log("Spotlight restart could not start: \(error)")
+        return false
+      }
+    }
+
+    private static func defaultLog(_ message: String) {
+      logger.warning("\(message, privacy: .public)")
     }
 
     private func plist(_ arguments: [String]) throws -> [String: Any] {
+      let data: Data
+      do {
+        data = try run(arguments)
+      } catch let error as InstallConfESPError {
+        throw error
+      } catch {
+        throw InstallConfESPError.mountFailed
+      }
       guard
-        let value = try PropertyListSerialization.propertyList(from: run(arguments), format: nil)
+        let value = try PropertyListSerialization.propertyList(from: data, format: nil)
           as? [String: Any]
       else {
         throw InstallConfESPError.notFound
@@ -900,21 +1071,23 @@
     }
 
     private static func systemRun(_ arguments: [String]) throws -> Data {
-      let process = Process()
-      process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
-      process.arguments = arguments
-      process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"]
-      let pipe = Pipe()
-      process.standardOutput = pipe
-      process.standardError = FileHandle.nullDevice
-      process.standardInput = FileHandle.nullDevice
-      try process.run()
-      let result = pipe.fileHandleForReading.readDataToEndOfFile()
-      process.waitUntilExit()
-      guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-        throw InstallConfESPError.mountFailed
+      let result = try BoundedProcessRunner.runCapturingResult(
+        executable: "/usr/sbin/diskutil",
+        arguments: arguments,
+        timeout: diskutilTimeout,
+        drainStderrOnSuccess: false
+      )
+      guard result.exitedNormally, result.terminationStatus == 0 else {
+        throw DiskutilCommandError.nonZeroExit(
+          status: result.terminationStatus,
+          stdout: String(result.stdoutText.prefix(1024)),
+          stderr: String(result.stderrText.prefix(1024))
+        )
       }
-      return result
+      guard !result.outputTruncated else {
+        throw BoundedProcessError.outputTruncated
+      }
+      return result.stdout
     }
   }
 #endif

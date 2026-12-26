@@ -9,6 +9,46 @@
     case outputTruncated
   }
 
+  struct BoundedProcessResult: Equatable, Sendable {
+    let stdout: Data
+    let stderr: Data
+    let exitedNormally: Bool
+    let terminationStatus: Int32
+    let outputTruncated: Bool
+
+    init(
+      stdout: Data,
+      stderr: Data,
+      exitedNormally: Bool,
+      terminationStatus: Int32,
+      outputTruncated: Bool = false
+    ) {
+      self.stdout = stdout
+      self.stderr = stderr
+      self.exitedNormally = exitedNormally
+      self.terminationStatus = terminationStatus
+      self.outputTruncated = outputTruncated
+    }
+
+    var stdoutText: String {
+      String(decoding: stdout, as: UTF8.self)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var stderrText: String {
+      String(decoding: stderr, as: UTF8.self)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var stderrLastLine: String? {
+      String(decoding: stderr, as: UTF8.self)
+        .split(whereSeparator: \.isNewline)
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .last { !$0.isEmpty }
+        .map { String($0.prefix(300)) }
+    }
+  }
+
   /// Runs a fixed executable with concurrent bounded stdout/stderr draining and
   /// an optional wall-clock timeout. Timed-out processes receive SIGTERM, then
   /// SIGKILL after 500 ms if they do not exit; if a child stays uninterruptible
@@ -27,6 +67,36 @@
       errorLimit: Int = 16_384,
       environment: [String: String] = defaultEnvironment
     ) throws -> Data {
+      let result = try runCapturingResult(
+        executable: executable,
+        arguments: arguments,
+        timeout: timeout,
+        outputLimit: outputLimit,
+        errorLimit: errorLimit,
+        environment: environment,
+        drainStderrOnSuccess: false
+      )
+      guard result.exitedNormally, result.terminationStatus == 0 else {
+        throw BoundedProcessError.nonZeroExit(
+          status: result.terminationStatus,
+          stderrLastLine: result.stderrLastLine
+        )
+      }
+      guard !result.outputTruncated else {
+        throw BoundedProcessError.outputTruncated
+      }
+      return result.stdout
+    }
+
+    static func runCapturingResult(
+      executable: String,
+      arguments: [String],
+      timeout: TimeInterval? = nil,
+      outputLimit: Int = 8 * 1_024 * 1_024,
+      errorLimit: Int = 16_384,
+      environment: [String: String] = defaultEnvironment,
+      drainStderrOnSuccess: Bool = true
+    ) throws -> BoundedProcessResult {
       let process = Process()
       process.executableURL = URL(fileURLWithPath: executable)
       process.arguments = arguments
@@ -90,21 +160,22 @@
       }
       process.waitUntilExit()
 
-      let result = output.finish()
-      guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-        let lastLine = String(decoding: errors.finish().data, as: UTF8.self)
-          .split(whereSeparator: \.isNewline)
-          .map { $0.trimmingCharacters(in: .whitespaces) }
-          .last { !$0.isEmpty }
-        throw BoundedProcessError.nonZeroExit(
-          status: process.terminationStatus,
-          stderrLastLine: lastLine.map { String($0.prefix(300)) }
-        )
-      }
-      guard !result.truncated else {
-        throw BoundedProcessError.outputTruncated
-      }
-      return result.data
+      let exitedNormally = process.terminationReason == .exit
+      let terminationStatus = process.terminationStatus
+      let drainDeadline: DispatchTime = .now() + 5
+      let stdoutFinished = output.finish(timeout: drainDeadline)
+      let shouldDrainStderr = drainStderrOnSuccess || !(exitedNormally && terminationStatus == 0)
+      let stderrFinished =
+        shouldDrainStderr
+        ? errors.finish(timeout: drainDeadline)
+        : (data: Data(), truncated: false)
+      return BoundedProcessResult(
+        stdout: stdoutFinished.data,
+        stderr: stderrFinished.data,
+        exitedNormally: exitedNormally,
+        terminationStatus: terminationStatus,
+        outputTruncated: stdoutFinished.truncated
+      )
     }
   }
 #endif

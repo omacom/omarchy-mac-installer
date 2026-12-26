@@ -9,7 +9,7 @@
     func testExistingFATMountUsesTheRealVerifier() throws {
       let volume = try FATMountFixture()
       defer { XCTAssertNoThrow(try volume.remove()) }
-      let disks = DiskutilInstallConfESPOperator()
+      let disks = isolatedFATOperator()
       let descriptor = try disks.mount(volume.identifier, at: volume.destination)
       Darwin.close(descriptor)
     }
@@ -17,7 +17,7 @@
     func testFreshPrivateFATMountAndRemountUseTheRealVerifier() throws {
       let volume = try FATMountFixture()
       defer { XCTAssertNoThrow(try volume.remove()) }
-      let disks = DiskutilInstallConfESPOperator()
+      let disks = isolatedFATOperator()
       try disks.unmount(volume.identifier)
       for _ in 0..<2 {
         let descriptor = try disks.mount(volume.identifier, at: volume.destination)
@@ -51,12 +51,54 @@
       XCTAssertEqual(
         try FileManager.default.contentsOfDirectory(atPath: directory.path), [InstallConf.fileName])
     }
+
+    func testRealBusyFATUnmountMatchesDiagnosticAndRecoversWhenHolderCloses() throws {
+      let volume = try FATMountFixture()
+      defer { XCTAssertNoThrow(try volume.remove()) }
+      final class Holder: @unchecked Sendable {
+        var fd: Int32
+        var restarts = 0
+        init(_ fd: Int32) { self.fd = fd }
+        deinit {
+          if fd >= 0 { Darwin.close(fd) }
+        }
+      }
+      let openFD = Darwin.open(volume.existingMountPoint.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(openFD, 0)
+      guard openFD >= 0 else { return }
+      let holder = Holder(openFD)
+      let disks = DiskutilInstallConfESPOperator(
+        restartSpotlightServer: {
+          holder.restarts += 1
+          if holder.fd >= 0 {
+            Darwin.close(holder.fd)
+            holder.fd = -1
+          }
+          return true
+        },
+        retryDelays: [0.05, 0.1],
+        sleep: { _ in }
+      )
+      try disks.unmountAfterWrite(volume.identifier)
+      XCTAssertEqual(holder.restarts, 1)
+    }
   }
 
-  /// Only the locator's plan metadata is stubbed; mounts and writes are real.
+  private func isolatedFATOperator() -> DiskutilInstallConfESPOperator {
+    DiskutilInstallConfESPOperator(
+      restartSpotlightServer: {
+        XCTFail("FAT fixture test must never restart host Spotlight")
+        return false
+      },
+      sleep: { _ in }
+    )
+  }
+
+  /// Only the locator's plan metadata and the host Spotlight restart guard are
+  /// stubbed; mounts and writes are real.
   private struct FATWriterDisks: InstallConfESPDiskOperating {
     let identifier: String
-    private let disks = DiskutilInstallConfESPOperator()
+    private let disks = isolatedFATOperator()
     var storeIdentifier: String {
       identifier.replacingOccurrences(of: #"s[0-9]+$"#, with: "", options: .regularExpression)
     }
@@ -74,6 +116,8 @@
     }
 
     func unmount(_ identifier: String) throws { try disks.unmount(identifier) }
+
+    func unmountAfterWrite(_ identifier: String) throws { try disks.unmountAfterWrite(identifier) }
   }
 
   /// Only the disk image created here is attached, mounted or detached.
