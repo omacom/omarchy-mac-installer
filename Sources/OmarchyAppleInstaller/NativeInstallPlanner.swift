@@ -1687,6 +1687,14 @@
             summary:
               "omarchy_planner.PlanningError: mounted APFS OS container \(partitionIdentifier) is not readable unprivileged"
           )
+        case .unverifiedUnmountedOSContainer(let partitionIdentifier):
+          return EngineFailureNotice(
+            reason: .unclassified,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary:
+              "omarchy_planner.PlanningError: unmounted APFS OS container \(partitionIdentifier) could not be verified unprivileged"
+          )
         case .metadataDriftOnFallback(let detail):
           return EngineFailureNotice(
             reason: .unclassified,
@@ -2195,7 +2203,7 @@
           )
         }
         if container.osInstallations.contains(where: { $0.isUnmountedUnverified }) {
-          throw NativePlanningError.unreadableOSContainerPermissionDenied(
+          throw NativePlanningError.unverifiedUnmountedOSContainer(
             partitionIdentifier: partition.identifier
           )
         }

@@ -205,7 +205,13 @@
       let partialReason = LiveInstallerEnvironment.incompleteInstallBlockingReason(
         for: partialRecognition
       )
-      XCTAssertTrue(partialReason?.contains("Remove Omarchy") == true)
+      XCTAssertTrue(partialReason?.contains("can’t clean up this partial layout yet") == true)
+      XCTAssertFalse(partialReason?.contains("Choose Installation → Remove Omarchy") == true)
+
+      let stubAndESPReason = LiveInstallerEnvironment.incompleteInstallBlockingReason(
+        for: .partialInstall(partitions: [stub, esp])
+      )
+      XCTAssertTrue(stubAndESPReason?.contains("Choose Installation → Remove Omarchy") == true)
     }
 
     func testPythonFallbackRefusesWhenAnyInventoryAffectingMetadataFieldDrifts() throws {
@@ -682,6 +688,100 @@
       )
       XCTAssertTrue(deniedNotice.diskUnchanged)
       XCTAssertTrue(deniedNotice.summary.contains("disk0s3"))
+
+      let unmountedNotice = try XCTUnwrap(
+        NativeInstallPlanner.engineFailureNotice(
+          for: NativePlanningError.unverifiedUnmountedOSContainer(
+            partitionIdentifier: "disk0s3"
+          )
+        )
+      )
+      XCTAssertTrue(unmountedNotice.diskUnchanged)
+      XCTAssertTrue(unmountedNotice.summary.contains("unmounted"))
+      XCTAssertTrue(unmountedNotice.summary.contains("disk0s3"))
+    }
+
+    func testDisplayPrioritizesIncompleteInstallReasonOverRawEngineFailure() throws {
+      let stubPart = StoragePartition(
+        identifier: "disk0s3",
+        uuid: "33333333-3333-3333-3333-333333333333",
+        contentType: "Apple_APFS",
+        offsetBytes: 400 * Self.gib,
+        sizeBytes: FirmwareCatalog.defaultStubSizeBytes
+      )
+      let storage = APFSStorageInspection(
+        containerIdentifier: "disk3",
+        physicalStoreIdentifier: "disk0s2",
+        isInternal: true,
+        containerSizeBytes: 500 * Self.gib,
+        containerFreeBytes: 300 * Self.gib,
+        minimumPreferredSizeBytes: 200 * Self.gib,
+        physicalStoreSizeBytes: 500 * Self.gib,
+        containerCeilingBytes: 500 * Self.gib
+      )
+      let eligibleHost = AppleSiliconHostInspection(
+        identity: AppleMacIdentity(
+          model: "MacBookPro18,3",
+          chip: "Apple M1 Pro",
+          deviceIdentifier: "apple,j314s"
+        ),
+        eligibility: .requiresSignedCatalog,
+        macOSVersion: "Version 15.6",
+        powerSource: .ac,
+        fileVaultEnabled: true,
+        storage: storage
+      )
+      let rawEngineFailure =
+        "The disk compatibility check failed. Installation is unavailable. Details: unverifiedUnmountedOSContainer(partitionIdentifier: \"disk0s3\")"
+      let expectedIncomplete = try XCTUnwrap(
+        LiveInstallerEnvironment.incompleteInstallBlockingReason(
+          for: .partialInstall(partitions: [stubPart])
+        )
+      )
+
+      // 1. Both incompleteReason and raw engineFailure present -> incompleteReason wins.
+      let partialDisplay = LiveInstallerEnvironment.display(
+        host: eligibleHost,
+        topology: nil,
+        recognition: .partialInstall(partitions: [stubPart]),
+        engine: nil,
+        engineFailure: rawEngineFailure,
+        unsupportedModel: nil
+      )
+      XCTAssertFalse(partialDisplay.supported)
+      XCTAssertEqual(partialDisplay.blockingReason, expectedIncomplete)
+
+      // 2. Clean recognition with raw engineFailure -> engineFailure still shown.
+      let cleanFailureDisplay = LiveInstallerEnvironment.display(
+        host: eligibleHost,
+        topology: nil,
+        recognition: .clean,
+        engine: nil,
+        engineFailure: rawEngineFailure,
+        unsupportedModel: nil
+      )
+      XCTAssertFalse(cleanFailureDisplay.supported)
+      XCTAssertEqual(cleanFailureDisplay.blockingReason, rawEngineFailure)
+
+      // 3. Host eligibility .blocked still takes precedence over both.
+      let blockedHost = AppleSiliconHostInspection(
+        identity: eligibleHost.identity,
+        eligibility: .blocked(reason: "This Mac isn’t supported."),
+        macOSVersion: eligibleHost.macOSVersion,
+        powerSource: eligibleHost.powerSource,
+        fileVaultEnabled: eligibleHost.fileVaultEnabled,
+        storage: storage
+      )
+      let blockedDisplay = LiveInstallerEnvironment.display(
+        host: blockedHost,
+        topology: nil,
+        recognition: .partialInstall(partitions: [stubPart]),
+        engine: nil,
+        engineFailure: rawEngineFailure,
+        unsupportedModel: nil
+      )
+      XCTAssertFalse(blockedDisplay.supported)
+      XCTAssertEqual(blockedDisplay.blockingReason, "This Mac isn’t supported.")
     }
 
     // MARK: - B5: LiveInstallerEnvironment Execution Authorization Wiring

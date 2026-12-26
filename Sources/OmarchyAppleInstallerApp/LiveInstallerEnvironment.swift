@@ -248,7 +248,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         )
       }
 
-      return display(
+      return Self.display(
         host: host, topology: probedTopology, recognition: effectiveRecognition,
         engine: engine, engineFailure: engineFailure,
         unsupportedModel: unsupportedModel)
@@ -957,7 +957,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   // MARK: Display mapping
 
-  private func display(
+  static func display(
     host: AppleSiliconHostInspection,
     topology: StorageTopology?,
     recognition: StorageInstallRecognition?,
@@ -999,7 +999,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         && engine?.support == .supported,
       blockingReason: blockingReason(
         host: host,
-        engineFailure: engineFailure ?? incompleteReason ?? metricsBlockingReason
+        engineFailure: incompleteReason ?? engineFailure ?? metricsBlockingReason
       ),
       existingInstalls: existing,
       spaceShortfall: space?.shortfall,
@@ -1225,6 +1225,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         "An unfinished “\(volumeName)” startup container (\(partition.identifier), \(PlainLanguage.bytes(partition.sizeBytes))) was found on this Mac. Choose Installation → Remove Omarchy… from the menu bar to clean it up before starting a new installation."
     case .partialInstall(let partitions):
       let identifiers = partitions.map(\.identifier).joined(separator: ", ")
+      if partitions.count == 1, partitions[0].contentType == "Apple_APFS" {
+        return
+          "An unfinished Omarchy startup container (\(identifiers)) was found on this Mac without an EFI partition. Remove Omarchy can’t clean up this partial layout yet; review the partition in Disk Utility before starting a new installation."
+      }
       return
         "An incomplete Omarchy installation (\(identifiers)) was found on this Mac. Choose Installation → Remove Omarchy… from the menu bar to inspect and clean it up before starting a new installation."
     case .clean, .trappedContainer, .completeInstalls, nil:
@@ -1232,7 +1236,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
   }
 
-  private func blockingReason(
+  private static func blockingReason(
     host: AppleSiliconHostInspection,
     engineFailure: String?
   ) -> String? {

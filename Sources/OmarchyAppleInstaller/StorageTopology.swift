@@ -501,7 +501,8 @@
         let matchingStubs = container.osInstallations.filter { install in
           let matchesStub =
             install.isVerifiedStub
-            || (includeUnmountedStubCandidates && install.isUnmountedUnverified)
+            || (includeUnmountedStubCandidates
+              && (install.isUnmountedUnverified || install.isUnreadablePermissionDenied))
           return matchesStub && install.label == osLabel
         }
         guard matchingStubs.count == 1 else {
@@ -592,7 +593,8 @@
         }
         if let container = container(forPhysicalStore: partition.identifier) {
           if container.osInstallations.contains(where: {
-            ($0.isVerifiedStub || $0.isUnmountedUnverified) && $0.label == osLabel
+            ($0.isVerifiedStub || $0.isUnmountedUnverified || $0.isUnreadablePermissionDenied)
+              && $0.label == osLabel
           }) {
             return true
           }
@@ -661,19 +663,24 @@
     ) -> String? {
       guard partition.contentType == "Apple_APFS",
         Self.stubSizeRanges.contains(where: { $0.contains(partition.sizeBytes) }),
-        let container = container(forPhysicalStore: partition.identifier),
-        container.volumes.count == 1
+        let container = container(forPhysicalStore: partition.identifier)
       else {
         return nil
       }
-      let volume = container.volumes[0]
-      guard volume.roles.isEmpty,
-        volume.volumeGroupUUID == nil,
-        volume.name == expectedLabel
+      let unroled = container.volumes.filter {
+        $0.roles.isEmpty && $0.volumeGroupUUID == nil
+      }
+      let updates = container.volumes.filter {
+        $0.roles == ["Update"] && $0.volumeGroupUUID == nil
+      }
+      guard unroled.count == 1,
+        updates.count <= 1,
+        unroled.count + updates.count == container.volumes.count,
+        unroled[0].name == expectedLabel
       else {
         return nil
       }
-      return volume.name
+      return unroled[0].name
     }
   }
 

@@ -809,6 +809,139 @@
       }
     }
 
+    func testValidateAndClassifyContainerRolesAllowsSingleUngroupedUpdateAndRejectsInvalid() throws
+    {
+      let withSingleUpdate = [
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s1", uuid: "U1", name: "Omarchy - Data", roles: ["Data"]),
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s2", uuid: "U2", name: "Omarchy", roles: ["System"]),
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s3", uuid: "U3", name: "Preboot", roles: ["Preboot"]),
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s4", uuid: "U4", name: "Recovery", roles: ["Recovery"]),
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s5", uuid: "U5", name: "Update", roles: ["Update"]),
+      ]
+      let classified = try AppleStubBuilder.validateAndClassifyContainerRoles(withSingleUpdate)
+      XCTAssertEqual(classified.update?.deviceIdentifier, "disk4s5")
+
+      let twoUpdates =
+        withSingleUpdate + [
+          APFSContainerVolumeRecord(
+            deviceIdentifier: "disk4s6", uuid: "U6", name: "Update 2", roles: ["Update"])
+        ]
+      XCTAssertThrowsError(try AppleStubBuilder.validateAndClassifyContainerRoles(twoUpdates)) {
+        error in
+        XCTAssertEqual(
+          error as? AppleStubBuilderError,
+          .duplicateAPFSVolumeRole(role: "Update", volumes: ["disk4s5", "disk4s6"])
+        )
+      }
+
+      let groupedUpdate = [
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s5",
+          uuid: "U5",
+          name: "Update",
+          roles: ["Update"],
+          volumeGroupUUID: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+        )
+      ]
+      XCTAssertThrowsError(try AppleStubBuilder.validateAndClassifyContainerRoles(groupedUpdate)) {
+        error in
+        XCTAssertEqual(
+          error as? AppleStubBuilderError,
+          .ambiguousAPFSVolumeRoles(volume: "disk4s5", roles: ["Update"])
+        )
+      }
+
+      let unexpectedRole = [
+        APFSContainerVolumeRecord(
+          deviceIdentifier: "disk4s5", uuid: "U5", name: "VM", roles: ["VM"])
+      ]
+      XCTAssertThrowsError(try AppleStubBuilder.validateAndClassifyContainerRoles(unexpectedRole)) {
+        error in
+        XCTAssertEqual(
+          error as? AppleStubBuilderError,
+          .ambiguousAPFSVolumeRoles(volume: "disk4s5", roles: ["VM"])
+        )
+      }
+    }
+
+    func testBuildStubAcceptsSingleUngroupedUpdateVolumeAndRefusesTwoOrGrouped() async throws {
+      let ungroupedUpdate: [String: Any] = [
+        "DeviceIdentifier": "disk4s5",
+        "APFSVolumeUUID": "44444444-5555-4555-8555-000000000005",
+        "Name": "Update",
+        "Roles": ["Update"],
+        "CapacityInUse": NSNumber(value: 40_960 as UInt64),
+        "FileVault": false,
+        "Locked": false,
+      ]
+      let okFixture = try makeStubTestFixture(
+        host: neoHost,
+        aeaEncryptedRecovery: true,
+        extraTargetVolumes: [ungroupedUpdate],
+        extraTargetVolumeInfo: [
+          "disk4s5": [
+            "DeviceIdentifier": "disk4s5",
+            "FileVault": false,
+            "Locked": false,
+          ]
+        ]
+      )
+      let okResult = try await okFixture.builder.buildStub(okFixture.request)
+      XCTAssertFalse(okResult.volumeGroupUUID.isEmpty)
+
+      // Two Update volumes in a fresh container -> refused before mutating.
+      let secondUpdate: [String: Any] = [
+        "DeviceIdentifier": "disk4s6",
+        "APFSVolumeUUID": "44444444-6666-4666-8666-000000000006",
+        "Name": "Update",
+        "Roles": ["Update"],
+        "CapacityInUse": NSNumber(value: 40_960 as UInt64),
+        "FileVault": false,
+        "Locked": false,
+      ]
+      let twoUpdatesFixture = try makeStubTestFixture(
+        host: neoHost,
+        extraTargetVolumes: [ungroupedUpdate, secondUpdate]
+      )
+      do {
+        _ = try await twoUpdatesFixture.builder.buildStub(twoUpdatesFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty for two Update volumes")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty = error else {
+          return XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+        }
+      }
+      XCTAssertTrue(twoUpdatesFixture.diskRunner.recordedActions.isEmpty)
+
+      // Update volume inside a volume group -> refused before mutating.
+      let groupedUpdateFixture = try makeStubTestFixture(
+        host: neoHost,
+        extraTargetVolumes: [ungroupedUpdate],
+        extraTargetVolumeInfo: [
+          "disk4s5": [
+            "DeviceIdentifier": "disk4s5",
+            "APFSVolumeGroupID": "99999999-9999-4999-8999-999999999999",
+            "FileVault": false,
+            "Locked": false,
+          ]
+        ]
+      )
+      do {
+        _ = try await groupedUpdateFixture.builder.buildStub(groupedUpdateFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty for grouped Update volume")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty = error else {
+          return XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+        }
+      }
+      XCTAssertTrue(groupedUpdateFixture.diskRunner.recordedActions.isEmpty)
+    }
+
     // MARK: - 3. Admission Safety Tests (Overlap, Non-Empty, AdminUserRecoveryInfo)
 
     func testBuildStubRefusesSourceTargetContainerOverlapWithoutMutating() async throws {
@@ -1657,6 +1790,352 @@
           return
         }
       }
+    }
+
+    func testAppleCDNRangeArchiveRetriesTransientErrorsAndCutoffBodiesWithoutDuplicateWrites()
+      throws
+    {
+      // 192 KiB stored member (3 x 64 KiB ranges) with unique byte patterns per chunk.
+      var payload = Data(capacity: 3 * 65_536)
+      for index in 0..<(3 * 65_536) {
+        payload.append(UInt8((index &* 31 &+ (index >> 8)) & 0xFF))
+      }
+      let zipBytes = try Self.makeZIPArchive([("ExclaveOS.dmg.aea", payload, false)])
+      let url = try XCTUnwrap(
+        URL(string: "https://updates.cdn-apple.com/2026WinterFCS/fullrestores/000-00001/Test.ipsw")
+      )
+
+      final class ScriptState: @unchecked Sendable {
+        private let lock = NSLock()
+        var headAttempts = 0
+        var rangeAttemptsByHeader: [String: Int] = [:]
+        var sleepDelays: [UInt64] = []
+
+        func nextHead() -> Int {
+          lock.withLock {
+            headAttempts += 1
+            return headAttempts
+          }
+        }
+
+        func nextRange(_ header: String) -> Int {
+          lock.withLock {
+            let n = (rangeAttemptsByHeader[header] ?? 0) + 1
+            rangeAttemptsByHeader[header] = n
+            return n
+          }
+        }
+
+        func recordSleep(_ ns: UInt64) {
+          lock.withLock { sleepDelays.append(ns) }
+        }
+      }
+
+      let state = ScriptState()
+      // Data offset of the first stored member in `makeZIPArchive`: 30 + len("ExclaveOS.dmg.aea").
+      let chunk2Start = 30 + "ExclaveOS.dmg.aea".utf8.count + 65_536
+      let chunk2Range = "bytes=\(chunk2Start)-\(chunk2Start + 65_536 - 1)"
+      let chunk3Start = chunk2Start + 65_536
+      let chunk3Range = "bytes=\(chunk3Start)-\(chunk3Start + 65_536 - 1)"
+
+      // Default retry budget matches legacy Python (~55 s across 10 attempts).
+      XCTAssertEqual(AppleCDNRangeIPSWArchive.defaultMaxAttempts, 10)
+      XCTAssertEqual(
+        AppleCDNRangeIPSWArchive.retryDelaysNanoseconds.reduce(0, +),
+        55_500_000_000
+      )
+
+      MockAppleCDNURLProtocol.install { request in
+        if request.httpMethod == "HEAD" {
+          let attempt = state.nextHead()
+          if attempt == 1 {
+            return .error(URLError(.dnsLookupFailed))
+          }
+          if attempt == 2 {
+            return .http(url: url, statusCode: 503, headers: [:], body: Data())
+          }
+          return .http(
+            url: url,
+            statusCode: 200,
+            headers: ["Content-Length": String(zipBytes.count)],
+            body: Data()
+          )
+        }
+        guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+          let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+        else {
+          return .http(url: url, statusCode: 400, headers: [:], body: Data())
+        }
+        let attempt = state.nextRange(rangeHeader)
+        let slice = zipBytes.subdata(in: start..<(end + 1))
+        let headers = [
+          "Content-Range": "bytes \(start)-\(end)/\(zipBytes.count)",
+          "Content-Length": String(slice.count),
+        ]
+        if rangeHeader == chunk2Range {
+          switch attempt {
+          case 1:
+            return .error(URLError(.networkConnectionLost))
+          case 2:
+            return .http(url: url, statusCode: 408, headers: [:], body: Data())
+          case 3:
+            // Cut-off body: valid 206 + Content-Range + Content-Length, truncated payload.
+            return .http(
+              url: url,
+              statusCode: 206,
+              headers: headers,
+              body: slice.prefix(slice.count / 2)
+            )
+          default:
+            return .http(url: url, statusCode: 206, headers: headers, body: slice)
+          }
+        }
+        if rangeHeader == chunk3Range && attempt == 1 {
+          return .error(URLError(.cannotFindHost))
+        }
+        if rangeHeader == chunk3Range && attempt == 2 {
+          return .http(url: url, statusCode: 429, headers: [:], body: Data())
+        }
+        return .http(url: url, statusCode: 206, headers: headers, body: slice)
+      }
+      defer { MockAppleCDNURLProtocol.reset() }
+
+      let config = URLSessionConfiguration.ephemeral
+      config.protocolClasses = [MockAppleCDNURLProtocol.self]
+      let archive = try AppleCDNRangeIPSWArchive(
+        url: url,
+        isOTA: false,
+        sessionConfiguration: config,
+        maxAttempts: 4,
+        retrySleep: { state.recordSleep($0) }
+      )
+
+      let outputURL = tempRoot.appendingPathComponent(
+        "streamed-exclave.dmg.aea", isDirectory: false)
+      try StubFilesystemGuard.atomicWriteStream(to: outputURL, mode: 0o600) { fd in
+        try archive.streamEntry(at: "ExclaveOS.dmg.aea", chunkSize: 65_536) { chunk in
+          try StubFilesystemGuard.writeAll(fd: fd, data: chunk, operation: "write(test)")
+        }
+      }
+
+      let written = try Data(contentsOf: outputURL)
+      XCTAssertEqual(written.count, payload.count, "Retry must never write duplicate bytes")
+      XCTAssertEqual(written, payload)
+      XCTAssertEqual(
+        state.sleepDelays,
+        [
+          500_000_000, 1_000_000_000,
+          500_000_000, 1_000_000_000, 2_000_000_000,
+          500_000_000, 1_000_000_000,
+        ]
+      )
+
+      // Persistent 503 exhausts exactly maxAttempts (4 tries, 3 sleeps) and fails.
+      let exhaustState = ScriptState()
+      MockAppleCDNURLProtocol.install { _ in
+        _ = exhaustState.nextHead()
+        return .http(url: url, statusCode: 503, headers: [:], body: Data())
+      }
+      XCTAssertThrowsError(
+        try AppleCDNRangeIPSWArchive(
+          url: url,
+          isOTA: false,
+          sessionConfiguration: config,
+          maxAttempts: 4,
+          retrySleep: { exhaustState.recordSleep($0) }
+        )
+      )
+      XCTAssertEqual(exhaustState.headAttempts, 4)
+      XCTAssertEqual(exhaustState.sleepDelays, [500_000_000, 1_000_000_000, 2_000_000_000])
+
+      // Cancellation during the retry wait aborts immediately after attempt 1.
+      let cancelState = ScriptState()
+      MockAppleCDNURLProtocol.install { _ in
+        _ = cancelState.nextHead()
+        return .http(url: url, statusCode: 503, headers: [:], body: Data())
+      }
+      XCTAssertThrowsError(
+        try AppleCDNRangeIPSWArchive(
+          url: url,
+          isOTA: false,
+          sessionConfiguration: config,
+          maxAttempts: 4,
+          retrySleep: { _ in throw CancellationError() }
+        )
+      ) { error in
+        XCTAssertTrue(error is CancellationError, "Expected CancellationError, got \(error)")
+      }
+      XCTAssertEqual(cancelState.headAttempts, 1)
+    }
+
+    func testAppleCDNRangeArchiveNeverRetriesNonTransientHostCertCancel4xxSizeOrHashErrors() throws
+    {
+      let payload = Data(repeating: 0xAB, count: 65_536)
+      let zipBytes = try Self.makeZIPArchive([("ExclaveOS.dmg.aea", payload, false)])
+      let url = try XCTUnwrap(
+        URL(string: "https://updates.cdn-apple.com/2026WinterFCS/fullrestores/000-00001/Test.ipsw")
+      )
+      let badHostURL = try XCTUnwrap(URL(string: "https://untrusted.example/Test.ipsw"))
+      let config = URLSessionConfiguration.ephemeral
+      config.protocolClasses = [MockAppleCDNURLProtocol.self]
+
+      final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        var requests = 0
+        var sleeps = 0
+        func incRequests() { lock.withLock { requests += 1 } }
+        func incSleeps() { lock.withLock { sleeps += 1 } }
+      }
+
+      // 1. Non-retryable HEAD failures: 404, 403, badURL, certificate, cancel, disallowed host.
+      let headCases: [(String, MockAppleCDNURLProtocol.Response)] = [
+        ("HTTP 404", .http(url: url, statusCode: 404, headers: [:], body: Data())),
+        ("HTTP 403", .http(url: url, statusCode: 403, headers: [:], body: Data())),
+        ("badURL", .error(URLError(.badURL))),
+        ("serverCertificateUntrusted", .error(URLError(.serverCertificateUntrusted))),
+        ("cancelled", .error(URLError(.cancelled))),
+        (
+          "disallowed final host",
+          .http(
+            url: badHostURL,
+            statusCode: 200,
+            headers: ["Content-Length": String(zipBytes.count)],
+            body: Data()
+          )
+        ),
+      ]
+      for (label, scripted) in headCases {
+        let counter = Counter()
+        MockAppleCDNURLProtocol.install { _ in
+          counter.incRequests()
+          return scripted
+        }
+        XCTAssertThrowsError(
+          try AppleCDNRangeIPSWArchive(
+            url: url,
+            isOTA: false,
+            sessionConfiguration: config,
+            maxAttempts: 4,
+            retrySleep: { _ in counter.incSleeps() }
+          ),
+          "Expected failure for \(label)"
+        )
+        XCTAssertEqual(counter.requests, 1, "\(label) must not retry")
+        XCTAssertEqual(counter.sleeps, 0, "\(label) must not sleep")
+      }
+
+      // 2. Pinned size mismatch -> 1 HEAD, 0 retries.
+      let pinCounter = Counter()
+      MockAppleCDNURLProtocol.install { _ in
+        pinCounter.incRequests()
+        return .http(
+          url: url,
+          statusCode: 200,
+          headers: ["Content-Length": String(zipBytes.count)],
+          body: Data()
+        )
+      }
+      let wrongPin = FirmwarePin(
+        build: "26B123",
+        sourceBytes: UInt64(zipBytes.count + 1),
+        manifestSHA256: "sha256:" + String(repeating: "a", count: 64)
+      )
+      XCTAssertThrowsError(
+        try AppleCDNRangeIPSWArchive(
+          url: url,
+          isOTA: false,
+          expectedPin: wrongPin,
+          sessionConfiguration: config,
+          maxAttempts: 4,
+          retrySleep: { _ in pinCounter.incSleeps() }
+        )
+      )
+      XCTAssertEqual(pinCounter.requests, 1)
+      XCTAssertEqual(pinCounter.sleeps, 0)
+
+      // 3. Range header/size mismatch (wrong Content-Range / wrong Content-Length) and
+      //    CRC32 hash mismatch inside streamEntry -> never retried.
+      let dataOffset = 30 + "ExclaveOS.dmg.aea".utf8.count
+      let dataRange = "bytes=\(dataOffset)-\(dataOffset + payload.count - 1)"
+      for mode in ["wrongRange", "wrongLength", "corruptCRC"] {
+        let counter = Counter()
+        MockAppleCDNURLProtocol.install { request in
+          if request.httpMethod == "HEAD" {
+            return .http(
+              url: url,
+              statusCode: 200,
+              headers: ["Content-Length": String(zipBytes.count)],
+              body: Data()
+            )
+          }
+          guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+            let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+          else {
+            return .http(url: url, statusCode: 400, headers: [:], body: Data())
+          }
+          let slice = zipBytes.subdata(in: start..<(end + 1))
+          if rangeHeader == dataRange {
+            counter.incRequests()
+            switch mode {
+            case "wrongRange":
+              return .http(
+                url: url,
+                statusCode: 206,
+                headers: [
+                  "Content-Range": "bytes 0-\(slice.count - 1)/\(zipBytes.count)",
+                  "Content-Length": String(slice.count),
+                ],
+                body: slice
+              )
+            case "wrongLength":
+              return .http(
+                url: url,
+                statusCode: 206,
+                headers: [
+                  "Content-Range": "bytes \(start)-\(end)/\(zipBytes.count)",
+                  "Content-Length": String(slice.count + 1),
+                ],
+                body: slice
+              )
+            default:
+              var corrupted = slice
+              corrupted[0] ^= 0xFF
+              return .http(
+                url: url,
+                statusCode: 206,
+                headers: [
+                  "Content-Range": "bytes \(start)-\(end)/\(zipBytes.count)",
+                  "Content-Length": String(corrupted.count),
+                ],
+                body: corrupted
+              )
+            }
+          }
+          return .http(
+            url: url,
+            statusCode: 206,
+            headers: [
+              "Content-Range": "bytes \(start)-\(end)/\(zipBytes.count)",
+              "Content-Length": String(slice.count),
+            ],
+            body: slice
+          )
+        }
+        let archive = try AppleCDNRangeIPSWArchive(
+          url: url,
+          isOTA: false,
+          sessionConfiguration: config,
+          maxAttempts: 4,
+          retrySleep: { _ in counter.incSleeps() }
+        )
+        XCTAssertThrowsError(
+          try archive.streamEntry(at: "ExclaveOS.dmg.aea", chunkSize: 65_536) { _ in },
+          "Expected failure for \(mode)"
+        )
+        XCTAssertEqual(counter.requests, 1, "\(mode) must not retry")
+        XCTAssertEqual(counter.sleeps, 0, "\(mode) must not sleep")
+      }
+      MockAppleCDNURLProtocol.reset()
     }
 
     func testZIP64ParsingAndOutOfBoundsOffsetRejection() throws {
@@ -2907,7 +3386,9 @@
       isOTA: Bool = false,
       omitBaseSystemMember: Bool = false,
       omitBootabilityTree: Bool = false,
-      logoIconData: Data? = Data("icns-fake-logo".utf8)
+      logoIconData: Data? = Data("icns-fake-logo".utf8),
+      extraTargetVolumes: [[String: Any]] = [],
+      extraTargetVolumeInfo: [String: [String: Any]] = [:]
     ) throws -> StubTestFixture {
       let fm = FileManager.default
       let fixtureRoot = tempRoot.appendingPathComponent(
@@ -2992,7 +3473,9 @@
         stubSystemMount: stubSystem.path,
         stubDataMount: stubData.path,
         stubPrebootMount: stubPreboot.path,
-        stubRecoveryMount: stubRecovery.path
+        stubRecoveryMount: stubRecovery.path,
+        extraTargetVolumes: extraTargetVolumes,
+        extraTargetVolumeInfo: extraTargetVolumeInfo
       )
 
       let mountController = MockStubMountController()
@@ -3199,10 +3682,15 @@
         }
       }
 
-      let forbidReadPaths: Set<String> =
-        isOTA
-        ? ["AssetData/payloadv2/basesystem_patches/arm64eBaseSystem.dmg"]
-        : []
+      var forbidReadPaths: Set<String> = [
+        mapped("ExclaveOS.dmg.aea"),
+        mapped("BootabilityBundle/Restore/Bootability/Bootability.dmg"),
+      ]
+      if isOTA {
+        forbidReadPaths.insert("AssetData/payloadv2/basesystem_patches/arm64eBaseSystem.dmg")
+      } else {
+        forbidReadPaths.insert("094-00001.dmg")
+      }
       return InMemoryStubIPSWArchive(
         isOTA: isOTA,
         files: files,
@@ -3708,6 +4196,7 @@
     let stubDataMount: String
     let stubPrebootMount: String
     let stubRecoveryMount: String
+    let extraTargetVolumeInfo: [String: [String: Any]]
 
     var recordedActions: [[String]] = []
     private var targetVolumes: [[String: Any]]
@@ -3748,7 +4237,9 @@
       stubSystemMount: String,
       stubDataMount: String,
       stubPrebootMount: String,
-      stubRecoveryMount: String
+      stubRecoveryMount: String,
+      extraTargetVolumes: [[String: Any]] = [],
+      extraTargetVolumeInfo: [String: [String: Any]] = [:]
     ) {
       self.sourceVGID = sourceVGID
       self.sourcePrebootMount = sourcePrebootMount
@@ -3782,6 +4273,7 @@
       self.stubDataMount = stubDataMount
       self.stubPrebootMount = stubPrebootMount
       self.stubRecoveryMount = stubRecoveryMount
+      self.extraTargetVolumeInfo = extraTargetVolumeInfo
 
       // Matches real macOS `diskutil apfs list -plist`, which omits `MountPoint`
       // and `APFSVolumeGroupID` (those are queried via `diskutil info -plist`).
@@ -3801,7 +4293,7 @@
       case .value(let raw):
         targetVolEntry["FileVault"] = raw
       }
-      self.targetVolumes = [targetVolEntry]
+      self.targetVolumes = [targetVolEntry] + extraTargetVolumes
     }
 
     func runDiskutilPlist(_ arguments: [String]) throws -> Data {
@@ -4010,6 +4502,9 @@
           }
           return try encodePlist(dict)
         }
+        if let extraInfo = extraTargetVolumeInfo[arguments[2]] {
+          return try encodePlist(extraInfo)
+        }
         let mountByDev: [String: String] = [
           "disk4s2": stubSystemMount,
           "disk4s3": stubPrebootMount,
@@ -4122,5 +4617,62 @@
     private func encodePlist(_ object: Any) throws -> Data {
       try PropertyListSerialization.data(fromPropertyList: object, format: .xml, options: 0)
     }
+  }
+
+  private final class MockAppleCDNURLProtocol: URLProtocol, @unchecked Sendable {
+    enum Response: Sendable {
+      case http(url: URL, statusCode: Int, headers: [String: String], body: Data)
+      case error(any Error)
+    }
+
+    private static let lock = NSLock()
+    private static var handler: (@Sendable (URLRequest) -> Response)?
+
+    static func install(_ newHandler: @escaping @Sendable (URLRequest) -> Response) {
+      lock.withLock { handler = newHandler }
+    }
+
+    static func reset() {
+      lock.withLock { handler = nil }
+    }
+
+    static func parseByteRange(_ header: String) -> (Int, Int)? {
+      guard header.hasPrefix("bytes=") else { return nil }
+      let parts = header.dropFirst("bytes=".count).split(separator: "-")
+      guard parts.count == 2, let start = Int(parts[0]), let end = Int(parts[1]), start <= end
+      else {
+        return nil
+      }
+      return (start, end)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+      let current = Self.lock.withLock { Self.handler }
+      guard let current else {
+        client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+        return
+      }
+      switch current(request) {
+      case .error(let error):
+        client?.urlProtocol(self, didFailWithError: error)
+      case .http(let url, let statusCode, let headers, let body):
+        let response = HTTPURLResponse(
+          url: url,
+          statusCode: statusCode,
+          httpVersion: "HTTP/1.1",
+          headerFields: headers
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !body.isEmpty {
+          client?.urlProtocol(self, didLoad: body)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+      }
+    }
+
+    override func stopLoading() {}
   }
 #endif

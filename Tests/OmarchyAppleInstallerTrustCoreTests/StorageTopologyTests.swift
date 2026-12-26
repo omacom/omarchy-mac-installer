@@ -161,6 +161,76 @@
       }
       XCTAssertEqual(removalBare.name, "Omarchy")
 
+      // Single ungrouped Update volume beside bare Omarchy volume is still recognized
+      // as `.bareStub`, while two Update volumes or a grouped Update volume are not.
+      func makeBareCandidate(extraVolumes: [StorageAPFSVolume]) -> StorageTopology {
+        Self.makeTopologyWithMiddlePartitions(
+          middle: [
+            StoragePartition(
+              identifier: "disk0s3",
+              uuid: "33333333-3333-3333-3333-333333333333",
+              contentType: "Apple_APFS",
+              offsetBytes: 700_000_000_000,
+              sizeBytes: FirmwareCatalog.macOS26StubSizeBytes
+            )
+          ],
+          extraContainers: [
+            StorageAPFSContainer(
+              containerReference: "disk4",
+              containerUUID: "44444444-4444-4444-4444-444444444444",
+              physicalStoreIdentifier: "disk0s3",
+              physicalStoreUUID: "33333333-3333-3333-3333-333333333333",
+              capacityCeilingBytes: FirmwareCatalog.macOS26StubSizeBytes,
+              capacityFreeBytes: FirmwareCatalog.macOS26StubSizeBytes - 10_000_000,
+              volumes: [
+                StorageAPFSVolume(
+                  identifier: "disk4s1",
+                  uuid: "55555555-5555-5555-5555-555555555555",
+                  name: "Omarchy",
+                  roles: []
+                )
+              ] + extraVolumes
+            )
+          ]
+        )
+      }
+      let ungroupedUpdate = StorageAPFSVolume(
+        identifier: "disk4s5",
+        uuid: "66666666-6666-6666-6666-666666666666",
+        name: "Update",
+        roles: ["Update"]
+      )
+      let secondUpdate = StorageAPFSVolume(
+        identifier: "disk4s6",
+        uuid: "77777777-7777-7777-7777-777777777777",
+        name: "Update",
+        roles: ["Update"]
+      )
+      let groupedUpdate = StorageAPFSVolume(
+        identifier: "disk4s5",
+        uuid: "88888888-8888-8888-8888-888888888888",
+        name: "Update",
+        roles: ["Update"],
+        volumeGroupUUID: "99999999-9999-9999-9999-999999999999"
+      )
+      guard
+        case .bareStub(let updPart, let updName) = makeBareCandidate(
+          extraVolumes: [ungroupedUpdate]
+        ).recognizeForInstall()
+      else {
+        return XCTFail("Expected .bareStub with single ungrouped Update volume")
+      }
+      XCTAssertEqual(updPart.identifier, "disk0s3")
+      XCTAssertEqual(updName, "Omarchy")
+      if case .bareStub = makeBareCandidate(extraVolumes: [ungroupedUpdate, secondUpdate])
+        .recognizeForInstall()
+      {
+        XCTFail("Two Update volumes must not be recognized as .bareStub")
+      }
+      if case .bareStub = makeBareCandidate(extraVolumes: [groupedUpdate]).recognizeForInstall() {
+        XCTFail("Grouped Update volume must not be recognized as .bareStub")
+      }
+
       // Partial install (stub + ESP + boot, missing root) is not a replace candidate
       // for install planning, while removal recognizes the 3-partition installation
       // (stub + ESP + 1 Linux partition) under its separate proof policy.
@@ -1201,7 +1271,8 @@
       XCTAssertNotNil(postDeniedFailure)
 
       // Post-fallback still-unmounted container ALWAYS fails closed — even with
-      // low free space (<= 1.5 GB) — matching Phase 3 `LiveMacGeometryObserver`.
+      // low free space (<= 1.5 GB) — matching Phase 3 `LiveMacGeometryObserver`,
+      // reporting unverifiedUnmountedOSContainer rather than permission denied.
       XCTAssertThrowsError(
         try NativeInstallPlanner.validatePostFallbackTopology(
           initiallyUnmountedTopology,
@@ -1210,7 +1281,7 @@
       ) { error in
         XCTAssertEqual(
           error as? NativePlanningError,
-          .unreadableOSContainerPermissionDenied(partitionIdentifier: "disk0s3")
+          .unverifiedUnmountedOSContainer(partitionIdentifier: "disk0s3")
         )
       }
       XCTAssertThrowsError(
@@ -1223,6 +1294,93 @@
           return XCTFail("Expected unreadableOSContainerPermissionDenied, got \(error)")
         }
       }
+    }
+
+    func testRecognizeForInstallAndCompleteInstallsHandlePermissionDeniedStub() throws {
+      let stubOffset: UInt64 = 700_000_000_000
+      let stubSize: UInt64 = 5_999_951_872
+      let espSize: UInt64 = 524_288_000
+      let bootSize: UInt64 = 2_147_483_648
+      let rootSize: UInt64 = 100_000_000_000
+
+      let deniedStubContainer = StorageAPFSContainer(
+        containerReference: "disk4",
+        containerUUID: "44444444-4444-4444-8444-444444444444",
+        physicalStoreIdentifier: "disk0s3",
+        physicalStoreUUID: "33333333-3333-3333-8333-333333333333",
+        capacityCeilingBytes: stubSize,
+        capacityFreeBytes: stubSize - 21_000_000,
+        volumes: [],
+        osInstallations: [
+          StorageAPFSOSInstallation(
+            volumeGroupUUID: "77777777-7777-7777-8777-777777777777",
+            label: "Omarchy",
+            isStub: false,
+            version: nil,
+            systemVolumeIdentifier: "disk4s1",
+            dataVolumeIdentifier: "disk4s2",
+            inspectionState: .unreadablePermissionDenied
+          )
+        ]
+      )
+      let stubPart = StoragePartition(
+        identifier: "disk0s3",
+        uuid: "33333333-3333-3333-8333-333333333333",
+        contentType: "Apple_APFS",
+        offsetBytes: stubOffset,
+        sizeBytes: stubSize
+      )
+
+      // 1. Complete 4-partition Omarchy install whose stub is permission-denied
+      //    must still be recognized as `.completeInstalls` for install refusal.
+      let completeTopology = Self.makeTopologyWithMiddlePartitions(
+        middle: [
+          stubPart,
+          StoragePartition(
+            identifier: "disk0s4",
+            uuid: "55555555-5555-5555-8555-555555555555",
+            contentType: "EFI",
+            offsetBytes: stubOffset + stubSize,
+            sizeBytes: espSize,
+            volumeName: StorageTopology.replaceESPLabel
+          ),
+          StoragePartition(
+            identifier: "disk0s5",
+            uuid: "66666666-6666-6666-8666-666666666666",
+            contentType: StorageTopology.linuxFilesystemType,
+            offsetBytes: stubOffset + stubSize + espSize,
+            sizeBytes: bootSize
+          ),
+          StoragePartition(
+            identifier: "disk0s6",
+            uuid: "88888888-8888-8888-8888-888888888888",
+            contentType: StorageTopology.linuxFilesystemType,
+            offsetBytes: stubOffset + stubSize + espSize + bootSize,
+            sizeBytes: rootSize
+          ),
+        ],
+        extraContainers: [deniedStubContainer]
+      )
+      XCTAssertTrue(completeTopology.completeExistingInstalls().isEmpty)
+      XCTAssertEqual(
+        completeTopology.completeExistingInstalls(includeUnmountedStubCandidates: true).count,
+        1
+      )
+      guard case .completeInstalls(let complete) = completeTopology.recognizeForInstall() else {
+        return XCTFail("Expected .completeInstalls for permission-denied Omarchy stub")
+      }
+      XCTAssertEqual(complete.first?.stubPartition.identifier, "disk0s3")
+
+      // 2. Single prepared 4-volume Omarchy stub left behind without ESP must
+      //    be recognized as `.partialInstall` even when permission-denied.
+      let partialTopology = Self.makeTopologyWithMiddlePartitions(
+        middle: [stubPart],
+        extraContainers: [deniedStubContainer]
+      )
+      guard case .partialInstall(let parts) = partialTopology.recognizeForInstall() else {
+        return XCTFail("Expected .partialInstall for standalone permission-denied Omarchy stub")
+      }
+      XCTAssertEqual(parts.map(\.identifier), ["disk0s3"])
     }
 
     // MARK: - Helpers
