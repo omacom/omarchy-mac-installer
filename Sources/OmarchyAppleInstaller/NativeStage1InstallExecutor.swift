@@ -1139,6 +1139,25 @@
 
     // MARK: - Stage 0: Preflight
 
+    /// Validates a selected stub restore URL in Stage 0 preflight. Accepts any
+    /// `.ipsw` allowed by `CompiledHardwareCapabilityCeiling.isAllowedIPSWURL`,
+    /// or an exact compiled-in OTA `.zip` entry from
+    /// `FirmwareCatalog.compiledOTAURLs` that also passes
+    /// `StubIPSWURLValidator.validateRemoteURL` (HTTPS, `updates.cdn-apple.com`,
+    /// no port, credentials, query, fragment, `%`, or path traversal).
+    /// Signed-catalog URL checks stay `.ipsw`-only.
+    public static func isAllowedSelectedRestoreURL(_ url: URL) -> Bool {
+      if CompiledHardwareCapabilityCeiling.isAllowedIPSWURL(url) {
+        return true
+      }
+      guard url.path.lowercased().hasSuffix(".zip"),
+        FirmwareCatalog.compiledOTAURLs.contains(url.absoluteString)
+      else {
+        return false
+      }
+      return (try? StubIPSWURLValidator.validateRemoteURL(url)) != nil
+    }
+
     private func runStage0Preflight(
       package: ImportedEngineHandoffPackage,
       hostFirmware: HostFirmwareProfile,
@@ -1185,7 +1204,7 @@
           supportedFirmware: fullMetadata.supportedFirmware
         )
         guard let selectedIPSWURL = URL(string: selectedIPSW.url),
-          CompiledHardwareCapabilityCeiling.isAllowedIPSWURL(selectedIPSWURL)
+          Self.isAllowedSelectedRestoreURL(selectedIPSWURL)
         else {
           throw AppleStubBuilderError.disallowedIPSWURL(selectedIPSW.url)
         }
@@ -1718,12 +1737,24 @@
               ]
             )
           } else {
-            stubWiFiFiles = []
-            skipHostWiFiRead = false
-            pendingWiFiProvenance = (
-              seconds: 0,
-              fields: ["wifi_source": "stub:recovery"]
+            let centauriResolution = NativeCentauriFirmware.resolve(
+              identity: stubResult.selectedIdentity
             )
+            if centauriResolution.plan != nil || centauriResolution.problem != nil {
+              stubWiFiFiles = []
+              skipHostWiFiRead = true
+              pendingWiFiProvenance = (
+                seconds: 0,
+                fields: ["wifi_source": "stub:centauri"]
+              )
+            } else {
+              stubWiFiFiles = []
+              skipHostWiFiRead = false
+              pendingWiFiProvenance = (
+                seconds: 0,
+                fields: ["wifi_source": "stub:recovery"]
+              )
+            }
           }
         }
 
@@ -1809,7 +1840,14 @@
         // Record actual Wi-Fi provenance only after acquisition & parsing succeed.
         if let pendingWiFiProvenance {
           var fields = pendingWiFiProvenance.fields
-          if !skipHostWiFiRead {
+          if fields["wifi_source"] == "stub:centauri" {
+            let centauriUnavailable =
+              acquiredBundle.manifest.ipswInputs.centauriFiles.isEmpty
+              || parsedFirmware.warnings.contains { $0.code == "centauri_firmware_skipped" }
+            if centauriUnavailable {
+              fields["wifi_source"] = "stub:centauri-unavailable"
+            }
+          } else if !skipHostWiFiRead {
             switch parsedFirmware.selectedWiFiFromSystem {
             case true?:
               fields["wifi_source"] = "host:system-wifi"

@@ -683,7 +683,10 @@
       let esp = F.alarmInstall.esp.lowercased()
       let other = F.id(77).lowercased()
       let cases: [(String, (inout RemovalInstallFiles) -> Void)] = [
-        ("its EFI partition has no m1n1/boot.bin", { $0.espBootObject = nil }),
+        (
+          "its EFI partition has no m1n1 boot object (m1n1/boot.bin or m1n1/boot-ctxr.bin)",
+          { $0.espBootObject = nil }
+        ),
         ("its EFI partition has no readable asahi/stub_info.json", { $0.stubInfo = nil }),
         (
           "its EFI partition has no readable asahi/stub_info.json",
@@ -715,7 +718,7 @@
           { $0.stubHasLibrary = true }
         ),
         (
-          "its startup container has no m1n1 boot object (Finish Installation.app)",
+          "its startup container has no m1n1 boot object (Finish Installation.app or Aurora/Recovery/InstallData)",
           { $0.stubBootObject = nil }
         ),
         (

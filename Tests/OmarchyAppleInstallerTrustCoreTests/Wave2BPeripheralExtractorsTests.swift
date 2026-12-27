@@ -739,5 +739,90 @@
         )
       )
     }
+
+    func testKSeriesOLEDMultitouchAndCentauriEndToEndExtraction() throws {
+      let tempRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("wave2b-k116c-\(UUID().uuidString)", isDirectory: true)
+      let stagingParent = tempRoot.appendingPathComponent("staging", isDirectory: true)
+      let outputDir = tempRoot.appendingPathComponent("output", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: stagingParent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+      )
+      try FileManager.default.createDirectory(
+        at: outputDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+      let trackpadXML =
+        "<dict><key>C1FE0,0</key><array>"
+        + "<dict><key>Type</key><string>Config</string>"
+        + "<key>Config</key><dict><key>Interface Config</key><array>"
+        + "<dict><key>bInterfaceNumber</key><integer>0</integer></dict>"
+        + "</array></dict></dict></array></dict>"
+      let mtIM4P = makeIM4P(type: "mtfw", payload: Data(trackpadXML.utf8))
+
+      var ftab = Data(repeating: 0x00, count: 0x40)
+      ftab.replaceSubrange(0x20..<0x28, with: Data("rkosftab".utf8))
+      let ticket = makeIM4M()
+
+      struct K116CStubReader: LiveFirmwareInputReading {
+        let mtIM4P: Data
+        let ftab: Data
+        let ticket: Data
+        func readISCPartitionImage(maxBytes: UInt64) throws -> Data? { nil }
+        func listFactoryDataEntries() throws -> [LiveFactoryEntryDescriptor] { [] }
+        func readFactoryDataEntry(named name: String, maxBytes: UInt64) throws -> Data {
+          throw POSIXError(.ENOENT)
+        }
+        func readIORegSnapshot(_ kind: IORegSnapshotKind, maxBytes: UInt64) throws -> Data? { nil }
+        func readRecoveryInputs(maxBytes: UInt64) throws -> LiveRecoveryInputTree {
+          LiveRecoveryInputTree()
+        }
+        func readIPSWInputs(maxBytes: UInt64) throws -> LiveIPSWInputTree {
+          LiveIPSWInputTree(
+            fudFirmwareFiles: [
+              LiveCapturedFileSource(relativePath: "k116c/Multitouch.im4p", data: mtIM4P),
+              // Non-board stems must be ignored without breaking extraction.
+              LiveCapturedFileSource(relativePath: "kfoo/Multitouch.im4p", data: mtIM4P),
+              LiveCapturedFileSource(relativePath: "Firmware/Multitouch.im4p", data: mtIM4P),
+            ],
+            centauriFiles: [
+              LiveCapturedFileSource(relativePath: "ftab.bin", data: ftab),
+              LiveCapturedFileSource(relativePath: "centauri.k116cap.im4m", data: ticket),
+            ]
+          )
+        }
+        func readInstalledSystemWiFi(maxBytes: UInt64) throws -> LiveInstalledSystemWiFiTree? {
+          nil
+        }
+      }
+
+      let host = FirmwareHostMetadata(
+        deviceClass: "k116cap",
+        deviceIdentifier: "apple,k116c",
+        chipID: "0x6050",
+        macOSVersion: "27.2",
+        sfrVersion: "26.2.125.8.0,0",
+        requiredPeripherals: []
+      )
+      let acquired = try PrivilegedFirmwareAcquisition(expectedOwner: geteuid()).acquire(
+        request: FirmwareAcquisitionRequest(
+          host: host,
+          collectHmCARecords: false,
+          requestedIORegSnapshots: [],
+          collectInstalledSystemWiFi: false
+        ),
+        reader: K116CStubReader(mtIM4P: mtIM4P, ftab: ftab, ticket: ticket),
+        stagingParentDirectory: stagingParent
+      )
+      let parsed = try SwiftOfflineFirmwareParserAdapter(expectedOwner: geteuid()).parse(
+        bundle: acquired,
+        outputDirectory: outputDir
+      )
+      XCTAssertNotNil(parsed.paritySnapshot.manifestEntries["apple/tpmtfw-k116c.bin"])
+      XCTAssertNil(parsed.paritySnapshot.manifestEntries["apple/tpmtfw-kfoo.bin"])
+      XCTAssertNil(parsed.paritySnapshot.manifestEntries["apple/tpmtfw-Firmware.bin"])
+      XCTAssertNotNil(parsed.paritySnapshot.manifestEntries["apple/centauri/k116c-ftab.bin"])
+      XCTAssertNotNil(parsed.paritySnapshot.fallbackArchiveEntries["centauri/k116c/ftab.bin"])
+    }
   }
 #endif
