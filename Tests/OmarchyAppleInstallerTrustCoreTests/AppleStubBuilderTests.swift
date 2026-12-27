@@ -1643,6 +1643,82 @@
       XCTAssertFalse(liveFS.isReadOnly)
     }
 
+    func testCloseFDCheckedThrowsOnNonEINTRError() throws {
+      // 1. Non-EINTR error throws .ioFailed.
+      XCTAssertThrowsError(
+        try StubFilesystemGuard.closeFDChecked(-1, operation: "close(atomic_temp)")
+      ) { error in
+        XCTAssertEqual(
+          error as? AppleStubBuilderError,
+          .ioFailed(operation: "close(atomic_temp)", detail: "errno \(EBADF)")
+        )
+      }
+
+      // 2. EINTR is treated as closed and never retried.
+      var eintrCalls = 0
+      try StubFilesystemGuard.closeFDChecked(42, operation: "close(eintr)") { _ in
+        eintrCalls += 1
+        errno = EINTR
+        return -1
+      }
+      XCTAssertEqual(eintrCalls, 1)
+
+      // 3. atomicWriteStream aborts before renameat and unlinks temp file on close() error.
+      let atomicDir = tempRoot.appendingPathComponent(
+        "close-err-atomic-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: atomicDir, withIntermediateDirectories: true)
+      let atomicDest = atomicDir.appendingPathComponent("out.bin", isDirectory: false)
+      XCTAssertThrowsError(
+        try StubFilesystemGuard.atomicWriteStream(
+          to: atomicDest,
+          mode: 0o600,
+          closeFile: { fd in
+            _ = Darwin.close(fd)
+            errno = EIO
+            return -1
+          }
+        ) { fd in
+          try StubFilesystemGuard.writeAll(fd: fd, data: Data("payload".utf8), operation: "write")
+        }
+      ) { error in
+        XCTAssertEqual(
+          error as? AppleStubBuilderError,
+          .ioFailed(operation: "close(atomic_temp)", detail: "errno \(EIO)")
+        )
+      }
+      XCTAssertFalse(FileManager.default.fileExists(atPath: atomicDest.path))
+      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: atomicDir.path), [])
+
+      // 4. replaceConfinedRegularFile aborts before renameat, preserves target, and unlinks temp on close() error.
+      let replaceDir = tempRoot.appendingPathComponent(
+        "close-err-replace-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: replaceDir, withIntermediateDirectories: true)
+      let srcFile = replaceDir.appendingPathComponent("src.dmg", isDirectory: false)
+      let dstFile = replaceDir.appendingPathComponent("dst.dmg", isDirectory: false)
+      try Data("new-bytes".utf8).write(to: srcFile)
+      try Data("old-bytes".utf8).write(to: dstFile)
+      XCTAssertThrowsError(
+        try StubFilesystemGuard.replaceConfinedRegularFile(
+          from: srcFile,
+          replacing: dstFile,
+          mode: 0o644,
+          closeFile: { fd in
+            _ = Darwin.close(fd)
+            errno = EIO
+            return -1
+          }
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? AppleStubBuilderError,
+          .ioFailed(operation: "close(replace_tmp)", detail: "errno \(EIO)")
+        )
+      }
+      XCTAssertEqual(try Data(contentsOf: dstFile), Data("old-bytes".utf8))
+      let remaining = try FileManager.default.contentsOfDirectory(atPath: replaceDir.path).sorted()
+      XCTAssertEqual(remaining, ["dst.dmg", "src.dmg"])
+    }
+
     func testBuildStubRejectsSourceVGMemberWithMismatchedRole() async throws {
       let fixture = try makeStubTestFixture(host: m1ProHost, corruptSourceDataRole: true)
       do {

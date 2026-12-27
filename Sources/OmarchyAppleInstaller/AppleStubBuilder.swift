@@ -6194,6 +6194,19 @@
       while Darwin.close(fd) < 0 && errno == EINTR {}
     }
 
+    /// Closes `fd` once and throws on non-`EINTR` errors. Never retries after
+    /// `EINTR`: on Darwin/POSIX the descriptor may already be closed and
+    /// reassigned to another thread, so `EINTR` is treated as closed.
+    static func closeFDChecked(
+      _ fd: Int32,
+      operation: String,
+      closeFile: (Int32) -> Int32 = { Darwin.close($0) }
+    ) throws {
+      if closeFile(fd) < 0 && errno != EINTR {
+        throw AppleStubBuilderError.ioFailed(operation: operation, detail: "errno \(errno)")
+      }
+    }
+
     static func fsyncFD(_ fd: Int32, operation: String) throws {
       while Darwin.fsync(fd) < 0 {
         if errno == EINTR { continue }
@@ -6397,6 +6410,7 @@
     static func atomicWriteStream(
       to destination: URL,
       mode: mode_t,
+      closeFile: (Int32) -> Int32 = { Darwin.close($0) },
       write: (Int32) throws -> Void
     ) throws {
       let standardized = destination.standardizedFileURL
@@ -6442,8 +6456,8 @@
         throw AppleStubBuilderError.ioFailed(operation: "fchmod", detail: "errno \(errno)")
       }
       try fsyncFD(fd, operation: "fsync(atomic_temp)")
-      closeFD(fd)
       closed = true
+      try closeFDChecked(fd, operation: "close(atomic_temp)", closeFile: closeFile)
 
       guard renameat(parentFD, tempName, parentFD, fileName) == 0 else {
         throw AppleStubBuilderError.ioFailed(operation: "renameat", detail: "errno \(errno)")
@@ -6458,7 +6472,8 @@
     static func replaceConfinedRegularFile(
       from source: URL,
       replacing target: URL,
-      mode: mode_t
+      mode: mode_t,
+      closeFile: (Int32) -> Int32 = { Darwin.close($0) }
     ) throws {
       let parentURL = target.deletingLastPathComponent()
       let targetName = target.lastPathComponent
@@ -6532,8 +6547,10 @@
           if errno == EINTR { continue }
           throw POSIXErrorCodeWrapper(code: errno, operation: "fsync(replace_tmp)")
         }
-        closeFD(dstFD)
         closed = true
+        if closeFile(dstFD) < 0 && errno != EINTR {
+          throw POSIXErrorCodeWrapper(code: errno, operation: "close(replace_tmp)")
+        }
         staged = true
         return tempName
       }
