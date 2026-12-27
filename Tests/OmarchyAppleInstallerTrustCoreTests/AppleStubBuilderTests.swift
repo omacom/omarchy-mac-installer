@@ -2221,7 +2221,12 @@
           maxAttempts: 4,
           retrySleep: { exhaustState.recordSleep($0) }
         )
-      )
+      ) { error in
+        let text = String(describing: error)
+        XCTAssertTrue(text.contains("4 attempts"), "Expected attempt count in error, got \(text)")
+        XCTAssertTrue(text.contains("3 retries"), "Expected retry count in error, got \(text)")
+        XCTAssertTrue(text.contains("HTTP 503"), "Expected HTTP 503 in error, got \(text)")
+      }
       XCTAssertEqual(exhaustState.headAttempts, 4)
       XCTAssertEqual(exhaustState.sleepDelays, [500_000_000, 1_000_000_000, 2_000_000_000])
 
@@ -3021,6 +3026,57 @@
         XCTAssertTrue(text.contains("HTTP 503"), "Expected HTTP 503 in error, got \(text)")
       }
       XCTAssertEqual(fastAltState.totalSleeps(), 4)
+
+      // 4c. Actual elapsed sleep (not just planned delay) is charged against the
+      //     failure-stretch budget: if a 0.5 s planned sleep overruns to 185 s,
+      //     the next failure stops immediately instead of sleeping again.
+      let overrunState = FakeClockAndState()
+      MockAppleCDNURLProtocol.install { request in
+        if request.httpMethod == "HEAD" {
+          return .http(
+            url: url,
+            statusCode: 200,
+            headers: ["Content-Length": String(small.zipBytes.count)],
+            body: Data()
+          )
+        }
+        guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+          let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+        else {
+          return .http(url: url, statusCode: 400, headers: [:], body: Data())
+        }
+        if rangeHeader == small.ranges[0] {
+          _ = overrunState.nextAttempt(for: rangeHeader)
+          return .http(url: url, statusCode: 503, headers: [:], body: Data())
+        }
+        let slice = small.zipBytes.subdata(in: start..<(end + 1))
+        return .http(
+          url: url,
+          statusCode: 206,
+          headers: [
+            "Content-Range": "bytes \(start)-\(end)/\(small.zipBytes.count)",
+            "Content-Length": String(slice.count),
+          ],
+          body: slice
+        )
+      }
+      let overrunArchive = try AppleCDNRangeIPSWArchive(
+        url: url,
+        isOTA: false,
+        sessionConfiguration: config,
+        maxAttempts: 10,
+        retrySleep: { _ in overrunState.recordSleep(185_000_000_000) },
+        nowNanoseconds: { overrunState.now() }
+      )
+      XCTAssertThrowsError(
+        try overrunArchive.streamEntry(at: memberName, chunkSize: chunkSize) { _ in }
+      ) { error in
+        let text = String(describing: error)
+        XCTAssertTrue(text.contains("1 retry"), "Expected 1 retry in error, got \(text)")
+        XCTAssertTrue(text.contains("185 s"), "Expected actual overrun 185 s in error, got \(text)")
+        XCTAssertTrue(text.contains("limit 180 s"), "Expected 180 s limit in error, got \(text)")
+      }
+      XCTAssertEqual(overrunState.totalSleeps(), 1)
 
       // 5. Healthy slow download does NOT consume retry time: 10 ranges each
       //    take 30 s of healthy transfer (300 s total > 100 s stretch budget),

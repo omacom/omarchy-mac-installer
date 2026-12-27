@@ -1790,15 +1790,52 @@
             )
           }
 
-          let (nextTotalDuration, nextTotalOverflow) = actualTotal.addingReportingOverflow(
-            plannedDelayNanoseconds
-          )
           totalRetries += 1
-          totalRetryDurationNanoseconds = nextTotalOverflow ? UInt64.max : nextTotalDuration
+          totalRetryDurationNanoseconds = actualTotal
           streakRetries += 1
-          streakRetryDurationNanoseconds =
-            streakDelayOverflow ? UInt64.max : projectedStreakDuration
+          streakRetryDurationNanoseconds = actualStreak
         }
+      }
+
+      /// Charges the actual elapsed sleep duration after `retrySleep` returns,
+      /// keeping streak and total retry duration accurate under sleep overruns.
+      func recordSleepElapsed(since sleepStartNanoseconds: UInt64) {
+        let now = nowNanoseconds()
+        let sleepElapsed = now >= sleepStartNanoseconds ? now - sleepStartNanoseconds : 0
+        lock.withLock {
+          let (nextTotal, totalOverflow) =
+            totalRetryDurationNanoseconds.addingReportingOverflow(sleepElapsed)
+          totalRetryDurationNanoseconds = totalOverflow ? UInt64.max : nextTotal
+          let (nextStreak, streakOverflow) =
+            streakRetryDurationNanoseconds.addingReportingOverflow(sleepElapsed)
+          streakRetryDurationNanoseconds = streakOverflow ? UInt64.max : nextStreak
+        }
+      }
+
+      /// Builds an error reporting per-request retry count, total retry count,
+      /// elapsed retry duration, and per-request attempt cap when `maxAttempts`
+      /// is exhausted.
+      func exhaustedAttemptsError(
+        attempts: Int,
+        failedAttemptStartNanoseconds: UInt64,
+        lastError: String
+      ) -> AppleStubBuilderError {
+        let now = nowNanoseconds()
+        let attemptElapsed =
+          now >= failedAttemptStartNanoseconds ? now - failedAttemptStartNanoseconds : 0
+        let (totalRetriesCount, totalSeconds) = lock.withLock { () -> (Int, UInt64) in
+          let (actualTotal, overflow) =
+            totalRetryDurationNanoseconds.addingReportingOverflow(attemptElapsed)
+          return (totalRetries, Self.wholeSeconds(overflow ? UInt64.max : actualTotal))
+        }
+        let requestRetries = max(0, attempts - 1)
+        let retryWord = requestRetries == 1 ? "retry" : "retries"
+        return AppleStubBuilderError.ipswArchiveError(
+          "Apple CDN request failed after \(attempts) attempts (\(requestRetries) \(retryWord), "
+            + "\(totalSeconds) s spent on failed attempts and backoff, "
+            + "per-request limit \(attempts) attempts; \(totalRetriesCount) total across the "
+            + "download); last error: \(lastError); check your network connection and try again"
+        )
       }
 
       private static func wholeSeconds(_ nanoseconds: UInt64) -> UInt64 {
@@ -2194,15 +2231,26 @@
           try Task.checkCancellation()
         } catch {
           try Task.checkCancellation()
-          if attempt < attempts && isRetryableTransportError(error) {
-            let delay = retryDelayNanoseconds(afterAttempt: attempt)
-            try retryBudget.consumeRetry(
-              failedAttemptStartNanoseconds: attemptStart,
-              plannedDelayNanoseconds: delay,
-              lastError: describeRetryableError(error)
-            )
-            try retrySleep(delay)
-            continue
+          if isRetryableTransportError(error) {
+            if attempt < attempts {
+              let delay = retryDelayNanoseconds(afterAttempt: attempt)
+              try retryBudget.consumeRetry(
+                failedAttemptStartNanoseconds: attemptStart,
+                plannedDelayNanoseconds: delay,
+                lastError: describeRetryableError(error)
+              )
+              let sleepStart = retryBudget.currentNanoseconds()
+              try retrySleep(delay)
+              retryBudget.recordSleepElapsed(since: sleepStart)
+              continue
+            }
+            if attempts > 1 {
+              throw retryBudget.exhaustedAttemptsError(
+                attempts: attempts,
+                failedAttemptStartNanoseconds: attemptStart,
+                lastError: describeRetryableError(error)
+              )
+            }
           }
           if error is AppleStubBuilderError || error is CancellationError {
             throw error
@@ -2220,8 +2268,17 @@
               plannedDelayNanoseconds: delay,
               lastError: "HTTP \(response.statusCode)"
             )
+            let sleepStart = retryBudget.currentNanoseconds()
             try retrySleep(delay)
+            retryBudget.recordSleepElapsed(since: sleepStart)
             continue
+          }
+          if attempts > 1 {
+            throw retryBudget.exhaustedAttemptsError(
+              attempts: attempts,
+              failedAttemptStartNanoseconds: attemptStart,
+              lastError: "HTTP \(response.statusCode)"
+            )
           }
           return (data, response)
         }
@@ -2241,8 +2298,17 @@
                 plannedDelayNanoseconds: delay,
                 lastError: "truncated response body (\(data.count) bytes received)"
               )
+              let sleepStart = retryBudget.currentNanoseconds()
               try retrySleep(delay)
+              retryBudget.recordSleepElapsed(since: sleepStart)
               continue
+            }
+            if attempts > 1 {
+              throw retryBudget.exhaustedAttemptsError(
+                attempts: attempts,
+                failedAttemptStartNanoseconds: attemptStart,
+                lastError: "truncated response body (\(data.count) bytes received)"
+              )
             }
             return (data, response)
           }
