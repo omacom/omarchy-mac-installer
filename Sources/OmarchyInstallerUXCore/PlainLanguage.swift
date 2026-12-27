@@ -24,6 +24,14 @@
     // MARK: Screen A2 — Existing install
 
     public static let existingInstallHeadline = "Omarchy is already installed"
+    public static func existingInstallRemovalGuidance(removable: Bool) -> String {
+      if removable {
+        return
+          "If you’d like to remove Omarchy and return its space to macOS, select Installation → Remove Omarchy from the menu bar."
+      }
+      return
+        "Remove Omarchy can’t clean up this partition layout automatically. Review the partitions in Disk Utility before starting a new installation."
+    }
     public static let setUpRecoveryAccount = "Set Up Recovery Password…"
     public static let recoveryAccountSetupHeadline = "Set up a recovery password"
     public static let finishRecoveryAccount = "Finish Recovery Password…"
