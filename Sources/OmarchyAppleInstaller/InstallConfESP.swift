@@ -956,13 +956,20 @@
       throw InstallConfESPError.unmountFailed
     }
 
-    private static let spotlightOrKernelDissenterNames: Set<String> = [
-      "kernel",
+    private static let spotlightDaemonNames: Set<String> = [
       "mds",
       "mds_stores",
-      "mds_sync",
+      "mdsync",
       "mdworker",
       "mdworker_shared",
+    ]
+    private static let kernelDissenterNames: Set<String> = [
+      "kernel",
+      "kernel_task",
+    ]
+    private static let indeterminateDissenterNames: Set<String> = [
+      "indeterminate",
+      "unknown",
     ]
 
     static func isBusyUnmountError(_ error: Error) -> Bool {
@@ -1021,24 +1028,53 @@
     private static func hasNonSpotlightNamedDissenter(in lowercasedCombined: String) -> Bool {
       guard
         let regex = try? NSRegularExpression(
-          pattern: #"\bdissented[ \t]+by[ \t]+pid[ \t]+[0-9]+[ \t]*\(([^()\r\n]+)\)"#
+          pattern: #"\bdissented[ \t]+by[ \t]+pid[ \t]+([0-9]+)[ \t]*\(([^\r\n]+)"#
         )
       else {
         return false
       }
       let range = NSRange(lowercasedCombined.startIndex..., in: lowercasedCombined)
       for match in regex.matches(in: lowercasedCombined, range: range) {
-        guard let nameRange = Range(match.range(at: 1), in: lowercasedCombined) else {
+        guard let pidRange = Range(match.range(at: 1), in: lowercasedCombined),
+          let nameRange = Range(match.range(at: 2), in: lowercasedCombined)
+        else {
           continue
         }
-        let rawName = lowercasedCombined[nameRange].trimmingCharacters(in: .whitespacesAndNewlines)
-        let basename =
-          rawName.split(separator: "/").last.map(String.init) ?? rawName
-        if !spotlightOrKernelDissenterNames.contains(basename) {
+        let pid = Int(lowercasedCombined[pidRange])
+        var rawName = lowercasedCombined[nameRange].trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawName.hasSuffix(")") {
+          rawName.removeLast()
+          rawName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if !isSpotlightOrKernelDissenter(pid: pid, nameOrPath: rawName) {
           return true
         }
       }
       return false
+    }
+
+    private static func isSpotlightOrKernelDissenter(pid: Int?, nameOrPath: String) -> Bool {
+      guard !nameOrPath.isEmpty else {
+        return true
+      }
+      if !nameOrPath.contains("/") {
+        if spotlightDaemonNames.contains(nameOrPath)
+          || indeterminateDissenterNames.contains(nameOrPath)
+        {
+          return true
+        }
+        return pid == 0 && kernelDissenterNames.contains(nameOrPath)
+      }
+      let components = nameOrPath.split(separator: "/").map(String.init)
+      guard let basename = components.last,
+        spotlightDaemonNames.contains(basename),
+        nameOrPath.hasPrefix("/system/library/frameworks/coreservices.framework/"),
+        nameOrPath.contains("/metadata.framework/"),
+        !components.contains("..")
+      else {
+        return false
+      }
+      return true
     }
 
     /// Restarts Spotlight's server once under a bounded timeout and logs any

@@ -176,6 +176,36 @@
           stderr:
             "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 412 (bash)"
         ),
+        DiskutilCommandError.nonZeroExit(
+          status: 1, stdout: "",
+          stderr:
+            "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 412 (kernel)"
+        ),
+        DiskutilCommandError.nonZeroExit(
+          status: 1, stdout: "",
+          stderr:
+            "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 412 (/usr/local/bin/mds)"
+        ),
+        DiskutilCommandError.nonZeroExit(
+          status: 1, stdout: "",
+          stderr:
+            "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 412 (/usr/local/bin/kernel)"
+        ),
+        DiskutilCommandError.nonZeroExit(
+          status: 1, stdout: "",
+          stderr:
+            "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 412 (/Applications/Xcode (Beta).app/Contents/Developer/usr/bin/xctest)"
+        ),
+        DiskutilCommandError.nonZeroExit(
+          status: 1, stdout: "",
+          stderr:
+            "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 412 (/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/159.0/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer))"
+        ),
+        DiskutilCommandError.nonZeroExit(
+          status: 1, stdout: "",
+          stderr:
+            "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 412 (/Applications/VeryLongTruncatedTool.app/Contents/MacOS/Tool"
+        ),
         BoundedProcessError.nonZeroExit(status: 1, stderrLastLine: "Resource busy"),
         DiskutilCommandError.nonZeroExit(
           status: 1, stdout: "", stderr: "Dissenter parent PPID 49168 (launchd)"),
@@ -210,10 +240,15 @@
       let busyCases = [
         "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 123 (mds)",
         "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 124 (mds_stores)",
-        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 125 (mdworker_shared)",
-        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 126 (/System/Library/Frameworks/CoreServices.framework/Frameworks/Metadata.framework/Support/mds_stores)",
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 125 (mdsync)",
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 126 (mdworker_shared)",
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 127 (/System/Library/Frameworks/CoreServices.framework/Frameworks/Metadata.framework/Versions/A/Support/mds_stores)",
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 128 (/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mdsync)",
         "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 0 (kernel)",
-        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 127",
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 0 (kernel_task)",
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 129 (indeterminate)",
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 130 (unknown)",
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 131",
       ]
       for stdoutMessage in busyCases {
         let stdoutBusy = DiskutilCommandError.nonZeroExit(

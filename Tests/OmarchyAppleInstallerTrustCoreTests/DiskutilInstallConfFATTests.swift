@@ -59,13 +59,33 @@
       XCTAssertGreaterThanOrEqual(openFD, 0)
       guard openFD >= 0 else { return }
       defer { Darwin.close(openFD) }
-      final class Counter: @unchecked Sendable {
+      final class Observation: @unchecked Sendable {
         var restarts = 0
+        var capturedStderr = ""
       }
-      let counter = Counter()
+      let observation = Observation()
+      let currentPID = getpid()
       let disks = DiskutilInstallConfESPOperator(
+        commands: { arguments in
+          let result = try BoundedProcessRunner.runCapturingResult(
+            executable: "/usr/sbin/diskutil",
+            arguments: arguments,
+            timeout: 30,
+            drainStderrOnSuccess: false
+          )
+          guard result.exitedNormally, result.terminationStatus == 0 else {
+            let stderr = String(result.stderrText.prefix(1024))
+            observation.capturedStderr = stderr
+            throw DiskutilCommandError.nonZeroExit(
+              status: result.terminationStatus,
+              stdout: String(result.stdoutText.prefix(1024)),
+              stderr: stderr
+            )
+          }
+          return result.stdout
+        },
         restartSpotlightServer: {
-          counter.restarts += 1
+          observation.restarts += 1
           return true
         },
         retryDelays: [0.05, 0.1],
@@ -74,7 +94,11 @@
       XCTAssertThrowsError(try disks.unmountAfterWrite(volume.identifier)) {
         XCTAssertEqual($0 as? InstallConfESPError, .unmountFailed)
       }
-      XCTAssertEqual(counter.restarts, 0)
+      XCTAssertEqual(observation.restarts, 0)
+      XCTAssertTrue(
+        observation.capturedStderr.contains("dissented by PID \(currentPID) ("),
+        "expected live diskutil unmount to attribute busy refusal to PID \(currentPID), got: \(observation.capturedStderr)"
+      )
     }
 
     func testRealBusyFATUnmountMatchesDiagnosticAndRecoversWhenHolderCloses() throws {
@@ -108,7 +132,7 @@
             // every other character of the real diagnostic intact.
             let rewrittenStderr: String
             if let range = rawStderr.range(
-              of: #"dissented by PID [0-9]+ \([^)\r\n]+\)"#,
+              of: #"dissented by PID [0-9]+ \([^\r\n]+\)"#,
               options: .regularExpression)
             {
               holder.sawRealDissenterOutput = true
