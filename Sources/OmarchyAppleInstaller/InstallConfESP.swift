@@ -956,12 +956,19 @@
       throw InstallConfESPError.unmountFailed
     }
 
+    private static let spotlightOrKernelDissenterNames: Set<String> = [
+      "kernel",
+      "mds",
+      "mds_stores",
+      "mds_sync",
+      "mdworker",
+      "mdworker_shared",
+    ]
+
     static func isBusyUnmountError(_ error: Error) -> Bool {
       switch error {
       case DiskutilCommandError.nonZeroExit(_, let stdout, let stderr):
         return isBusyUnmountDiagnostic(stderr: stderr, stdout: stdout)
-      case BoundedProcessError.nonZeroExit(_, let stderrLastLine):
-        return isBusyUnmountDiagnostic(stderr: stderrLastLine ?? "", stdout: "")
       default:
         return false
       }
@@ -985,6 +992,9 @@
       {
         return false
       }
+      if hasNonSpotlightNamedDissenter(in: combined) {
+        return false
+      }
       if combined.contains("resource busy")
         || combined.contains("device busy")
         || combined.contains("kdareturnbusy")
@@ -1004,6 +1014,29 @@
           options: .regularExpression) != nil
       {
         return true
+      }
+      return false
+    }
+
+    private static func hasNonSpotlightNamedDissenter(in lowercasedCombined: String) -> Bool {
+      guard
+        let regex = try? NSRegularExpression(
+          pattern: #"\bdissented[ \t]+by[ \t]+pid[ \t]+[0-9]+[ \t]*\(([^()\r\n]+)\)"#
+        )
+      else {
+        return false
+      }
+      let range = NSRange(lowercasedCombined.startIndex..., in: lowercasedCombined)
+      for match in regex.matches(in: lowercasedCombined, range: range) {
+        guard let nameRange = Range(match.range(at: 1), in: lowercasedCombined) else {
+          continue
+        }
+        let rawName = lowercasedCombined[nameRange].trimmingCharacters(in: .whitespacesAndNewlines)
+        let basename =
+          rawName.split(separator: "/").last.map(String.init) ?? rawName
+        if !spotlightOrKernelDissenterNames.contains(basename) {
+          return true
+        }
       }
       return false
     }

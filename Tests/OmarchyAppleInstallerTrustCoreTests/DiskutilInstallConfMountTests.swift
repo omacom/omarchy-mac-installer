@@ -157,6 +157,27 @@
             "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 123 (Finder)\nDissenter status: 0xF8DA0008"
         ),
         DiskutilCommandError.nonZeroExit(
+          status: 1, stdout: "",
+          stderr:
+            "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 123 (Finder)"
+        ),
+        DiskutilCommandError.nonZeroExit(
+          status: 1, stdout: "",
+          stderr:
+            "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 123 (Finder)\nResource busy"
+        ),
+        DiskutilCommandError.nonZeroExit(
+          status: 1, stdout: "",
+          stderr:
+            "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 123 (Finder)\nDissenter status: 0xF8DA0002"
+        ),
+        DiskutilCommandError.nonZeroExit(
+          status: 1, stdout: "",
+          stderr:
+            "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 412 (bash)"
+        ),
+        BoundedProcessError.nonZeroExit(status: 1, stderrLastLine: "Resource busy"),
+        DiskutilCommandError.nonZeroExit(
           status: 1, stdout: "", stderr: "Dissenter parent PPID 49168 (launchd)"),
         DiskutilCommandError.nonZeroExit(
           status: 1, stdout: "Process PID 49168 exited", stderr: "Error: unmount failed"),
@@ -186,22 +207,30 @@
     }
 
     func testStdoutOnlyBusyUnmountTriggersRestartAndSucceeds() throws {
-      let stdoutBusy = DiskutilCommandError.nonZeroExit(
-        status: 1,
-        stdout: "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 123 (mds)",
-        stderr: "")
-      let disk = MountFixture(
-        mountPoint: "/Volumes/EFI - OMARC", unmountRefusals: 1, unmountError: stdoutBusy)
-      let operatorUnderTest = DiskutilInstallConfESPOperator(
-        commands: disk.run, openMount: disk.openMount,
-        restartSpotlightServer: disk.restartSpotlightServer,
-        retryDelays: [0.25, 0.5, 1.0],
-        sleep: disk.recordSleep)
-      try operatorUnderTest.unmountAfterWrite("disk5s1")
-      XCTAssertEqual(disk.spotlightRestarts, 1)
-      XCTAssertEqual(disk.sleeps, [0.25])
-      XCTAssertEqual(disk.calls, [["unmount", "disk5s1"], ["unmount", "disk5s1"]])
-      XCTAssertNil(disk.mountPoint)
+      let busyCases = [
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 123 (mds)",
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 124 (mds_stores)",
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 125 (mdworker_shared)",
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 126 (/System/Library/Frameworks/CoreServices.framework/Frameworks/Metadata.framework/Support/mds_stores)",
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 0 (kernel)",
+        "Volume EFI - OMARC on disk5s1 failed to unmount: dissented by PID 127",
+      ]
+      for stdoutMessage in busyCases {
+        let stdoutBusy = DiskutilCommandError.nonZeroExit(
+          status: 1, stdout: stdoutMessage, stderr: "")
+        let disk = MountFixture(
+          mountPoint: "/Volumes/EFI - OMARC", unmountRefusals: 1, unmountError: stdoutBusy)
+        let operatorUnderTest = DiskutilInstallConfESPOperator(
+          commands: disk.run, openMount: disk.openMount,
+          restartSpotlightServer: disk.restartSpotlightServer,
+          retryDelays: [0.25, 0.5, 1.0],
+          sleep: disk.recordSleep)
+        try operatorUnderTest.unmountAfterWrite("disk5s1")
+        XCTAssertEqual(disk.spotlightRestarts, 1, "expected restart for \(stdoutMessage)")
+        XCTAssertEqual(disk.sleeps, [0.25], "expected settle wait for \(stdoutMessage)")
+        XCTAssertEqual(disk.calls, [["unmount", "disk5s1"], ["unmount", "disk5s1"]])
+        XCTAssertNil(disk.mountPoint)
+      }
     }
 
     func testPostWriteUnmountStopsRetryingImmediatelyOnNonBusyRetryError() {
