@@ -1719,6 +1719,190 @@
       XCTAssertEqual(remaining, ["dst.dmg", "src.dmg"])
     }
 
+    func testBuildStubStreamsRealOnDiskZIPMemberExceeding256MiBLimit() async throws {
+      let plainDMG = Self.makeFakeUDIFDMG(size: 140_000)
+      let baseArchive = try makeMockIPSWArchive(
+        includeRestoreBundlePathInBootcaches: true,
+        aeaEncryptedRecovery: false,
+        plainBaseSystemDMG: plainDMG
+      )
+
+      // Real stored ZIP member strictly exceeding LocalZIPStubIPSWArchive's
+      // 256 MiB in-memory readEntry() limit (257 MiB = 269,484,032 bytes).
+      let largeMemberPath = "ExclaveOS.dmg.aea"
+      let largeSize = 257 * 1_024 * 1_024
+      let headSentinel = Data("LARGE-EXCLAVE-01".utf8)
+      let tailSentinel = Data("LARGE-EXCLAVE-FF".utf8)
+      let zeroMiddleBytes = largeSize - headSentinel.count - tailSentinel.count
+
+      // Compute exact CRC-32 across headSentinel + zeroMiddleBytes + tailSentinel
+      // incrementally with one 1 MiB zero buffer (constant ~1 MiB RAM).
+      let zeroBlock = Data(count: 1_048_576)
+      var runningCRC = uLong(zlib.crc32(0, nil, 0))
+      runningCRC = headSentinel.withUnsafeBytes { raw in
+        zlib.crc32(runningCRC, raw.bindMemory(to: Bytef.self).baseAddress!, uInt(raw.count))
+      }
+      var remainingZeros = zeroMiddleBytes
+      zeroBlock.withUnsafeBytes { raw in
+        let ptr = raw.bindMemory(to: Bytef.self).baseAddress!
+        while remainingZeros > 0 {
+          let step = min(remainingZeros, raw.count)
+          runningCRC = zlib.crc32(runningCRC, ptr, uInt(step))
+          remainingZeros -= step
+        }
+      }
+      runningCRC = tailSentinel.withUnsafeBytes { raw in
+        zlib.crc32(runningCRC, raw.bindMemory(to: Bytef.self).baseAddress!, uInt(raw.count))
+      }
+      let largeCRC = UInt32(truncatingIfNeeded: runningCRC)
+
+      // Stream the real ZIP directly to a temp file using a sparse hole for the
+      // 257 MiB zero middle so the source .ipsw occupies < 1 MiB on APFS.
+      let ipswURL = tempRoot.appendingPathComponent("large-exclave-257m.ipsw", isDirectory: false)
+      defer { try? FileManager.default.removeItem(at: ipswURL) }
+
+      do {
+        let fd = Darwin.open(
+          ipswURL.path,
+          O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+          0o600
+        )
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { StubFilesystemGuard.closeFD(fd) }
+
+        var currentOffset: UInt64 = 0
+        var central = Data()
+        var entryCount: UInt16 = 0
+
+        func appendStoredEntryHeader(name: String, size: UInt32, crc: UInt32) throws {
+          let nameBytes = Data(name.utf8)
+          let localOffset = UInt32(currentOffset)
+          var localHeader = Data()
+          Self.appendLE32(0x0403_4b50, to: &localHeader)
+          Self.appendLE16(20, to: &localHeader)
+          Self.appendLE16(0, to: &localHeader)
+          Self.appendLE16(0, to: &localHeader)
+          Self.appendLE16(0, to: &localHeader)
+          Self.appendLE16(0, to: &localHeader)
+          Self.appendLE32(crc, to: &localHeader)
+          Self.appendLE32(size, to: &localHeader)
+          Self.appendLE32(size, to: &localHeader)
+          Self.appendLE16(UInt16(nameBytes.count), to: &localHeader)
+          Self.appendLE16(0, to: &localHeader)
+          localHeader.append(nameBytes)
+          try StubFilesystemGuard.writeAll(fd: fd, data: localHeader, operation: "write(zip_lh)")
+          currentOffset += UInt64(localHeader.count)
+
+          Self.appendLE32(0x0201_4b50, to: &central)
+          Self.appendLE16(0x031E, to: &central)
+          Self.appendLE16(20, to: &central)
+          Self.appendLE16(0, to: &central)
+          Self.appendLE16(0, to: &central)
+          Self.appendLE16(0, to: &central)
+          Self.appendLE16(0, to: &central)
+          Self.appendLE32(crc, to: &central)
+          Self.appendLE32(size, to: &central)
+          Self.appendLE32(size, to: &central)
+          Self.appendLE16(UInt16(nameBytes.count), to: &central)
+          Self.appendLE16(0, to: &central)
+          Self.appendLE16(0, to: &central)
+          Self.appendLE16(0, to: &central)
+          Self.appendLE16(0, to: &central)
+          Self.appendLE32(UInt32(0o100644) << 16, to: &central)
+          Self.appendLE32(localOffset, to: &central)
+          central.append(nameBytes)
+          entryCount += 1
+        }
+
+        for path in baseArchive.files.keys.sorted() where path != largeMemberPath {
+          let data = baseArchive.files[path]!
+          try appendStoredEntryHeader(
+            name: path,
+            size: UInt32(data.count),
+            crc: Self.crc32(data)
+          )
+          try StubFilesystemGuard.writeAll(fd: fd, data: data, operation: "write(zip_data)")
+          currentOffset += UInt64(data.count)
+        }
+
+        try appendStoredEntryHeader(
+          name: largeMemberPath,
+          size: UInt32(largeSize),
+          crc: largeCRC
+        )
+        try StubFilesystemGuard.writeAll(fd: fd, data: headSentinel, operation: "write(zip_head)")
+        let sought = Darwin.lseek(fd, off_t(zeroMiddleBytes), SEEK_CUR)
+        XCTAssertEqual(
+          sought,
+          off_t(currentOffset + UInt64(headSentinel.count + zeroMiddleBytes))
+        )
+        try StubFilesystemGuard.writeAll(fd: fd, data: tailSentinel, operation: "write(zip_tail)")
+        currentOffset += UInt64(largeSize)
+
+        let cdOffset = UInt32(currentOffset)
+        let cdSize = UInt32(central.count)
+        try StubFilesystemGuard.writeAll(fd: fd, data: central, operation: "write(zip_cd)")
+        var eocd = Data()
+        Self.appendLE32(0x0605_4b50, to: &eocd)
+        Self.appendLE16(0, to: &eocd)
+        Self.appendLE16(0, to: &eocd)
+        Self.appendLE16(entryCount, to: &eocd)
+        Self.appendLE16(entryCount, to: &eocd)
+        Self.appendLE32(cdSize, to: &eocd)
+        Self.appendLE32(cdOffset, to: &eocd)
+        Self.appendLE16(0, to: &eocd)
+        try StubFilesystemGuard.writeAll(fd: fd, data: eocd, operation: "write(zip_eocd)")
+      }
+
+      let localArchive = try LocalZIPStubIPSWArchive(fileURL: ipswURL, isOTA: false)
+
+      // Old in-memory readEntry() path MUST fail on this real >256 MiB member.
+      XCTAssertThrowsError(try localArchive.readEntry(at: largeMemberPath)) { error in
+        XCTAssertEqual(
+          error as? AppleStubBuilderError,
+          .ipswArchiveError(
+            "ZIP member \(largeMemberPath) exceeds in-memory read limit; use streamEntry"
+          )
+        )
+      }
+
+      // Streaming buildStub() path extracts the full 257 MiB member cleanly.
+      let fixture = try makeStubTestFixture(
+        host: neoHost,
+        aeaEncryptedRecovery: false,
+        overrideArchive: localArchive
+      )
+      let extractedURL =
+        fixture.receiptDir
+        .deletingLastPathComponent()
+        .appendingPathComponent("mnt-stub-preboot/\(stubVGID)/Restore/\(largeMemberPath)")
+      defer { try? FileManager.default.removeItem(at: extractedURL) }
+
+      let result = try await fixture.builder.buildStub(fixture.request)
+      XCTAssertEqual(result.volumeGroupUUID, stubVGID)
+
+      let outFD = Darwin.open(extractedURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(outFD, 0)
+      defer { StubFilesystemGuard.closeFD(outFD) }
+      var st = stat()
+      XCTAssertEqual(fstat(outFD, &st), 0)
+      XCTAssertEqual(UInt64(st.st_size), UInt64(largeSize))
+
+      var readHead = Data(count: headSentinel.count)
+      let nHead = readHead.withUnsafeMutableBytes { raw in
+        Darwin.pread(outFD, raw.baseAddress, raw.count, 0)
+      }
+      XCTAssertEqual(nHead, headSentinel.count)
+      XCTAssertEqual(readHead, headSentinel)
+
+      var readTail = Data(count: tailSentinel.count)
+      let nTail = readTail.withUnsafeMutableBytes { raw in
+        Darwin.pread(outFD, raw.baseAddress, raw.count, off_t(largeSize - tailSentinel.count))
+      }
+      XCTAssertEqual(nTail, tailSentinel.count)
+      XCTAssertEqual(readTail, tailSentinel)
+    }
+
     func testBuildStubRejectsSourceVGMemberWithMismatchedRole() async throws {
       let fixture = try makeStubTestFixture(host: m1ProHost, corruptSourceDataRole: true)
       do {
@@ -4531,7 +4715,8 @@
       extraTargetVolumeInfo: [String: [String: Any]] = [:],
       extraTargetVolumeCryptoUsers: [String: [[String: Any]]] = [:],
       injectPostPrepUpdateVolume: [String: Any]? = nil,
-      onReadIPSWEntry: (@Sendable (String) -> Void)? = nil
+      onReadIPSWEntry: (@Sendable (String) -> Void)? = nil,
+      overrideArchive: (any StubIPSWArchive)? = nil
     ) throws -> StubTestFixture {
       let fm = FileManager.default
       let fixtureRoot = tempRoot.appendingPathComponent(
@@ -4632,16 +4817,21 @@
         isReadOnly: true
       )
       let plainDMG = Self.makeFakeUDIFDMG(size: 140_000)
-      let archive = try makeMockIPSWArchive(
-        includeRestoreBundlePathInBootcaches: true,
-        aeaEncryptedRecovery: aeaEncryptedRecovery,
-        plainBaseSystemDMG: plainDMG,
-        isOTA: isOTA,
-        omitBaseSystemMember: omitBaseSystemMember,
-        omitBootabilityTree: omitBootabilityTree,
-        onReadEntry: onReadIPSWEntry
-      )
-      let fetcher = MockStubIPSWFetcher(archive: archive)
+      let fetcher: MockStubIPSWFetcher
+      if let overrideArchive {
+        fetcher = MockStubIPSWFetcher(archive: overrideArchive)
+      } else {
+        let archive = try makeMockIPSWArchive(
+          includeRestoreBundlePathInBootcaches: true,
+          aeaEncryptedRecovery: aeaEncryptedRecovery,
+          plainBaseSystemDMG: plainDMG,
+          isOTA: isOTA,
+          omitBaseSystemMember: omitBaseSystemMember,
+          omitBootabilityTree: omitBootabilityTree,
+          onReadEntry: onReadIPSWEntry
+        )
+        fetcher = MockStubIPSWFetcher(archive: archive)
+      }
       let decryptor = MockStubImageDecryptor(decryptedDMG: plainDMG)
 
       let builder = AppleStubBuilder(
@@ -5202,7 +5392,7 @@
   }
 
   private struct MockStubIPSWFetcher: StubIPSWFetching {
-    let archive: InMemoryStubIPSWArchive
+    let archive: any StubIPSWArchive
 
     func openArchive(
       source: StubIPSWSource,
