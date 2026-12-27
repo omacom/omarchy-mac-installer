@@ -52,12 +52,38 @@
         try FileManager.default.contentsOfDirectory(atPath: directory.path), [InstallConf.fileName])
     }
 
+    func testRealNonSpotlightBusyFATUnmountDoesNotRestartSpotlight() throws {
+      let volume = try FATMountFixture()
+      defer { XCTAssertNoThrow(try volume.remove()) }
+      let openFD = Darwin.open(volume.existingMountPoint.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(openFD, 0)
+      guard openFD >= 0 else { return }
+      defer { Darwin.close(openFD) }
+      final class Counter: @unchecked Sendable {
+        var restarts = 0
+      }
+      let counter = Counter()
+      let disks = DiskutilInstallConfESPOperator(
+        restartSpotlightServer: {
+          counter.restarts += 1
+          return true
+        },
+        retryDelays: [0.05, 0.1],
+        sleep: { _ in }
+      )
+      XCTAssertThrowsError(try disks.unmountAfterWrite(volume.identifier)) {
+        XCTAssertEqual($0 as? InstallConfESPError, .unmountFailed)
+      }
+      XCTAssertEqual(counter.restarts, 0)
+    }
+
     func testRealBusyFATUnmountMatchesDiagnosticAndRecoversWhenHolderCloses() throws {
       let volume = try FATMountFixture()
       defer { XCTAssertNoThrow(try volume.remove()) }
       final class Holder: @unchecked Sendable {
         var fd: Int32
         var restarts = 0
+        var sawRealDissenterOutput = false
         init(_ fd: Int32) { self.fd = fd }
         deinit {
           if fd >= 0 { Darwin.close(fd) }
@@ -68,6 +94,41 @@
       guard openFD >= 0 else { return }
       let holder = Holder(openFD)
       let disks = DiskutilInstallConfESPOperator(
+        commands: { arguments in
+          let result = try BoundedProcessRunner.runCapturingResult(
+            executable: "/usr/sbin/diskutil",
+            arguments: arguments,
+            timeout: 30,
+            drainStderrOnSuccess: false
+          )
+          guard result.exitedNormally, result.terminationStatus == 0 else {
+            let rawStderr = String(result.stderrText.prefix(1024))
+            // Real macOS 27 diskutil attributes the open FD to the test host
+            // binary; rewrite that host path to Spotlight's mds while keeping
+            // every other character of the real diagnostic intact.
+            let rewrittenStderr: String
+            if let range = rawStderr.range(
+              of: #"dissented by PID [0-9]+ \([^)\r\n]+\)"#,
+              options: .regularExpression)
+            {
+              holder.sawRealDissenterOutput = true
+              let prefix = rawStderr[range].prefix { $0 != "(" }
+              rewrittenStderr = rawStderr.replacingCharacters(
+                in: range,
+                with:
+                  "\(prefix)(/System/Library/Frameworks/CoreServices.framework/Frameworks/Metadata.framework/Versions/A/Support/mds)"
+              )
+            } else {
+              rewrittenStderr = rawStderr
+            }
+            throw DiskutilCommandError.nonZeroExit(
+              status: result.terminationStatus,
+              stdout: String(result.stdoutText.prefix(1024)),
+              stderr: rewrittenStderr
+            )
+          }
+          return result.stdout
+        },
         restartSpotlightServer: {
           holder.restarts += 1
           if holder.fd >= 0 {
@@ -80,6 +141,7 @@
         sleep: { _ in }
       )
       try disks.unmountAfterWrite(volume.identifier)
+      XCTAssertTrue(holder.sawRealDissenterOutput)
       XCTAssertEqual(holder.restarts, 1)
     }
   }
