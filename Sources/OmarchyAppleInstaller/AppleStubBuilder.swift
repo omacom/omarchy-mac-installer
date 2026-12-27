@@ -2910,6 +2910,9 @@
 
       var assets = [StubManifestAsset]()
       for key in manifest.keys.sorted() {
+        if Self.skippedManifestKeys.contains(key) || key.hasPrefix("Cryptex") {
+          continue
+        }
         guard let entry = manifest[key] as? [String: Any],
           let entryInfo = entry["Info"] as? [String: Any],
           let path = entryInfo["Path"] as? String,

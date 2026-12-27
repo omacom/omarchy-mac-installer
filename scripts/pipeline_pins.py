@@ -199,7 +199,9 @@ def check(config: dict, pin: dict | None = None, live=None, trust_root=None) -> 
     lock names: installer.latestVersion must not outrun the engine installs
     run."""
     try:
-        catalog.check_installer(config["installer"], catalog.pipeline_engine(config["engine"]))
+        engine = catalog.pipeline_engine(config["engine"])
+        for lane in catalog.CHANNELS:
+            catalog.pipeline_installer(config, lane, engine)
     except Refusal as error:
         raise Refusal(f"the bumped config fails the catalog's checks ({error}); "
                       "installer.minimumVersion moves only in a pull request of its own") from None
@@ -242,11 +244,16 @@ def body(pin: dict, old: dict, new: dict) -> str:
         radius = "The next pipeline catalog names this engine's revision."
         published_line = ""
     minimum = (old.get("installer") or {}).get("minimumVersion")
+    overrides = old.get("channelMinimumVersions") or {}
+    override_note = ""
+    if overrides:
+        formatted = ", ".join(f"`{lane}` {version}" for lane, version in sorted(overrides.items()))
+        override_note = f" (and `channelMinimumVersions`: {formatted})"
     return (
         "## Summary\n\n"
         f"{what} Opened by `mac-pipeline-pins.yml` when the release was published.\n\n"
         f"```diff\n-  {before}\n+  {after}\n```\n\n"
-        f"`installer.minimumVersion` stays {minimum}: it is the floor of apps a catalog accepts and moves only "
+        f"`installer.minimumVersion` stays {minimum}{override_note}: it is the floor of apps a catalog accepts and moves only "
         "in a pull request of its own.\n\n"
         "## Evidence\n\n"
         f"{digest_line}\n"

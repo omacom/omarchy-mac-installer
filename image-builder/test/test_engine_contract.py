@@ -180,6 +180,74 @@ class UnifiedFirmwareTest(unittest.TestCase):
                                               self.supported_fw, False, self.table.split_ver)
         self.assertEqual([ipsw.version for ipsw in avail], ["26.5.1"])
 
+    def test_python_engine_keeps_todays_firmware_for_all_47_edge_models_with_27_2(self):
+        # Proves the locked Python engine reading an image whose supported_fw
+        # includes 27.2 still selects legacy firmware for all 47 edge models
+        # with app_minimum <= 2.4.2, using the real IPSW table parsed from
+        # Engine/patches/0001-omarchy-engine-runtime.patch.
+        supported_with_272 = ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"]
+        metadata = {"os_list": [{"omarchy_target": omarchy_asahi.TARGET,
+                                 "supported_fw": supported_with_272}]}
+        models = json.loads((ROOT.parent / "scripts/supported-models.json").read_text())["macs"]
+        edge_for_242 = [
+            ident for ident, entry in models.items()
+            if entry.get("qualified") in ("stable", "rc", "edge")
+            and tuple(int(p) for p in entry.get("app_minimum", "0.0.0").split(".")) <= (2, 4, 2)
+        ]
+        self.assertEqual(len(edge_for_242), 47)
+
+        chip_min = {
+            **self.chips,
+            0x6000: "12.0", 0x6001: "12.0", 0x6002: "12.3",
+            0x6020: "13.1", 0x6021: "13.1", 0x6022: "13.4",
+            0x6031: "14.8.3", 0x6034: "14.8.3",
+        }
+        # Complete chip_id, device min_ver, and expected legacy firmware for
+        # all 47 live edge models (11 M1, 12 M2, 11 M3, 1 Neo, 12 M4).
+        board_specs = {
+            "j274ap": (0x8103, "11.0", "13.5"), "j293ap": (0x8103, "11.0", "13.5"),
+            "j313ap": (0x8103, "11.0", "13.5"), "j456ap": (0x8103, "11.3", "13.5"),
+            "j457ap": (0x8103, "11.3", "13.5"), "j314sap": (0x6000, "12.0", "13.5"),
+            "j314cap": (0x6001, "12.0", "13.5"), "j316sap": (0x6000, "12.0", "13.5"),
+            "j316cap": (0x6001, "12.0", "13.5"), "j375cap": (0x6001, "12.3", "13.5"),
+            "j375dap": (0x6002, "12.3", "13.5"),
+            "j413ap": (0x8112, "12.4", "13.5"), "j415ap": (0x8112, "13.4", "13.5"),
+            "j473ap": (0x8112, "13.2", "13.5"), "j493ap": (0x8112, "12.4", "13.5"),
+            "j414sap": (0x6020, "13.2", "13.5"), "j414cap": (0x6021, "13.2", "13.5"),
+            "j416sap": (0x6020, "13.2", "13.5"), "j416cap": (0x6021, "13.2", "13.5"),
+            "j474sap": (0x6020, "13.2", "13.5"), "j475cap": (0x6021, "13.4", "13.5"),
+            "j475dap": (0x6022, "13.4", "13.5"), "j180dap": (0x6022, "13.4", "13.5"),
+            "j433ap": (0x8122, "14.8.3", "14.8.3"), "j434ap": (0x8122, "14.8.3", "14.8.3"),
+            "j504ap": (0x8122, "14.8.3", "14.8.3"), "j613ap": (0x8122, "14.8.3", "14.8.3"),
+            "j615ap": (0x8122, "14.8.3", "14.8.3"), "j514sap": (0x6030, "14.8.3", "14.8.3"),
+            "j514cap": (0x6031, "14.8.3", "14.8.3"), "j514map": (0x6034, "14.8.3", "14.8.3"),
+            "j516sap": (0x6030, "14.8.3", "14.8.3"), "j516cap": (0x6031, "14.8.3", "14.8.3"),
+            "j516map": (0x6034, "14.8.3", "14.8.3"),
+            "j700ap": (0x8140, "26.6", "26.6.2"),
+            "j604ap": (0x8132, "26.6.2", "26.6.2"), "j623ap": (0x8132, "26.6.2", "26.6.2"),
+            "j624ap": (0x8132, "26.6.2", "26.6.2"), "j713ap": (0x8132, "26.6.2", "26.6.2"),
+            "j715ap": (0x8132, "26.6.2", "26.6.2"), "j773gap": (0x8132, "26.6.2", "26.6.2"),
+            "j614sap": (0x6040, "26.6.2", "26.6.2"), "j616sap": (0x6040, "26.6.2", "26.6.2"),
+            "j773sap": (0x6040, "26.6.2", "26.6.2"), "j614cap": (0x6041, "26.6.2", "26.6.2"),
+            "j616cap": (0x6041, "26.6.2", "26.6.2"), "j575cap": (0x6041, "26.6.2", "26.6.2"),
+        }
+        self.assertEqual(set(board_specs), {f"{ident.split(',', 1)[1]}ap" for ident in edge_for_242})
+
+        for ident in edge_for_242:
+            device_class = f"{ident.split(',', 1)[1]}ap"
+            chip_id, min_ver, expected = board_specs[device_class]
+            with self.subTest(device_class):
+                sysinfo = SimpleNamespace(device_class=device_class, chip_id=chip_id,
+                                          **self.table.ON_27_2)
+                device = SimpleNamespace(min_ver=min_ver)
+                _, avail = self.table.available_ipsws(self.table.IPSW_VERSIONS, chip_min, sysinfo,
+                                                      device, supported_with_272, False,
+                                                      self.table.split_ver)
+                self.assertNotIn("27.2", [ipsw.version for ipsw in avail])
+                picked = self.table.default_ipsw(self.table.IPSW_VERSIONS, chip_min, sysinfo,
+                                                 device, metadata, self.table.split_ver)
+                self.assertEqual(picked.version, expected)
+
 
 class EngineContractTest(unittest.TestCase):
     def setUp(self):

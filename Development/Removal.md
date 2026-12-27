@@ -25,7 +25,7 @@ The group is confirmed as one installation by the ESP's `m1n1/boot.bin`,
 `asahi/installer.log` (listing every partition it created), and by the startup
 container's m1n1 boot object chainloading that ESP. The engine writes the two
 `asahi/` records, each replaced whole, as soon as the ESP is laid out and before
-Recovery staging, and deletes macOS's AppleDouble (`._*`) files from the ESP.
+Recovery staging, and deletes macOS's AppleDouble (`._*`) files from the ESP. When `m1n1/boot.bin` is absent on an execute-window ESP, removal falls back to `m1n1/boot-ctxr.bin`, and when `Finish Installation.app/Contents/Resources/boot.bin` is absent on the startup container, it reads the Stage 1 payload selected by `Aurora/Recovery/InstallData/install-config.json`'s `bootMode` under `Aurora/Recovery/InstallData/AuraPayloads`.
 
 An install can stop before those records exist. Right after creating its
 partitions, engines from `20261106` write a receipt beside their root-owned

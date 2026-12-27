@@ -868,10 +868,13 @@
         volumeName: volumeName, systemUUID: systemUUID, groupUUID: groupUUID, espUUID: espUUID)
     }
 
+    private static let missingESPBootObject =
+      "its EFI partition has no m1n1 boot object (m1n1/boot.bin or m1n1/boot-ctxr.bin)"
+
     /// nil when every check passes; otherwise the first check that failed, as a phrase.
     func problem(for installation: RemovalInstallation) -> String? {
       if let proof = stoppedInstallProof(for: installation) { return proof }
-      guard espBootObject != nil else { return "its EFI partition has no m1n1/boot.bin" }
+      guard espBootObject != nil else { return Self.missingESPBootObject }
       if let reason = installerRecordProblem(for: installation) { return reason }
       return startupContainerProblem(for: installation)
     }
@@ -910,7 +913,7 @@
       // the Linux partitions are proven by their place in the approved extent.
       guard stubInfo == nil, installerRecord == .missing, record.predatesPartitionReceipts
       else { return nil }
-      guard espBootObject != nil else { return .some("its EFI partition has no m1n1/boot.bin") }
+      guard espBootObject != nil else { return .some(Self.missingESPBootObject) }
       let limit = record.planOffset + record.planLength
       guard members.count == 4, installation.stub.offset == record.stubOffset,
         installation.stub.size == record.stubSize,
@@ -969,7 +972,8 @@
     private func startupContainerProblem(for installation: RemovalInstallation) -> String? {
       guard !stubHasLibrary else { return Self.fullSystem }
       guard stubBootObject != nil else {
-        return "its startup container has no m1n1 boot object (Finish Installation.app)"
+        return
+          "its startup container has no m1n1 boot object (Finish Installation.app or Aurora/Recovery/InstallData)"
       }
       guard stubHasM1n1 else {
         return "the boot object in its startup container isn’t m1n1 or aura’s Mach-O boot object"

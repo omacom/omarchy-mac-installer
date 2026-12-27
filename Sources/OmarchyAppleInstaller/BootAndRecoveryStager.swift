@@ -68,6 +68,9 @@
         return AuraStage1Format.confinedStage2Path
       }
     }
+
+    /// Maximum byte size accepted for a staged Stage 1 boot object.
+    public static let maxStage1PayloadBytes = 256 << 20
   }
 
   /// Qualification policy carried in image metadata (`aurora_stage1`) gating
@@ -1700,7 +1703,10 @@
       }
 
       // 4. Read finalized per-install payloads (never embedded in the template).
-      let stage1Bytes = try readBoundedPayload(at: request.bootObjectURL, maxBytes: 256 << 20)
+      let stage1Bytes = try readBoundedPayload(
+        at: request.bootObjectURL,
+        maxBytes: RecoveryBootMode.maxStage1PayloadBytes
+      )
       let stage2MaxBytes =
         request.bootMode == .macho
         ? Stage1BootObjectBuilder.maxConfinedStage2Bytes

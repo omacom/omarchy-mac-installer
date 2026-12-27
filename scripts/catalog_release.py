@@ -366,6 +366,88 @@ def check_installer(document: object, engine: dict | None = None, source_lock: P
     return document
 
 
+def check_channel_minimum_versions(document: object, installer: dict) -> dict[str, str]:
+    """Validate optional per-channel app floor overrides in
+    .github/mac-release-pipeline.json. Overrides may only raise a lane's
+    minimumVersion above installer.minimumVersion (never weaken the shared or
+    engine floor) and may never exceed installer.latestVersion."""
+    if not isinstance(document, dict):
+        raise Refusal("channelMinimumVersions must be a JSON object")
+    base_min = version_tuple(installer["minimumVersion"])
+    latest = version_tuple(installer["latestVersion"])
+    validated: dict[str, str] = {}
+    for lane, minimum in document.items():
+        if lane not in CHANNELS:
+            raise Refusal(
+                f"channelMinimumVersions has unknown channel {lane!r} "
+                f"(expected {', '.join(CHANNELS)})"
+            )
+        if not supported_models.is_valid_installer_version(minimum):
+            raise Refusal(f"channelMinimumVersions.{lane} must look like X.Y.Z")
+        parsed = version_tuple(minimum)
+        if parsed < base_min:
+            raise Refusal(
+                f"channelMinimumVersions.{lane} ({minimum}) is older than "
+                f"installer.minimumVersion ({installer['minimumVersion']})"
+            )
+        if parsed > latest:
+            raise Refusal(
+                f"channelMinimumVersions.{lane} ({minimum}) is newer than "
+                f"installer.latestVersion ({installer['latestVersion']})"
+            )
+        validated[lane] = minimum
+    return validated
+
+
+def check_pipeline_config(
+    config: object,
+    engine: dict | None = None,
+    *,
+    source_lock: Path = SOURCE_LOCK,
+    allow_null_installer: bool = False,
+) -> tuple[dict | None, dict[str, str]]:
+    """Validate .github/mac-release-pipeline.json's top-level keys, installer
+    block, and optional channelMinimumVersions overrides."""
+    config = check_keys(
+        config,
+        "pipeline config",
+        {"engine", "installer"},
+        {"channelMinimumVersions"},
+    )
+    raw_installer = config["installer"]
+    if raw_installer is None:
+        if not allow_null_installer:
+            raise Refusal("pipeline config names no app release (installer); set it before running a real release")
+        if "channelMinimumVersions" in config:
+            raise Refusal("channelMinimumVersions requires an installer block")
+        return None, {}
+    base = check_installer(raw_installer, engine, source_lock=source_lock)
+    overrides = (
+        check_channel_minimum_versions(config["channelMinimumVersions"], base)
+        if "channelMinimumVersions" in config
+        else {}
+    )
+    return base, overrides
+
+
+def pipeline_installer(
+    config: object,
+    channel: str,
+    engine: dict | None = None,
+    source_lock: Path = SOURCE_LOCK,
+) -> dict:
+    """Resolve the 3-key installer block for CHANNEL from
+    .github/mac-release-pipeline.json, applying channelMinimumVersions[CHANNEL]
+    when configured."""
+    check_channel(channel)
+    base, overrides = check_pipeline_config(config, engine, source_lock=source_lock)
+    assert base is not None
+    resolved = dict(base)
+    if channel in overrides:
+        resolved["minimumVersion"] = overrides[channel]
+    return check_installer(resolved, engine, source_lock=source_lock)
+
+
 def check_app_floor(installer: dict, channel: str, schema_version: int = SCHEMA_VERSION) -> None:
     """Refuse, before anything is uploaded, an app floor below what a Mac
     CHANNEL offers needs (supported_models.catalog_errors refuses the catalog
@@ -1403,10 +1485,8 @@ def check_mirrored_config(config_path: Path, wait_seconds: int = 0, *, skip_engi
     engine = pipeline_engine(config["engine"])
     if not skip_engine:
         probe_remote_url(engine["url"], "engine", expected_size=engine["sizeBytes"], deadline=deadline)
-    installer = config.get("installer")
-    if installer is None:
-        raise Refusal(f"{config_path} names no app release (installer); set it before running a real release")
-    installer = check_installer(installer, engine)
+    installer, _ = check_pipeline_config(config, engine)
+    assert installer is not None
     probe_remote_url(installer["downloadURL"], "installer", deadline=deadline)
     probe_remote_url(f"{installer['downloadURL']}.sha256", "installer.sha256", deadline=deadline)
 
@@ -2391,7 +2471,19 @@ def check_catalog_pipeline_pins(
     if not isinstance(config, dict) or "engine" not in config or not isinstance(config.get("installer"), dict):
         raise Refusal(f"{config_path} must declare engine and installer blocks")
     expected_engine = check_engine(pipeline_engine(config["engine"], source_lock=engine_lock_path), source_lock=engine_lock_path)
-    expected_installer = check_installer(config["installer"], expected_engine, source_lock=engine_lock_path)
+    base_installer, overrides = check_pipeline_config(config, expected_engine, source_lock=engine_lock_path)
+    assert base_installer is not None
+    channel = catalog.get("channel")
+    if channel is not None:
+        check_channel(channel)
+        expected_installer = dict(base_installer)
+        if channel in overrides:
+            expected_installer["minimumVersion"] = overrides[channel]
+        expected_installer = check_installer(expected_installer, expected_engine, source_lock=engine_lock_path)
+    else:
+        if overrides:
+            raise Refusal("catalog declares no channel, so channelMinimumVersions cannot be verified")
+        expected_installer = base_installer
     if catalog.get("installer") != expected_installer:
         raise Refusal("catalog installer block does not match main's .github/mac-release-pipeline.json")
     expected_artifact = {

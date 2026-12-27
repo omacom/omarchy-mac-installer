@@ -66,10 +66,20 @@
       )
     }
 
-    func testAll65ModelsSelectExpected272BuildWhenEdgeSupports272() throws {
+    func testPerModel272DefaultPolicyCoversAll65Models() throws {
       let catalog = FirmwareCatalog.current
       XCTAssertEqual(catalog.devices.count, 65)
       XCTAssertEqual(deviceChipIDs.count, 65)
+      XCTAssertEqual(FirmwareCatalog.default272DeviceClasses, ["j815ap"])
+      XCTAssertEqual(FirmwareCatalog.forbidden272DeviceClasses, ["j514map", "j516map"])
+
+      let expected272OnlyBoards: Set<String> = [
+        "j575dap", "j704ap", "j813ap", "j714sap", "j714cap", "j716sap", "j716cap",
+        "j775cap", "j775dap", "j804ap", "j833ctap", "j873gap", "j873sap",
+        "k114cap", "k114sap", "k116cap", "k116sap",
+      ]
+      let expected272Boards = expected272OnlyBoards.union(FirmwareCatalog.default272DeviceClasses)
+      XCTAssertEqual(expected272Boards.count, 18)
 
       let separate26B7124: Set<String> = ["j804ap", "j833ctap"]
       let separate26B8125: Set<String> = ["k114cap", "k114sap", "k116cap", "k116sap"]
@@ -81,29 +91,47 @@
           boot: "mBoot-20457.41.3",
           sfr: "26.2.125.8.0,0"
         )
-        let selected = try catalog.defaultIPSW(host: host, supportedFirmware: edgeSupportedFW)
-        XCTAssertNotNil(selected, "expected 27.2 IPSW for \(deviceClass)")
-        XCTAssertEqual(selected?.version, "27.2", "device \(deviceClass)")
+        let expected272 = expected272Boards.contains(deviceClass)
         XCTAssertEqual(
-          catalog.stubSizeBytes(host: host, supportedFirmware: edgeSupportedFW),
-          FirmwareCatalog.macOS26StubSizeBytes,
-          "expected 6 GB stub for \(deviceClass) on edge 27.2"
+          catalog.allowsDefault272(for: host),
+          expected272,
+          "allowsDefault272 \(deviceClass)"
         )
+        let selected = try catalog.defaultIPSW(host: host, supportedFirmware: edgeSupportedFW)
+        XCTAssertNotNil(selected, "expected IPSW for \(deviceClass)")
 
-        if separate26B7124.contains(deviceClass) {
-          XCTAssertTrue(selected!.url.hasSuffix("UniversalMac_27.2_26B7124_Restore.ipsw"))
-          XCTAssertEqual(selected?.pin?.build, "26B7124", "device \(deviceClass)")
-          XCTAssertEqual(selected?.pin?.sourceBytes, 20_867_518_362, "device \(deviceClass)")
-          XCTAssertEqual(selected?.pin?.manifestSHA256, expected26B7124SHA, "device \(deviceClass)")
-        } else if separate26B8125.contains(deviceClass) {
-          XCTAssertTrue(selected!.url.hasSuffix("UniversalMac_27.2_26B8125_Restore.ipsw"))
-          XCTAssertEqual(selected?.pin?.build, "26B8125", "device \(deviceClass)")
-          XCTAssertEqual(selected?.pin?.sourceBytes, 20_928_022_286, "device \(deviceClass)")
-          XCTAssertEqual(selected?.pin?.manifestSHA256, expected26B8125SHA, "device \(deviceClass)")
+        if expected272 {
+          XCTAssertEqual(selected?.version, "27.2", "device \(deviceClass)")
+          XCTAssertEqual(
+            catalog.stubSizeBytes(host: host, supportedFirmware: edgeSupportedFW),
+            FirmwareCatalog.macOS26StubSizeBytes,
+            "expected 6 GB stub for \(deviceClass) on edge 27.2"
+          )
+
+          if separate26B7124.contains(deviceClass) {
+            XCTAssertTrue(selected!.url.hasSuffix("UniversalMac_27.2_26B7124_Restore.ipsw"))
+            XCTAssertEqual(selected?.pin?.build, "26B7124", "device \(deviceClass)")
+            XCTAssertEqual(selected?.pin?.sourceBytes, 20_867_518_362, "device \(deviceClass)")
+            XCTAssertEqual(
+              selected?.pin?.manifestSHA256, expected26B7124SHA, "device \(deviceClass)")
+          } else if separate26B8125.contains(deviceClass) {
+            XCTAssertTrue(selected!.url.hasSuffix("UniversalMac_27.2_26B8125_Restore.ipsw"))
+            XCTAssertEqual(selected?.pin?.build, "26B8125", "device \(deviceClass)")
+            XCTAssertEqual(selected?.pin?.sourceBytes, 20_928_022_286, "device \(deviceClass)")
+            XCTAssertEqual(
+              selected?.pin?.manifestSHA256, expected26B8125SHA, "device \(deviceClass)")
+          } else {
+            XCTAssertEqual(selected?.pin?.build, "26B123", "device \(deviceClass)")
+            XCTAssertEqual(selected?.pin?.sourceBytes, 25_595_669_503, "device \(deviceClass)")
+            XCTAssertEqual(
+              selected?.pin?.manifestSHA256, expected26B123SHA, "device \(deviceClass)")
+          }
         } else {
-          XCTAssertEqual(selected?.pin?.build, "26B123", "device \(deviceClass)")
-          XCTAssertEqual(selected?.pin?.sourceBytes, 25_595_669_503, "device \(deviceClass)")
-          XCTAssertEqual(selected?.pin?.manifestSHA256, expected26B123SHA, "device \(deviceClass)")
+          XCTAssertNotEqual(
+            selected?.version, "27.2", "unlisted \(deviceClass) must stay off 27.2")
+          let without272 = try catalog.defaultIPSW(
+            host: host, supportedFirmware: stableSupportedFW)
+          XCTAssertEqual(selected?.version, without272?.version, "legacy match \(deviceClass)")
         }
       }
     }
@@ -162,7 +190,7 @@
           minimumMacOS: "27.2",
           minimumIBoot: "mBoot-20457.41.3",
           minimumSFR: "26.2.131.0.0,0",
-          devices: ["j514sap"],
+          devices: ["j815ap"],
           url:
             "https://updates.cdn-apple.com/2026FallFCS/example/UniversalMac_27.2.1_26B131_Restore.ipsw"
         )
@@ -173,7 +201,7 @@
         ipswVersions: ipsws
       )
       let host = hostProfile(
-        deviceClass: "j514sap",
+        deviceClass: "j815ap",
         macOS: "27.2.1",
         boot: "mBoot-20457.41.3",
         sfr: "26.2.131.0.0,0"
@@ -198,7 +226,7 @@
     func testDualBootMainFirmwareVersionSatisfiesMacOSFloor() throws {
       let catalog = FirmwareCatalog.current
       let host = hostProfile(
-        deviceClass: "j514sap",
+        deviceClass: "j815ap",
         macOS: "15.7",
         boot: "mBoot-20457.41.3",
         sfr: "26.3.50.0.0,0",
@@ -214,7 +242,7 @@
       let catalog = FirmwareCatalog.current
 
       let oldMacOSHost = hostProfile(
-        deviceClass: "j514sap",
+        deviceClass: "j815ap",
         macOS: "26.6.2",
         boot: "mBoot-18000.161.10",
         sfr: "25.7.83.0.0,0"
@@ -231,7 +259,7 @@
       }
 
       let shortBootHost = hostProfile(
-        deviceClass: "j514sap",
+        deviceClass: "j815ap",
         macOS: "27.2",
         boot: "mBoot-18000.161.10",
         sfr: "26.2.123.0.0,0"
@@ -257,12 +285,136 @@
         )
       }
 
-      // Preserved-install Reset relaxes back to 14.8.3 hardware minimum.
+      // Preserved-install Reset relaxes back to the board's 26.5.1 hardware minimum.
       let resetChoice = try catalog.defaultIPSWForPreservedInstall(
         host: oldMacOSHost,
         supportedFirmware: edgeSupportedFW
       )
-      XCTAssertEqual(resetChoice?.version, "14.8.3")
+      XCTAssertEqual(resetChoice?.version, "26.6.2")
+    }
+
+    func testJ815Uses272With272ImageAnd2662Without() throws {
+      let catalog = FirmwareCatalog.current
+      let host272 = hostProfile(
+        deviceClass: "j815ap",
+        macOS: "27.2",
+        boot: "mBoot-20457.41.3",
+        sfr: "26.2.123.0.0,0"
+      )
+      XCTAssertTrue(catalog.allowsDefault272(for: host272))
+      let edgePick = try catalog.defaultIPSW(host: host272, supportedFirmware: edgeSupportedFW)
+      XCTAssertEqual(edgePick?.version, "27.2")
+      XCTAssertEqual(edgePick?.pin?.build, "26B123")
+
+      let stablePick = try catalog.defaultIPSW(host: host272, supportedFirmware: stableSupportedFW)
+      XCTAssertEqual(stablePick?.version, "26.6.2")
+
+      let host2651 = hostProfile(
+        deviceClass: "j815ap",
+        macOS: "26.5.1",
+        boot: "mBoot-18000.120.36",
+        sfr: "25.6.80.0.0,0"
+      )
+      XCTAssertEqual(
+        try catalog.defaultIPSW(host: host2651, supportedFirmware: stableSupportedFW)?.version,
+        "26.5.1"
+      )
+    }
+
+    func testUnlistedFamiliesStayOff272InNormalAndRelaxedModes() throws {
+      let catalog = FirmwareCatalog.current
+      let families: [(String, String)] = [
+        ("j293ap", "13.5"),  // M1
+        ("j415ap", "13.5"),  // M2
+        ("j514sap", "14.8.3"),  // M3
+        ("j604ap", "26.6.2"),  // M4
+        ("j700ap", "26.6.2"),  // A18 Pro (Neo)
+      ]
+      for (deviceClass, expectedVersion) in families {
+        let host = hostProfile(
+          deviceClass: deviceClass,
+          macOS: "27.2",
+          boot: "mBoot-20457.41.3",
+          sfr: "26.2.123.0.0,0"
+        )
+        XCTAssertFalse(catalog.allowsDefault272(for: host), "unlisted \(deviceClass)")
+
+        let normal = try catalog.availableIPSWs(
+          host: host,
+          supportedFirmware: edgeSupportedFW,
+          expert: false,
+          enforceDefaultPolicy: true
+        ).available
+        XCTAssertFalse(normal.contains { $0.version == "27.2" }, "normal \(deviceClass)")
+        XCTAssertEqual(normal.last?.version, expectedVersion, "normal \(deviceClass)")
+
+        let relaxed = try catalog.availableIPSWs(
+          host: host,
+          supportedFirmware: edgeSupportedFW,
+          expert: false,
+          enforceDefaultPolicy: false
+        ).available
+        XCTAssertFalse(relaxed.contains { $0.version == "27.2" }, "relaxed \(deviceClass)")
+        XCTAssertEqual(relaxed.last?.version, expectedVersion, "relaxed \(deviceClass)")
+      }
+    }
+
+    func testForbiddenJ514mAndJ516mNeverSelect272InAnyMode() throws {
+      let catalog = FirmwareCatalog.current
+      let entry26B123 = try XCTUnwrap(
+        catalog.ipswVersions.first { $0.pin?.build == "26B123" }
+      )
+      for deviceClass in ["j514map", "j516map"] {
+        XCTAssertFalse(
+          entry26B123.devices?.contains(deviceClass) ?? false,
+          "\(deviceClass) must be excluded from 26B123.devices"
+        )
+        XCTAssertNil(
+          catalog.devices[deviceClass]?.requiredDefaultBuild,
+          "\(deviceClass) must not require 26B123"
+        )
+
+        let host = hostProfile(
+          deviceClass: deviceClass,
+          macOS: "27.2",
+          boot: "mBoot-20457.41.3",
+          sfr: "26.2.123.0.0,0"
+        )
+        XCTAssertFalse(catalog.allowsDefault272(for: host), deviceClass)
+
+        for (expert, enforce) in [(false, true), (false, false), (true, true), (true, false)] {
+          let avail = try catalog.availableIPSWs(
+            host: host,
+            supportedFirmware: edgeSupportedFW,
+            expert: expert,
+            enforceDefaultPolicy: enforce
+          ).available
+          XCTAssertFalse(
+            avail.contains { $0.version == "27.2" },
+            "\(deviceClass) expert=\(expert) enforce=\(enforce)"
+          )
+          XCTAssertEqual(
+            avail.last?.version,
+            "14.8.3",
+            "\(deviceClass) expert=\(expert) enforce=\(enforce)"
+          )
+        }
+      }
+    }
+
+    func test272OnlyBoardSelects272OnEdgeAndNilWithout272() throws {
+      let catalog = FirmwareCatalog.current
+      let host = hostProfile(
+        deviceClass: "j714sap",
+        macOS: "27.2",
+        boot: "mBoot-20457.41.3",
+        sfr: "26.2.123.0.0,0"
+      )
+      XCTAssertTrue(catalog.allowsDefault272(for: host))
+      let edgePick = try catalog.defaultIPSW(host: host, supportedFirmware: edgeSupportedFW)
+      XCTAssertEqual(edgePick?.version, "27.2")
+      XCTAssertEqual(edgePick?.pin?.build, "26B123")
+      XCTAssertNil(try catalog.defaultIPSW(host: host, supportedFirmware: stableSupportedFW))
     }
 
     func testSFRSystemVersionReaderRefusesSymlink() throws {

@@ -2313,6 +2313,72 @@
       XCTAssertTrue(missingFixture.diskRunner.recordedActions.isEmpty)
     }
 
+    func testOTASelectBuildIdentitySkipsParentRelativePathsOnSkippedKeysOnly() throws {
+      let m3Host = StubHostIdentity(
+        deviceIdentifier: "apple,j514s",
+        deviceClass: "j514sap",
+        boardID: 0x04,
+        chipID: 0x6030
+      )
+      let bootcaches = try PropertyListSerialization.data(
+        fromPropertyList: ["bless2": ["Version": 1, "RestoreBundlePath": "./Restore"]],
+        format: .xml,
+        options: 0
+      )
+
+      func makeOTAArchive(iBootPath: String) throws -> InMemoryStubIPSWArchive {
+        let identity: [String: Any] = [
+          "ApBoardID": "0x04",
+          "ApChipID": "0x6030",
+          "Info": [
+            "BuildNumber": "23J220",
+            "DeviceClass": "j514sap",
+            "RestoreBehavior": "Update",
+            "Variant": "macOS Customer Software Update",
+          ],
+          "Manifest": [
+            "BaseSystem": ["Info": ["Path": "../Restore/022-20791-031.dmg"]],
+            "OS": ["Info": ["Path": "../Restore/094-04655-023.dmg"]],
+            "RestoreRamDisk": [
+              "Info": ["Path": "../usr/standalone/update/ramdisk/arm64eSURamDisk.dmg"]
+            ],
+            "Cryptex1,SystemOS": ["Info": ["Path": "../Restore/cryptex.dmg"]],
+            "KernelCache": ["Info": ["Path": "kernelcache.release.mac15g"]],
+            "iBoot": ["Info": ["Path": iBootPath]],
+          ],
+        ]
+        let manifest = try PropertyListSerialization.data(
+          fromPropertyList: ["ProductVersion": "14.8.3", "BuildIdentities": [identity]],
+          format: .xml,
+          options: 0
+        )
+        return InMemoryStubIPSWArchive(
+          isOTA: true,
+          files: [
+            "AssetData/boot/BuildManifest.plist": manifest,
+            "AssetData/boot/usr/standalone/bootcaches.plist": bootcaches,
+            "AssetData/payloadv2/basesystem_patches/arm64eBaseSystem.dmg": Data("BXDIFF50".utf8),
+          ]
+        )
+      }
+
+      let validArchive = try makeOTAArchive(
+        iBootPath: "Firmware/all_flash/iBoot.j514s.RELEASE.im4p")
+      let selected = try AppleStubBuilder.selectBuildIdentity(from: validArchive, host: m3Host)
+      XCTAssertEqual(selected.buildNumber, "23J220")
+      XCTAssertEqual(selected.manifestAssets.map(\.manifestKey), ["KernelCache", "iBoot"])
+
+      let badArchive = try makeOTAArchive(iBootPath: "../evil.im4p")
+      XCTAssertThrowsError(
+        try AppleStubBuilder.selectBuildIdentity(from: badArchive, host: m3Host)
+      ) { error in
+        guard case .unsafeFilesystemPath = error as? AppleStubBuilderError else {
+          XCTFail("Expected unsafeFilesystemPath, got \(error)")
+          return
+        }
+      }
+    }
+
     func testBuildStubFailsClosedWhenMandatoryBootabilityTreeMissing() async throws {
       let fixture = try makeStubTestFixture(host: m1ProHost, omitBootabilityTree: true)
       do {
