@@ -1685,6 +1685,34 @@
       }
     }
 
+    func testBuildStubRejectsTargetVolumeGroupWithMalformedExtraMember() async throws {
+      let malformedMembers: [[String: Any]] = [
+        [
+          "Role": "Update",
+          "DiskUUID": "44444444-5555-4555-8555-000000000005",
+        ],
+        [
+          "DeviceIdentifier": "",
+          "Role": "Update",
+        ],
+      ]
+      for extraMember in malformedMembers {
+        let fixture = try makeStubTestFixture(
+          host: m1ProHost,
+          extraTargetVGMember: extraMember
+        )
+        do {
+          _ = try await fixture.builder.buildStub(fixture.request)
+          XCTFail("Expected invalidVolumeGroupState when target VG has a malformed 3rd member")
+        } catch let error as AppleStubBuilderError {
+          guard case .invalidVolumeGroupState = error else {
+            XCTFail("Expected invalidVolumeGroupState, got \(error)")
+            return
+          }
+        }
+      }
+    }
+
     func testAdminUserRecoveryInfoValidationRefusesMissingFields() throws {
       let emptyDict = try PropertyListSerialization.data(
         fromPropertyList: [String: Any](),
@@ -4146,6 +4174,7 @@
       overrideSourceAdminPlist: Data? = nil,
       includeSecondSourceMacOSGroup: Bool = false,
       corruptTargetVGMemberDevice: Bool = false,
+      extraTargetVGMember: [String: Any]? = nil,
       simulateSpuriousAddVolumeMountErrorForRole: (
         role: String, stillCreateVolume: Bool, throwError: Bool
       )? = nil,
@@ -4233,6 +4262,7 @@
         corruptSourceDataRole: corruptSourceDataRole,
         includeSecondSourceMacOSGroup: includeSecondSourceMacOSGroup,
         corruptTargetVGMemberDevice: corruptTargetVGMemberDevice,
+        extraTargetVGMember: extraTargetVGMember,
         simulateSpuriousAddVolumeMountErrorForRole: simulateSpuriousAddVolumeMountErrorForRole,
         stubVGID: stubVGID,
         stubSystemUUID: stubSystemUUID,
@@ -4957,6 +4987,7 @@
     var onTargetUnmount: (() -> Void)?
     let includeSecondSourceMacOSGroup: Bool
     let corruptTargetVGMemberDevice: Bool
+    let extraTargetVGMember: [String: Any]?
     let simulateSpuriousAddVolumeMountErrorForRole:
       (role: String, stillCreateVolume: Bool, throwError: Bool)?
     let stubVGID: String
@@ -5000,6 +5031,7 @@
       corruptSourceDataRole: Bool = false,
       includeSecondSourceMacOSGroup: Bool = false,
       corruptTargetVGMemberDevice: Bool = false,
+      extraTargetVGMember: [String: Any]? = nil,
       simulateSpuriousAddVolumeMountErrorForRole: (
         role: String, stillCreateVolume: Bool, throwError: Bool
       )? = nil,
@@ -5040,6 +5072,7 @@
       self.corruptSourceDataRole = corruptSourceDataRole
       self.includeSecondSourceMacOSGroup = includeSecondSourceMacOSGroup
       self.corruptTargetVGMemberDevice = corruptTargetVGMemberDevice
+      self.extraTargetVGMember = extraTargetVGMember
       self.simulateSpuriousAddVolumeMountErrorForRole = simulateSpuriousAddVolumeMountErrorForRole
       self.stubVGID = stubVGID
       self.stubSystemUUID = stubSystemUUID
@@ -5348,16 +5381,20 @@
                 "Roles": ["System"],
                 "CapacityInUse": NSNumber(value: 0 as UInt64),
               ])
+              var vgMembers: [[String: Any]] = [
+                [
+                  "DeviceIdentifier": corruptTargetVGMemberDevice ? "disk4s99" : "disk4s2",
+                  "Role": "System",
+                ],
+                ["DeviceIdentifier": "disk4s1", "Role": "Data"],
+              ]
+              if let extraTargetVGMember {
+                vgMembers.append(extraTargetVGMember)
+              }
               targetVolumeGroups = [
                 [
                   "APFSVolumeGroupUUID": stubVGID,
-                  "Volumes": [
-                    [
-                      "DeviceIdentifier": corruptTargetVGMemberDevice ? "disk4s99" : "disk4s2",
-                      "Role": "System",
-                    ],
-                    ["DeviceIdentifier": "disk4s1", "Role": "Data"],
-                  ],
+                  "Volumes": vgMembers,
                 ]
               ]
             case "B":

@@ -5247,6 +5247,8 @@
       let vgs = try Self.parseVolumeGroups(from: vgData)
       guard vgs.count == 1,
         let vg = vgs.first,
+        !vg.hasMalformedMember,
+        vg.rawMemberCount == 2,
         vg.systemDeviceIdentifier == systemVol.deviceIdentifier,
         vg.dataDeviceIdentifier == finalDataVol.deviceIdentifier,
         vg.memberDeviceIdentifiers.count == 2,
@@ -5890,6 +5892,8 @@
       let systemDeviceIdentifier: String?
       let dataDeviceIdentifier: String?
       let memberDeviceIdentifiers: [String]
+      let rawMemberCount: Int
+      let hasMalformedMember: Bool
     }
 
     private static func strictBoolValue(_ raw: Any?) -> Bool? {
@@ -5960,20 +5964,42 @@
           else {
             continue
           }
-          let members = (group["Volumes"] as? [[String: Any]]) ?? []
+          let rawMembers = group["Volumes"] as? [Any]
+          let members = rawMembers?.compactMap { $0 as? [String: Any] } ?? []
+          let rawMemberCount = rawMembers?.count ?? 0
           let systemDevs = members.compactMap { entry -> String? in
-            (entry["Role"] as? String) == "System" ? (entry["DeviceIdentifier"] as? String) : nil
+            guard (entry["Role"] as? String) == "System",
+              let dev = entry["DeviceIdentifier"] as? String, !dev.isEmpty
+            else {
+              return nil
+            }
+            return dev
           }
           let dataDevs = members.compactMap { entry -> String? in
-            (entry["Role"] as? String) == "Data" ? (entry["DeviceIdentifier"] as? String) : nil
+            guard (entry["Role"] as? String) == "Data",
+              let dev = entry["DeviceIdentifier"] as? String, !dev.isEmpty
+            else {
+              return nil
+            }
+            return dev
           }
-          let memberDevs = members.compactMap { $0["DeviceIdentifier"] as? String }
+          let memberDevs = members.compactMap { entry -> String? in
+            guard let dev = entry["DeviceIdentifier"] as? String, !dev.isEmpty else {
+              return nil
+            }
+            return dev
+          }
+          let hasMalformedMember =
+            (rawMembers == nil) || (members.count != rawMemberCount)
+            || (memberDevs.count != rawMemberCount)
           result.append(
             ParsedAPFSVolumeGroup(
               uuid: canonical,
               systemDeviceIdentifier: systemDevs.count == 1 ? systemDevs[0] : nil,
               dataDeviceIdentifier: dataDevs.count == 1 ? dataDevs[0] : nil,
-              memberDeviceIdentifiers: memberDevs
+              memberDeviceIdentifiers: memberDevs,
+              rawMemberCount: rawMemberCount,
+              hasMalformedMember: hasMalformedMember
             )
           )
         }
