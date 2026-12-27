@@ -500,7 +500,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         includeIncompleteRemnants: true
       )
       if !refusalTargets.isEmpty {
-        return .existingInstallChoice(refusalTargets)
+        return .existingInstallChoice(
+          refusalTargets,
+          removable: freshTopology.removalCanAcceptIncompleteLayout
+        )
       }
       do {
         signedInspection = try EngineInspectionRunner().inspectNative(
@@ -593,7 +596,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       includeIncompleteRemnants: true
     )
     if !existing.isEmpty {
-      return .existingInstallChoice(existing)
+      return .existingInstallChoice(
+        existing,
+        removable: activeTopology.removalCanAcceptIncompleteLayout
+      )
     }
     let noGuardFloors: [String: UInt64]
     do {

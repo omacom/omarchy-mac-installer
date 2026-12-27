@@ -2030,6 +2030,51 @@
       XCTAssertEqual(environment.prepareCount, 1)
     }
 
+    func testExistingInstallFoundWhilePlanningCarriesFreshRemovabilityIntoRefusal() async {
+      let install = ExistingInstallDisplay(
+        sourceIdentifier: "disk0s3",
+        sizeDescription: "128 GB"
+      )
+
+      // 1. Welcome saw a clean host (existingInstallRemovable == true), then
+      //    planning discovers a non-removable layout -> refused host updates
+      //    both existingInstalls and existingInstallRemovable to false.
+      let nonRemovableEnv = MockInstallerEnvironment()
+      nonRemovableEnv.existingInstalls = [install]
+      nonRemovableEnv.existingInstallsRemovable = false
+      let nonRemovableSession = InstallerSession(environment: nonRemovableEnv)
+      await nonRemovableSession.inspect()
+      await nonRemovableSession.continueToPlan()
+      nonRemovableSession.continueToPlanReview()
+
+      guard case .existingInstallRefused(let nonRemovableHost) = nonRemovableSession.phase else {
+        return XCTFail("Expected existingInstallRefused, got \(nonRemovableSession.phase)")
+      }
+      XCTAssertEqual(nonRemovableHost.existingInstalls, [install])
+      XCTAssertFalse(nonRemovableHost.existingInstallRemovable)
+
+      // 2. Welcome had existingInstallRemovable == false, then planning finds a
+      //    removable install -> refused host reflects removable == true.
+      let removableEnv = MockInstallerEnvironment()
+      removableEnv.host = HostDisplay(
+        chipAndSpace: MockInstallerEnvironment.supportedHost.chipAndSpace,
+        supported: true,
+        existingInstallRemovable: false
+      )
+      removableEnv.existingInstalls = [install]
+      removableEnv.existingInstallsRemovable = true
+      let removableSession = InstallerSession(environment: removableEnv)
+      await removableSession.inspect()
+      await removableSession.continueToPlan()
+      removableSession.continueToPlanReview()
+
+      guard case .existingInstallRefused(let removableHost) = removableSession.phase else {
+        return XCTFail("Expected existingInstallRefused, got \(removableSession.phase)")
+      }
+      XCTAssertEqual(removableHost.existingInstalls, [install])
+      XCTAssertTrue(removableHost.existingInstallRemovable)
+    }
+
     /// On the M2 Max (apple,j414c, enabled in the signed catalog) the header
     /// said NOT SUPPORTED because an older install was still on the disk. Only
     /// a refused model says that; a stop for any other reason says Supported
@@ -2244,6 +2289,7 @@
     var journalChunks = [Data]()
     var progressUpdates = [AssetProgressUpdate]()
     var existingInstalls = [ExistingInstallDisplay]()
+    var existingInstallsRemovable = true
 
     private(set) var approveCount = 0
     private(set) var discardCount = 0
@@ -2310,7 +2356,7 @@
         throw prepareError
       }
       if !existingInstalls.isEmpty {
-        return .existingInstallChoice(existingInstalls)
+        return .existingInstallChoice(existingInstalls, removable: existingInstallsRemovable)
       }
       return .plan(plan)
     }

@@ -81,6 +81,30 @@
       guard let chosenOmarchyBytes else { return chipAndSpace }
       return "\(chipAndFreeSpace) · \(PlainLanguage.bytes(chosenOmarchyBytes)) for Omarchy"
     }
+
+    /// Returns a copy carrying existing-install findings and removal
+    /// eligibility from a fresher planning scan so `.existingInstallRefused`
+    /// renders guidance matching the latest topology rather than Welcome's.
+    public func withExistingInstalls(
+      _ installs: [ExistingInstallDisplay],
+      removable: Bool
+    ) -> HostDisplay {
+      HostDisplay(
+        chipAndSpace: chipAndSpace,
+        chipAndFreeSpace: chipAndFreeSpace,
+        supported: supported,
+        blockingReason: blockingReason,
+        existingInstalls: installs,
+        existingInstallRemovable: removable,
+        spaceShortfall: spaceShortfall,
+        unsupportedModel: unsupportedModel,
+        activeWork: activeWork,
+        workStateUnknown: workStateUnknown,
+        workStateUnknownReason: workStateUnknownReason,
+        trappedContainer: trappedContainer,
+        powerButtonGuide: powerButtonGuide
+      )
+    }
   }
 
   public struct UnsupportedModelDisplay: Equatable, Sendable {
@@ -237,7 +261,7 @@
   /// approved or executed from either value.
   public enum PlanPreparationDisplay: Equatable, Sendable {
     case plan(PlanDisplay)
-    case existingInstallChoice([ExistingInstallDisplay])
+    case existingInstallChoice([ExistingInstallDisplay], removable: Bool = true)
   }
 
   public struct PlanDisplay: Equatable, Sendable {
