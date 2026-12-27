@@ -10,6 +10,7 @@ and run, and so is the evidence record writer.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -112,11 +113,14 @@ class Triggers(unittest.TestCase):
         "mac-image.yml": {"workflow_call", "workflow_dispatch"},
         "recovery-image.yml": {"workflow_dispatch"},
         "recovery-app.yml": {"workflow_call"},
+        "recovery-app-publish.yml": {"push", "workflow_dispatch"},
         "mac-upload.yml": {"workflow_call", "workflow_dispatch"},
         "mac-catalog.yml": {"workflow_call", "workflow_dispatch"},
         "edge-dispatch.yml": {"repository_dispatch"},
         "release-dispatch.yml": {"repository_dispatch"},
+        "mac-release-reconcile.yml": {"schedule", "workflow_dispatch"},
         "mac-mirror.yml": {"workflow_dispatch"},
+        "mirror-dispatch.yml": {"push", "release", "workflow_dispatch"},
         "mac-pipeline-pins.yml": {"release", "workflow_dispatch"},
     }
 
@@ -204,9 +208,13 @@ class Ordering(unittest.TestCase):
             build_job,
         )
         self.assertIn("dry-run: ${{ inputs.dry-run }}", build_job)
-        self.assertIn("cancel-in-progress: false", build_job)
+        self.assertIn("cancel-in-progress: ${{ needs.plan.outputs.lane == 'edge' && !inputs.dry-run }}", build_job)
         self.assertIn(
-            "group: mac-image-${{ inputs.lane || 'edge' }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
+            "group: mac-image-${{ github.workflow_ref == format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository) && format('pipeline-{0}', inputs.lane || 'edge') || (github.ref == 'refs/heads/main' && format('standalone-{0}', inputs.lane || 'edge') || format('branch-{0}', github.run_id)) }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
+            text(IMAGE),
+        )
+        self.assertIn(
+            "cancel-in-progress: ${{ github.workflow_ref == format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository) && (inputs.lane || 'edge') == 'edge' && !inputs.dry-run }}",
             text(IMAGE),
         )
         upload_job = self.jobs["upload"]
@@ -359,7 +367,10 @@ class Lanes(unittest.TestCase):
     def test_the_image_build_defaults_to_edge_and_reads_its_inputs_from_the_environment(self):
         image = text(IMAGE)
         self.assertEqual(image.count("        default: edge\n"), 2, "both triggers default to the edge lane")
-        self.assertIn("group: mac-image-${{ inputs.lane || 'edge' }}", image)
+        self.assertIn("group: mac-image-${{ github.workflow_ref ==", image)
+        self.assertIn("format('pipeline-{0}', inputs.lane || 'edge')", image)
+        self.assertIn("format('standalone-{0}', inputs.lane || 'edge')", image)
+        self.assertIn("format('branch-{0}', github.run_id)", image)
         self.assertIn("name: Build the ${{ inputs.lane || 'edge' }} image", image)
         for name, value in (("LANE", "${{ inputs.lane || 'edge' }}"), ("RELEASE_TAG", "${{ inputs.release-tag }}"),
                             ("MAC_REVISION", "${{ inputs.mac-revision }}")):
@@ -376,6 +387,109 @@ class Lanes(unittest.TestCase):
         sign = text(WORKFLOWS / "mac-catalog-sign.yml")
         self.assertIn("evidence:edge | evidence:rc | evidence:stable)", sign)
         self.assertIn("options: [edge, rc, stable]", text(WORKFLOWS / "mac-catalog.yml"))
+        self.assertIn("fetch-evidence --catalog", sign)
+        self.assertIn("download-payload --catalog", sign)
+        self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/mac-acceptance.yml"', sign)
+        self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/mac-image.yml"', sign)
+        self.assertIn("--source-ref refs/heads/main", sign)
+        self.assertIn("--deny-self-hosted-runners", sign)
+        self.assertIn("check-pipeline-pins", sign)
+        self.assertIn("--engine-lock", sign)
+        self.assertIn("--supported-models", sign)
+        self.assertIn('main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)', sign)
+        self.assertIn('repos/$GITHUB_REPOSITORY/contents/.github/mac-release-pipeline.json?ref=$main_sha', sign)
+        self.assertIn('repos/$GITHUB_REPOSITORY/contents/Engine/source-lock.json?ref=$main_sha', sign)
+        self.assertIn('repos/$GITHUB_REPOSITORY/contents/scripts/supported-models.json?ref=$main_sha', sign)
+        self.assertIn("verify-catalog-current", sign)
+        self.assertIn("--host github-release", sign)
+        # Live package currency check in sign must NOT be gated on ALLOW_ENGINE_DIGEST or REQUIRE_APPROVAL.
+        sign_block = sign.split("evidence:edge | evidence:rc | evidence:stable)", 1)[1].split("promotion:rc | promotion:stable)", 1)[0]
+        m_curr = re.search(r"if \[\[ \$CHANNEL == rc \|\| \$CHANNEL == stable \]\]; then\s+python3 -I scripts/reconcile_releases\.py verify-catalog-current\b", sign_block)
+        self.assertIsNotNone(m_curr, "verify-catalog-current must run unconditionally for rc and stable evidence runs")
+        # check-pipeline-pins must be closed with `fi` before the verify-catalog-current block starts.
+        m_pins = re.search(
+            r'if \[\[ \$REQUIRE_APPROVAL != true && -z \$ALLOW_ENGINE_DIGEST && \$WORKFLOW_REF == "\$GITHUB_REPOSITORY/\.github/workflows/mac-release-pipeline\.yml@refs/heads/main" \]\]; then.*?check-pipeline-pins.*?fi\s+if \[\[ \$CHANNEL == rc \|\| \$CHANNEL == stable \]\]; then',
+            sign_block, re.S,
+        )
+        self.assertIsNotNone(m_pins, "check-pipeline-pins must only gate automated pipeline runs and close before verify-catalog-current")
+
+        sign_jobs = jobs(WORKFLOWS / "mac-catalog-sign.yml")
+        self.assertEqual(list(sign_jobs), ["override-approval", "sign", "publish"])
+        self.assertEqual(field(sign_jobs["override-approval"], "environment"), "catalog-override")
+        override_cond = condition(sign_jobs["override-approval"])
+        sign_cond = condition(sign_jobs["sign"])
+        pipeline_ref_expr = "format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository)"
+        self.assertIn(f"github.workflow_ref != {pipeline_ref_expr}", override_cond)
+        self.assertIn(f"github.workflow_ref == {pipeline_ref_expr}", sign_cond)
+        self.assertEqual(field(sign_jobs["sign"], "needs"), "override-approval")
+        self.assertIn("attestations: read", sign_jobs["sign"])
+        self.assertIn("check-pipeline-pins", sign_jobs["publish"])
+        self.assertIn("verify-catalog-current", sign_jobs["publish"])
+        self.assertIn("--allow-superseded", sign_jobs["publish"])
+        publish_cond = condition(sign_jobs["publish"])
+        self.assertEqual(publish_cond, "${{ !cancelled() && needs.sign.result == 'success' && !inputs.dry-run }}")
+        self.assertNotIn("success()", publish_cond)
+        acc_text = text(WORKFLOWS / "mac-acceptance.yml")
+        self.assertEqual(acc_text.count("overwrite: true"), 2)
+        self.assertIn("overwrite: true", text(WORKFLOWS / "mac-catalog.yml"))
+        self.assertEqual(text(WORKFLOWS / "mac-catalog-sign.yml").count("overwrite: true"), 2)
+        img_jobs = jobs(WORKFLOWS / "mac-image.yml")
+        self.assertIn("overwrite: true", img_jobs["recovery-cache"])
+        self.assertIn("overwrite: true", img_jobs["build"])
+
+        # mac-catalog.yml must use workflow_ref (not github.event_name == 'workflow_call',
+        # which stays 'workflow_dispatch' when invoked from mac-release-pipeline.yml)
+        # and format('{0}', ...) to avoid GitHub Actions null==false coercion.
+        cat_text = text(WORKFLOWS / "mac-catalog.yml")
+        expected_forward = (
+            "require-approval: ${{ !(format('{0}', inputs.require-approval) == 'false' && "
+            f"github.workflow_ref == {pipeline_ref_expr}) }}"
+        )
+        self.assertIn(expected_forward, cat_text)
+        self.assertNotIn("github.event_name == 'workflow_call'", cat_text)
+        self.assertIn("require-approval: ${{ inputs.runner != '' || inputs.builder-ref != '' }}", jobs(PIPELINE)["catalog"])
+        self.assertIn(
+            "${{ (inputs.runner != '' || inputs.builder-ref != '' || (inputs.host != '' && inputs.host != 'r2')) && ', override' || '' }}",
+            text(PIPELINE).splitlines()[1],
+        )
+
+        # Simulate GitHub Actions expression evaluation across all invocation paths
+        # to verify automated pipeline runs skip approval and run pin checks while
+        # direct dispatch, overrides, promotions, and other callers require approval.
+        repo = "omacom/omarchy-mac-installer"
+        pipeline_wf = f"{repo}/.github/workflows/mac-release-pipeline.yml@refs/heads/main"
+
+        def eval_chain(workflow_ref: str, cat_input_req, allow_engine: str = "", gate: str = "evidence"):
+            # On workflow_dispatch of mac-catalog.yml, cat_input_req is None -> format('{0}', None) == "".
+            formatted = "" if cat_input_req is None else ("true" if cat_input_req else "false")
+            forwarded_req = not (formatted == "false" and workflow_ref == pipeline_wf)
+            override_runs = forwarded_req or allow_engine != "" or gate == "promotion" or workflow_ref != pipeline_wf
+            pin_check_runs = (not forwarded_req) and allow_engine == "" and gate == "evidence" and workflow_ref == pipeline_wf
+            return forwarded_req, override_runs, pin_check_runs
+
+        # Automated edge/rc/stable from mac-release-pipeline.yml (even though event_name is workflow_dispatch).
+        self.assertEqual(eval_chain(pipeline_wf, False), (False, False, True))
+        # Direct workflow_dispatch on mac-catalog.yml (require-approval not defined -> None).
+        self.assertEqual(eval_chain(f"{repo}/.github/workflows/mac-catalog.yml@refs/heads/main", None), (True, True, False))
+        # Engine override from pipeline still requires approval and skips automated pin check.
+        self.assertEqual(eval_chain(pipeline_wf, False, allow_engine="sha256:" + "0" * 64), (False, True, False))
+        # Promotion from mac-promote.yml requires approval.
+        self.assertEqual(eval_chain(f"{repo}/.github/workflows/mac-promote.yml@refs/heads/main", True, gate="promotion"), (True, True, False))
+        # Any other caller workflow attempting require-approval: false is still forced through catalog-override.
+        self.assertEqual(eval_chain(f"{repo}/.github/workflows/other.yml@refs/heads/main", False), (True, True, False))
+        # Pipeline run on a non-main branch is forced through catalog-override (and blocked by ref check).
+        self.assertEqual(eval_chain(f"{repo}/.github/workflows/mac-release-pipeline.yml@refs/heads/other", False), (True, True, False))
+
+    def test_reconcile_workflow_runs_on_main_without_secrets(self):
+        rec = WORKFLOWS / "mac-release-reconcile.yml"
+        body = text(rec)
+        self.assertIn("\npermissions: {}\n", body)
+        self.assertNotIn("secrets.", "\n".join(lines(rec)))
+        rec_jobs = jobs(rec)
+        self.assertEqual(list(rec_jobs), ["reconcile"])
+        self.assertEqual(field(rec_jobs["reconcile"], "runs-on"), "ubuntu-24.04")
+        self.assertIn("github.ref == 'refs/heads/main'", condition(rec_jobs["reconcile"]))
+        self.assertIn("scripts/reconcile_releases.py", rec_jobs["reconcile"])
 
 
 class Secrets(unittest.TestCase):
@@ -445,6 +559,94 @@ class Secrets(unittest.TestCase):
         self.assertRegex(job, r"\n    permissions:\n      contents: read # [^\n]*\n    concurrency:")
         self.assertNotIn("pull_request", mirror)
 
+    def test_mirror_dispatch_triggers_mac_mirror_on_main_without_secrets(self):
+        dispatch = text(WORKFLOWS / "mirror-dispatch.yml")
+        self.assertEqual(triggers(WORKFLOWS / "mirror-dispatch.yml"), {"push", "release", "workflow_dispatch"})
+        self.assertIn("types: [published]", dispatch)
+        self.assertIn("Engine/source-lock.json", dispatch)
+        self.assertIn("\npermissions: {}\n", dispatch)
+        self.assertNotIn("secrets.", dispatch)
+        job = jobs(WORKFLOWS / "mirror-dispatch.yml")["dispatch"]
+        self.assertEqual(field(job, "if"), "github.repository == 'omacom/omarchy-mac-installer'")
+        self.assertEqual(field(job, "runs-on"), "ubuntu-24.04")
+        self.assertIn("contents: read", job)
+        self.assertIn("attestations: read", job)
+        self.assertIn("actions: write", job)
+        self.assertIn("ref: main", job)
+        self.assertIn("gh attestation verify", job)
+        self.assertIn('gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=engine -f "version=$locked"', job)
+        self.assertIn('gh workflow run mac-mirror.yml --repo "$REPOSITORY" --ref main -f artifact=app -f "version=$version" -f "expect-sha256=$dmg_sha256"', job)
+        mirror_job = jobs(WORKFLOWS / "mac-mirror.yml")["mirror"]
+        self.assertIn("group: mac-mirror-${{ inputs.artifact }}-${{ inputs.version || 'lock' }}", mirror_job)
+        self.assertIn("--expect-sha256", mirror_job)
+        # Execute the dispatcher step script against a stub gh binary.
+        script = step_script(WORKFLOWS / "mirror-dispatch.yml", "Decide and dispatch mac-mirror")
+        tmp = Path(tempfile.mkdtemp(prefix="omarchy-mirror-dispatch-"))
+        self.addCleanup(shutil.rmtree, tmp)
+        log = tmp / "gh.log"
+        stub = tmp / "gh"
+        stub.write_text(
+            '#!/bin/bash\n'
+            f'printf "%s\\n" "$*" >>"{log}"\n'
+            'if [[ $1 == release && $2 == view ]]; then\n'
+            '  if [[ ${STUB_VIEW_MODE:-ok} == 404 ]]; then echo "release not found" >&2; exit 1; fi\n'
+            '  if [[ ${STUB_VIEW_MODE:-ok} == 404_then_ok ]]; then\n'
+            f'    cnt_file="{tmp}/view_count"\n'
+            '    cnt=$(cat "$cnt_file" 2>/dev/null || echo 0)\n'
+            '    cnt=$((cnt + 1))\n'
+            '    echo "$cnt" >"$cnt_file"\n'
+            '    if (( cnt == 1 )); then echo "release not found" >&2; exit 1; fi\n'
+            '    echo "false"; exit 0\n'
+            '  fi\n'
+            '  if [[ ${STUB_VIEW_MODE:-ok} == 502 ]]; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi\n'
+            '  echo "${STUB_DRAFT:-false}"\n'
+            'elif [[ $1 == release && $2 == download ]]; then\n'
+            '  dir=""; pat=""\n'
+            '  while (( $# )); do\n'
+            '    case "$1" in --dir) dir="$2"; shift 2 ;; --pattern) pat="$2"; shift 2 ;; *) shift ;; esac\n'
+            '  done\n'
+            '  printf "dmg" >"$dir/$pat"\n'
+            'fi\n'
+        )
+        stub.chmod(0o755)
+        # Fast stub sleep for transient-error retry test.
+        sleep_stub = tmp / "sleep"
+        sleep_stub.write_text("#!/bin/bash\nexit 0\n")
+        sleep_stub.chmod(0o755)
+        locked = json.loads((ROOT / "Engine" / "source-lock.json").read_text())["downstream_overlay"]["version"]
+        dmg_sha = hashlib.sha256(b"dmg").hexdigest()
+        for event_name, tag, draft, view_mode, want_rc, want_dispatch in (
+            ("release", f"engine-{locked}", "false", "ok", 0,
+             f"workflow run mac-mirror.yml --repo omacom/omarchy-mac-installer --ref main -f artifact=engine -f version={locked}"),
+            ("release", "engine-v0.9.2-omarchy.other", "false", "ok", 0, ""),
+            ("push", "", "false", "ok", 0,
+             f"workflow run mac-mirror.yml --repo omacom/omarchy-mac-installer --ref main -f artifact=engine -f version={locked}"),
+            ("push", "", "false", "404_then_ok", 0,
+             f"workflow run mac-mirror.yml --repo omacom/omarchy-mac-installer --ref main -f artifact=engine -f version={locked}"),
+            ("push", "", "true", "ok", 0, ""),
+            ("push", "", "false", "404", 0, ""),
+            ("push", "", "false", "502", 1, ""),
+            ("release", "v2.4.2", "false", "ok", 0,
+             f"workflow run mac-mirror.yml --repo omacom/omarchy-mac-installer --ref main -f artifact=app -f version=2.4.2 -f expect-sha256={dmg_sha}"),
+            ("release", "v2.4.2-rc1", "false", "ok", 0, ""),
+            ("release", "catalog-stable", "false", "ok", 0, ""),
+        ):
+            log.write_text("")
+            (tmp / "view_count").unlink(missing_ok=True)
+            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "GH_TOKEN": "t",
+                   "REPOSITORY": "omacom/omarchy-mac-installer", "EVENT_NAME": event_name, "TAG": tag,
+                   "STUB_DRAFT": draft, "STUB_VIEW_MODE": view_mode, "RUNNER_TEMP": str(tmp),
+                   "GITHUB_STEP_SUMMARY": str(tmp / "summary")}
+            res = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=ROOT, env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual(res.returncode, want_rc, (event_name, tag, view_mode, res.stdout, res.stderr))
+            lines_logged = [ln for ln in log.read_text().splitlines() if ln.startswith("workflow run ")]
+            self.assertEqual("\n".join(lines_logged), want_dispatch, (event_name, tag, draft, view_mode))
+            if tag == "v2.4.2":
+                self.assertIn("attestation verify ", log.read_text())
+                self.assertIn("--signer-workflow omacom/omarchy-mac-installer/.github/workflows/mac-app-release.yml", log.read_text())
+                self.assertIn("--source-ref refs/tags/v2.4.2", log.read_text())
+
     def test_catalogs_stay_on_github_until_r2_is_chosen(self):
         for workflow in ("mac-catalog.yml", "mac-catalog-sign.yml"):
             with self.subTest(workflow):
@@ -485,7 +687,8 @@ class Secrets(unittest.TestCase):
 
 class Hardening(unittest.TestCase):
     PIPELINE_FILES = ("mac-release-pipeline.yml", "mac-acceptance.yml", "mac-image.yml", "recovery-app.yml",
-                      "mac-upload.yml", "mac-catalog.yml", "edge-dispatch.yml", "release-dispatch.yml", "mac-mirror.yml")
+                      "recovery-app-publish.yml", "mac-upload.yml", "mac-catalog.yml", "edge-dispatch.yml",
+                      "release-dispatch.yml", "mac-release-reconcile.yml", "mac-mirror.yml", "mirror-dispatch.yml")
 
     def test_every_action_is_pinned_to_a_commit(self):
         for workflow in sorted(WORKFLOWS.glob("*.yml")):
@@ -918,17 +1121,118 @@ class NativeRecovery(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_the_image_job_waits_for_the_recovery_app(self):
-        self.assertEqual(list(self.jobs), ["check", "recovery", "build", "attest"])
-        self.assertEqual(field(self.jobs["recovery"], "needs"), "check")
-        self.assertEqual(condition(self.jobs["check"]), condition(self.jobs["build"]))
+        self.assertEqual(list(self.jobs), ["check", "recovery-cache", "recovery", "build", "attest"])
+        self.assertEqual(field(self.jobs["recovery-cache"], "needs"), "check")
+        self.assertEqual(condition(self.jobs["check"]), condition(self.jobs["recovery-cache"]))
+        self.assertEqual(field(self.jobs["recovery"], "needs"), "[check, recovery-cache]")
         self.assertEqual(field(self.jobs["recovery"], "uses"), "./.github/workflows/recovery-app.yml")
-        self.assertEqual(field(self.jobs["build"], "needs"), "recovery")
-        self.assertIn("RECOVERY_SHA256: ${{ needs.recovery.outputs.manifest-sha256 }}", self.jobs["build"])
-        self.assertIn("name: ${{ needs.recovery.outputs.artifact }}", self.jobs["build"])
+        self.assertEqual(field(self.jobs["build"], "needs"), "[check, recovery-cache, recovery]")
+        self.assertIn("needs.recovery-cache.result == 'success' && needs.recovery-cache.outputs.hit == 'true' && needs.recovery-cache.outputs.manifest-sha256 || needs.recovery.outputs.manifest-sha256",
+                      self.jobs["build"])
+        self.assertIn("needs.recovery-cache.result == 'success' && needs.recovery-cache.outputs.hit == 'true' && needs.recovery-cache.outputs.artifact || needs.recovery.outputs.artifact",
+                      self.jobs["build"])
         # Nothing builds for a run that builds no image, and no pull request starts either.
-        self.assertEqual(condition(self.jobs["recovery"]), condition(self.jobs["build"]))
-        self.assertIn("github.ref == 'refs/heads/main'", condition(self.jobs["recovery"]))
+        for name in ("recovery-cache", "recovery", "build"):
+            cond = condition(self.jobs[name])
+            self.assertIn("github.repository == 'omacom/omarchy-mac-installer'", cond)
+            self.assertIn("github.ref == 'refs/heads/main'", cond)
+            self.assertIn("github.event_name != 'pull_request'", cond)
+            self.assertIn("github.event_name != 'pull_request_target'", cond)
+        self.assertIn("(needs.recovery-cache.result != 'success' || needs.recovery-cache.outputs.hit != 'true')",
+                      condition(self.jobs["recovery"]))
+        self.assertIn("needs.check.result == 'success'", condition(self.jobs["build"]))
+        self.assertIn("((needs.recovery-cache.result == 'success' && needs.recovery-cache.outputs.hit == 'true') || needs.recovery.result == 'success')",
+                      condition(self.jobs["build"]))
+        # Attest job must run on both cache hit (recovery skipped) and cache failure (fallback succeeded).
+        attest_cond = condition(self.jobs["attest"])
+        self.assertIn("!cancelled() && needs.build.result == 'success'", attest_cond)
+        self.assertRegex(self.jobs["recovery-cache"], r"(?m)^    permissions:\n      contents: read\n      attestations: read$")
+        self.assertIn("hit: ${{ steps.lookup.outputs.hit == 'true' && steps.upload.outcome == 'success' }}",
+                      self.jobs["recovery-cache"])
+        self.assertIn("continue-on-error: true", self.jobs["recovery-cache"])
         self.assertRegex(self.jobs["recovery"], r"(?m)^    permissions:\n      contents: read$")
+        cache_script = step_script(IMAGE, "Download and verify pre-built Recovery app")
+        self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/recovery-app-publish.yml"', cache_script)
+        self.assertIn("--source-ref refs/heads/main --deny-self-hosted-runners", cache_script)
+        self.assertIn('grep -Fxq "recovery_input_key=$key"', cache_script)
+        self.assertIn('image-builder/builder/recovery_app.py "$work/unpacked" --sha256 "$digest"', cache_script)
+
+    def test_recovery_app_publish_attests_and_publishes_on_main_without_secrets(self):
+        publish_wf = WORKFLOWS / "recovery-app-publish.yml"
+        body = text(publish_wf)
+        self.assertIn("\npermissions: {}\n", body)
+        self.assertNotIn("secrets.", "\n".join(lines(publish_wf)))
+        self.assertIn("scripts/stage1-execute-window.json", body)
+        wf_jobs = jobs(publish_wf)
+        self.assertEqual(list(wf_jobs), ["check", "build", "publish"])
+        self.assertEqual(field(wf_jobs["build"], "uses"), "./.github/workflows/recovery-app.yml")
+        self.assertEqual(field(wf_jobs["publish"], "environment"), "publish")
+        self.assertRegex(wf_jobs["check"], r"(?m)^    permissions:\n      contents: read\n      attestations: read # [^\n]*$")
+        self.assertRegex(wf_jobs["build"], r"(?m)^    permissions:\n      contents: read$")
+        self.assertIn("contents: write", wf_jobs["publish"])
+        self.assertIn("id-token: write", wf_jobs["publish"])
+        self.assertIn("attestations: write", wf_jobs["publish"])
+        self.assertIn("--target main", wf_jobs["publish"])
+        for job_name in ("check", "build", "publish"):
+            self.assertIn("github.ref == 'refs/heads/main'", condition(wf_jobs[job_name]))
+        self.assertIn("uses: actions/attest-build-provenance@", wf_jobs["publish"])
+        self.assertIn("subject-path: ${{ runner.temp }}/native-recovery/native-recovery.tar", wf_jobs["publish"])
+        self.assertIn("subject-path: ${{ runner.temp }}/native-recovery/source.txt", wf_jobs["publish"])
+        check_script = step_script(publish_wf, "Check existing prerelease")
+        self.assertIn('image-builder/builder/recovery_app.py "$work/unpacked" --sha256 "$digest"', check_script)
+        # Execute Publish immutable prerelease against complete vs incomplete/draft existing release.
+        pub_script = step_script(publish_wf, "Publish immutable prerelease")
+        for existing_json, expect_rc in (
+            ('{"tag_name":"recovery-0123456789abcdef","draft":false,"assets":[{"name":"native-recovery.tar","state":"uploaded"},{"name":"source.txt","state":"uploaded"}]}', 0),
+            ('{"tag_name":"recovery-0123456789abcdef","draft":false,"assets":[{"name":"native-recovery.tar","state":"uploaded"}]}', 1),
+            ('{"tag_name":"recovery-0123456789abcdef","draft":true,"assets":[{"name":"native-recovery.tar","state":"uploaded"},{"name":"source.txt","state":"uploaded"}]}', 1),
+        ):
+            stub_dir = Path(tempfile.mkdtemp(prefix="omarchy-pub-stub-"))
+            self.addCleanup(shutil.rmtree, stub_dir)
+            gh_stub = stub_dir / "gh"
+            gh_stub.write_text(
+                "#!/bin/bash\n"
+                "if [[ $1 == api ]]; then\n"
+                f"  printf '%s\\n' '{existing_json}'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 99\n"
+            )
+            gh_stub.chmod(0o755)
+            env = {"PATH": f"{stub_dir}:{os.environ['PATH']}", "RUNNER_TEMP": str(stub_dir),
+                   "GITHUB_REPOSITORY": "omacom/omarchy-mac-installer", "GITHUB_SHA": "a" * 40,
+                   "TAG": "recovery-0123456789abcdef", "KEY": "a" * 64, "MANIFEST": "b" * 64,
+                   "GITHUB_STEP_SUMMARY": str(stub_dir / "summary")}
+            res = subprocess.run(["bash", "--noprofile", "--norc", "-c", pub_script], env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual(res.returncode, expect_rc, (existing_json, res.stdout, res.stderr))
+
+    def test_published_recovery_must_match_its_attested_inventory(self):
+        digest = self.recovery_input()
+        script = step_script(WORKFLOWS / "recovery-app-publish.yml", "Check existing prerelease")
+        gh = self.work / "gh"
+        gh.write_text("""#!/bin/bash
+case $1 in
+  api) echo '{"draft":false,"assets":[{"name":"native-recovery.tar","state":"uploaded"},{"name":"source.txt","state":"uploaded"}]}' ;;
+  release) cp "$FIXTURE"/* "${!#}/" ;;
+  attestation) exit 0 ;;
+  *) exit 99 ;;
+esac
+""")
+        gh.chmod(0o755)
+        files = self.work / "recovery-input"
+        output = self.work / "output"
+        env = dict(PATH=f"{self.work}:{os.environ['PATH']}", FIXTURE=str(files),
+                   RUNNER_TEMP=str(self.work), GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="owner/repo",
+                   TAG="recovery-" + "c" * 16, KEY="c" * 64)
+        for expected in (digest, "0" * 64):
+            output.write_text("")
+            (files / "source.txt").write_text(f"recovery_input_key={'c' * 64}\nrecovery_app_manifest_sha256={expected}\n")
+            result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, expected == digest, result)
+            self.assertEqual("exists=true" in output.read_text(), expected == digest)
+            if expected != digest:
+                self.assertIn("Recovery manifest differs from the pinned input", result.stderr)
 
     def test_the_resolver_and_the_builder_both_take_the_recovery_app(self):
         workflow = text(IMAGE)
@@ -970,7 +1274,9 @@ class NativeRecovery(unittest.TestCase):
         download.mkdir()
         subprocess.run(["tar", "-cf", str(download / "native-recovery.tar"), "-C", str(template),
                         image_fixtures.recovery_app.APP, "omarchy-recovery-app.json"], check=True)
-        (download / "source.txt").write_text(f"source_commit={'a' * 40}\nrecovery_app_manifest_sha256={digest}\n")
+        (download / "source.txt").write_text(
+            f"source_commit={'a' * 40}\nrecovery_input_key={'c' * 64}\nrecovery_app_manifest_sha256={digest}\n"
+        )
         return digest
 
     def run_step(self, name: str, digest: str, cwd: Path = ROOT, path: str = "",
@@ -1129,6 +1435,8 @@ class Plan(unittest.TestCase):
         plan = jobs(PIPELINE)["plan"]
         self.assertIn("DRY_RUN: ${{ inputs.dry-run }}", plan)
         self.assertIn("EVENT: ${{ github.event_name }}", plan)
+        self.assertIn("scripts/catalog_release.py check-mirrored", plan)
+        self.assertIn("--wait-seconds 240", plan)
 
     def test_every_run_starts_only_from_main(self):
         # The image builds only from main: a dry run elsewhere would skip
@@ -1177,9 +1485,15 @@ class Config(unittest.TestCase):
             catalog.pipeline_engine({**self.config["engine"], "version": "v0.9.2-omarchy.28"})
 
     def test_the_app_block_is_unset_or_one_the_catalog_takes(self):
-        self.assertEqual(set(self.config), {"engine", "installer"})
+        self.assertTrue({"engine", "installer"} <= set(self.config))
+        self.assertTrue(set(self.config) <= {"engine", "installer", "channelMinimumVersions"})
+        engine = catalog.pipeline_engine(self.config["engine"])
         if self.config["installer"] is not None:
-            catalog.check_installer(self.config["installer"])
+            for lane in catalog.CHANNELS:
+                resolved = catalog.pipeline_installer(self.config, lane, engine)
+                catalog.check_app_floor(resolved, lane)
+        else:
+            self.assertNotIn("channelMinimumVersions", self.config)
 
 
 
@@ -1194,16 +1508,23 @@ class CatalogInputs(unittest.TestCase):
         self.engine = json.loads(CONFIG.read_text())["engine"]
         self.pinned = catalog.pipeline_engine(self.engine)
 
-    def run_step(self, installer, dry_run: str, engine=None, lane: str = "stable") -> tuple[int, str]:
+    def run_step(self, installer, dry_run: str, engine=None, lane: str = "stable",
+                 channel_minimums=None, extra_keys=None) -> tuple[int, str]:
         config = self.directory / "config.json"
-        config.write_text(json.dumps({"engine": engine or self.engine, "installer": installer}))
+        document = {"engine": engine or self.engine, "installer": installer}
+        if channel_minimums is not None:
+            document["channelMinimumVersions"] = channel_minimums
+        if extra_keys:
+            document.update(extra_keys)
+        config.write_text(json.dumps(document))
         output = self.directory / "output"
         output.write_text("")
         env = {"PATH": os.environ["PATH"], "DRY_RUN": dry_run, "PIPELINE_CONFIG": str(config),
                "GITHUB_OUTPUT": str(output), "LANE": lane}
         result = subprocess.run(["bash", "--noprofile", "--norc", "-c", step_script(PIPELINE, "Read the engine and app blocks")],
                                 cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        return result.returncode, output.read_text() + result.stdout + result.stderr
+        self.github_output = output.read_text()
+        return result.returncode, self.github_output + result.stdout + result.stderr
 
     def installer(self) -> dict:
         return {"minimumVersion": "2.3.17", "latestVersion": "2.3.17",
@@ -1258,6 +1579,34 @@ class CatalogInputs(unittest.TestCase):
         lines = dict(line.split("=", 1) for line in output.splitlines() if "=" in line and not line.startswith("::"))
         self.assertEqual(json.loads(lines["engine"]), self.pinned)
         self.assertEqual(json.loads(lines["installer"]), self.installer())
+
+    def test_channel_minimum_versions_raises_only_the_configured_lane(self):
+        installer = {"minimumVersion": "2.3.17", "latestVersion": "2.4.3",
+                     "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.4.3/app.dmg"}
+        overrides = {"edge": "2.4.3"}
+
+        status, output = self.run_step(installer, "false", lane="edge", channel_minimums=overrides)
+        self.assertEqual(status, 0, output)
+        edge_lines = dict(line.split("=", 1) for line in self.github_output.splitlines() if "=" in line)
+        self.assertEqual(json.loads(edge_lines["engine"]), self.pinned)
+        self.assertEqual(json.loads(edge_lines["installer"]), {**installer, "minimumVersion": "2.4.3"})
+
+        for lane in ("rc", "stable"):
+            status, output = self.run_step(installer, "false", lane=lane, channel_minimums=overrides)
+            self.assertEqual(status, 0, output)
+            lane_lines = dict(line.split("=", 1) for line in self.github_output.splitlines() if "=" in line)
+            self.assertEqual(json.loads(lane_lines["installer"]), installer)
+
+        # Invalid channelMinimumVersions or unknown top-level config keys stop every lane before upload.
+        for bad in ({"edge": "2.4.4"}, {"edge": "2.3.16"}, {"developer": "2.4.3"},
+                    {"edge": "not-a-version"}, {"edge": 243}, []):
+            with self.subTest(bad=bad):
+                self.assertNotEqual(self.run_step(installer, "false", lane="stable", channel_minimums=bad)[0], 0)
+                self.assertEqual(self.github_output, "")
+        self.assertNotEqual(self.run_step(None, "true", lane="edge", channel_minimums=overrides)[0], 0)
+        self.assertEqual(self.github_output, "")
+        self.assertNotEqual(self.run_step(installer, "false", lane="edge", extra_keys={"unexpected": True})[0], 0)
+        self.assertEqual(self.github_output, "")
 
 if __name__ == "__main__":
     unittest.main()

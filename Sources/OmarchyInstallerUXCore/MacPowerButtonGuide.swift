@@ -3,10 +3,16 @@
     case notebook, desktopRear, desktopUnderside, generic
 
     public init(deviceIdentifier: String, modelIdentifier: String) {
-      // Apple's 2024 mini moved its power button to the underside, so this has
-      // to be settled before the Mac mini family reaches the rear button below.
-      // This is presentation metadata, not an installation support gate.
-      guard !["Mac16,10", "Mac16,11"].contains(modelIdentifier) else {
+      // Apple's 2024 and newer Mac minis moved the power button to the underside,
+      // so this has to be settled before the Mac mini family reaches the rear
+      // button below. This is presentation metadata, not an installation support gate.
+      let undersideMinis: Set<String> = [
+        "apple,j773g", "apple,j773s", "apple,j873s", "apple,j873g",
+      ]
+      guard
+        !["Mac16,10", "Mac16,11"].contains(modelIdentifier)
+          && !undersideMinis.contains(deviceIdentifier.lowercased())
+      else {
         self = .desktopUnderside
         return
       }

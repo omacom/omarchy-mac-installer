@@ -1,0 +1,198 @@
+name: Publish native Recovery app
+
+# Pre-builds and attests `native-recovery.tar` + `source.txt` whenever any input
+# to `Recovery/build-recovery.sh` changes on `main`, and publishes them as an
+# immutable prerelease tagged `recovery-<input-key[:16]>`.
+#
+# `mac-image.yml` verifies both GitHub build provenance attestations (from this
+# workflow on `refs/heads/main`, GitHub-hosted runner only) and reuses the
+# attested artifact on `ubuntu-24.04`, keeping OS image releases off the
+# capacity-constrained GitHub-hosted `macos-26` queue unless Recovery inputs
+# themselves changed. Uses no repository or environment credentials.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Recovery/**'
+      - 'Packaging/identity.conf'
+      - 'Development/RecoveryAccountQualification/**'
+      - 'Package.swift'
+      - 'scripts/stage1-execute-window.json'
+      - '.github/workflows/recovery-app.yml'
+      - '.github/workflows/recovery-app-publish.yml'
+      - 'scripts/recovery_input_key.py'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: recovery-app-publish
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Check whether Recovery artifact is already published
+    if: github.repository == 'omacom/omarchy-mac-installer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      attestations: read # verify existing cache prereleases are actually usable
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      tag: ${{ steps.key.outputs.tag }}
+      exists: ${{ steps.check.outputs.exists }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Compute Recovery input key
+        id: key
+        run: |
+          set -euo pipefail
+          python3 -I scripts/recovery_input_key.py --github-output | tee -a "$GITHUB_OUTPUT"
+
+      - name: Check existing prerelease
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.key.outputs.tag }}
+          KEY: ${{ steps.key.outputs.key }}
+        run: |
+          set -euo pipefail
+          # Check all releases (including drafts) so an incomplete draft is
+          # caught instead of being silently ignored by releases/tags/<tag>.
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\")" | jq -s '.[0] // empty')
+          if [[ -z $existing ]]; then
+            echo "exists=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! jq -e 'select(.draft == false) | ([.assets[] | select(.state == "uploaded") | .name] | index("native-recovery.tar") != null and index("source.txt") != null)' <<<"$existing" >/dev/null; then
+            echo "::error::$TAG already exists as a draft or with incomplete assets; resolve or delete it before re-running" >&2
+            exit 1
+          fi
+          work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/recovery-check.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern native-recovery.tar --pattern source.txt --dir "$work"
+          for file in native-recovery.tar source.txt; do
+            if ! gh attestation verify "$work/$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/recovery-app-publish.yml" \
+              --source-ref refs/heads/main --deny-self-hosted-runners; then
+              echo "::error::$TAG exists on GitHub but $file failed attestation verification; delete or replace $TAG so image builds can reuse it" >&2
+              exit 1
+            fi
+          done
+          grep -Fxq "recovery_input_key=$KEY" "$work/source.txt"
+          digest=$(sed -n 's/^recovery_app_manifest_sha256=//p' "$work/source.txt" | head -n 1)
+          if [[ ! $digest =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::$TAG/source.txt has invalid recovery_app_manifest_sha256; delete or replace $TAG so image builds can reuse it" >&2
+            exit 1
+          fi
+          mkdir -p "$work/unpacked"
+          tar -xf "$work/native-recovery.tar" -C "$work/unpacked"
+          python3 -I image-builder/builder/recovery_app.py "$work/unpacked" --sha256 "$digest"
+          echo "::notice::$TAG is already published with complete, attested, inventory-verified native-recovery.tar and source.txt"
+          echo "exists=true" >>"$GITHUB_OUTPUT"
+
+  build:
+    name: Build native Recovery app
+    needs: check
+    if: >-
+      github.repository == 'omacom/omarchy-mac-installer' &&
+      github.ref == 'refs/heads/main' &&
+      needs.check.outputs.exists != 'true'
+    uses: ./.github/workflows/recovery-app.yml
+    permissions:
+      contents: read
+
+  publish:
+    name: Attest and publish native Recovery app
+    needs: [check, build]
+    if: >-
+      github.repository == 'omacom/omarchy-mac-installer' &&
+      github.ref == 'refs/heads/main' &&
+      needs.check.outputs.exists != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: publish
+    permissions:
+      contents: write # publish immutable recovery-<key16> prerelease
+      id-token: write # Sigstore attestation certificate
+      attestations: write # store build provenance attestations
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/native-recovery
+
+      - name: Verify the built Recovery bundle
+        env:
+          EXPECTED_KEY: ${{ needs.check.outputs.key }}
+          EXPECTED_MANIFEST: ${{ needs.build.outputs.manifest-sha256 }}
+        run: |
+          set -euo pipefail
+          work=$RUNNER_TEMP/native-recovery
+          grep -Fxq "recovery_input_key=$EXPECTED_KEY" "$work/source.txt"
+          grep -Fxq "recovery_app_manifest_sha256=$EXPECTED_MANIFEST" "$work/source.txt"
+          mkdir -p "$work/unpacked"
+          tar -xf "$work/native-recovery.tar" -C "$work/unpacked"
+          python3 -I image-builder/builder/recovery_app.py "$work/unpacked" --sha256 "$EXPECTED_MANIFEST"
+
+      - name: Attest native-recovery.tar
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/native-recovery/native-recovery.tar
+
+      - name: Attest source.txt
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/native-recovery/source.txt
+
+      - name: Publish immutable prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          KEY: ${{ needs.check.outputs.key }}
+          MANIFEST: ${{ needs.build.outputs.manifest-sha256 }}
+        run: |
+          set -euo pipefail
+          work=$RUNNER_TEMP/native-recovery
+          # Query all releases (including drafts) so an interrupted draft from
+          # an earlier attempt is detected instead of creating a duplicate tag.
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\")" | jq -s '.[0] // empty')
+          if [[ -n $existing ]]; then
+            if jq -e 'select(.draft == false) | ([.assets[] | select(.state == "uploaded") | .name] | index("native-recovery.tar") != null and index("source.txt") != null)' <<<"$existing" >/dev/null; then
+              echo "::notice::$TAG was published concurrently with complete assets; leaving immutable release untouched"
+              exit 0
+            fi
+            echo "::error::$TAG already exists on GitHub as a draft or missing uploaded native-recovery.tar / source.txt; resolve it by hand" >&2
+            exit 1
+          fi
+          # Target `main` rather than $GITHUB_SHA so concurrent commits to main
+          # during the macOS build do not trigger GitHub's workflow-scope error.
+          gh release create "$TAG" "$work/native-recovery.tar" "$work/source.txt" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target main \
+            --prerelease \
+            --latest=false \
+            --title "Native Recovery app ($TAG)" \
+            --notes "Pre-built attested native Recovery app for \`recovery_input_key=$KEY\` (manifest \`$MANIFEST\`). Not an installer release."
+          {
+            echo "### Published \`$TAG\`"
+            echo '```'
+            cat "$work/source.txt"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"

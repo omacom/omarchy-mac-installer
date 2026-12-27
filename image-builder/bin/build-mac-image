@@ -32,15 +32,14 @@ ESP_SIZE=524288000
 BOOT_SIZE=2147483648
 ROOT_SIZE=34359738368
 # Every Mac's OS firmware: the engine/installer per-device table picks each
-# Mac's. edge adds 27.2 (pinned 26B123 for all 49 admitted models; unpinned
-# 26B7124/26B8125 entries for unadmitted boards) for 6 GB stubs; rc and
-# stable keep 13.5/14.8.3/26.5.1/26.6.2 until promoted.
+# Mac's. Hold 27.2 off edge until uboot-aurora updates past 2026.07.aurora12
+# (aurora-silicon/u-boot#82, #83, #141, #163, #164) and passes 27.2 lab
+# verification on M2/M3/M4; without those fixes U-Boot breaks MTP keyboards
+# (or panics on apple,rtkit-keep-running DTBs) on 27.2 stubs.
 SUPPORTED_FW=(13.5 14.8.3 26.5.1 26.6.2)
 supported_fw_for_lane() {
-  case ${1:-} in
-    edge) printf '%s\n' 13.5 14.8.3 26.5.1 26.6.2 27.2 ;;
-    *) printf '%s\n' "${SUPPORTED_FW[@]}" ;;
-  esac
+  local _lane=${1:-}
+  printf '%s\n' "${SUPPORTED_FW[@]}"
 }
 ICON_SHA256=cf26ed5d2831db99c00d62ca046040e01a18e08e63363d629340d04ac6ec8c23
 KERNEL=linux-aurora

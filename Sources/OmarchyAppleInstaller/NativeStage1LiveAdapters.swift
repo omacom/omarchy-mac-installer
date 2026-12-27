@@ -224,6 +224,12 @@
     private let kernelcacheURL: URL?
     private let preExtractedNeoRadioFiles: [LiveCapturedFileSource]
     private let preExtractedStubWiFiFiles: [LiveCapturedFileSource]
+    private let preExtractedAudioTuningFiles: [LiveCapturedFileSource]
+    private let preExtractedDisplayCalibrationFiles: [LiveCapturedFileSource]
+    private let preExtractedISPANEFile: LiveCapturedFileSource?
+    private let restoreBundleURL: URL?
+    private let selectedIdentity: StubBuildIdentity?
+    private let onWarning: (@Sendable (String) -> Void)?
     private let skipInstalledSystemWiFiRead: Bool
     private let scratchParentDirectory: URL
     private let factoryDataCachePath: String
@@ -238,6 +244,12 @@
       kernelcacheURL: URL?,
       preExtractedNeoRadioFiles: [LiveCapturedFileSource] = [],
       preExtractedStubWiFiFiles: [LiveCapturedFileSource] = [],
+      preExtractedAudioTuningFiles: [LiveCapturedFileSource] = [],
+      preExtractedDisplayCalibrationFiles: [LiveCapturedFileSource] = [],
+      preExtractedISPANEFile: LiveCapturedFileSource? = nil,
+      restoreBundleURL: URL? = nil,
+      selectedIdentity: StubBuildIdentity? = nil,
+      onWarning: (@Sendable (String) -> Void)? = nil,
       skipInstalledSystemWiFiRead: Bool = false,
       scratchParentDirectory: URL,
       factoryDataCachePath: String = LiveHostFirmwareInputReader.defaultFactoryDataCachePath,
@@ -251,6 +263,12 @@
       self.kernelcacheURL = kernelcacheURL
       self.preExtractedNeoRadioFiles = preExtractedNeoRadioFiles
       self.preExtractedStubWiFiFiles = preExtractedStubWiFiFiles
+      self.preExtractedAudioTuningFiles = preExtractedAudioTuningFiles
+      self.preExtractedDisplayCalibrationFiles = preExtractedDisplayCalibrationFiles
+      self.preExtractedISPANEFile = preExtractedISPANEFile
+      self.restoreBundleURL = restoreBundleURL
+      self.selectedIdentity = selectedIdentity
+      self.onWarning = onWarning
       self.skipInstalledSystemWiFiRead = skipInstalledSystemWiFiRead
       self.scratchParentDirectory = scratchParentDirectory
       self.factoryDataCachePath = factoryDataCachePath
@@ -794,10 +812,56 @@
         }
       }
 
+      var displayVendorCalibration: LiveCapturedFileSource?
+      var centauriFiles = [LiveCapturedFileSource]()
+      var touchscreenFirmware: LiveCapturedFileSource?
+      if let restoreBundleURL, let selectedIdentity {
+        if let dvenAsset = selectedIdentity.manifestAssets.first(where: {
+          $0.manifestKey == "Ap,DisplayVendorCalibration" && $0.relativePath.hasSuffix(".im4p")
+        }),
+          let raw = try? wave2ReadConfinedFile(
+            root: restoreBundleURL,
+            relativePath: dvenAsset.relativePath,
+            maximumBytes: DisplayCalibrationFirmware.maximumRecordBytes
+          )
+        {
+          displayVendorCalibration = LiveCapturedFileSource(relativePath: "dven.im4p", data: raw)
+        }
+        let centauriResult = try NativeCentauriFirmware.readSources(
+          restoreBundleURL: restoreBundleURL,
+          identity: selectedIdentity
+        )
+        if let warning = centauriResult.warning {
+          onWarning?(warning)
+        }
+        centauriFiles = centauriResult.files
+        let touchAssets = selectedIdentity.manifestAssets.filter {
+          $0.manifestKey == "Ap,TouchASICFW" && $0.relativePath.hasSuffix(".im4p")
+        }
+        if touchAssets.count == 1,
+          let raw = try? wave2ReadConfinedFile(
+            root: restoreBundleURL,
+            relativePath: touchAssets[0].relativePath,
+            maximumBytes: 64 << 20
+          )
+        {
+          touchscreenFirmware = LiveCapturedFileSource(
+            relativePath: "touch_asic_fw.im4p",
+            data: raw
+          )
+        }
+      }
+
       return LiveIPSWInputTree(
         fudFirmwareFiles: fudFiles,
         kernelcache: kernelcache,
-        pinnedRadio25G83Files: preExtractedNeoRadioFiles
+        pinnedRadio25G83Files: preExtractedNeoRadioFiles,
+        audioTuningFiles: preExtractedAudioTuningFiles,
+        displayCalibrationFiles: preExtractedDisplayCalibrationFiles,
+        displayVendorCalibration: displayVendorCalibration,
+        ispANEFile: preExtractedISPANEFile,
+        centauriFiles: centauriFiles,
+        touchscreenFirmware: touchscreenFirmware
       )
     }
 

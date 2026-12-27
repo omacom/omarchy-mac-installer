@@ -597,6 +597,7 @@
       let stubRecoveryUUID: String
       var lastRequest: StubBuildRequest?
       var failWithError: Error?
+      var manifestAssets: [StubManifestAsset] = []
 
       init(
         disk: StatefulDiskMock,
@@ -702,7 +703,7 @@
             boardID: String(format: "0x%x", request.host.boardID),
             chipID: String(format: "0x%x", request.host.chipID),
             baseSystemPath: "000-000.dmg", restoreBundlePath: "000-000",
-            manifestAssets: [], filteredBuildManifestPlistData: Data()),
+            manifestAssets: manifestAssets, filteredBuildManifestPlistData: Data()),
           adminUsers: [:],
           installerDataItems: [
             StubInstallerDataItem(sourceURL: sysVerURL, archiveFileName: "SystemVersion.plist")
@@ -715,6 +716,10 @@
     }
 
     private struct MockFirmwareReader: LiveFirmwareInputReading {
+      let centauriFiles: [LiveCapturedFileSource]
+      init(centauriFiles: [LiveCapturedFileSource] = []) {
+        self.centauriFiles = centauriFiles
+      }
       func readISCPartitionImage(maxBytes: UInt64) throws -> Data? { nil }
       func listFactoryDataEntries() throws -> [LiveFactoryEntryDescriptor] { [] }
       func readFactoryDataEntry(named name: String, maxBytes: UInt64) throws -> Data { Data() }
@@ -723,7 +728,7 @@
         LiveRecoveryInputTree()
       }
       func readIPSWInputs(maxBytes: UInt64) throws -> LiveIPSWInputTree {
-        LiveIPSWInputTree()
+        LiveIPSWInputTree(centauriFiles: centauriFiles)
       }
       func readInstalledSystemWiFi(maxBytes: UInt64) throws -> LiveInstalledSystemWiFiTree? { nil }
     }
@@ -1167,7 +1172,15 @@
       fsyncFileOverride: (@Sendable (Int32) -> Int32)? = nil,
       rollbackFsyncDirOverride: (@Sendable (Int32) -> Int32)? = nil,
       neoWarningsToEmit: [String] = [],
-      repairManifestURL: URL? = nil
+      audioTuningOverride: NativeAudioTuningInputs.PreparedAudioTuning? = nil,
+      displayCalibrationOverride: NativeDisplayCalibrationInputs.PreparedDisplayCalibration? =
+        nil,
+      ispANEOverride: NativeISPANEInputs.PreparedISPANE? = nil,
+      repairManifestURL: URL? = nil,
+      supportedFirmware: [String] = ["13.5", "26.6.2"],
+      stubManifestAssets: [StubManifestAsset] = [],
+      mockCentauriFiles: [LiveCapturedFileSource] = [],
+      onFirmwareReaderInput: (@Sendable (NativeFirmwareReaderInput) -> Void)? = nil
     ) throws -> Scenario {
       let workDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("native-exec-scenario-\(UUID().uuidString)", isDirectory: true)
@@ -1221,7 +1234,7 @@
         "next_object": "m1n1/boot.bin",
         "icon": "omarchy-volume.icns",
         "package": "omarchy-test.zip",
-        "supported_fw": ["13.5", "26.6.2"],
+        "supported_fw": supportedFirmware,
         "partitions": [
           [
             "name": "EFI", "type": "EFI", "size": "500MB", "format": "fat",
@@ -1375,6 +1388,7 @@
         stubPrebootUUID: stubPrebootUUID,
         stubRecoveryUUID: stubRecoveryUUID
       )
+      stubBuilder.manifestAssets = stubManifestAssets
       let blesser = MockStartupDiskBlesser(disk: disk)
       let fallback = RecordingFallbackExecutor()
       let neoCalls = Box(0)
@@ -1429,7 +1443,34 @@
             ]
           )
         },
-        firmwareInputReaderFactory: { _ in MockFirmwareReader() },
+        prepareAudioTuning: { _ in
+          audioTuningOverride
+            ?? NativeAudioTuningInputs.PreparedAudioTuning(
+              build: nil,
+              files: [],
+              skippedReason: "test fixture"
+            )
+        },
+        prepareDisplayCalibration: { _, _, _ in
+          displayCalibrationOverride
+            ?? NativeDisplayCalibrationInputs.PreparedDisplayCalibration(
+              build: nil,
+              files: [],
+              skippedReason: nil
+            )
+        },
+        prepareISPANE: { _, _, _ in
+          ispANEOverride
+            ?? NativeISPANEInputs.PreparedISPANE(
+              build: nil,
+              file: nil,
+              skippedReason: nil
+            )
+        },
+        firmwareInputReaderFactory: { input in
+          onFirmwareReaderInput?(input)
+          return MockFirmwareReader(centauriFiles: mockCentauriFiles)
+        },
         offlineFirmwareParser: offlineParserOverride ?? MockOfflineFirmwareParser(),
         rawDeviceOpener: disk,
         stage3DiskInspector: disk,
@@ -3966,6 +4007,9 @@
         prepareNeo25G83Radio: helperScenario.dependencies.prepareNeo25G83Radio,
         prepareNeo26B123Radio: helperScenario.dependencies.prepareNeo26B123Radio,
         prepareStubWiFi: helperScenario.dependencies.prepareStubWiFi,
+        prepareAudioTuning: helperScenario.dependencies.prepareAudioTuning,
+        prepareDisplayCalibration: helperScenario.dependencies.prepareDisplayCalibration,
+        prepareISPANE: helperScenario.dependencies.prepareISPANE,
         firmwareInputReaderFactory: helperScenario.dependencies.firmwareInputReaderFactory,
         offlineFirmwareParser: helperScenario.dependencies.offlineFirmwareParser,
         rawDeviceOpener: helperScenario.dependencies.rawDeviceOpener,
@@ -4032,6 +4076,312 @@
         }
       }
       XCTAssertEqual(helperScenario.blesser.callCount, 3)
+    }
+
+    func testExecutorRecordsAudioTuningProvenanceAndNonBlockingSkipWarning() async throws {
+      // 1. Collected audio tuning records source + count in the Stage 1 journal.
+      let collected = NativeAudioTuningInputs.PreparedAudioTuning(
+        build: "26B123",
+        files: [
+          LiveCapturedFileSource(
+            relativePath: "manifest.json",
+            data: Data("{\"schema\":2}".utf8)
+          ),
+          LiveCapturedFileSource(
+            relativePath: "lsm2-mask-lattice.bin",
+            data: Data(repeating: 0x01, count: NativeLSM2Lattice.size)
+          ),
+        ],
+        skippedReason: nil
+      )
+      let okScenario = try buildScenario(audioTuningOverride: collected)
+      defer { try? FileManager.default.removeItem(at: okScenario.workDir) }
+      _ = try await okScenario.executor.execute(
+        okScenario.package, authorization: okScenario.authorization, operation: .install)
+      let okJournal = try NativeStage1ExecutionJournal(
+        workingDirectory: okScenario.workDir, bindingDigest: okScenario.package.bindingDigest)
+      let okPerfText = try String(contentsOf: okJournal.performanceLogURL, encoding: .utf8)
+      XCTAssertTrue(
+        okPerfText.contains("\"phase\":\"audio_tuning_firmware\""),
+        "missing phase in performance log"
+      )
+      XCTAssertTrue(
+        okPerfText.contains("\"audio_tuning_source\":\"ipsw:26B123\""),
+        "missing provenance in performance log"
+      )
+      XCTAssertTrue(
+        okPerfText.contains("\"audio_tuning_files\":\"2\""),
+        "missing file count in performance log"
+      )
+
+      // 2. Skipped audio tuning does not block install and records a visible warning.
+      let skipped = NativeAudioTuningInputs.PreparedAudioTuning(
+        build: nil,
+        files: [],
+        skippedReason: "this Mac's device tree reported no audio acoustic-id"
+      )
+      let skipScenario = try buildScenario(audioTuningOverride: skipped)
+      defer { try? FileManager.default.removeItem(at: skipScenario.workDir) }
+      _ = try await skipScenario.executor.execute(
+        skipScenario.package, authorization: skipScenario.authorization, operation: .install)
+      let skipJournal = try NativeStage1ExecutionJournal(
+        workingDirectory: skipScenario.workDir, bindingDigest: skipScenario.package.bindingDigest)
+      let skipPerfText = try String(contentsOf: skipJournal.performanceLogURL, encoding: .utf8)
+      XCTAssertTrue(
+        skipPerfText.contains("\"warning_code\":\"speaker_tuning_skipped\""),
+        "missing warning code in performance log"
+      )
+      XCTAssertTrue(
+        skipPerfText.contains("no audio acoustic-id"),
+        "missing skip reason in performance log"
+      )
+      let skipInstallerLogURL = skipScenario.disk.espMountURL.appendingPathComponent(
+        "asahi/installer.log")
+      let skipInstallerLog = try String(contentsOf: skipInstallerLogURL, encoding: .utf8)
+      XCTAssertTrue(
+        skipInstallerLog.contains("no audio acoustic-id"),
+        "missing skip warning in asahi/installer.log"
+      )
+    }
+
+    func testExecutorRecordsDisplayCalibrationAndISPANETelemetryAndSkipWarnings() async throws {
+      let lcda = Data("LCDA".utf8) + Data(repeating: 0x02, count: 16)
+      let okDisplay = NativeDisplayCalibrationInputs.PreparedDisplayCalibration(
+        build: "26B123",
+        files: [LiveCapturedFileSource(relativePath: "238-od.bin", data: lcda)],
+        skippedReason: nil
+      )
+      let okISP = NativeISPANEInputs.PreparedISPANE(
+        build: "26B123",
+        file: LiveCapturedFileSource(relativePath: "ispane.afpp", data: Data("AFPP".utf8)),
+        skippedReason: nil
+      )
+      let okScenario = try buildScenario(
+        displayCalibrationOverride: okDisplay,
+        ispANEOverride: okISP
+      )
+      defer { try? FileManager.default.removeItem(at: okScenario.workDir) }
+      _ = try await okScenario.executor.execute(
+        okScenario.package, authorization: okScenario.authorization, operation: .install)
+      let okJournal = try NativeStage1ExecutionJournal(
+        workingDirectory: okScenario.workDir, bindingDigest: okScenario.package.bindingDigest)
+      let okPerf = try String(contentsOf: okJournal.performanceLogURL, encoding: .utf8)
+      XCTAssertTrue(okPerf.contains("\"phase\":\"display_calibration_firmware\""))
+      XCTAssertTrue(okPerf.contains("\"display_calibration_source\":\"ipsw:26B123\""))
+      XCTAssertTrue(okPerf.contains("\"phase\":\"isp_ane_firmware\""))
+      XCTAssertTrue(okPerf.contains("\"isp_ane_source\":\"ipsw:26B123\""))
+
+      let skipScenario = try buildScenario(
+        displayCalibrationOverride: NativeDisplayCalibrationInputs.PreparedDisplayCalibration(
+          build: nil, files: [], skippedReason: "display range fetch failed"
+        ),
+        ispANEOverride: NativeISPANEInputs.PreparedISPANE(
+          build: nil, file: nil, skippedReason: "isp range fetch failed"
+        )
+      )
+      defer { try? FileManager.default.removeItem(at: skipScenario.workDir) }
+      _ = try await skipScenario.executor.execute(
+        skipScenario.package, authorization: skipScenario.authorization, operation: .install)
+      let skipJournal = try NativeStage1ExecutionJournal(
+        workingDirectory: skipScenario.workDir, bindingDigest: skipScenario.package.bindingDigest)
+      let skipPerf = try String(contentsOf: skipJournal.performanceLogURL, encoding: .utf8)
+      XCTAssertTrue(skipPerf.contains("\"warning_code\":\"display_calibration_skipped\""))
+      XCTAssertTrue(skipPerf.contains("\"warning_code\":\"isp_ane_skipped\""))
+      let skipLog = try String(
+        contentsOf: skipScenario.disk.espMountURL.appendingPathComponent("asahi/installer.log"),
+        encoding: .utf8
+      )
+      XCTAssertTrue(skipLog.contains("display range fetch failed"))
+      XCTAssertTrue(skipLog.contains("isp range fetch failed"))
+    }
+
+    func testExecutorSkipsHostWiFiReadOnCentauriN1Macs() async throws {
+      let n1Host = HostFirmwareProfile(
+        deviceClass: "j815ap",
+        chipID: 0x8142,
+        systemFirmwareVersion: "mBoot-20457.41.3",
+        macOSVersion: "27.2",
+        sfrRestoreVersion: "26.2.123.0.0,0",
+        boardID: 0x08
+      )
+      func runCentauriCase(
+        assets: [StubManifestAsset],
+        centauriFiles: [LiveCapturedFileSource],
+        parserWarnings: [OfflineFirmwareWarning] = []
+      ) async throws -> (skipHost: Bool?, stubCount: Int?, perfLog: String) {
+        let capturedSkip = Box<Bool?>(nil)
+        let capturedStubWiFiCount = Box<Int?>(nil)
+        let scenario = try buildScenario(
+          hostFirmware: n1Host,
+          extraESPEntries: [
+            .init(path: Stage1BootObjectBuilder.machoStage1Member, data: makeValidMachOStage1()),
+            .init(path: "esp/m1n1/boot-ctxr.bin", data: Data("CONFINED_STAGE2_M5".utf8)),
+          ],
+          offlineParserOverride: MockOfflineFirmwareParser(warnings: parserWarnings),
+          supportedFirmware: ["13.5", "14.8.3", "26.6.2", "27.2"],
+          stubManifestAssets: assets,
+          mockCentauriFiles: centauriFiles,
+          onFirmwareReaderInput: { input in
+            capturedSkip.value = input.skipInstalledSystemWiFiRead
+            capturedStubWiFiCount.value = input.preExtractedStubWiFiFiles.count
+          }
+        )
+        defer { try? FileManager.default.removeItem(at: scenario.workDir) }
+        let deps = NativeStage1ExecutorDependencies(
+          firmwareReader: scenario.dependencies.firmwareReader,
+          topologyProbe: scenario.dependencies.topologyProbe,
+          authorizeOwner: scenario.dependencies.authorizeOwner,
+          readPrebootAdminUsers: scenario.dependencies.readPrebootAdminUsers,
+          deriveRecoveryBootstrap: scenario.dependencies.deriveRecoveryBootstrap,
+          partitionCommandRunner: scenario.dependencies.partitionCommandRunner,
+          livePartitionVerifier: scenario.dependencies.livePartitionVerifier,
+          stubBuilderFactory: scenario.dependencies.stubBuilderFactory,
+          prepareNeo25G83Radio: scenario.dependencies.prepareNeo25G83Radio,
+          prepareNeo26B123Radio: scenario.dependencies.prepareNeo26B123Radio,
+          prepareStubWiFi: scenario.dependencies.prepareStubWiFi,
+          prepareAudioTuning: scenario.dependencies.prepareAudioTuning,
+          prepareDisplayCalibration: scenario.dependencies.prepareDisplayCalibration,
+          prepareISPANE: scenario.dependencies.prepareISPANE,
+          firmwareInputReaderFactory: scenario.dependencies.firmwareInputReaderFactory,
+          offlineFirmwareParser: scenario.dependencies.offlineFirmwareParser,
+          rawDeviceOpener: scenario.dependencies.rawDeviceOpener,
+          stage3DiskInspector: scenario.dependencies.stage3DiskInspector,
+          rawPrefixReader: scenario.dependencies.rawPrefixReader,
+          payloadRecoverySigningRequirementResolver:
+            scenario.dependencies.payloadRecoverySigningRequirementResolver,
+          recoverySignatureVerifier: scenario.dependencies.recoverySignatureVerifier,
+          recoveryStagingVerifierFactory: scenario.dependencies.recoveryStagingVerifierFactory,
+          startupDiskBlesser: scenario.dependencies.startupDiskBlesser,
+          ipswPinVerifier: { _, _, _, _, _ in },
+          expectedOwner: scenario.dependencies.expectedOwner,
+          fullReadback: false
+        )
+        let executor = NativeStage1InstallExecutor(
+          fallbackExecutor: scenario.fallback,
+          dependencies: deps
+        )
+        _ = try await executor.execute(
+          scenario.package, authorization: scenario.authorization, operation: .install)
+        let journal = try NativeStage1ExecutionJournal(
+          workingDirectory: scenario.workDir, bindingDigest: scenario.package.bindingDigest)
+        let perf = try String(contentsOf: journal.performanceLogURL, encoding: .utf8)
+        return (capturedSkip.value, capturedStubWiFiCount.value, perf)
+      }
+
+      let singleN1Asset = [
+        StubManifestAsset(
+          manifestKey: "Wireless1,WiFiFW",
+          relativePath: "Firmware/centauri/ftab.bin"
+        )
+      ]
+      let validCentauriInputs = [
+        LiveCapturedFileSource(relativePath: "ftab.bin", data: Data("FTAB".utf8)),
+        LiveCapturedFileSource(relativePath: "centauri.j815ap.im4m", data: Data("IM4M".utf8)),
+      ]
+
+      // 1. Successful N1 Centauri extraction skips host Wi-Fi read and records stub:centauri.
+      let ok = try await runCentauriCase(
+        assets: singleN1Asset, centauriFiles: validCentauriInputs)
+      XCTAssertEqual(ok.skipHost, true)
+      XCTAssertEqual(ok.stubCount, 0)
+      XCTAssertTrue(ok.perfLog.contains("\"phase\":\"stub_wifi_firmware\""))
+      XCTAssertTrue(ok.perfLog.contains("\"wifi_source\":\"stub:centauri\""))
+
+      // 2. Missing Centauri inputs still skip host Broadcom read but record stub:centauri-unavailable.
+      let missing = try await runCentauriCase(assets: singleN1Asset, centauriFiles: [])
+      XCTAssertEqual(missing.skipHost, true)
+      XCTAssertEqual(missing.stubCount, 0)
+      XCTAssertTrue(missing.perfLog.contains("\"wifi_source\":\"stub:centauri-unavailable\""))
+
+      // 3. Personalization failure warning also records stub:centauri-unavailable.
+      let skipped = try await runCentauriCase(
+        assets: singleN1Asset,
+        centauriFiles: validCentauriInputs,
+        parserWarnings: [
+          OfflineFirmwareWarning(
+            code: "centauri_firmware_skipped",
+            message: NativeCentauriFirmware.warningLine("bad ticket")
+          )
+        ]
+      )
+      XCTAssertEqual(skipped.skipHost, true)
+      XCTAssertTrue(skipped.perfLog.contains("\"wifi_source\":\"stub:centauri-unavailable\""))
+
+      // 4. Ambiguous N1 manifest (problem != nil) skips host Broadcom read and records unavailable.
+      let ambiguous = try await runCentauriCase(
+        assets: [
+          StubManifestAsset(manifestKey: "Wireless1,A", relativePath: "Firmware/centauri/a.bin"),
+          StubManifestAsset(manifestKey: "Wireless1,B", relativePath: "Firmware/centauri/b.bin"),
+        ],
+        centauriFiles: []
+      )
+      XCTAssertEqual(ambiguous.skipHost, true)
+      XCTAssertTrue(ambiguous.perfLog.contains("\"wifi_source\":\"stub:centauri-unavailable\""))
+    }
+
+    func testM3On1483OTAPassesPreflightAndSetsIsOTA() async throws {
+      let m3Host = HostFirmwareProfile(
+        deviceClass: "j514sap",
+        chipID: 0x6030,
+        systemFirmwareVersion: "mBoot-20457.41.3",
+        macOSVersion: "27.2",
+        sfrRestoreVersion: "26.2.123.0.0,0",
+        boardID: 0x08
+      )
+      let s = try buildScenario(
+        candidateKind: "free",
+        hostFirmware: m3Host,
+        supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"]
+      )
+      defer { try? FileManager.default.removeItem(at: s.workDir) }
+
+      let transcript = try await s.executor.execute(
+        s.package, authorization: s.authorization, operation: .install)
+      XCTAssertEqual(s.fallback.callCount, 0)
+
+      let validated = try AppleInstallerTrustCore().validateEngineTranscript(transcript)
+      XCTAssertEqual(validated.completion, .awaitingRecovery)
+
+      let stubRequest = try XCTUnwrap(s.stubBuilder.lastRequest)
+      XCTAssertEqual(stubRequest.ipsw.version, "14.8.3")
+      XCTAssertTrue(stubRequest.ipsw.isOTA)
+      XCTAssertTrue(stubRequest.ipsw.url.path.hasSuffix(".zip"))
+      XCTAssertNil(stubRequest.expectedPin)
+      XCTAssertEqual(
+        FirmwareCatalog.compiledOTAURLs,
+        [stubRequest.ipsw.url.absoluteString]
+      )
+    }
+
+    func testSelectedRestoreURLAllowlistRejectsUntrustedOrQueryZIPs() throws {
+      let compiledOTARaw = try XCTUnwrap(
+        FirmwareCatalog.current.ipswVersions.first { $0.version == "14.8.3" }?.url
+      )
+      let compiledOTAURL = try XCTUnwrap(URL(string: compiledOTARaw))
+      XCTAssertTrue(NativeStage1InstallExecutor.isAllowedSelectedRestoreURL(compiledOTAURL))
+      XCTAssertFalse(CompiledHardwareCapabilityCeiling.isAllowedIPSWURL(compiledOTAURL))
+
+      let rejected = [
+        compiledOTARaw.replacingOccurrences(
+          of: "https://updates.cdn-apple.com/",
+          with: "https://evil.example.com/"
+        ),
+        "\(compiledOTARaw)?token=abc",
+        "\(compiledOTARaw)#frag",
+        compiledOTARaw.replacingOccurrences(of: "https://", with: "http://"),
+        compiledOTARaw.replacingOccurrences(
+          of: "/2025FallFCS/",
+          with: "/2025FallFCS/../2025FallFCS/"
+        ),
+        "https://updates.cdn-apple.com/2026FallFCS/ota/uncompiled.zip",
+      ]
+      for raw in rejected {
+        let url = try XCTUnwrap(URL(string: raw))
+        XCTAssertFalse(
+          NativeStage1InstallExecutor.isAllowedSelectedRestoreURL(url),
+          "Expected preflight restore URL check to refuse \(raw)"
+        )
+      }
     }
   }
 #endif

@@ -29,6 +29,7 @@ bucket from R2_BUCKET (default omarchy-mac); GH_TOKEN reads the release.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -64,21 +65,25 @@ class Artifact:
         self.content_type = content_type
 
 
-def pinned_engine() -> Artifact:
+def pinned_engine(expected_version: str = "") -> Artifact:
     lock = json.loads(catalog_release.SOURCE_LOCK.read_text())
     version = lock["downstream_overlay"]["version"]
     artifact = lock["validation_artifact"]
     if not catalog_release.ENGINE_VERSION.match(version):
         raise Refusal(f"the lock names no engine version: {version}")
+    if expected_version and version != expected_version:
+        raise Refusal(f"Engine/source-lock.json pins {version}, not requested {expected_version}")
     return Artifact(tag=f"engine-{version}", file_name=artifact["filename"], size=artifact["size_bytes"],
                     sha256=artifact["sha256"], key=f"{base_prefix()}engine/{version}/{artifact['filename']}",
                     content_type="application/gzip")
 
 
-def published_app(version: str, repo: str, token: str) -> list[Artifact]:
+def published_app(version: str, repo: str, token: str, expected_sha256: str = "") -> list[Artifact]:
     """The dmg and its sidecar from the published vVERSION release."""
     if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is None:
         raise Refusal(f"an app version is X.Y.Z, not {version!r}")
+    if expected_sha256 and re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
+        raise Refusal(f"expected sha256 must be 64 lowercase hex digits, not {expected_sha256!r}")
     tag = f"v{version}"
     dmg = f"{catalog_release.identity()['INSTALLER_FILE_STEM']}-{version}.dmg"
     names = (dmg, f"{dmg}.sha256")
@@ -91,6 +96,8 @@ def published_app(version: str, repo: str, token: str) -> list[Artifact]:
         found[name] = Artifact(tag=tag, file_name=name, size=asset["size"], sha256=digest[7:],
                                key=f"{base_prefix()}installer/{version}/{name}",
                                content_type="application/x-apple-diskimage" if name == dmg else "text/plain; charset=utf-8")
+    if expected_sha256 and found[dmg].sha256 != expected_sha256:
+        raise Refusal(f"{dmg} on {tag} has sha256 {found[dmg].sha256}, not attested {expected_sha256}")
     sidecar = found[names[1]]
     with tempfile.TemporaryDirectory(prefix="mac-mirror-") as directory:
         path = Path(directory) / sidecar.file_name
@@ -119,8 +126,12 @@ def github_json(url: str, token: str) -> dict:
     request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
                                                    "X-GitHub-Api-Version": "2022-11-28"})
     request.add_unredirected_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(request, timeout=60) as response:
-        return json.loads(response.read())
+
+    def read(timeout):
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read())
+
+    return catalog_release.retry_http(url, read)
 
 
 def find_asset(tag: str, name: str, repo: str, token: str) -> dict:
@@ -153,16 +164,25 @@ def release_asset(artifact: Artifact, repo: str, token: str) -> dict:
 
 
 def download(url: str, target: Path, artifact: Artifact) -> None:
-    value = hashlib.sha256()
-    size = 0
     request = urllib.request.Request(url, headers={"User-Agent": "omarchy-mac-mirror"})
-    with urllib.request.urlopen(request, timeout=600) as response, target.open("wb") as stream:
-        while block := response.read(READ_BLOCK_BYTES):
-            value.update(block)
-            size += len(block)
-            stream.write(block)
-    if size != artifact.size or value.hexdigest() != artifact.sha256:
-        raise Refusal(f"{url} downloaded as {value.hexdigest()} ({size} bytes), not {artifact.sha256}")
+
+    def read(timeout):
+        value = hashlib.sha256()
+        size = 0
+        with urllib.request.urlopen(request, timeout=timeout) as response, target.open("wb") as stream:
+            while block := response.read(READ_BLOCK_BYTES):
+                value.update(block)
+                size += len(block)
+                stream.write(block)
+        if size < artifact.size:
+            raise http.client.IncompleteRead(b"", artifact.size - size)
+        if size != artifact.size or value.hexdigest() != artifact.sha256:
+            raise Refusal(f"{url} downloaded as {value.hexdigest()} ({size} bytes), not {artifact.sha256}")
+
+    try:
+        catalog_release.retry_http(url, read, timeout=600)
+    except http.client.IncompleteRead:
+        raise Refusal(f"{url} downloaded as fewer than {artifact.size} bytes") from None
 
 
 def stored_sha256(endpoint: r2_s3.Endpoint, key: str) -> str | None:
@@ -246,7 +266,12 @@ def mirror(artifact: Artifact, endpoint: r2_s3.Endpoint, repo: str, token: str) 
 
 
 def main(argv: list[str]) -> int:
-    if argv != ["engine"] and not (len(argv) == 2 and argv[0] == "app"):
+    valid_engine = argv == ["engine"] or (len(argv) == 3 and argv[0] == "engine" and argv[1] == "--expect-version")
+    valid_app = (
+        (len(argv) == 2 and argv[0] == "app")
+        or (len(argv) == 4 and argv[0] == "app" and argv[2] == "--expect-sha256")
+    )
+    if not (valid_engine or valid_app):
         print(__doc__.split("\n\n", 2)[1], file=sys.stderr)
         return 64
     try:
@@ -260,7 +285,12 @@ def main(argv: list[str]) -> int:
         if not token:
             raise Refusal("no GitHub token (GH_TOKEN)")
         repo = catalog_release.stopgap_repo()
-        artifacts = [pinned_engine()] if argv == ["engine"] else published_app(argv[1], repo, token)
+        if valid_engine:
+            expected = argv[2] if len(argv) == 3 else ""
+            artifacts = [pinned_engine(expected)]
+        else:
+            expected_sha = argv[3] if len(argv) == 4 else ""
+            artifacts = published_app(argv[1], repo, token, expected_sha256=expected_sha)
         for artifact in artifacts:
             mirror(artifact, endpoint, repo, token)
     except Refusal as refusal:

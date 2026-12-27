@@ -495,7 +495,9 @@ import Foundation
     } catch {}
 
     // M4 and later require an execute-window (padded) Mach-O Stage 1; M1 to M3 do not.
-    for chip: UInt64 in [0x8132, 0x6040, 0x6041, 0x8140, 0x8142, 0x6050, 0x6051, 0x6052, 0x8150] {
+    for chip: UInt64 in [
+      0x8132, 0x6040, 0x6041, 0x8140, 0x8142, 0x6050, 0x6051, 0x6052, 0x8150, 0x8152,
+    ] {
       precondition(AuraStage1Format.usesExecuteWindow(chipID: chip), String(chip, radix: 16))
     }
     for chip: UInt64 in [

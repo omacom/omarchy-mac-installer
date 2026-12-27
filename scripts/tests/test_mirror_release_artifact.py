@@ -121,6 +121,20 @@ class MirrorTests(unittest.TestCase):
             self.run_mirror()
         self.assertEqual(self.store, {})
 
+    def test_a_temporary_github_failure_retries_before_writing(self) -> None:
+        pending = {"api.github.com", "github.com"}
+
+        def flaky(request, timeout=None):
+            if request.host in pending:
+                pending.remove(request.host)
+                raise urllib.error.HTTPError(request.full_url, 502, "Bad Gateway", {}, io.BytesIO())
+            return self.urlopen(request, timeout)
+
+        mirror.urllib.request.urlopen = flaky
+        _, endpoint = self.run_mirror()
+        self.assertFalse(pending)
+        self.assertEqual(endpoint.puts, [artifact().key])
+
     def test_other_bytes_already_stored_are_never_replaced(self) -> None:
         self.store[artifact().key] = b"older bytes"
         with self.assertRaisesRegex(mirror.Refusal, "already holds other bytes"):
@@ -166,6 +180,9 @@ class MirrorTests(unittest.TestCase):
                          (f"engine-{lock['downstream_overlay']['version']}", lock["validation_artifact"]["filename"],
                           lock["validation_artifact"]["size_bytes"], lock["validation_artifact"]["sha256"]))
         self.assertEqual(engine.key, f"{mirror.base_prefix()}engine/{lock['downstream_overlay']['version']}/{engine.file_name}")
+        self.assertEqual(mirror.pinned_engine(lock["downstream_overlay"]["version"]).tag, engine.tag)
+        with self.assertRaisesRegex(mirror.Refusal, "not requested v0.9.2-omarchy.other"):
+            mirror.pinned_engine("v0.9.2-omarchy.other")
 
 
 
@@ -266,6 +283,15 @@ class AppMirrorTests(unittest.TestCase):
         again = FakeEndpoint(self.store)
         self.assertEqual(self.run_main(again), 0)
         self.assertEqual(again.puts, [prefix + self.dmg + ".sha256"], "the stored dmg is not written again")
+
+    def test_expect_sha256_pins_attested_dmg_digest(self) -> None:
+        dmg_sha = hashlib.sha256(self.DMG).hexdigest()
+        artifacts = mirror.published_app("2.4.0", REPO, "token", expected_sha256=dmg_sha)
+        self.assertEqual(artifacts[0].sha256, dmg_sha)
+        with self.assertRaisesRegex(mirror.Refusal, "not attested"):
+            mirror.published_app("2.4.0", REPO, "token", expected_sha256="0" * 64)
+        with self.assertRaisesRegex(mirror.Refusal, "64 lowercase hex digits"):
+            mirror.published_app("2.4.0", REPO, "token", expected_sha256="not-a-sha")
 
     def test_the_command_line_takes_engine_or_app_version(self) -> None:
         with unittest.mock.patch("sys.stderr", io.StringIO()):

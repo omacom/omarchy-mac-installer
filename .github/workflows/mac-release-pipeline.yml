@@ -1,4 +1,5 @@
 name: Mac release pipeline
+run-name: "Mac release pipeline (${{ inputs.release-tag != '' && format('{0}{1}', inputs.release-tag, inputs.final-tag-on-rc && ' on rc' || '') || 'edge' }}${{ inputs.dry-run && ', dry run' || '' }}${{ (inputs.runner != '' || inputs.builder-ref != '' || (inputs.host != '' && inputs.host != 'r2')) && ', override' || '' }})"
 
 # Carries one image from build to a signed catalog of its lane: an edge image
 # to catalog-edge, or, given a release tag, an image built from that tag's
@@ -30,9 +31,11 @@ name: Mac release pipeline
 #               installer-data and evidence inputs. A dry run uploads to a
 #               scratch release and deletes it.
 #   catalog     mac-catalog.yml, real runs only: re-checks the evidence for the
-#               payload's digest, checks every URL serves its pinned bytes,
-#               and signs in catalog-release, which waits for the owner's
-#               approval: the pipeline's only manual step.
+#               payload's digest, checks every URL serves its pinned bytes, and
+#               signs in catalog-release (automated once cryptographic
+#               attestations, live main pipeline pins, and rc/stable release-tag
+#               currency pass; manual overrides and promotions still wait in
+#               catalog-override).
 #
 # Data passes as job outputs (image name, sha256, evidence artifact and run,
 # catalog inputs) and as artifacts of this run (the image, the evidence
@@ -89,11 +92,12 @@ on:
 
 permissions: {}
 
-# No workflow-level concurrency: a run parked in catalog-release waiting for
-# owner approval must not block newer runs on the same lane from building,
-# running acceptance and uploading. Each stage serializes its own shared work:
-# build per lane below, acceptance on mac-acceptance-vm, upload per image, and
-# catalog sign/publish per channel.
+# No workflow-level concurrency: different lanes (edge, rc, stable) and runs
+# across pipeline stages must not block each other. Each stage serializes its
+# own shared work: build per lane below (edge cancels in-progress, rc/stable
+# keep running builds intact while GitHub replaces superseded pending jobs in
+# the group), acceptance on mac-acceptance-vm, upload per image, and catalog
+# sign/publish per channel.
 
 defaults:
   run:
@@ -104,7 +108,8 @@ jobs:
     name: Plan
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     outputs:
       lane: ${{ steps.plan.outputs.lane }}
       release-tag: ${{ steps.plan.outputs.release-tag }}
@@ -174,14 +179,25 @@ jobs:
           } | tee -a "$GITHUB_OUTPUT"
           echo "dry_run=$DRY_RUN ref=$GITHUB_REF event=$EVENT"
 
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: inputs.dry-run == false
+        with:
+          persist-credentials: false
+
+      - name: Check that the pinned engine and app are mirrored
+        if: inputs.dry-run == false
+        run: |
+          set -euo pipefail
+          python3 -I scripts/catalog_release.py check-mirrored --config "${PIPELINE_CONFIG:-.github/mac-release-pipeline.json}" --wait-seconds 240
+
   build:
     name: Build
     needs: plan
     # One real build per lane at a time; dry runs never contend with real runs.
-    # A run waiting in catalog-release no longer holds the build lock.
+    # Superseded edge builds cancel cleanly; rc and stable never cancel in progress.
     concurrency:
       group: mac-release-pipeline-build-${{ needs.plan.outputs.lane }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
-      cancel-in-progress: false
+      cancel-in-progress: ${{ needs.plan.outputs.lane == 'edge' && !inputs.dry-run }}
     uses: ./.github/workflows/mac-image.yml
     permissions:
       contents: read
@@ -241,27 +257,32 @@ jobs:
             exit 1
           fi
           # The engine is the one Engine/source-lock.json pins; the config adds
-          # only its downstreamRevision. The catalog's own checks run on both
-          # blocks, so a malformed one stops here too.
-          engine=$(python3 -I - "$config" "$LANE" <<'PY'
+          # only its downstreamRevision. Any channelMinimumVersions override for
+          # this lane raises the emitted installer.minimumVersion without
+          # affecting other lanes. The catalog's own checks run on both blocks,
+          # so a malformed one stops here too.
+          python3 -I - "$config" "$LANE" <<'PY' | tee -a "$GITHUB_OUTPUT"
           import importlib.util, json, sys
           spec = importlib.util.spec_from_file_location("catalog_release", "scripts/catalog_release.py")
           release = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(release)
           config = json.load(open(sys.argv[1]))
+          lane = sys.argv[2]
           try:
               engine = release.pipeline_engine(config["engine"])
-              if config["installer"] is not None:
-                  release.check_installer(config["installer"], engine)
+              base_installer, _ = release.check_pipeline_config(
+                  config, engine, allow_null_installer=True
+              )
+              installer = None
+              if base_installer is not None:
+                  installer = release.pipeline_installer(config, lane, engine)
                   # A Mac this lane offers needs its app floor before the upload, not at signing.
-                  release.check_app_floor(config["installer"], sys.argv[2])
+                  release.check_app_floor(installer, lane)
           except (release.Refusal, KeyError, TypeError) as error:
               sys.exit(f"::error::{sys.argv[1]}: {error}")
-          print(json.dumps(engine, separators=(",", ":")))
+          print("engine=" + json.dumps(engine, separators=(",", ":")))
+          print("installer=" + json.dumps(installer, separators=(",", ":")))
           PY
-          )
-          echo "engine=$engine" | tee -a "$GITHUB_OUTPUT"
-          echo "installer=$(jq -c .installer "$config")" | tee -a "$GITHUB_OUTPUT"
 
   upload:
     name: Upload
@@ -295,6 +316,7 @@ jobs:
     uses: ./.github/workflows/mac-catalog.yml
     permissions:
       contents: write # the catalog-edge release
+      attestations: read # verify acceptance and image attestations before signing
     with:
       image: ${{ needs.build.outputs.name }}
       payload: ${{ needs.upload.outputs.payload }}
@@ -305,6 +327,7 @@ jobs:
       channel: ${{ needs.plan.outputs.lane }}
       sequence: ${{ needs.build.outputs.built-at }}
       dry-run: false
+      require-approval: ${{ inputs.runner != '' || inputs.builder-ref != '' }}
     secrets:
       CATALOG_SIGNING_KEY: ${{ secrets.CATALOG_SIGNING_KEY }}
       R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}

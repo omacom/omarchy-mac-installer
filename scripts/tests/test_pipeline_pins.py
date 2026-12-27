@@ -217,6 +217,21 @@ class Bump(unittest.TestCase):
             pins.check(new)
         pins.check(pins.bump(config(minimum=floor), pins.app_pin(app_release())))
 
+    def test_channel_minimum_versions_is_preserved_and_checked(self):
+        old = {**config(minimum="2.3.17", latest="2.4.3"), "channelMinimumVersions": {"edge": "2.4.3"}}
+        pin = pins.app_pin(app_release("2.4.4"))
+        new = pins.bump(old, pin)
+        self.assertEqual(new["installer"]["latestVersion"], "2.4.4")
+        self.assertEqual(new["installer"]["minimumVersion"], "2.3.17")
+        self.assertEqual(new["channelMinimumVersions"], {"edge": "2.4.3"})
+        pins.check(new)
+        body = pins.body(pin, old, new)
+        self.assertIn("`installer.minimumVersion` stays 2.3.17 (and `channelMinimumVersions`: `edge` 2.4.3)", body)
+
+        bad = {**config(minimum="2.3.17", latest="2.4.3"), "channelMinimumVersions": {"edge": "2.4.5"}}
+        with self.assertRaisesRegex(pins.Refusal, "newer than installer.latestVersion"):
+            pins.check(pins.bump(bad, pin))
+
 
 class PublishedChannels(unittest.TestCase):
     """An app pin moves the installer every channel offers. The channel

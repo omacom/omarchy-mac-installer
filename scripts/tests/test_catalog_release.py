@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import urllib.error
 from pathlib import Path
 
@@ -1647,7 +1648,7 @@ class ReadBackTests(unittest.TestCase):
         def describe(self, channel: str) -> str:
             return f"host/catalog-{channel}.signed.json"
 
-        def fetch(self, channel: str, timeout: float = 60) -> bytes | None:
+        def fetch(self, channel: str, timeout: float = 60, retry: bool = True) -> bytes | None:
             self.fetches += 1
             self.timeouts.append(timeout)
             reply = self.replies.pop(0) if self.replies else b"stale"
@@ -2329,6 +2330,709 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
         )
         self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
         self.assertEqual(json.loads(good_empty.read_text())["sequence"], 1700000000)
+
+
+class AutoSignVerificationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = Path(tempfile.mkdtemp(prefix="omarchy-catalog-autosign-"))
+        self.addCleanup(shutil.rmtree, self.directory)
+
+    def test_catalog_evidence_url_derives_release_evidence_and_refuses_disagreement(self):
+        sha = "a" * 64
+        catalog_base = release.identity()["INSTALLER_CATALOG_BASE"]
+        base = f"{catalog_base}/releases/omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"
+        catalog = {
+            "models": [
+                {
+                    "deviceIdentifier": "apple,j314s",
+                    "payloadDigest": f"sha256:{sha}",
+                    "payloadArtifact": {"sourceURL": f"{base}/omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip"},
+                },
+                {
+                    "deviceIdentifier": "apple,j316s",
+                    "payloadDigest": f"sha256:{sha}",
+                    "payloadArtifact": {"sourceURL": f"{base}/omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip"},
+                },
+            ]
+        }
+        url, digest = release.catalog_evidence_url(catalog)
+        self.assertEqual(url, f"{base}/acceptance-evidence.json")
+        self.assertEqual(digest, sha)
+
+        # Disagreeing payload URLs across models must refuse.
+        bad = json.loads(json.dumps(catalog))
+        bad["models"][1]["payloadArtifact"]["sourceURL"] = f"{catalog_base}/releases/other/x.zip"
+        with self.assertRaisesRegex(release.Refusal, "disagree on payloadArtifact.sourceURL"):
+            release.catalog_evidence_url(bad)
+
+        # Untrusted origin must refuse.
+        evil = json.loads(json.dumps(catalog))
+        for m in evil["models"]:
+            m["payloadArtifact"]["sourceURL"] = "https://evil.invalid/v1/releases/x/a.zip"
+        with self.assertRaisesRegex(release.Refusal, "allowed release location"):
+            release.catalog_evidence_url(evil)
+
+    def test_download_catalog_payload_joins_parts_and_verifies_digest(self):
+        part0 = b"first-part-bytes"
+        part1 = b"second-part-bytes"
+        whole = part0 + part1
+        whole_sha = hashlib.sha256(whole).hexdigest()
+        catalog_base = release.identity()["INSTALLER_CATALOG_BASE"]
+        base = f"{catalog_base}/releases/omarchy-mac-4.6.3-r1-2026.12.24-561ddf31a201"
+        artifact = {
+            "sourceURL": f"{base}/omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip",
+            "fileName": "omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip",
+            "sizeBytes": len(whole),
+            "parts": [
+                {
+                    "sourceURL": f"{base}/omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip.part00",
+                    "fileName": "omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip.part00",
+                    "sizeBytes": len(part0),
+                    "sha256": f"sha256:{hashlib.sha256(part0).hexdigest()}",
+                },
+                {
+                    "sourceURL": f"{base}/omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip.part01",
+                    "fileName": "omarchy-2026.12.24-aarch64-apple-silicon-mac-stable-os-package.zip.part01",
+                    "sizeBytes": len(part1),
+                    "sha256": f"sha256:{hashlib.sha256(part1).hexdigest()}",
+                },
+            ],
+        }
+        catalog = {"models": [{"deviceIdentifier": "apple,j314s", "payloadDigest": f"sha256:{whole_sha}", "payloadArtifact": artifact}]}
+        served = {
+            artifact["parts"][0]["sourceURL"]: part0,
+            artifact["parts"][1]["sourceURL"]: part1,
+        }
+        saved_open = release.open_url
+        release.open_url = lambda url, timeout=60, headers=None: contextlib.closing(io.BytesIO(served[url]))
+        self.addCleanup(setattr, release, "open_url", saved_open)
+        out_file = self.directory / "downloaded.zip"
+        digest, size = release.download_catalog_payload(catalog, out_file)
+        self.assertEqual((digest, size), (whole_sha, len(whole)))
+        self.assertEqual(out_file.read_bytes(), whole)
+
+        # Transient Cloudflare 524 + Retry-After header must retry and honor Retry-After.
+        served[artifact["parts"][1]["sourceURL"]] = part1
+        sleeps = []
+        attempts = {"count": 0}
+        orig_sleep = release.time.sleep
+        release.time.sleep = lambda secs: sleeps.append(secs)
+        self.addCleanup(setattr, release.time, "sleep", orig_sleep)
+
+        def flaky_open(url, timeout=60, headers=None):
+            if url == artifact["parts"][1]["sourceURL"] and attempts["count"] == 0:
+                attempts["count"] += 1
+                raise urllib.error.HTTPError(url, 524, "A Timeout Occurred", {"Retry-After": "13"}, io.BytesIO(b""))
+            return contextlib.closing(io.BytesIO(served[url]))
+
+        release.open_url = flaky_open
+        digest2, size2 = release.download_catalog_payload(catalog, out_file)
+        self.assertEqual((digest2, size2), (whole_sha, len(whole)))
+        self.assertEqual(sleeps, [13.0])
+
+        # Tampered remote bytes must refuse.
+        release.open_url = lambda url, timeout=60, headers=None: contextlib.closing(io.BytesIO(served[url]))
+        served[artifact["parts"][1]["sourceURL"]] = b"X" * len(part1)
+        with self.assertRaisesRegex(release.Refusal, "served sha256"):
+            release.download_catalog_payload(catalog, out_file)
+
+    def test_check_catalog_pipeline_pins_enforces_main_engine_and_installer(self):
+        real_cfg = json.loads((release.ROOT / ".github" / "mac-release-pipeline.json").read_text())
+        cfg = {
+            "engine": real_cfg["engine"],
+            "installer": {
+                "minimumVersion": "2.3.17",
+                "latestVersion": "2.4.2",
+                "downloadURL": f"{release.identity()['INSTALLER_CATALOG_BASE']}/installer/2.4.2/"
+                               f"{release.identity()['INSTALLER_FILE_STEM']}-2.4.2.dmg",
+            },
+        }
+        cfg_path = self.directory / "plain-pipeline.json"
+        cfg_path.write_text(json.dumps(cfg))
+        eng = release.check_engine(release.pipeline_engine(cfg["engine"]))
+        good_catalog = {
+            "installer": cfg["installer"],
+            "models": [{
+                "deviceIdentifier": "apple,j314s",
+                "engineVersion": eng["version"],
+                "engineDigest": f"sha256:{eng['artifact']['sha256']}",
+                "downstreamRevision": eng["downstreamRevision"],
+                "asahiInstallerTag": eng["asahiInstallerTag"],
+                "asahiInstallerRevision": eng["asahiInstallerRevision"],
+                "asahiInstallerDataRevision": eng["asahiInstallerDataRevision"],
+                "engineArtifact": {
+                    "sourceURL": eng["artifact"]["url"],
+                    "fileName": eng["artifact"]["fileName"],
+                    "sizeBytes": eng["artifact"]["sizeBytes"],
+                },
+            }],
+        }
+        out = release.check_catalog_pipeline_pins(good_catalog, cfg_path)
+        self.assertIn("pipeline_pins=verified", out)
+
+        bad_installer = json.loads(json.dumps(good_catalog))
+        bad_installer["installer"]["minimumVersion"] = "2.1.0"
+        with self.assertRaisesRegex(release.Refusal, "installer block does not match"):
+            release.check_catalog_pipeline_pins(bad_installer, cfg_path)
+
+        bad_engine = json.loads(json.dumps(good_catalog))
+        bad_engine["models"][0]["engineVersion"] = "v0.9.2-omarchy.other"
+        with self.assertRaisesRegex(release.Refusal, "engine pin does not match"):
+            release.check_catalog_pipeline_pins(bad_engine, cfg_path)
+
+        # Passing an updated --engine-lock (simulating live main advancing while a run was in flight) must refuse.
+        newer_lock = json.loads(release.SOURCE_LOCK.read_text())
+        newer_lock["validation_artifact"]["sha256"] = "f" * 64
+        lock_file = self.directory / "main-source-lock.json"
+        lock_file.write_text(json.dumps(newer_lock))
+        with self.assertRaisesRegex(release.Refusal, "engine pin does not match"):
+            release.check_catalog_pipeline_pins(good_catalog, cfg_path, engine_lock_path=lock_file)
+
+    def test_check_catalog_pipeline_pins_enforces_channel_minimum_versions(self):
+        real_cfg = json.loads((release.ROOT / ".github" / "mac-release-pipeline.json").read_text())
+        names = release.identity()
+        cfg = {
+            "engine": real_cfg["engine"],
+            "installer": {
+                "minimumVersion": "2.3.17",
+                "latestVersion": "2.4.3",
+                "downloadURL": f"{names['INSTALLER_CATALOG_BASE']}/installer/2.4.3/"
+                               f"{names['INSTALLER_FILE_STEM']}-2.4.3.dmg",
+            },
+            "channelMinimumVersions": {"edge": "2.4.3", "rc": "2.4.1"},
+        }
+        cfg_file = self.directory / "channel-floor-pipeline.json"
+        cfg_file.write_text(json.dumps(cfg))
+        eng = release.check_engine(release.pipeline_engine(cfg["engine"]))
+
+        def make_catalog(channel: str | None, minimum_version: str, schema_version: int = 4) -> dict:
+            boards = release.supported_models.boards_for(channel) if channel else ["apple,j314s"]
+            notes = release.supported_models.notes()
+            minimums = release.supported_models.app_minimums()
+            models = []
+            for ident in boards:
+                model = {
+                    "deviceIdentifier": ident,
+                    "status": "enabled",
+                    "engineVersion": eng["version"],
+                    "engineDigest": f"sha256:{eng['artifact']['sha256']}",
+                    "downstreamRevision": eng["downstreamRevision"],
+                    "asahiInstallerTag": eng["asahiInstallerTag"],
+                    "asahiInstallerRevision": eng["asahiInstallerRevision"],
+                    "asahiInstallerDataRevision": eng["asahiInstallerDataRevision"],
+                    "engineArtifact": {
+                        "sourceURL": eng["artifact"]["url"],
+                        "fileName": eng["artifact"]["fileName"],
+                        "sizeBytes": eng["artifact"]["sizeBytes"],
+                    },
+                }
+                if schema_version >= 5 and ident in minimums:
+                    model["minimumInstallerVersion"] = minimums[ident]
+                if channel == "edge" and ident in notes:
+                    model["previewNote"] = notes[ident]
+                models.append(model)
+            doc = {
+                "schemaVersion": schema_version,
+                "installer": {**cfg["installer"], "minimumVersion": minimum_version},
+                "models": models,
+            }
+            if channel is not None:
+                doc["channel"] = channel
+            return doc
+
+        # Edge requires 2.4.3, rc requires 2.4.1, and stable stays at 2.3.17 (both Schema 4 and Schema 5).
+        for schema_version in (4, 5):
+            with self.subTest(schema_version=schema_version):
+                self.assertIn("pipeline_pins=verified", release.check_catalog_pipeline_pins(make_catalog("edge", "2.4.3", schema_version), cfg_file))
+                self.assertIn("pipeline_pins=verified", release.check_catalog_pipeline_pins(make_catalog("rc", "2.4.1", schema_version), cfg_file))
+                self.assertIn("pipeline_pins=verified", release.check_catalog_pipeline_pins(make_catalog("stable", "2.3.17", schema_version), cfg_file))
+
+                with self.assertRaisesRegex(release.Refusal, "installer block does not match"):
+                    release.check_catalog_pipeline_pins(make_catalog("edge", "2.3.17", schema_version), cfg_file)
+                with self.assertRaisesRegex(release.Refusal, "installer block does not match"):
+                    release.check_catalog_pipeline_pins(make_catalog("rc", "2.3.17", schema_version), cfg_file)
+                with self.assertRaisesRegex(release.Refusal, "installer block does not match"):
+                    release.check_catalog_pipeline_pins(make_catalog("stable", "2.4.3", schema_version), cfg_file)
+
+        # A channel-less catalog cannot bypass channelMinimumVersions.
+        with self.assertRaisesRegex(release.Refusal, "declares no channel"):
+            release.check_catalog_pipeline_pins(make_catalog(None, "2.3.17"), cfg_file)
+
+        # Empty channelMinimumVersions behaves like an unconfigured map.
+        empty_cfg_file = self.directory / "empty-channel-floor-pipeline.json"
+        empty_cfg_file.write_text(json.dumps({**cfg, "channelMinimumVersions": {}}))
+        self.assertIn("pipeline_pins=verified", release.check_catalog_pipeline_pins(make_catalog("stable", "2.3.17"), empty_cfg_file))
+
+    def test_pipeline_installer_and_check_channel_minimum_versions_validation(self):
+        real_cfg = json.loads((release.ROOT / ".github" / "mac-release-pipeline.json").read_text())
+        names = release.identity()
+        cfg = {
+            "engine": real_cfg["engine"],
+            "installer": {
+                "minimumVersion": "2.3.17",
+                "latestVersion": "2.4.3",
+                "downloadURL": f"{names['INSTALLER_CATALOG_BASE']}/installer/2.4.3/"
+                               f"{names['INSTALLER_FILE_STEM']}-2.4.3.dmg",
+            },
+            "channelMinimumVersions": {"edge": "2.4.3", "rc": "2.4.1"},
+        }
+        engine = release.pipeline_engine(cfg["engine"])
+        self.assertEqual(release.pipeline_installer(cfg, "edge", engine)["minimumVersion"], "2.4.3")
+        self.assertEqual(release.pipeline_installer(cfg, "rc", engine)["minimumVersion"], "2.4.1")
+        self.assertEqual(release.pipeline_installer(cfg, "stable", engine)["minimumVersion"], "2.3.17")
+        self.assertEqual(release.pipeline_installer({**cfg, "channelMinimumVersions": {}}, "edge", engine)["minimumVersion"], "2.3.17")
+        # Original config dict must not be mutated.
+        self.assertEqual(cfg["installer"]["minimumVersion"], "2.3.17")
+
+        for bad, pattern in (
+            (None, "JSON object"),
+            (["edge"], "JSON object"),
+            ({"developer": "2.4.3"}, "unknown channel"),
+            ({"edge": "2.4"}, "X.Y.Z"),
+            ({"edge": 243}, "X.Y.Z"),
+            ({"edge": True}, "X.Y.Z"),
+            ({"edge": None}, "X.Y.Z"),
+            ({"edge": "2.3.16"}, "older than installer.minimumVersion"),
+            ({"edge": "2.4.4"}, "newer than installer.latestVersion"),
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(release.Refusal, pattern):
+                release.pipeline_installer({**cfg, "channelMinimumVersions": bad}, "edge", engine)
+
+        with self.assertRaisesRegex(release.Refusal, "unknown keys"):
+            release.pipeline_installer({**cfg, "unexpected": 1}, "edge", engine)
+
+        # check_mirrored_config validates channelMinimumVersions as well.
+        mirrored_good = self.directory / "mirrored-good.json"
+        mirrored_good.write_text(json.dumps(cfg))
+        probed = []
+        original_probe = release.probe_remote_url
+        try:
+            release.probe_remote_url = lambda url, label, expected_size=None, deadline=None: probed.append((label, url))
+            release.check_mirrored_config(mirrored_good)
+            self.assertEqual([label for label, _ in probed], ["engine", "installer", "installer.sha256"])
+
+            mirrored_bad = self.directory / "mirrored-bad.json"
+            mirrored_bad.write_text(json.dumps({**cfg, "channelMinimumVersions": {"edge": "2.4.4"}}))
+            with self.assertRaisesRegex(release.Refusal, "newer than installer.latestVersion"):
+                release.check_mirrored_config(mirrored_bad)
+        finally:
+            release.probe_remote_url = original_probe
+
+    def test_allow_superseded_succeeds_only_on_edge_and_refuses_rc_or_stable(self):
+        key, trust_root = generate_key(self.directory)
+        scratch = self.directory / "scratch-superseded"
+        p_file = self.directory / "p.json"
+        e_file = self.directory / "e.json"
+        m_file = self.directory / "m.json"
+        ev_file = self.directory / "ev.json"
+        i_file = self.directory / "i.json"
+        p_file.write_text(json.dumps(payload_document()))
+        e_file.write_text(json.dumps(engine_document()))
+        m_file.write_text(json.dumps(artifact(IMAGE, "installer_data.json", METADATA)))
+        ev_file.write_text(json.dumps(evidence_document()))
+        i_file.write_text(json.dumps(installer_document()))
+        # Publish sequence SEQUENCE to edge scratch host.
+        res_new = subprocess.run(
+            [sys.executable, str(SCRIPT), "prepare", "--channel", "edge",
+             "--image", IMAGE,
+             "--payload", str(p_file),
+             "--engine", str(e_file),
+             "--installer-data", str(m_file),
+             "--evidence", str(ev_file),
+             "--installer", str(i_file),
+             "--now", NOW, "--sequence", str(SEQUENCE), "--out", str(self.directory / "new")],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn("superseded=false", res_new.stdout)
+        sign_env = {**os.environ, "CATALOG_SIGNING_KEY": key}
+        subprocess.run(
+            [sys.executable, str(SCRIPT), "sign", "--key-env", "CATALOG_SIGNING_KEY",
+             "--catalog", str(self.directory / "new" / "catalog-edge.json"),
+             "--trust-root", str(trust_root), "--out", str(self.directory / "signed")],
+            check=True, capture_output=True, env=sign_env,
+        )
+        subprocess.run(
+            [sys.executable, str(SCRIPT), "publish", "--channel", "edge",
+             "--envelope", str(self.directory / "signed" / "catalog-edge.signed.json"),
+             "--host", f"scratch:{scratch}", "--trust-root", str(trust_root)],
+            check=True, capture_output=True,
+        )
+        # Equal or older sequence with --allow-superseded on edge exits 0 with superseded=true.
+        for seq in (SEQUENCE, SEQUENCE - 10):
+            sup = subprocess.run(
+                [sys.executable, str(SCRIPT), "prepare", "--channel", "edge",
+                 "--image", IMAGE,
+                 "--payload", str(p_file),
+                 "--engine", str(e_file),
+                 "--installer-data", str(m_file),
+                 "--evidence", str(ev_file),
+                 "--installer", str(i_file),
+                 "--now", NOW, "--sequence", str(seq), "--check-live", "--allow-superseded",
+                 "--host", f"scratch:{scratch}", "--trust-root", str(trust_root),
+                 "--out", str(self.directory / f"sup-{seq}")],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(sup.returncode, 0, sup.stderr)
+            self.assertIn("superseded=true", sup.stdout)
+            self.assertFalse((self.directory / f"sup-{seq}" / "catalog-edge.json").exists())
+
+        # During publish on edge, --allow-superseded exits 0 when strictly newer sequence is already live,
+        # but still refuses an equal-sequence collision with different bytes.
+        older_prep = subprocess.run(
+            [sys.executable, str(SCRIPT), "prepare", "--channel", "edge",
+             "--image", IMAGE, "--payload", str(p_file), "--engine", str(e_file),
+             "--installer-data", str(m_file), "--evidence", str(ev_file),
+             "--installer", str(i_file), "--now", NOW, "--sequence", str(SEQUENCE - 10),
+             "--out", str(self.directory / "older-edge")],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertIn("superseded=false", older_prep.stdout)
+        subprocess.run(
+            [sys.executable, str(SCRIPT), "sign", "--key-env", "CATALOG_SIGNING_KEY",
+             "--catalog", str(self.directory / "older-edge" / "catalog-edge.json"),
+             "--trust-root", str(trust_root), "--out", str(self.directory / "signed-older-edge")],
+            check=True, capture_output=True, env=sign_env,
+        )
+        sup_pub = subprocess.run(
+            [sys.executable, str(SCRIPT), "publish", "--channel", "edge",
+             "--envelope", str(self.directory / "signed-older-edge" / "catalog-edge.signed.json"),
+             "--host", f"scratch:{scratch}", "--trust-root", str(trust_root), "--allow-superseded"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(sup_pub.returncode, 0, sup_pub.stderr)
+        self.assertIn("superseded=true", sup_pub.stdout)
+
+        # On rc and stable, --allow-superseded must still refuse a non-advancing sequence.
+        for ch, img, zip_name in (("rc", RC_IMAGE, RC_ZIP), ("stable", STABLE_IMAGE, STABLE_ZIP)):
+            ch_payload = artifact(img, zip_name, PAYLOAD)
+            ch_payload["parts"] = [
+                artifact(img, f"{zip_name}.part{i:02d}", part) for i, part in enumerate(PAYLOAD_PARTS)
+            ]
+            ch_p = self.directory / f"p-{ch}.json"
+            ch_m = self.directory / f"m-{ch}.json"
+            ch_ev = self.directory / f"ev-{ch}.json"
+            ch_p.write_text(json.dumps(ch_payload))
+            ch_m.write_text(json.dumps(artifact(img, "installer_data.json", METADATA)))
+            ch_ev.write_text(json.dumps({**evidence_document(), "image": img}))
+            prep = subprocess.run(
+                [sys.executable, str(SCRIPT), "prepare", "--channel", ch,
+                 "--image", img, "--payload", str(ch_p), "--engine", str(e_file),
+                 "--installer-data", str(ch_m), "--evidence", str(ch_ev),
+                 "--installer", str(i_file), "--now", NOW, "--sequence", str(SEQUENCE),
+                 "--out", str(self.directory / f"new-{ch}")],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stderr)
+            subprocess.run(
+                [sys.executable, str(SCRIPT), "sign", "--key-env", "CATALOG_SIGNING_KEY",
+                 "--catalog", str(self.directory / f"new-{ch}" / f"catalog-{ch}.json"),
+                 "--trust-root", str(trust_root), "--out", str(self.directory / f"signed-{ch}")],
+                check=True, capture_output=True, env=sign_env,
+            )
+            subprocess.run(
+                [sys.executable, str(SCRIPT), "publish", "--channel", ch,
+                 "--envelope", str(self.directory / f"signed-{ch}" / f"catalog-{ch}.signed.json"),
+                 "--host", f"scratch:{scratch}", "--trust-root", str(trust_root)],
+                check=True, capture_output=True,
+            )
+            refused = subprocess.run(
+                [sys.executable, str(SCRIPT), "prepare", "--channel", ch,
+                 "--image", img, "--payload", str(ch_p), "--engine", str(e_file),
+                 "--installer-data", str(ch_m), "--evidence", str(ch_ev),
+                 "--installer", str(i_file), "--now", NOW, "--sequence", str(SEQUENCE),
+                 "--check-live", "--allow-superseded",
+                 "--host", f"scratch:{scratch}", "--trust-root", str(trust_root),
+                 "--out", str(self.directory / f"refused-{ch}")],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("does not follow the published", refused.stderr)
+
+
+class RetryAndMirrorCheckTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = Path(tempfile.mkdtemp(prefix="omarchy-catalog-retry-"))
+        self.addCleanup(shutil.rmtree, self.directory)
+        orig_sleep = release.time.sleep
+        release.time.sleep = lambda _s: None
+        self.addCleanup(setattr, release.time, "sleep", orig_sleep)
+
+    def test_remote_digest_retries_transient_502_and_resumes_but_fails_fast_on_404(self):
+        data = b"catalog payload chunk " * 100
+        calls = []
+
+        class Response(io.BytesIO):
+            def __init__(self, chunk: bytes, status: int):
+                super().__init__(chunk)
+                self.status = status
+
+        def fake_open(url, timeout=60, headers=None, method="GET"):
+            calls.append((url, headers))
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(url, 502, "Bad Gateway", None, io.BytesIO(b""))
+            if len(calls) == 2:
+                return Response(data[:50], 200)
+            if len(calls) == 3:
+                raise urllib.error.HTTPError(url, 503, "Service Unavailable", None, io.BytesIO(b""))
+            offset = int(headers["Range"].removeprefix("bytes=").removesuffix("-"))
+            return Response(data[offset:], 206)
+
+        catalog_base = release.identity()["INSTALLER_CATALOG_BASE"]
+        with unittest.mock.patch.object(release, "open_url", side_effect=fake_open), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            digest, size = release.remote_digest(f"{catalog_base}/releases/x/a.zip", len(data))
+        self.assertEqual((digest, size), (hashlib.sha256(data).hexdigest(), len(data)))
+        self.assertEqual(len(calls), 4)
+
+        not_found_calls = 0
+
+        def fail_404(url, timeout=60, headers=None, method="GET"):
+            nonlocal not_found_calls
+            not_found_calls += 1
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, io.BytesIO(b""))
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=fail_404):
+            with self.assertRaises(urllib.error.HTTPError):
+                release.remote_digest(f"{catalog_base}/releases/x/missing.zip", 10)
+        self.assertEqual(not_found_calls, 1)
+
+    def test_check_mirrored_config_validates_engine_and_installer_urls(self):
+        config_path = self.directory / "pipeline.json"
+        real_config = json.loads((release.ROOT / ".github" / "mac-release-pipeline.json").read_text())
+        config_path.write_text(json.dumps(real_config))
+        engine = release.pipeline_engine(real_config["engine"])
+        seen = []
+
+        class HeadResp(io.BytesIO):
+            def __init__(self, headers, body=b"", status=200):
+                super().__init__(body)
+                self.headers = headers
+                self.status = status
+
+        def ok_open(url, timeout=60, headers=None, method="GET"):
+            seen.append((method, url))
+            if url == engine["url"]:
+                return HeadResp({"Content-Length": str(engine["sizeBytes"])})
+            if method == "HEAD" and url.endswith(".dmg"):
+                raise urllib.error.HTTPError(url, 405, "Method Not Allowed", None, io.BytesIO(b""))
+            if url.endswith(".dmg"):
+                return HeadResp({"Content-Range": "bytes 0-0/1024"}, body=b"x", status=206)
+            return HeadResp({})
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=ok_open), \
+                unittest.mock.patch("sys.stdout", io.StringIO()):
+            release.check_mirrored_config(config_path)
+        self.assertEqual(
+            [url for _, url in seen],
+            [engine["url"], real_config["installer"]["downloadURL"],
+             real_config["installer"]["downloadURL"], f"{real_config['installer']['downloadURL']}.sha256"],
+        )
+
+        # Empty body or wrong Content-Range total on 405 fallback must refuse.
+        def empty_405(url, timeout=60, headers=None, method="GET"):
+            if method == "HEAD":
+                raise urllib.error.HTTPError(url, 405, "Method Not Allowed", None, io.BytesIO(b""))
+            return HeadResp({}, body=b"", status=206)
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=empty_405):
+            with self.assertRaisesRegex(release.Refusal, "empty body on Range GET"):
+                release.check_mirrored_config(config_path)
+
+        def wrong_range_405(url, timeout=60, headers=None, method="GET"):
+            if method == "HEAD":
+                raise urllib.error.HTTPError(url, 405, "Method Not Allowed", None, io.BytesIO(b""))
+            return HeadResp({"Content-Range": "bytes 0-0/999"}, body=b"x", status=206)
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=wrong_range_405):
+            with self.assertRaisesRegex(release.Refusal, "reports Content-Length 999"):
+                release.check_mirrored_config(config_path)
+
+        # Missing or wrong-offset Content-Range on HTTP 206 must refuse.
+        for bad_cr in ({}, {"Content-Range": f"bytes 5-5/{engine['sizeBytes']}"}):
+            def bad_206(url, timeout=60, headers=None, method="GET", hdrs=bad_cr):
+                if method == "HEAD":
+                    raise urllib.error.HTTPError(url, 405, "Method Not Allowed", None, io.BytesIO(b""))
+                return HeadResp(hdrs, body=b"x", status=206)
+            with unittest.mock.patch.object(release, "open_url", side_effect=bad_206):
+                with self.assertRaisesRegex(release.Refusal, "invalid Content-Range"):
+                    release.check_mirrored_config(config_path)
+
+        # Empty Content-Length 0 must refuse even for unpinned installer files.
+        def empty_installer(url, timeout=60, headers=None, method="GET"):
+            if url == engine["url"]:
+                return HeadResp({"Content-Length": str(engine["sizeBytes"])})
+            return HeadResp({"Content-Length": "0"})
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=empty_installer):
+            with self.assertRaisesRegex(release.Refusal, "empty Content-Length 0"):
+                release.check_mirrored_config(config_path)
+
+        # Short download (fewer bytes than declared Content-Length) in read_url_bytes_with_retry retries.
+        short_calls = 0
+
+        def short_then_full(url, timeout=60, headers=None):
+            nonlocal short_calls
+            short_calls += 1
+            if short_calls == 1:
+                return HeadResp({"Content-Length": "10"}, body=b"abc", status=200)
+            return HeadResp({"Content-Length": "10"}, body=b"0123456789", status=200)
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=short_then_full), \
+                unittest.mock.patch.object(release.time, "sleep"), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            got = release.read_url_bytes_with_retry("https://example.invalid/cat.json", 1024)
+        self.assertEqual(got, b"0123456789")
+        self.assertEqual(short_calls, 2)
+
+        # Cloudflare 524 is retried.
+        self.assertIn(524, release.RETRYABLE_HTTP_STATUS)
+
+        # --skip-engine probes only the installer DMG and .sha256 (for PRs bumping Engine/source-lock.json + pipeline config together).
+        seen_skip = []
+
+        def skip_open(url, timeout=60, headers=None, method="GET"):
+            seen_skip.append(url)
+            return HeadResp({"Content-Length": "1024"})
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=skip_open), \
+                unittest.mock.patch("sys.stdout", io.StringIO()):
+            release.check_mirrored_config(config_path, skip_engine=True)
+        self.assertEqual(
+            seen_skip,
+            [real_config["installer"]["downloadURL"], f"{real_config['installer']['downloadURL']}.sha256"],
+        )
+
+        # Shared deadline across all 3 probes must bound total waiting time.
+        clock = {"now": 1000.0}
+        slept = []
+
+        def fake_monotonic():
+            return clock["now"]
+
+        def fake_sleep(seconds):
+            slept.append(seconds)
+            clock["now"] += seconds
+
+        def always_404(url, timeout=60, headers=None, method="GET"):
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, io.BytesIO(b""))
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=always_404), \
+                unittest.mock.patch.object(release.time, "monotonic", side_effect=fake_monotonic), \
+                unittest.mock.patch.object(release.time, "sleep", side_effect=fake_sleep), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaisesRegex(release.Refusal, "answers HTTP 404; mirror it first"):
+                release.check_mirrored_config(config_path, wait_seconds=45)
+        self.assertLessEqual(sum(slept), 45.0)
+
+        # 404 on engine must refuse clearly.
+        def missing_engine(url, timeout=60, headers=None, method="GET"):
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, io.BytesIO(b""))
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=missing_engine):
+            with self.assertRaisesRegex(release.Refusal, "answers HTTP 404; mirror it first"):
+                release.check_mirrored_config(config_path)
+
+        # Content-Length mismatch on engine must refuse.
+        def wrong_size(url, timeout=60, headers=None, method="GET"):
+            return HeadResp({"Content-Length": "123"})
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=wrong_size):
+            with self.assertRaisesRegex(release.Refusal, "reports Content-Length 123"):
+                release.check_mirrored_config(config_path)
+
+    def test_read_back_does_not_multiply_retries_on_real_hosts(self):
+        gh_host = release.GitHubReleaseHost("omacom/omarchy-mac-installer")
+        calls = 0
+
+        def always_502(url, timeout=60, headers=None):
+            nonlocal calls
+            calls += 1
+            raise urllib.error.HTTPError(url, 502, "Bad Gateway", None, io.BytesIO(b""))
+
+        with unittest.mock.patch.object(release, "open_url", side_effect=always_502), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaisesRegex(release.Refusal, "does not serve the catalog just published"):
+                release.read_back(gh_host, "stable", b"expected", sleep=lambda _s: None)
+        # Exactly 1 + len(READBACK_DELAYS) = 15 attempts, NEVER 15 * 5 = 75!
+        self.assertEqual(calls, 1 + len(release.READBACK_DELAYS))
+
+    def test_github_release_host_retries_transient_502_and_cleans_starter_asset(self):
+        host = release.GitHubReleaseHost("omacom/omarchy-mac-installer")
+        responses = iter([
+            subprocess.CompletedProcess(["gh"], 1, "", "HTTP 502: Bad Gateway"),
+            subprocess.CompletedProcess(["gh"], 0, json.dumps({"tag_name": "catalog-stable", "assets": []}), ""),
+        ])
+        with unittest.mock.patch("subprocess.run", side_effect=lambda *a, **k: next(responses)), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            found = host.release("catalog-stable")
+        self.assertEqual(found["tag_name"], "catalog-stable")
+
+        # 502 upload that leaves a broken `starter` asset cleans only that asset and retries.
+        env_path = self.directory / "cat.signed.json"
+        env_path.write_bytes(b"signed")
+        tag = "catalog-stable"
+        staged = "catalog-stable.signed.json.next"
+        state = {"assets": [], "upload_calls": 0, "deleted_ids": []}
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["gh", "api"] and f"releases/tags/{tag}" in cmd[2]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"tag_name": tag, "draft": False, "prerelease": True, "assets": list(state["assets"])}), ""
+                )
+            if cmd[:3] == ["gh", "release", "upload"]:
+                state["upload_calls"] += 1
+                if state["upload_calls"] == 1:
+                    state["assets"].append({"id": 77, "name": staged, "state": "starter"})
+                    return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502: Bad Gateway")
+                state["assets"].append({"id": 88, "name": staged, "state": "uploaded"})
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:4] == ["gh", "api", "-X", "DELETE"]:
+                asset_id = int(cmd[4].rsplit("/", 1)[1])
+                state["deleted_ids"].append(asset_id)
+                state["assets"] = [a for a in state["assets"] if a["id"] != asset_id]
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:4] == ["gh", "api", "-X", "PATCH"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"unexpected gh call: {cmd}")
+
+        with unittest.mock.patch("subprocess.run", side_effect=fake_run), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            host.publish("stable", env_path)
+        self.assertEqual(state["upload_calls"], 2)
+        self.assertEqual(state["deleted_ids"], [77])
+
+        # Lost HTTP response after GitHub already stored exact .next asset recovers without leaving .next stuck.
+        env_bytes = env_path.read_bytes()
+        env_sha = f"sha256:{hashlib.sha256(env_bytes).hexdigest()}"
+        lost_state = {"assets": [], "upload_calls": 0, "patched": False}
+
+        def fake_lost_response(cmd, **kwargs):
+            if cmd[:2] == ["gh", "api"] and f"releases/tags/{tag}" in cmd[2]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"tag_name": tag, "draft": False, "prerelease": True, "assets": list(lost_state["assets"])}), ""
+                )
+            if cmd[:3] == ["gh", "release", "upload"]:
+                lost_state["upload_calls"] += 1
+                lost_state["assets"].append({"id": 99, "name": staged, "state": "uploaded", "size": len(env_bytes), "digest": env_sha})
+                return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502: Bad Gateway")
+            if cmd[:4] == ["gh", "api", "-X", "PATCH"]:
+                lost_state["patched"] = True
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"unexpected gh call: {cmd}")
+
+        with unittest.mock.patch("subprocess.run", side_effect=fake_lost_response), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            host.publish("stable", env_path)
+        self.assertEqual(lost_state["upload_calls"], 1)
+        self.assertTrue(lost_state["patched"])
+
+        for digest in (None, "sha256:" + "0" * 64):
+            lost_state = {"assets": [], "upload_calls": 0, "patched": False}
+            env_sha = digest
+            with self.subTest(digest=digest), unittest.mock.patch("subprocess.run", side_effect=fake_lost_response):
+                with self.assertRaisesRegex(release.Refusal, "staged"):
+                    host.publish("stable", env_path)
+                self.assertFalse(lost_state["patched"])
 
 
 if __name__ == "__main__":

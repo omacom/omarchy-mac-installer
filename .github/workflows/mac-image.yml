@@ -96,8 +96,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: mac-image-${{ inputs.lane || 'edge' }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
-  cancel-in-progress: false
+  group: mac-image-${{ github.workflow_ref == format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository) && format('pipeline-{0}', inputs.lane || 'edge') || (github.ref == 'refs/heads/main' && format('standalone-{0}', inputs.lane || 'edge') || format('branch-{0}', github.run_id)) }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.workflow_ref == format('{0}/.github/workflows/mac-release-pipeline.yml@refs/heads/main', github.repository) && (inputs.lane || 'edge') == 'edge' && !inputs.dry-run }}
 
 defaults:
   run:
@@ -122,18 +122,126 @@ jobs:
           BUILDER_REF: ${{ inputs.builder-ref }}
         run: |
           set -euo pipefail
-          # Before the Recovery app's macOS job, which takes up to 15 minutes.
+          # Before the Recovery app's macOS job, which takes up to 45 minutes.
           [[ $LANE == edge || $LANE == rc || $LANE == stable ]] || { echo "::error::the lane must be edge, rc or stable, not $LANE"; exit 1; }
           if [[ -n $BUILDER_REF ]]; then
             [[ $BUILDER_REF =~ ^[0-9a-f]{40}$ ]] || { echo "::error::builder-ref must be a full commit sha, not $BUILDER_REF"; exit 1; }
             [[ $LANE != edge ]] || { echo "::error::builder-ref builds an rc or stable respin only; an edge image builds with main's builder"; exit 1; }
           fi
 
+  recovery-cache:
+    name: Look up attested native Recovery app
+    needs: check
+    if: >-
+      github.repository == 'omacom/omarchy-mac-installer' &&
+      github.event_name != 'pull_request' &&
+      github.event_name != 'pull_request_target' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      hit: ${{ steps.lookup.outputs.hit == 'true' && steps.upload.outcome == 'success' }}
+      artifact: ${{ steps.lookup.outputs.artifact }}
+      manifest-sha256: ${{ steps.lookup.outputs.manifest-sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Download and verify pre-built Recovery app
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! key=$(python3 -I scripts/recovery_input_key.py 2>&1) || [[ ! $key =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::warning::could not compute recovery input key ($key); falling back to fresh macOS build"
+            echo "hit=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tag="recovery-${key:0:16}"
+          work=$RUNNER_TEMP/native-recovery-cache
+          mkdir -p "$work/files" "$work/unpacked"
+          if ! gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+            --pattern native-recovery.tar --pattern source.txt \
+            --dir "$work/files" >/dev/null 2>&1; then
+            echo "::notice::no pre-built Recovery release $tag; building on macOS"
+            echo "hit=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          verify_ok=true
+          for file in native-recovery.tar source.txt; do
+            if ! gh attestation verify "$work/files/$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/recovery-app-publish.yml" \
+              --source-ref refs/heads/main --deny-self-hosted-runners >"$work/$file.attest.log" 2>&1; then
+              cat "$work/$file.attest.log"
+              echo "::warning::$tag/$file failed attestation verification; falling back to fresh macOS build"
+              verify_ok=false
+              break
+            fi
+          done
+          if [[ $verify_ok != true ]]; then
+            echo "hit=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! grep -Fxq "recovery_input_key=$key" "$work/files/source.txt"; then
+            echo "::warning::$tag/source.txt does not match recovery_input_key=$key; falling back to fresh macOS build"
+            echo "hit=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          digest=$(sed -n 's/^recovery_app_manifest_sha256=//p' "$work/files/source.txt" | head -n 1)
+          if [[ ! $digest =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::warning::$tag/source.txt has invalid recovery_app_manifest_sha256; falling back to fresh macOS build"
+            echo "hit=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! tar -xf "$work/files/native-recovery.tar" -C "$work/unpacked"; then
+            echo "::warning::$tag/native-recovery.tar could not be unpacked; falling back to fresh macOS build"
+            echo "hit=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! python3 -I image-builder/builder/recovery_app.py "$work/unpacked" --sha256 "$digest"; then
+            echo "::warning::$tag/native-recovery.tar failed inventory verification; falling back to fresh macOS build"
+            echo "hit=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "hit=true"
+            echo "artifact=native-recovery-cache-input"
+            echo "manifest-sha256=$digest"
+          } >>"$GITHUB_OUTPUT"
+          {
+            echo "### Reused attested native Recovery app (\`$tag\`)"
+            echo '```'
+            cat "$work/files/source.txt"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        id: upload
+        if: steps.lookup.outputs.hit == 'true'
+        continue-on-error: true
+        with:
+          name: native-recovery-cache-input
+          path: |
+            ${{ runner.temp }}/native-recovery-cache/files/native-recovery.tar
+            ${{ runner.temp }}/native-recovery-cache/files/source.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
   recovery:
     name: Native Recovery app
-    needs: check
-    # The build's own condition: nothing is built for a run that builds no image.
+    needs: [check, recovery-cache]
+    # Fallback whenever no pre-built attested Recovery app is reused, including
+    # when recovery-cache fails (e.g. API/upload timeout).
     if: >-
+      !cancelled() &&
+      needs.check.result == 'success' &&
+      (needs.recovery-cache.result != 'success' || needs.recovery-cache.outputs.hit != 'true') &&
       github.repository == 'omacom/omarchy-mac-installer' &&
       github.event_name != 'pull_request' &&
       github.event_name != 'pull_request_target' &&
@@ -144,10 +252,13 @@ jobs:
 
   build:
     name: Build the ${{ inputs.lane || 'edge' }} image
-    needs: recovery
+    needs: [check, recovery-cache, recovery]
     # Namespace's runners are ours: nothing a pull request starts reaches
     # them, and a build starts only from main, as the acceptance of its image.
     if: >-
+      !cancelled() &&
+      needs.check.result == 'success' &&
+      ((needs.recovery-cache.result == 'success' && needs.recovery-cache.outputs.hit == 'true') || needs.recovery.result == 'success') &&
       github.repository == 'omacom/omarchy-mac-installer' &&
       github.event_name != 'pull_request' &&
       github.event_name != 'pull_request_target' &&
@@ -158,7 +269,7 @@ jobs:
     runs-on: namespace-profile-arm64-linux-apple-12x32;kernel.release-channel=bleeding-edge
     timeout-minutes: 90
     env:
-      RECOVERY_SHA256: ${{ needs.recovery.outputs.manifest-sha256 }}
+      RECOVERY_SHA256: ${{ needs.recovery-cache.result == 'success' && needs.recovery-cache.outputs.hit == 'true' && needs.recovery-cache.outputs.manifest-sha256 || needs.recovery.outputs.manifest-sha256 }}
       LANE: ${{ inputs.lane || 'edge' }}
       RELEASE_TAG: ${{ inputs.release-tag }}
       MAC_REVISION: ${{ inputs.mac-revision }}
@@ -208,7 +319,7 @@ jobs:
       - name: Download the native Recovery app
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.recovery.outputs.artifact }}
+          name: ${{ needs.recovery-cache.result == 'success' && needs.recovery-cache.outputs.hit == 'true' && needs.recovery-cache.outputs.artifact || needs.recovery.outputs.artifact }}
           path: ${{ runner.temp }}/mac-image/recovery-input
 
       - name: Install host tools
@@ -336,6 +447,7 @@ jobs:
           name: mac-image-evidence
           path: ${{ runner.temp }}/mac-image/evidence/
           if-no-files-found: warn
+          overwrite: true
           retention-days: 14
 
   # Apart from the privileged build, so only this job can mint the Sigstore
@@ -343,6 +455,9 @@ jobs:
   attest:
     name: Attest the image
     needs: build
+    # Explicit status check so neither a skipped `recovery` (cache hit) nor a
+    # failed `recovery-cache` (recovered via macOS fallback) skips attestation.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

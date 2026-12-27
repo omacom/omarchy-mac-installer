@@ -9,10 +9,10 @@ name: Mac release mirror
 #   app     the notarized installer dmg and its .sha256 from the published
 #           v<version> release, to v1/installer/<version>/
 #
-# Run it after the release is published on GitHub and before a catalog points
-# at the R2 copy. The GitHub release stays: catalogs already signed pin it.
-# Dispatched by hand from main only; the publish environment, which holds the
-# R2 key, deploys from main only too. Never for pull requests.
+# Run automatically via mirror-dispatch.yml when an engine or app release is
+# published on GitHub, or dispatched by hand from main only; the publish
+# environment, which holds the R2 key, deploys from main only too. Never for
+# pull requests.
 
 on:
   workflow_dispatch:
@@ -23,7 +23,11 @@ on:
         options: [engine, app]
         default: engine
       version:
-        description: The app version, X.Y.Z (app only)
+        description: App version X.Y.Z (required for app) or expected locked engine version (optional for engine)
+        type: string
+        default: ''
+      expect-sha256:
+        description: Optional 64-hex sha256 that an app DMG must match (set by mirror-dispatch after attestation verification)
         type: string
         default: ''
 
@@ -39,7 +43,7 @@ jobs:
     permissions:
       contents: read # read the release
     concurrency:
-      group: mac-mirror-${{ inputs.artifact }}
+      group: mac-mirror-${{ inputs.artifact }}-${{ inputs.version || 'lock' }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -51,6 +55,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT: ${{ inputs.artifact }}
           VERSION: ${{ inputs.version }}
+          EXPECT_SHA256: ${{ inputs.expect-sha256 }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -58,9 +63,14 @@ jobs:
         run: |
           set -euo pipefail
           case $ARTIFACT in
-            engine) [[ -z $VERSION ]] || { echo "::error::the engine is the lock's; version is for app only"; exit 1; }
-                    args=(engine) ;;
-            app) args=(app "$VERSION") ;;
+            engine)
+              args=(engine)
+              [[ -z $VERSION ]] || args+=(--expect-version "$VERSION")
+              ;;
+            app)
+              args=(app "$VERSION")
+              [[ -z $EXPECT_SHA256 ]] || args+=(--expect-sha256 "$EXPECT_SHA256")
+              ;;
           esac
           python3 -I scripts/mirror_release_artifact.py "${args[@]}" | tee "$RUNNER_TEMP/mirror.log"
           {

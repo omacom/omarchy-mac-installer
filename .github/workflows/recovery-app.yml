@@ -22,6 +22,9 @@ on:
       manifest-sha256:
         description: The sha256 of the app's inventory, omarchy-recovery-app.json (recovery_app_manifest_sha256)
         value: ${{ jobs.recovery.outputs.manifest-sha256 }}
+      input-key:
+        description: The deterministic sha256 of Recovery inputs and Xcode DEVELOPER_DIR
+        value: ${{ jobs.recovery.outputs.input-key }}
 
 permissions:
   contents: read
@@ -34,12 +37,13 @@ jobs:
   recovery:
     name: Build the native Recovery app
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 45
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     outputs:
       artifact: native-recovery-input
       manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
+      input-key: ${{ steps.build.outputs.input-key }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -54,9 +58,19 @@ jobs:
           source Packaging/identity.conf
           digest=$(shasum -a 256 "$out/template/omarchy-recovery-app.json" | cut -d' ' -f1)
           [[ $digest =~ ^[0-9a-f]{64}$ ]]
+          # Do not discard a completed macOS build on arbitrary branches (e.g.
+          # recovery-image.yml) if key calculation fails; recovery-app-publish.yml
+          # strictly verifies recovery_input_key in source.txt before publishing.
+          input_key=""
+          if computed=$(python3 -I scripts/recovery_input_key.py --developer-dir "$DEVELOPER_DIR" 2>&1) && [[ $computed =~ ^[0-9a-f]{64}$ ]]; then
+            input_key=$computed
+          else
+            echo "::warning::could not compute recovery input key ($computed); continuing without cache key"
+          fi
           {
             echo "source_commit=$(git rev-parse HEAD)"
             echo "recovery_tree=$(git rev-parse HEAD:Recovery)"
+            [[ -z $input_key ]] || echo "recovery_input_key=$input_key"
             echo "recovery_app_manifest_sha256=$digest"
             sw_vers
             xcodebuild -version
@@ -65,6 +79,7 @@ jobs:
           # No AppleDouble members: the image builder holds the app to its inventory, file for file.
           COPYFILE_DISABLE=1 tar -cf "$out/native-recovery.tar" -C "$out/template" "$INSTALLER_RECOVERY_APP_NAME.app" omarchy-recovery-app.json
           echo "manifest-sha256=$digest" >>"$GITHUB_OUTPUT"
+          echo "input-key=$input_key" >>"$GITHUB_OUTPUT"
           {
             echo '### Native Recovery app'
             echo '```'
