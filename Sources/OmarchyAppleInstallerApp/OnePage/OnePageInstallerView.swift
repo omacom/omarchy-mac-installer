@@ -271,11 +271,11 @@ struct OnePageInstallerView: View {
         .frame(maxWidth: .infinity)
         .fixedSize(horizontal: false, vertical: true)
 
-    case .existingInstallRefused:
+    case .existingInstallRefused(let refusedHost):
       if let handoff = pendingRecoveryHandoff {
         recoveryPanel(handoff)
       } else {
-        existingInstallRefusedPanel()
+        existingInstallRefusedPanel(for: refusedHost)
       }
 
     case .preparingPlan(let update), .planPrepared(_, let update):
@@ -583,13 +583,15 @@ struct OnePageInstallerView: View {
     }
   }
 
-  private func existingInstallRefusedPanel() -> some View {
+  private func existingInstallRefusedPanel(for refusedHost: HostDisplay) -> some View {
     Panel {
       Text(PlainLanguage.existingInstallHeadline)
         .font(OmarchyTheme.heading)
         .fixedSize(horizontal: false, vertical: true)
       Text(
-        "If you’d like to remove Omarchy and return its space to macOS, select Installation → Remove Omarchy from the menu bar."
+        PlainLanguage.existingInstallRemovalGuidance(
+          removable: refusedHost.existingInstallRemovable
+        )
       )
       .font(OmarchyTheme.body)
       .foregroundStyle(OmarchyTheme.secondaryText)
