@@ -10,7 +10,7 @@ Consult this guide when touching `Packaging/identity.conf`, `Release/`, `Engine/
 
 ## Board admission (`scripts/supported-models.json`)
 
-- Each board records the highest channel it has qualified for (`developer`, `edge`, `rc`, `stable`, or refused). Higher-stability public channels are subsets of lower ones (`stable` ⊆ `rc` ⊆ `edge`; `stable` and `rc` may list identical sets, while `developer`-only and refused boards never enter public catalogs).
+- Each admitted board records the highest channel it has qualified for in `qualified` (`developer`, `edge`, `rc`, or `stable`). A refused board (such as `apple,j575d`) omits `qualified` and sets a separate `refused` key with a reason. Higher-stability public channels are subsets of lower ones (`stable` ⊆ `rc` ⊆ `edge`; `stable` and `rc` may list identical sets, while `developer`-only and refused boards never enter public catalogs).
 - `scripts/make-unsigned-catalog.py`, `scripts/publish-channels`, and `scripts/catalog_release.py` enforce completeness and app-version floors; never bypass these checks or hardcode board admissions in Swift code.
 
 ## Pipeline pins & mirror ordering
