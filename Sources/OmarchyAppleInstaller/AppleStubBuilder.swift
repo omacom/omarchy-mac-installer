@@ -2180,19 +2180,6 @@
       try Task.checkCancellation()
       let (data, response, error) = box.load()
       if let error {
-        // When URLSession delivers both a permanent non-retryable HTTP response
-        // (e.g., 403/404) and a connection-drop transport error, surface the
-        // HTTP response immediately instead of retrying the transport error.
-        if let httpResponse = response as? HTTPURLResponse {
-          if let finalURL = httpResponse.url {
-            try StubIPSWURLValidator.validateRemoteURL(finalURL)
-          }
-          if !(200...299).contains(httpResponse.statusCode)
-            && !isRetryableHTTPStatus(httpResponse.statusCode)
-          {
-            return (data ?? Data(), httpResponse)
-          }
-        }
         throw error
       }
       guard let httpResponse = response as? HTTPURLResponse else {

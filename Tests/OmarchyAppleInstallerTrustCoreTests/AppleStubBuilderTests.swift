@@ -2735,16 +2735,6 @@
       let headCases: [(String, MockAppleCDNURLProtocol.Response)] = [
         ("HTTP 404", .http(url: url, statusCode: 404, headers: [:], body: Data())),
         ("HTTP 403", .http(url: url, statusCode: 403, headers: [:], body: Data())),
-        (
-          "HTTP 403 with trailing connection drop",
-          .httpThenError(
-            url: url,
-            statusCode: 403,
-            headers: [:],
-            body: Data(),
-            error: URLError(.networkConnectionLost)
-          )
-        ),
         ("badURL", .error(URLError(.badURL))),
         ("serverCertificateUntrusted", .error(URLError(.serverCertificateUntrusted))),
         ("cancelled", .error(URLError(.cancelled))),
@@ -5988,9 +5978,6 @@
   private final class MockAppleCDNURLProtocol: URLProtocol, @unchecked Sendable {
     enum Response: Sendable {
       case http(url: URL, statusCode: Int, headers: [String: String], body: Data)
-      case httpThenError(
-        url: URL, statusCode: Int, headers: [String: String], body: Data, error: any Error
-      )
       case error(any Error)
       case hang(onStart: @Sendable () -> Void, onStop: @Sendable () -> Void)
     }
@@ -6043,18 +6030,6 @@
           client?.urlProtocol(self, didLoad: body)
         }
         client?.urlProtocolDidFinishLoading(self)
-      case .httpThenError(let url, let statusCode, let headers, let body, let error):
-        let response = HTTPURLResponse(
-          url: url,
-          statusCode: statusCode,
-          httpVersion: "HTTP/1.1",
-          headerFields: headers
-        )!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        if !body.isEmpty {
-          client?.urlProtocol(self, didLoad: body)
-        }
-        client?.urlProtocol(self, didFailWithError: error)
       case .hang(let onStart, let onStop):
         callbackLock.withLock { stopCallback = onStop }
         onStart()
