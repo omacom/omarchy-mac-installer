@@ -1408,7 +1408,9 @@
         XCTAssertFalse(topology.removalCanAcceptIncompleteLayout)
       }
 
-      // Two Update volumes or a grouped Update volume are NOT matched as a bare stub.
+      // Two Update volumes or a grouped Update volume are NOT matched as a bare
+      // stub, but still classify as .partialInstall so Welcome blocks another
+      // shrink while automatic Remove stays disabled.
       let secondUpdate = StorageAPFSVolume(
         identifier: "disk4s3",
         uuid: "77777777-7777-4777-8777-777777777777",
@@ -1436,7 +1438,7 @@
           middle: [stubPart],
           extraContainers: [container]
         )
-        XCTAssertEqual(topology.recognizeForInstall(), .clean)
+        XCTAssertEqual(topology.recognizeForInstall(), .partialInstall(partitions: [stubPart]))
         XCTAssertFalse(topology.removalCanAcceptIncompleteLayout)
       }
     }

@@ -598,7 +598,9 @@
           }) {
             return true
           }
-          if bareStubVolumeName(for: partition, expectedLabel: osLabel) != nil {
+          if bareStubVolumeName(for: partition, expectedLabel: osLabel) != nil
+            || hasUnroledStubVolumeMarker(for: partition, expectedLabel: osLabel)
+          {
             return true
           }
         }
@@ -691,6 +693,29 @@
         return nil
       }
       return match.primary.name
+    }
+
+    /// Matches a stub-sized APFS container holding an unroled, ungrouped volume
+    /// named `expectedLabel` alongside unexpected companion volumes (such as
+    /// two `Update` volumes or a grouped `Update` volume) that
+    /// `bareStubVolumeName` intentionally rejects. Routing these into
+    /// `.partialInstall` blocks Welcome from shrinking macOS a second time
+    /// while `RemovalLayout` stays strict (Remove remains disabled).
+    private func hasUnroledStubVolumeMarker(
+      for partition: StoragePartition,
+      expectedLabel: String
+    ) -> Bool {
+      guard partition.contentType == "Apple_APFS",
+        Self.stubSizeRanges.contains(where: { $0.contains(partition.sizeBytes) }),
+        let container = container(forPhysicalStore: partition.identifier)
+      else {
+        return false
+      }
+      return container.volumes.contains {
+        APFSBareStubVolumeRule.isUnroled($0.roles)
+          && APFSBareStubVolumeRule.isUngrouped($0.volumeGroupUUID)
+          && $0.name == expectedLabel
+      }
     }
   }
 
