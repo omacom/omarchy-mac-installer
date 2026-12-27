@@ -12,7 +12,7 @@
   ],
   "statusCheck": false,
   "fixWithAI": true,
-  "ignorePatterns": "**/*.png\n**/*.jpg\n**/*.webp\n**/*.icns\n**/*.dc.html\n**/evidence/**",
+  "ignorePatterns": "**/*.png\n**/*.jpg\n**/*.webp\n**/*.icns\n**/*.dc.html",
   "summarySection": {
     "included": true,
     "collapsible": false,
@@ -57,6 +57,7 @@
       "rule": "Public builds must keep unqualified Apple Silicon boards fail-closed: only the Ed25519-signed catalog (derived from scripts/supported-models.json) and engine chip/board tables admit a board, never a hardcoded board check in app code. Channel monotonicity (stable subset of rc subset of edge) and minimum app version floors must hold. Flag any change that bypasses Ed25519 verification, allows unauthenticated catalog URLs, or leaks developer-only boards into public channels.",
       "scope": [
         "Sources/**",
+        "Engine/overlay/**",
         "Release/**",
         "scripts/**"
       ],
@@ -64,10 +65,11 @@
     },
     {
       "id": "identity-and-trust-root-parity",
-      "rule": "Packaging/identity.conf is the single source of truth for bundle/helper/team/catalog identifiers and Release/trust-root.ed25519.pub is the sole Ed25519 trust root. Flag changes to Packaging/identity.conf, Release/, Engine/source-lock.json, or .github/mac-release-pipeline.json that desynchronize Release/release.json, relax hash/signature verification, or omit downstream coordination with omacom/homebrew-mac when rotating the trust root.",
+      "rule": "Packaging/identity.conf is the single source of truth for bundle/helper/team/catalog identifiers and Release/trust-root.ed25519.pub is the sole Ed25519 trust root. Flag changes to Packaging/identity.conf, Release/, scripts/make-release-descriptor, Engine/source-lock.json, or .github/mac-release-pipeline.json that desynchronize Release/release.json, relax hash/signature verification, or omit downstream coordination with omacom/homebrew-mac and omacom/omarchy-site when rotating the trust root.",
       "scope": [
         "Packaging/**",
         "Release/**",
+        "scripts/make-release-descriptor",
         "Engine/source-lock.json",
         ".github/mac-release-pipeline.json"
       ],
@@ -79,6 +81,8 @@
       "scope": [
         "test/**",
         "Tests/**",
+        "Recovery/Tests/**",
+        "Engine/RestoreImage/Tests/**",
         "scripts/tests/**",
         "Engine/tests/**",
         "Engine/overlay/tests/**",
@@ -88,7 +92,7 @@
     },
     {
       "id": "image-builder-contract",
-      "rule": "image-builder/ must verify authenticated package inputs, enforce Stage 2 size limits and boot/Recovery contracts, and keep shell scripts portable across Ubuntu and macOS (Bash 5, quote RHS variables in [[ == ]] / [[ != ]]). Flag any path that accepts unverified archives or relaxes pacman resolution checks.",
+      "rule": "image-builder/ must verify authenticated package inputs, enforce Stage 2 size limits and boot/Recovery contracts, keep Bash scripts portable across Ubuntu and macOS (Bash 5, quote RHS variables in [[ == ]] / [[ != ]]), and keep POSIX /bin/sh scripts such as image-builder/builder/omarchy-esp-generator strictly POSIX-compatible. Flag any path that accepts unverified archives or relaxes pacman resolution checks.",
       "scope": [
         "image-builder/**"
       ],

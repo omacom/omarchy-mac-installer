@@ -19,6 +19,11 @@
         "Packaging/identity.conf",
         "Release/**",
         "scripts/supported-models.json",
+        "scripts/make-release-descriptor",
+        "scripts/catalog_release.py",
+        "scripts/make-unsigned-catalog.py",
+        "scripts/publish-channels",
+        "scripts/pipeline_pins.py",
         ".github/mac-release-pipeline.json",
         ".github/workflows/**"
       ]
