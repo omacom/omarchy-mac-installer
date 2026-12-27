@@ -5,13 +5,13 @@ Read [AGENTS.md](AGENTS.md) for engineering invariants and authorization boundar
 ## Where changes belong
 
 - **macOS Installer app, privileged helper, Recovery app, pinned Asahi engine overlay, `omarchy-restore-image`, signed catalog tooling, and Linux `image-builder/`**: here, against `main`.
-- **Installed Mac packages (`omarchy-mac`, `omarchy-mac-boot`), Mac manual, and the full 11-repository Apple Silicon ownership map**: [omacom/omarchy-mac-pkgs](https://github.com/omacom/omarchy-mac-pkgs/blob/main/CONTRIBUTING.md).
+- **Installed Mac packages (`omarchy-mac`, `omarchy-mac-boot`), Mac manual, and guidance on where to contribute**: [omacom/omarchy-mac-pkgs](https://github.com/omacom/omarchy-mac-pkgs/blob/main/CONTRIBUTING.md).
 - **Package recipes & channel publication**: [omacom/omarchy-pkgs](https://github.com/omacom/omarchy-pkgs).
 - **Homebrew Cask tap**: [omacom/homebrew-mac](https://github.com/omacom/homebrew-mac) (polls `catalog-stable.signed.json` hourly and accepts workflow dispatches).
 
 ## Build & test from source
 
-- **Portable suite** (Linux or macOS with Bash 5+, Python 3.12+, Git, GNU `sha256sum`; unprivileged, uses fixtures and mocks):
+- **Portable suite** (Linux or macOS, in a Git checkout with Bash 5+, Python 3.12+, `shasum` and GNU `sha256sum`; unprivileged, uses fixtures and mocks):
 
 ```bash
 bash test/all

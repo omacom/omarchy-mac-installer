@@ -96,7 +96,7 @@ The app can read one of three catalogs, all signed with the Omacom catalog key. 
 
 The channels match Omarchy's. Dev is a developer choice made after installation, not an installer channel.
 
-To switch channel, open the **Release channel** menu in the menu bar and pick one. Entries read "Couldn't load", "No Mac release yet", "Couldn't verify" or "Not available for this Mac" when that channel cannot be used right now; **Check Channels Again** re-reads them. The choice lives in memory only: every launch opens on the default (stable), and a choice never persists to another run. The menu locks once preparation, authorization or installation has started, so a plan made against one channel is never installed from another. The three catalog addresses are baked into the signed app; the menu cannot point at a source the app was not built to trust. Developer and private-test builds hide this menu.
+To switch channel, open the **Release channel** menu in the menu bar and pick one. Entries read "Couldn't load", "No Mac release yet", "Couldn't verify" or "Not available for this Mac" when that channel cannot be used right now; **Check Channels Again** re-reads them. The choice lives in memory only: every launch opens on the default (stable), and a choice never persists to another run. The menu locks during preparation, authorization and installation. Switching channels at plan review starts a fresh check and builds a new plan. The three catalog addresses are baked into the signed app; the menu cannot point at a source the app was not built to trust. Developer and private-test builds hide this menu.
 
 ## What the installer does
 

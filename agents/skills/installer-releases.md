@@ -5,7 +5,7 @@ Consult this guide when touching `Packaging/identity.conf`, `Release/`, `Engine/
 ## Identity & trust-root parity
 
 - `Packaging/identity.conf` is the single source of truth for bundle/helper/restore-image identifiers, Apple Developer Team ID, and catalog base URLs (`OmarchyInstallerIdentityPlugin` reads it at Swift build time).
-- `Release/trust-root.ed25519.pub` holds the sole 32-byte Ed25519 public key trusted by the app. Rotating it requires regenerating `Release/release.json` via `scripts/make-release-descriptor` AND coordinating updates to the pinned trust root in [omacom/homebrew-mac](https://github.com/omacom/homebrew-mac) (`TRUST_ROOT` in `.github/workflows/bump.yml`) and [omacom/omarchy-site](https://github.com/omacom/omarchy-site) (`scripts/lib/mac-stable.mjs`).
+- `Release/trust-root.ed25519.pub` holds the sole 32-byte Ed25519 public key trusted by the app. Rotating it requires [regenerating `Release/release.json`](../../Release/README.md) with `scripts/make-release-descriptor` (it refuses to overwrite an existing file) and coordinating updates to the pinned trust root in [omacom/homebrew-mac](https://github.com/omacom/homebrew-mac) (`TRUST_ROOT` in `.github/workflows/bump.yml`) and [omacom/omarchy-site](https://github.com/omacom/omarchy-site) (`scripts/lib/mac-stable.mjs`).
 - `bash test/all` fails if `Release/release.json` drifts from `Packaging/identity.conf` or `Release/trust-root.ed25519.pub`.
 
 ## Board admission (`scripts/supported-models.json`)
