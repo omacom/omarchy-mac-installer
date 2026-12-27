@@ -303,10 +303,13 @@ def harden_diskutil_partition_lookup(
                                     not getattr(candidate, "free", False)
                                     and candidate.name != after
                                 ):
-                                    return dutil.get_partition_info(
+                                    new_part = dutil.get_partition_info(
                                         candidate.name,
                                         refresh_apfs=(fs == "apfs"),
                                     )
+                                    # Remove Omarchy reads this upstream record from the EFI log.
+                                    logging.info("New partition: %r", new_part)
+                                    return new_part
                             break
                 if attempt < max_attempts:
                     logging.warning(

@@ -3925,7 +3925,10 @@ class DiskUtilPartitionLookupHardeningTests(unittest.TestCase):
         omarchy_asahi.harden_diskutil_partition_lookup(
             dutil, max_attempts=4, retry_delay=0.1, sleep=sleeps.append
         )
-        part = dutil.addPartition("disk0s2", "apfs", "Omarchy", 2_499_805_184)
+        with self.assertLogs(level="INFO") as log:
+            part = dutil.addPartition("disk0s2", "apfs", "Omarchy", 2_499_805_184)
+        created = [r.getMessage() for r in log.records if r.getMessage().startswith("New partition:")]
+        self.assertEqual(created, [f"New partition: {part!r}"])
         self.assertEqual(part.name, "disk0s4")
         self.assertEqual(dutil.action_calls, 1)
         self.assertEqual(dutil.list_calls, 3)
