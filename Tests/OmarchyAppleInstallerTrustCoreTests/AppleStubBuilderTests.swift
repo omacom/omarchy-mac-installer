@@ -985,6 +985,212 @@
       XCTAssertTrue(groupedUpdateFixture.diskRunner.recordedActions.isEmpty)
     }
 
+    func testBuildStubRefusesNonEmptyUnverifiedOrProtectedUpdateVolumeBeforeMutating() async throws
+    {
+      // 1. Realistic unmounted stub Update volume (~4.36 MiB metadata, explicit
+      //    Encryption=false, FileVault=false, Locked=false) is admitted.
+      let realisticStubUpdate: [String: Any] = [
+        "DeviceIdentifier": "disk4s5",
+        "APFSVolumeUUID": "44444444-5555-4555-8555-000000000005",
+        "Name": "Update",
+        "Roles": ["Update"],
+        "CapacityInUse": NSNumber(value: 4_575_232 as UInt64),
+        "Encryption": false,
+        "FileVault": false,
+        "Locked": false,
+      ]
+      let realisticFixture = try makeStubTestFixture(
+        host: neoHost,
+        aeaEncryptedRecovery: true,
+        extraTargetVolumes: [realisticStubUpdate],
+        extraTargetVolumeInfo: [
+          "disk4s5": [
+            "DeviceIdentifier": "disk4s5",
+            "Encryption": false,
+            "FileVault": false,
+            "Locked": false,
+            "MountPoint": "",
+          ]
+        ]
+      )
+      let realisticResult = try await realisticFixture.builder.buildStub(realisticFixture.request)
+      XCTAssertFalse(realisticResult.volumeGroupUUID.isEmpty)
+
+      // 2. Hardware-encrypted Update volume (Encryption=true, zero crypto users) is admitted.
+      var hwEncryptedUpdate = realisticStubUpdate
+      hwEncryptedUpdate["Encryption"] = true
+      let hwEncryptedFixture = try makeStubTestFixture(
+        host: neoHost,
+        aeaEncryptedRecovery: true,
+        extraTargetVolumes: [hwEncryptedUpdate],
+        extraTargetVolumeInfo: [
+          "disk4s5": [
+            "DeviceIdentifier": "disk4s5",
+            "Encryption": true,
+            "FileVault": false,
+            "Locked": false,
+          ]
+        ],
+        extraTargetVolumeCryptoUsers: ["disk4s5": []]
+      )
+      let hwEncryptedResult = try await hwEncryptedFixture.builder.buildStub(
+        hwEncryptedFixture.request
+      )
+      XCTAssertFalse(hwEncryptedResult.volumeGroupUUID.isEmpty)
+
+      // 2b. Idle macOS Update volume (~82.4 MiB, within 128 MiB cap) is admitted.
+      var idleMacOSUpdate = realisticStubUpdate
+      idleMacOSUpdate["CapacityInUse"] = NSNumber(value: 86_446_080 as UInt64)
+      let idleMacOSFixture = try makeStubTestFixture(
+        host: neoHost,
+        aeaEncryptedRecovery: true,
+        extraTargetVolumes: [idleMacOSUpdate],
+        extraTargetVolumeInfo: [
+          "disk4s5": [
+            "DeviceIdentifier": "disk4s5",
+            "Encryption": false,
+            "FileVault": false,
+            "Locked": false,
+          ]
+        ]
+      )
+      let idleMacOSResult = try await idleMacOSFixture.builder.buildStub(idleMacOSFixture.request)
+      XCTAssertFalse(idleMacOSResult.volumeGroupUUID.isEmpty)
+
+      // 3. Oversized Update volume (256 MiB staged update data > 128 MiB cap) -> refused before mutating.
+      var oversizedUpdate = realisticStubUpdate
+      oversizedUpdate["CapacityInUse"] = NSNumber(value: 256 * 1_024 * 1_024 as UInt64)
+      let oversizedFixture = try makeStubTestFixture(
+        host: neoHost,
+        extraTargetVolumes: [oversizedUpdate],
+        extraTargetVolumeInfo: [
+          "disk4s5": [
+            "DeviceIdentifier": "disk4s5",
+            "Encryption": false,
+            "FileVault": false,
+            "Locked": false,
+          ]
+        ]
+      )
+      do {
+        _ = try await oversizedFixture.builder.buildStub(oversizedFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty for oversized Update volume")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty = error else {
+          return XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+        }
+      }
+      XCTAssertTrue(oversizedFixture.diskRunner.recordedActions.isEmpty)
+
+      // 4. Missing CapacityInUse on Update volume -> refused before mutating.
+      var missingUsageUpdate = realisticStubUpdate
+      missingUsageUpdate.removeValue(forKey: "CapacityInUse")
+      let missingUsageFixture = try makeStubTestFixture(
+        host: neoHost,
+        extraTargetVolumes: [missingUsageUpdate],
+        extraTargetVolumeInfo: [
+          "disk4s5": [
+            "DeviceIdentifier": "disk4s5",
+            "Encryption": false,
+            "FileVault": false,
+            "Locked": false,
+          ]
+        ]
+      )
+      do {
+        _ = try await missingUsageFixture.builder.buildStub(missingUsageFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty when Update CapacityInUse is missing")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty = error else {
+          return XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+        }
+      }
+      XCTAssertTrue(missingUsageFixture.diskRunner.recordedActions.isEmpty)
+
+      // 5. Omitted FileVault or Locked state on Update volume -> refused before mutating.
+      for omittedKey in ["FileVault", "Locked"] {
+        var omittedUpdate = realisticStubUpdate
+        omittedUpdate.removeValue(forKey: omittedKey)
+        var omittedInfo: [String: Any] = [
+          "DeviceIdentifier": "disk4s5",
+          "Encryption": false,
+          "FileVault": false,
+          "Locked": false,
+        ]
+        omittedInfo.removeValue(forKey: omittedKey)
+        let omittedFixture = try makeStubTestFixture(
+          host: neoHost,
+          extraTargetVolumes: [omittedUpdate],
+          extraTargetVolumeInfo: ["disk4s5": omittedInfo]
+        )
+        do {
+          _ = try await omittedFixture.builder.buildStub(omittedFixture.request)
+          XCTFail("Expected targetPartitionNotEmpty when Update \(omittedKey) is omitted")
+        } catch let error as AppleStubBuilderError {
+          guard case .targetPartitionNotEmpty = error else {
+            return XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          }
+        }
+        XCTAssertTrue(omittedFixture.diskRunner.recordedActions.isEmpty)
+      }
+
+      // 6. Encrypted Update volume with cryptographic users -> refused before mutating.
+      let cryptoUsersFixture = try makeStubTestFixture(
+        host: neoHost,
+        extraTargetVolumes: [hwEncryptedUpdate],
+        extraTargetVolumeInfo: [
+          "disk4s5": [
+            "DeviceIdentifier": "disk4s5",
+            "Encryption": true,
+            "FileVault": false,
+            "Locked": false,
+          ]
+        ],
+        extraTargetVolumeCryptoUsers: [
+          "disk4s5": [
+            [
+              "APFSCryptoUserUUID": "77777777-7777-4777-8777-777777777777",
+              "Type": "Local Open Directory User",
+            ]
+          ]
+        ]
+      )
+      do {
+        _ = try await cryptoUsersFixture.builder.buildStub(cryptoUsersFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty when Update volume has cryptographic users")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty = error else {
+          return XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+        }
+      }
+      XCTAssertTrue(cryptoUsersFixture.diskRunner.recordedActions.isEmpty)
+
+      // 7. Post-preparation check: an Update volume appearing during Phase D
+      //    with omitted FileVault/Locked or crypto users fails closed with
+      //    .invalidVolumeGroupState (while size check is skipped post-prep).
+      var postPrepUnverifiedUpdate = realisticStubUpdate
+      postPrepUnverifiedUpdate.removeValue(forKey: "FileVault")
+      postPrepUnverifiedUpdate.removeValue(forKey: "Locked")
+      let postPrepFixture = try makeStubTestFixture(
+        host: neoHost,
+        extraTargetVolumeInfo: [
+          "disk4s5": [
+            "DeviceIdentifier": "disk4s5",
+            "Encryption": false,
+          ]
+        ],
+        injectPostPrepUpdateVolume: postPrepUnverifiedUpdate
+      )
+      do {
+        _ = try await postPrepFixture.builder.buildStub(postPrepFixture.request)
+        XCTFail("Expected invalidVolumeGroupState when post-prep Update omits FileVault/Locked")
+      } catch let error as AppleStubBuilderError {
+        guard case .invalidVolumeGroupState = error else {
+          return XCTFail("Expected invalidVolumeGroupState, got \(error)")
+        }
+      }
+    }
+
     // MARK: - 3. Admission Safety Tests (Overlap, Non-Empty, AdminUserRecoveryInfo)
 
     func testBuildStubRefusesSourceTargetContainerOverlapWithoutMutating() async throws {
@@ -3949,7 +4155,9 @@
       logoIconData: Data? = Data("icns-fake-logo".utf8),
       targetRoles: [String] = [],
       extraTargetVolumes: [[String: Any]] = [],
-      extraTargetVolumeInfo: [String: [String: Any]] = [:]
+      extraTargetVolumeInfo: [String: [String: Any]] = [:],
+      extraTargetVolumeCryptoUsers: [String: [[String: Any]]] = [:],
+      injectPostPrepUpdateVolume: [String: Any]? = nil
     ) throws -> StubTestFixture {
       let fm = FileManager.default
       let fixtureRoot = tempRoot.appendingPathComponent(
@@ -4037,7 +4245,9 @@
         stubRecoveryMount: stubRecovery.path,
         targetRoles: targetRoles,
         extraTargetVolumes: extraTargetVolumes,
-        extraTargetVolumeInfo: extraTargetVolumeInfo
+        extraTargetVolumeInfo: extraTargetVolumeInfo,
+        extraTargetVolumeCryptoUsers: extraTargetVolumeCryptoUsers,
+        injectPostPrepUpdateVolume: injectPostPrepUpdateVolume
       )
 
       let mountController = MockStubMountController()
@@ -4759,6 +4969,8 @@
     let stubPrebootMount: String
     let stubRecoveryMount: String
     let extraTargetVolumeInfo: [String: [String: Any]]
+    let extraTargetVolumeCryptoUsers: [String: [[String: Any]]]
+    let injectPostPrepUpdateVolume: [String: Any]?
 
     var recordedActions: [[String]] = []
     private var targetVolumes: [[String: Any]]
@@ -4802,7 +5014,9 @@
       stubRecoveryMount: String,
       targetRoles: [String] = [],
       extraTargetVolumes: [[String: Any]] = [],
-      extraTargetVolumeInfo: [String: [String: Any]] = [:]
+      extraTargetVolumeInfo: [String: [String: Any]] = [:],
+      extraTargetVolumeCryptoUsers: [String: [[String: Any]]] = [:],
+      injectPostPrepUpdateVolume: [String: Any]? = nil
     ) {
       self.sourceVGID = sourceVGID
       self.sourcePrebootMount = sourcePrebootMount
@@ -4837,6 +5051,8 @@
       self.stubPrebootMount = stubPrebootMount
       self.stubRecoveryMount = stubRecoveryMount
       self.extraTargetVolumeInfo = extraTargetVolumeInfo
+      self.extraTargetVolumeCryptoUsers = extraTargetVolumeCryptoUsers
+      self.injectPostPrepUpdateVolume = injectPostPrepUpdateVolume
 
       // Matches real macOS `diskutil apfs list -plist`, which omits `MountPoint`
       // and `APFSVolumeGroupID` (those are queried via `diskutil info -plist`).
@@ -4885,7 +5101,8 @@
             detail: "injected listUsers failure"
           )
         }
-        return try encodePlist(["Users": targetCryptoUsers])
+        let users = extraTargetVolumeCryptoUsers[arguments[2]] ?? targetCryptoUsers
+        return try encodePlist(["Users": users])
       }
 
       if arguments == ["info", "-plist", "disk0s4"] {
@@ -5159,6 +5376,9 @@
                 "Roles": ["Recovery"],
                 "CapacityInUse": NSNumber(value: 0 as UInt64),
               ])
+              if let postPrepUpdate = injectPostPrepUpdateVolume {
+                targetVolumes.append(postPrepUpdate)
+              }
             default:
               break
             }

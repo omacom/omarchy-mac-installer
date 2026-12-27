@@ -2729,6 +2729,14 @@
     public static let aeaMagic = Data("AEA1".utf8)
     public static let udifKolyMagic = Data("koly".utf8)
     public static let targetEmptyVolumeMaxUsedBytes: UInt64 = 16 * 1_024 * 1_024
+    /// Maximum `CapacityInUse` admitted on macOS 27.2's spontaneous ungrouped
+    /// `Update` volume in a fresh startup container. Real stub `Update` volumes
+    /// have been observed around ~4.4 MiB and idle macOS `Update` volumes
+    /// around 82–86 MiB; nobody has measured macOS 27.2's spontaneous `Update`
+    /// volume directly yet, and a false refusal happens after macOS has already
+    /// been shrunk. 128 MiB gives headroom over an idle macOS `Update` volume
+    /// while still rejecting gigabyte-scale staged macOS updates.
+    public static let targetEmptyUpdateVolumeMaxUsedBytes: UInt64 = 128 * 1_024 * 1_024
     public static let maxAdminUserRecoveryInfoBytes = 4 * 1_024 * 1_024
 
     public static let criticalAPFSRoles = ["Preboot", "Recovery", "Data", "System"]
@@ -4911,43 +4919,12 @@
         )
       }
       for updateVol in updateTargetVolumes {
-        if updateVol.hasMalformedEncryptionMetadata {
-          throw AppleStubBuilderError.targetPartitionNotEmpty(
-            "target APFS Update volume encryption metadata is malformed or unverifiable"
-          )
-        }
-        if updateVol.isFileVault == true || updateVol.isLocked == true {
-          throw AppleStubBuilderError.targetPartitionNotEmpty(
-            "target APFS Update volume is FileVault-protected or locked"
-          )
-        }
-        let updateInfo = try fetchVolumeInfoPlist(updateVol.deviceIdentifier)
-        let observedUpdateVGID =
-          ((updateInfo["APFSVolumeGroupID"] as? String) ?? updateVol.volumeGroupUUID)?.uppercased()
-        if !APFSBareStubVolumeRule.isUngrouped(observedUpdateVGID), let vg = observedUpdateVGID {
-          if vg == validated.sourceOSVolumeGroupUUID {
-            throw AppleStubBuilderError.targetOverlapsSource(
-              "target APFS Update volume belongs to source macOS volume group"
-            )
-          }
-          throw AppleStubBuilderError.targetPartitionNotEmpty(
-            "target APFS Update volume already belongs to volume group \(vg)"
-          )
-        }
-        for key in ["Encryption", "FileVault", "Locked"] {
-          if let raw = updateInfo[key], Self.strictBoolValue(raw) == nil {
-            throw AppleStubBuilderError.targetPartitionNotEmpty(
-              "target APFS Update volume encryption metadata is malformed or unverifiable"
-            )
-          }
-        }
-        if Self.strictBoolValue(updateInfo["FileVault"]) == true
-          || Self.strictBoolValue(updateInfo["Locked"]) == true
-        {
-          throw AppleStubBuilderError.targetPartitionNotEmpty(
-            "target APFS Update volume is FileVault-protected or locked"
-          )
-        }
+        try verifyEmptyUngroupedUpdateVolume(
+          updateVol,
+          sourceOSVolumeGroupUUID: validated.sourceOSVolumeGroupUUID,
+          checkUsageCap: true,
+          invalidStateOnFailure: false
+        )
       }
       for vol in unroledTargetVolumes {
         if !APFSBareStubVolumeRule.isUnroled(vol.roles) {
@@ -5218,14 +5195,12 @@
       }
 
       if let updateVol = classified.update {
-        let updateInfo = try fetchVolumeInfoPlist(updateVol.deviceIdentifier)
-        let observedUpdateVGID =
-          ((updateInfo["APFSVolumeGroupID"] as? String) ?? updateVol.volumeGroupUUID)?.uppercased()
-        if !APFSBareStubVolumeRule.isUngrouped(observedUpdateVGID), let vg = observedUpdateVGID {
-          throw AppleStubBuilderError.invalidVolumeGroupState(
-            "stub APFS Update volume \(updateVol.deviceIdentifier) unexpectedly belongs to volume group \(vg)"
-          )
-        }
+        try verifyEmptyUngroupedUpdateVolume(
+          updateVol,
+          sourceOSVolumeGroupUUID: nil,
+          checkUsageCap: false,
+          invalidStateOnFailure: true
+        )
       }
 
       let vgData = try diskRunner.runDiskutilPlist([
@@ -5306,6 +5281,108 @@
             command: "diskutil \(args.joined(separator: " "))",
             detail:
               "addVolume reported Mounting APFS Volume and \(expectedRoleName) volume was not created"
+          )
+        }
+      }
+    }
+
+    /// Fail-closed validation for macOS 27.2's spontaneous ungrouped `Update`
+    /// volume in a fresh startup container. Enforces ungrouped state, explicit
+    /// `FileVault == false && Locked == false`, empty cryptographic users
+    /// (`diskutil apfs listUsers`) whenever `Encryption` is true or unspecified,
+    /// and (at pre-mutation admission) `CapacityInUse <= 128 MiB`.
+    ///
+    /// Unlike the unroled target volume, we intentionally do not require the
+    /// `Update` volume root directory to match `ignoredEmptyVolumeEntries`:
+    /// real macOS `Update` volumes are unmounted and hold Apple update metadata,
+    /// so an unroled-style root-entry allowlist would reject valid macOS 27.2
+    /// installs. After preparation, the usage check is skipped so macOS
+    /// background activity on `Update` cannot fail an already-shrunk install,
+    /// while ungrouped, protection, and crypto-user checks still hold.
+    private func verifyEmptyUngroupedUpdateVolume(
+      _ updateVol: APFSContainerVolumeRecord,
+      sourceOSVolumeGroupUUID: String?,
+      checkUsageCap: Bool,
+      invalidStateOnFailure: Bool
+    ) throws {
+      func fail(_ message: String) -> AppleStubBuilderError {
+        invalidStateOnFailure
+          ? .invalidVolumeGroupState(message)
+          : .targetPartitionNotEmpty(message)
+      }
+
+      if updateVol.hasMalformedEncryptionMetadata {
+        throw fail("target APFS Update volume encryption metadata is malformed or unverifiable")
+      }
+      if updateVol.isFileVault == true || updateVol.isLocked == true {
+        throw fail("target APFS Update volume is FileVault-protected or locked")
+      }
+      let updateInfo = try fetchVolumeInfoPlist(updateVol.deviceIdentifier)
+      let observedUpdateVGID =
+        ((updateInfo["APFSVolumeGroupID"] as? String) ?? updateVol.volumeGroupUUID)?.uppercased()
+      if !APFSBareStubVolumeRule.isUngrouped(observedUpdateVGID), let vg = observedUpdateVGID {
+        if let sourceVGID = sourceOSVolumeGroupUUID, vg == sourceVGID {
+          throw AppleStubBuilderError.targetOverlapsSource(
+            "target APFS Update volume belongs to source macOS volume group"
+          )
+        }
+        throw fail(
+          "stub APFS Update volume \(updateVol.deviceIdentifier) already belongs to volume group \(vg)"
+        )
+      }
+      if checkUsageCap {
+        guard
+          let used = updateVol.capacityInUseBytes ?? Self.uint64Value(updateInfo["CapacityInUse"])
+        else {
+          throw fail("target APFS Update volume usage is missing or unverifiable")
+        }
+        if used > Self.targetEmptyUpdateVolumeMaxUsedBytes {
+          throw fail("target APFS Update volume already contains \(used) bytes of data")
+        }
+      }
+      for key in ["Encryption", "FileVault", "Locked"] {
+        if let raw = updateInfo[key], Self.strictBoolValue(raw) == nil {
+          throw fail("target APFS Update volume encryption metadata is malformed or unverifiable")
+        }
+      }
+      let infoEncrypted = Self.strictBoolValue(updateInfo["Encryption"])
+      let infoFileVault = Self.strictBoolValue(updateInfo["FileVault"])
+      let infoLocked = Self.strictBoolValue(updateInfo["Locked"])
+      if infoFileVault == true || infoLocked == true {
+        throw fail("target APFS Update volume is FileVault-protected or locked")
+      }
+      let fileVaultExplicitlyFalse = (updateVol.isFileVault == false) || (infoFileVault == false)
+      let lockedExplicitlyFalse = (updateVol.isLocked == false) || (infoLocked == false)
+      guard fileVaultExplicitlyFalse && lockedExplicitlyFalse else {
+        throw fail("target APFS Update volume FileVault or lock state is missing or unverifiable")
+      }
+      let encryptionExplicitlyFalse = (updateVol.isEncrypted == false) || (infoEncrypted == false)
+      if updateVol.isEncrypted == true || infoEncrypted == true || !encryptionExplicitlyFalse {
+        let usersData: Data
+        do {
+          usersData = try diskRunner.runDiskutilPlist([
+            "apfs", "listUsers", updateVol.deviceIdentifier, "-plist",
+          ])
+        } catch {
+          throw fail(
+            "target APFS Update volume is encrypted and its cryptographic users could not be verified"
+          )
+        }
+        guard
+          let usersDict = try? PropertyListSerialization.propertyList(
+            from: usersData,
+            options: [],
+            format: nil
+          ) as? [String: Any],
+          let cryptoUsers = usersDict["Users"] as? [[String: Any]]
+        else {
+          throw fail(
+            "target APFS Update volume is encrypted and its cryptographic users could not be verified"
+          )
+        }
+        if !cryptoUsers.isEmpty {
+          throw fail(
+            "target APFS Update volume has cryptographic users and cannot be admitted in an empty stub"
           )
         }
       }
