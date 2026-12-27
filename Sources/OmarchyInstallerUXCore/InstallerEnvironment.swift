@@ -20,6 +20,10 @@
     /// download, from the bundled validation engine's inventory; the session
     /// refuses to go further when this is not empty.
     public let existingInstalls: [ExistingInstallDisplay]
+    /// Whether `RemovalLayout.recognize` accepts the current partition layout
+    /// for automatic `Installation → Remove Omarchy`. Defaults to `true` when
+    /// no topology was evaluated (for example in previews).
+    public let existingInstallRemovable: Bool
     /// Why the bundled engine's inventory cannot hold Omarchy. Known before
     /// any download; the session stops here instead of fetching a release
     /// that could not be installed.
@@ -46,6 +50,7 @@
       supported: Bool,
       blockingReason: String? = nil,
       existingInstalls: [ExistingInstallDisplay] = [],
+      existingInstallRemovable: Bool = true,
       spaceShortfall: InstallerAllocationRecommendationError? = nil,
       unsupportedModel: UnsupportedModelDisplay? = nil,
       activeWork: ActiveWorkDisplay? = nil,
@@ -60,6 +65,7 @@
       self.powerButtonGuide = powerButtonGuide
       self.blockingReason = blockingReason
       self.existingInstalls = existingInstalls
+      self.existingInstallRemovable = existingInstallRemovable
       self.spaceShortfall = spaceShortfall
       self.unsupportedModel = unsupportedModel
       self.activeWork = activeWork
@@ -74,6 +80,30 @@
     public func header(chosenOmarchyBytes: UInt64?) -> String {
       guard let chosenOmarchyBytes else { return chipAndSpace }
       return "\(chipAndFreeSpace) · \(PlainLanguage.bytes(chosenOmarchyBytes)) for Omarchy"
+    }
+
+    /// Returns a copy carrying existing-install findings and removal
+    /// eligibility from a fresher planning scan so `.existingInstallRefused`
+    /// renders guidance matching the latest topology rather than Welcome's.
+    public func withExistingInstalls(
+      _ installs: [ExistingInstallDisplay],
+      removable: Bool
+    ) -> HostDisplay {
+      HostDisplay(
+        chipAndSpace: chipAndSpace,
+        chipAndFreeSpace: chipAndFreeSpace,
+        supported: supported,
+        blockingReason: blockingReason,
+        existingInstalls: installs,
+        existingInstallRemovable: removable,
+        spaceShortfall: spaceShortfall,
+        unsupportedModel: unsupportedModel,
+        activeWork: activeWork,
+        workStateUnknown: workStateUnknown,
+        workStateUnknownReason: workStateUnknownReason,
+        trappedContainer: trappedContainer,
+        powerButtonGuide: powerButtonGuide
+      )
     }
   }
 
@@ -231,7 +261,7 @@
   /// approved or executed from either value.
   public enum PlanPreparationDisplay: Equatable, Sendable {
     case plan(PlanDisplay)
-    case existingInstallChoice([ExistingInstallDisplay])
+    case existingInstallChoice([ExistingInstallDisplay], removable: Bool = true)
   }
 
   public struct PlanDisplay: Equatable, Sendable {

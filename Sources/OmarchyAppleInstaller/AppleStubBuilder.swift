@@ -212,6 +212,71 @@
     }
   }
 
+  /// Shared APFS volume-role normalization helpers used consistently across
+  /// role classification and empty-target admission.
+  enum APFSBareStubVolumeRule {
+    /// Drops empty role strings so every caller treats `[]` and `[""]`
+    /// identically (and `["", "Update"]` identically to `["Update"]`).
+    static func normalizedRoles(_ roles: [String]) -> [String] {
+      roles.filter { !$0.isEmpty }
+    }
+
+    static func isUnroled(_ roles: [String]) -> Bool {
+      normalizedRoles(roles).isEmpty
+    }
+
+    static func isUpdateOnly(_ roles: [String]) -> Bool {
+      normalizedRoles(roles) == ["Update"]
+    }
+
+    static func isUngrouped(_ volumeGroupUUID: String?) -> Bool {
+      guard let volumeGroupUUID else { return true }
+      return volumeGroupUUID.isEmpty
+    }
+
+    static func isUngroupedUpdate(roles: [String], volumeGroupUUID: String?) -> Bool {
+      isUpdateOnly(roles) && isUngrouped(volumeGroupUUID)
+    }
+
+    /// Matched volumes of a bare stub container: one unroled, ungrouped volume
+    /// matching `expectedName`, plus at most one ungrouped `Update` volume.
+    struct BareStubMatch<Volume> {
+      let primary: Volume
+      let update: Volume?
+    }
+
+    static func matchBareStub<Volume>(
+      in volumes: [Volume],
+      expectedName: String,
+      name: (Volume) -> String,
+      roles: (Volume) -> [String],
+      volumeGroupUUID: (Volume) -> String?
+    ) -> BareStubMatch<Volume>? {
+      var primary: Volume?
+      var update: Volume?
+      for volume in volumes {
+        let normalized = normalizedRoles(roles(volume))
+        if normalized.isEmpty {
+          guard isUngrouped(volumeGroupUUID(volume)), primary == nil else {
+            return nil
+          }
+          primary = volume
+        } else if normalized == ["Update"] {
+          guard isUngrouped(volumeGroupUUID(volume)), update == nil else {
+            return nil
+          }
+          update = volume
+        } else {
+          return nil
+        }
+      }
+      guard let primary, name(primary) == expectedName else {
+        return nil
+      }
+      return BareStubMatch(primary: primary, update: update)
+    }
+  }
+
   /// Result of validating and classifying APFS volumes by critical role,
   /// explicitly fixing upstream `.28/stub.py:61-69`'s tuple-vs-string duplicate
   /// role lookup bug.
@@ -220,6 +285,7 @@
     public let recovery: APFSContainerVolumeRecord?
     public let data: APFSContainerVolumeRecord?
     public let system: APFSContainerVolumeRecord?
+    public let update: APFSContainerVolumeRecord?
     public let unroled: [APFSContainerVolumeRecord]
 
     public init(
@@ -227,12 +293,14 @@
       recovery: APFSContainerVolumeRecord?,
       data: APFSContainerVolumeRecord?,
       system: APFSContainerVolumeRecord?,
+      update: APFSContainerVolumeRecord? = nil,
       unroled: [APFSContainerVolumeRecord]
     ) {
       self.preboot = preboot
       self.recovery = recovery
       self.data = data
       self.system = system
+      self.update = update
       self.unroled = unroled
     }
   }
@@ -1577,6 +1645,204 @@
     }
 
     public static let maxInMemoryReadBytes: UInt64 = 256 * 1_024 * 1_024
+    /// Matches the legacy Python `urlcache.py` budget (~55 s of backoff across
+    /// 10 attempts per range) so brief Wi-Fi/DNS drops do not abort Stage 1.
+    public static let defaultMaxAttempts = 10
+    /// Total retry cap across the whole download (HEAD, ZIP central directory,
+    /// and all streamed ranges). At 1 MiB per range, a 1–1.5 GiB Stage 1
+    /// download needs ~1,024–1,536 ranges; 200 total retries lets a slow,
+    /// flaky but progressing home connection absorb ~13–20% single-retry range
+    /// drops (or ~20–40 recovered multi-retry dropouts) while still capping
+    /// fast alternating good/bad ranges at ~100 s of minimum backoff.
+    public static let defaultMaxTotalRetries = 200
+    /// Wall-clock retry time allowed for one unrecovered failure stretch
+    /// (failed attempt duration plus backoff waits): 3 minutes. Resets after
+    /// `defaultResetSuccessThreshold` consecutive clean (first-attempt)
+    /// successes, and every fresh failure stretch gets at least one retry even
+    /// after a single long (e.g. 300 s) timeout.
+    public static let defaultMaxRetryStreakDurationNanoseconds: UInt64 = 180_000_000_000
+    /// Consecutive clean (first-attempt, zero-retry) requests required to
+    /// treat a failure stretch as recovered and reset the stretch time budget.
+    public static let defaultResetSuccessThreshold = 4
+    static let retryDelaysNanoseconds: [UInt64] = [
+      500_000_000,
+      1_000_000_000,
+      2_000_000_000,
+      4_000_000_000,
+      6_000_000_000,
+      8_000_000_000,
+      10_000_000_000,
+      12_000_000_000,
+      12_000_000_000,
+    ]
+    /// Transient transport/DNS failures on already-allowlisted Apple CDN hosts.
+    /// Disallowed hosts are rejected before network I/O and on every redirect
+    /// by `StubIPSWURLValidator.validateRemoteURL`, so they are never retried.
+    private static let retryableURLErrorCodes: Set<URLError.Code> = [
+      .timedOut,
+      .networkConnectionLost,
+      .cannotConnectToHost,
+      .cannotFindHost,
+      .dnsLookupFailed,
+      .notConnectedToInternet,
+      .resourceUnavailable,
+    ]
+
+    private enum ResponseRetryDisposition {
+      case accept
+      case retry
+      case failImmediately
+    }
+
+    final class DownloadRetryBudget: @unchecked Sendable {
+      private let lock = NSLock()
+      let maxTotalRetries: Int
+      let maxRetryStreakDurationNanoseconds: UInt64
+      let resetSuccessThreshold: Int
+      private let nowNanoseconds: @Sendable () -> UInt64
+      private var totalRetries = 0
+      private var totalRetryDurationNanoseconds: UInt64 = 0
+      private var streakRetries = 0
+      private var streakRetryDurationNanoseconds: UInt64 = 0
+      private var consecutiveCleanSuccesses = 0
+
+      init(
+        maxTotalRetries: Int,
+        maxRetryStreakDurationNanoseconds: UInt64,
+        resetSuccessThreshold: Int = AppleCDNRangeIPSWArchive.defaultResetSuccessThreshold,
+        nowNanoseconds: @escaping @Sendable () -> UInt64
+      ) {
+        self.maxTotalRetries = max(0, maxTotalRetries)
+        self.maxRetryStreakDurationNanoseconds = maxRetryStreakDurationNanoseconds
+        self.resetSuccessThreshold = max(1, resetSuccessThreshold)
+        self.nowNanoseconds = nowNanoseconds
+      }
+
+      func currentNanoseconds() -> UInt64 {
+        nowNanoseconds()
+      }
+
+      /// Records a completed request. A run of `resetSuccessThreshold`
+      /// consecutive clean (first-attempt) successes marks any earlier failure
+      /// stretch as recovered and resets the stretch time and retry counters.
+      func recordSuccess(hadRetries: Bool) {
+        lock.withLock {
+          if hadRetries {
+            consecutiveCleanSuccesses = 0
+            return
+          }
+          consecutiveCleanSuccesses += 1
+          if consecutiveCleanSuccesses >= resetSuccessThreshold {
+            streakRetries = 0
+            streakRetryDurationNanoseconds = 0
+          }
+        }
+      }
+
+      /// Charges one retry (failed attempt elapsed time + planned wait) against
+      /// the whole-download retry count cap and the current failure-stretch time
+      /// cap. Every fresh failure stretch gets at least one retry (when
+      /// `totalRetries < maxTotalRetries`) even if a single failed attempt
+      /// exceeded `maxRetryStreakDurationNanoseconds`. Throws an honest
+      /// `ipswArchiveError` before sleeping if either cap would be exceeded.
+      func consumeRetry(
+        failedAttemptStartNanoseconds: UInt64,
+        plannedDelayNanoseconds: UInt64,
+        lastError: String
+      ) throws {
+        let now = nowNanoseconds()
+        let attemptElapsed =
+          now >= failedAttemptStartNanoseconds ? now - failedAttemptStartNanoseconds : 0
+        try lock.withLock {
+          consecutiveCleanSuccesses = 0
+          let (actualTotalDuration, totalElapsedOverflow) =
+            totalRetryDurationNanoseconds.addingReportingOverflow(attemptElapsed)
+          let (actualStreakDuration, streakElapsedOverflow) =
+            streakRetryDurationNanoseconds.addingReportingOverflow(attemptElapsed)
+          let actualTotal = totalElapsedOverflow ? UInt64.max : actualTotalDuration
+          let actualStreak = streakElapsedOverflow ? UInt64.max : actualStreakDuration
+
+          if totalRetries >= maxTotalRetries {
+            let totalSeconds = Self.wholeSeconds(actualTotal)
+            let retryWord = totalRetries == 1 ? "retry" : "retries"
+            throw AppleStubBuilderError.ipswArchiveError(
+              "Apple CDN download stopped after \(totalRetries) \(retryWord) "
+                + "(\(totalSeconds) s spent on failed attempts and backoff, "
+                + "limit \(maxTotalRetries) retries across the download); "
+                + "last error: \(lastError); check your network connection and try again"
+            )
+          }
+
+          let (projectedStreakDuration, streakDelayOverflow) =
+            actualStreak.addingReportingOverflow(plannedDelayNanoseconds)
+          let streakExceeded =
+            streakElapsedOverflow || streakDelayOverflow
+            || projectedStreakDuration > maxRetryStreakDurationNanoseconds
+          if streakRetries >= 1 && streakExceeded {
+            let streakSeconds = Self.wholeSeconds(actualStreak)
+            let limitSeconds = Self.wholeSeconds(maxRetryStreakDurationNanoseconds)
+            let retryWord = streakRetries == 1 ? "retry" : "retries"
+            throw AppleStubBuilderError.ipswArchiveError(
+              "Apple CDN download stopped after \(streakRetries) \(retryWord) "
+                + "in the current failure stretch (\(streakSeconds) s spent on failed attempts "
+                + "and backoff, limit \(limitSeconds) s; \(totalRetries) total across the "
+                + "download); last error: \(lastError); check your network connection and try again"
+            )
+          }
+
+          totalRetries += 1
+          totalRetryDurationNanoseconds = actualTotal
+          streakRetries += 1
+          streakRetryDurationNanoseconds = actualStreak
+        }
+      }
+
+      /// Charges the actual elapsed sleep duration after `retrySleep` returns,
+      /// keeping streak and total retry duration accurate under sleep overruns.
+      func recordSleepElapsed(since sleepStartNanoseconds: UInt64) {
+        let now = nowNanoseconds()
+        let sleepElapsed = now >= sleepStartNanoseconds ? now - sleepStartNanoseconds : 0
+        lock.withLock {
+          let (nextTotal, totalOverflow) =
+            totalRetryDurationNanoseconds.addingReportingOverflow(sleepElapsed)
+          totalRetryDurationNanoseconds = totalOverflow ? UInt64.max : nextTotal
+          let (nextStreak, streakOverflow) =
+            streakRetryDurationNanoseconds.addingReportingOverflow(sleepElapsed)
+          streakRetryDurationNanoseconds = streakOverflow ? UInt64.max : nextStreak
+        }
+      }
+
+      /// Builds an error reporting per-request retry count, total retry count,
+      /// elapsed retry duration, and per-request attempt cap when `maxAttempts`
+      /// is exhausted.
+      func exhaustedAttemptsError(
+        attempts: Int,
+        failedAttemptStartNanoseconds: UInt64,
+        lastError: String
+      ) -> AppleStubBuilderError {
+        let now = nowNanoseconds()
+        let attemptElapsed =
+          now >= failedAttemptStartNanoseconds ? now - failedAttemptStartNanoseconds : 0
+        let (totalRetriesCount, totalSeconds) = lock.withLock { () -> (Int, UInt64) in
+          let (actualTotal, overflow) =
+            totalRetryDurationNanoseconds.addingReportingOverflow(attemptElapsed)
+          return (totalRetries, Self.wholeSeconds(overflow ? UInt64.max : actualTotal))
+        }
+        let requestRetries = max(0, attempts - 1)
+        let retryWord = requestRetries == 1 ? "retry" : "retries"
+        return AppleStubBuilderError.ipswArchiveError(
+          "Apple CDN request failed after \(attempts) attempts (\(requestRetries) \(retryWord), "
+            + "\(totalSeconds) s spent on failed attempts and backoff, "
+            + "per-request limit \(attempts) attempts; \(totalRetriesCount) total across the "
+            + "download); last error: \(lastError); check your network connection and try again"
+        )
+      }
+
+      private static func wholeSeconds(_ nanoseconds: UInt64) -> UInt64 {
+        let (rounded, overflow) = nanoseconds.addingReportingOverflow(500_000_000)
+        return (overflow ? UInt64.max : rounded) / 1_000_000_000
+      }
+    }
 
     public let isOTA: Bool
     private let url: URL
@@ -1585,24 +1851,76 @@
     private let entries: [String: ZIPCentralDirectoryRecord]
     private let orderedPaths: [String]
     private let session: URLSession
+    private let maxAttempts: Int
+    private let retrySleep: @Sendable (UInt64) throws -> Void
+    private let retryBudget: DownloadRetryBudget
 
-    public init(url: URL, isOTA: Bool, expectedPin: FirmwarePin? = nil) throws {
+    public convenience init(url: URL, isOTA: Bool, expectedPin: FirmwarePin? = nil) throws {
+      try self.init(
+        url: url,
+        isOTA: isOTA,
+        expectedPin: expectedPin,
+        sessionConfiguration: nil,
+        maxAttempts: Self.defaultMaxAttempts,
+        maxTotalRetries: Self.defaultMaxTotalRetries,
+        maxRetryStreakDurationNanoseconds: Self.defaultMaxRetryStreakDurationNanoseconds,
+        resetSuccessThreshold: Self.defaultResetSuccessThreshold,
+        retrySleep: Self.defaultRetrySleep,
+        nowNanoseconds: { DispatchTime.now().uptimeNanoseconds }
+      )
+    }
+
+    init(
+      url: URL,
+      isOTA: Bool,
+      expectedPin: FirmwarePin? = nil,
+      sessionConfiguration: URLSessionConfiguration? = nil,
+      maxAttempts: Int = AppleCDNRangeIPSWArchive.defaultMaxAttempts,
+      maxTotalRetries: Int = AppleCDNRangeIPSWArchive.defaultMaxTotalRetries,
+      maxRetryStreakDurationNanoseconds: UInt64 =
+        AppleCDNRangeIPSWArchive.defaultMaxRetryStreakDurationNanoseconds,
+      resetSuccessThreshold: Int = AppleCDNRangeIPSWArchive.defaultResetSuccessThreshold,
+      retrySleep: @escaping @Sendable (UInt64) throws -> Void =
+        AppleCDNRangeIPSWArchive.defaultRetrySleep,
+      nowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+    ) throws {
       try StubIPSWURLValidator.validateRemoteURL(url)
+      let effectiveMaxAttempts = max(1, maxAttempts)
+      let budget = DownloadRetryBudget(
+        maxTotalRetries: maxTotalRetries,
+        maxRetryStreakDurationNanoseconds: maxRetryStreakDurationNanoseconds,
+        resetSuccessThreshold: resetSuccessThreshold,
+        nowNanoseconds: nowNanoseconds
+      )
       self.url = url
       self.isOTA = isOTA
+      self.maxAttempts = effectiveMaxAttempts
+      self.retrySleep = retrySleep
+      self.retryBudget = budget
 
-      let config = URLSessionConfiguration.ephemeral
-      config.httpCookieStorage = nil
-      config.urlCache = nil
-      config.timeoutIntervalForRequest = 45
-      config.timeoutIntervalForResource = 300
+      let config: URLSessionConfiguration
+      if let sessionConfiguration {
+        config = sessionConfiguration
+      } else {
+        config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 300
+      }
       let createdSession = URLSession(
         configuration: config,
         delegate: AllowlistedRedirectDelegate(),
         delegateQueue: nil
       )
       do {
-        let fetchedSize = try Self.fetchContentLength(url: url, session: createdSession)
+        let fetchedSize = try Self.fetchContentLength(
+          url: url,
+          session: createdSession,
+          maxAttempts: effectiveMaxAttempts,
+          retrySleep: retrySleep,
+          retryBudget: budget
+        )
         if let expectedPin, fetchedSize != expectedPin.sourceBytes {
           throw AppleStubBuilderError.pinnedSourceMismatch(
             build: expectedPin.build,
@@ -1618,7 +1936,10 @@
             session: createdSession,
             offset: offset,
             length: length,
-            totalSize: fetchedSize
+            totalSize: fetchedSize,
+            maxAttempts: effectiveMaxAttempts,
+            retrySleep: retrySleep,
+            retryBudget: budget
           )
         }
         var map = [String: ZIPCentralDirectoryRecord]()
@@ -1688,18 +2009,78 @@
             session: self.session,
             offset: offset,
             length: length,
-            totalSize: self.totalSize
+            totalSize: self.totalSize,
+            maxAttempts: self.maxAttempts,
+            retrySleep: self.retrySleep,
+            retryBudget: self.retryBudget
           )
         },
         consumer: consumer
       )
     }
 
-    private static func fetchContentLength(url: URL, session: URLSession) throws -> UInt64 {
+    private static func defaultRetrySleep(_ nanoseconds: UInt64) throws {
+      // Sleep in short slices so task cancellation stays responsive during
+      // longer Wi-Fi/DNS backoff waits.
+      var remaining = nanoseconds
+      let sliceMax: UInt64 = 100_000_000
+      while remaining > 0 {
+        try Task.checkCancellation()
+        let slice = min(remaining, sliceMax)
+        var req = timespec(
+          tv_sec: Int(slice / 1_000_000_000),
+          tv_nsec: Int(slice % 1_000_000_000)
+        )
+        var rem = timespec(tv_sec: 0, tv_nsec: 0)
+        while nanosleep(&req, &rem) == -1 && errno == EINTR {
+          try Task.checkCancellation()
+          req = rem
+        }
+        remaining -= slice
+      }
+      try Task.checkCancellation()
+    }
+
+    private static func retryDelayNanoseconds(afterAttempt attempt: Int) -> UInt64 {
+      let index = min(max(0, attempt - 1), retryDelaysNanoseconds.count - 1)
+      return retryDelaysNanoseconds[index]
+    }
+
+    private static func isRetryableHTTPStatus(_ statusCode: Int) -> Bool {
+      statusCode == 408 || statusCode == 429 || (500...599).contains(statusCode)
+    }
+
+    private static func isRetryableTransportError(_ error: any Error) -> Bool {
+      if error is CancellationError {
+        return false
+      }
+      if let urlError = error as? URLError {
+        return retryableURLErrorCodes.contains(urlError.code)
+      }
+      let nsError = error as NSError
+      if nsError.domain == NSURLErrorDomain {
+        return retryableURLErrorCodes.contains(URLError.Code(rawValue: nsError.code))
+      }
+      return false
+    }
+
+    private static func fetchContentLength(
+      url: URL,
+      session: URLSession,
+      maxAttempts: Int,
+      retrySleep: @Sendable (UInt64) throws -> Void,
+      retryBudget: DownloadRetryBudget
+    ) throws -> UInt64 {
       var request = URLRequest(url: url)
       request.httpMethod = "HEAD"
       request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-      let (_, response) = try performSynchronousRequest(request, session: session)
+      let (_, response) = try performSynchronousRequest(
+        request,
+        session: session,
+        maxAttempts: maxAttempts,
+        retrySleep: retrySleep,
+        retryBudget: retryBudget
+      )
       guard response.statusCode == 200,
         let rawLength = response.value(forHTTPHeaderField: "Content-Length"),
         let length = UInt64(rawLength),
@@ -1717,7 +2098,10 @@
       session: URLSession,
       offset: UInt64,
       length: Int,
-      totalSize: UInt64
+      totalSize: UInt64,
+      maxAttempts: Int,
+      retrySleep: @Sendable (UInt64) throws -> Void,
+      retryBudget: DownloadRetryBudget
     ) throws -> Data {
       guard length >= 0 else {
         throw AppleStubBuilderError.ipswArchiveError("negative ZIP range length")
@@ -1732,11 +2116,35 @@
       request.httpMethod = "GET"
       request.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
       request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-      let (data, response) = try performSynchronousRequest(request, session: session)
+      let expectedRange = "bytes \(offset)-\(end)/\(totalSize)"
+      let (data, response) = try performSynchronousRequest(
+        request,
+        session: session,
+        maxAttempts: maxAttempts,
+        retrySleep: retrySleep,
+        retryBudget: retryBudget
+      ) { body, httpResponse in
+        let contentEncoding = (httpResponse.value(forHTTPHeaderField: "Content-Encoding") ?? "")
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+          .lowercased()
+        let headersMatch =
+          httpResponse.statusCode == 206
+          && httpResponse.value(forHTTPHeaderField: "Content-Range") == expectedRange
+          && httpResponse.value(forHTTPHeaderField: "Content-Length") == String(length)
+          && (contentEncoding.isEmpty || contentEncoding == "identity")
+        guard headersMatch else {
+          return .failImmediately
+        }
+        if body.count == length {
+          return .accept
+        }
+        // Only retry a cut-off body (fewer bytes than the validated Content-Length);
+        // the partial buffer is discarded so a retry never writes duplicate bytes.
+        return body.count < length ? .retry : .failImmediately
+      }
       let contentEncoding = (response.value(forHTTPHeaderField: "Content-Encoding") ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
         .lowercased()
-      let expectedRange = "bytes \(offset)-\(end)/\(totalSize)"
       guard response.statusCode == 206,
         data.count == length,
         response.value(forHTTPHeaderField: "Content-Range") == expectedRange,
@@ -1750,10 +2158,11 @@
       return data
     }
 
-    private static func performSynchronousRequest(
+    private static func performSingleSynchronousAttempt(
       _ request: URLRequest,
       session: URLSession
     ) throws -> (Data, HTTPURLResponse) {
+      try Task.checkCancellation()
       let box = SyncHTTPResultBox()
       let sem = DispatchSemaphore(value: 0)
       let task = session.dataTask(with: request) { data, response, error in
@@ -1761,12 +2170,17 @@
         sem.signal()
       }
       task.resume()
-      sem.wait()
+      while sem.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
+        if Task.isCancelled {
+          task.cancel()
+          _ = sem.wait(timeout: .now() + .seconds(2))
+          throw CancellationError()
+        }
+      }
+      try Task.checkCancellation()
       let (data, response, error) = box.load()
       if let error {
-        throw AppleStubBuilderError.ipswArchiveError(
-          "Apple CDN request failed: \(error.localizedDescription)"
-        )
+        throw error
       }
       guard let httpResponse = response as? HTTPURLResponse else {
         throw AppleStubBuilderError.ipswArchiveError("non-HTTP response from Apple CDN")
@@ -1775,6 +2189,123 @@
         try StubIPSWURLValidator.validateRemoteURL(finalURL)
       }
       return (data ?? Data(), httpResponse)
+    }
+
+    private static func describeRetryableError(_ error: any Error) -> String {
+      if let urlError = error as? URLError {
+        return "\(urlError.localizedDescription) (URLError \(urlError.code.rawValue))"
+      }
+      return error.localizedDescription
+    }
+
+    private static func performSynchronousRequest(
+      _ request: URLRequest,
+      session: URLSession,
+      maxAttempts: Int = AppleCDNRangeIPSWArchive.defaultMaxAttempts,
+      retrySleep: @Sendable (UInt64) throws -> Void =
+        AppleCDNRangeIPSWArchive.defaultRetrySleep,
+      retryBudget: DownloadRetryBudget,
+      validateResponse: ((Data, HTTPURLResponse) -> ResponseRetryDisposition)? = nil
+    ) throws -> (Data, HTTPURLResponse) {
+      let attempts = max(1, maxAttempts)
+      for attempt in 1...attempts {
+        try Task.checkCancellation()
+        let attemptStart = retryBudget.currentNanoseconds()
+        let data: Data
+        let response: HTTPURLResponse
+        do {
+          (data, response) = try performSingleSynchronousAttempt(request, session: session)
+          try Task.checkCancellation()
+        } catch {
+          try Task.checkCancellation()
+          if isRetryableTransportError(error) {
+            if attempt < attempts {
+              let delay = retryDelayNanoseconds(afterAttempt: attempt)
+              try retryBudget.consumeRetry(
+                failedAttemptStartNanoseconds: attemptStart,
+                plannedDelayNanoseconds: delay,
+                lastError: describeRetryableError(error)
+              )
+              let sleepStart = retryBudget.currentNanoseconds()
+              try retrySleep(delay)
+              retryBudget.recordSleepElapsed(since: sleepStart)
+              continue
+            }
+            if attempts > 1 {
+              throw retryBudget.exhaustedAttemptsError(
+                attempts: attempts,
+                failedAttemptStartNanoseconds: attemptStart,
+                lastError: describeRetryableError(error)
+              )
+            }
+          }
+          if error is AppleStubBuilderError || error is CancellationError {
+            throw error
+          }
+          throw AppleStubBuilderError.ipswArchiveError(
+            "Apple CDN request failed: \(error.localizedDescription)"
+          )
+        }
+
+        if isRetryableHTTPStatus(response.statusCode) {
+          if attempt < attempts {
+            let delay = retryDelayNanoseconds(afterAttempt: attempt)
+            try retryBudget.consumeRetry(
+              failedAttemptStartNanoseconds: attemptStart,
+              plannedDelayNanoseconds: delay,
+              lastError: "HTTP \(response.statusCode)"
+            )
+            let sleepStart = retryBudget.currentNanoseconds()
+            try retrySleep(delay)
+            retryBudget.recordSleepElapsed(since: sleepStart)
+            continue
+          }
+          if attempts > 1 {
+            throw retryBudget.exhaustedAttemptsError(
+              attempts: attempts,
+              failedAttemptStartNanoseconds: attemptStart,
+              lastError: "HTTP \(response.statusCode)"
+            )
+          }
+          return (data, response)
+        }
+
+        if let validateResponse {
+          switch validateResponse(data, response) {
+          case .accept:
+            retryBudget.recordSuccess(hadRetries: attempt > 1)
+            return (data, response)
+          case .failImmediately:
+            return (data, response)
+          case .retry:
+            if attempt < attempts {
+              let delay = retryDelayNanoseconds(afterAttempt: attempt)
+              try retryBudget.consumeRetry(
+                failedAttemptStartNanoseconds: attemptStart,
+                plannedDelayNanoseconds: delay,
+                lastError: "truncated response body (\(data.count) bytes received)"
+              )
+              let sleepStart = retryBudget.currentNanoseconds()
+              try retrySleep(delay)
+              retryBudget.recordSleepElapsed(since: sleepStart)
+              continue
+            }
+            if attempts > 1 {
+              throw retryBudget.exhaustedAttemptsError(
+                attempts: attempts,
+                failedAttemptStartNanoseconds: attemptStart,
+                lastError: "truncated response body (\(data.count) bytes received)"
+              )
+            }
+            return (data, response)
+          }
+        }
+        if (200...299).contains(response.statusCode) {
+          retryBudget.recordSuccess(hadRetries: attempt > 1)
+        }
+        return (data, response)
+      }
+      throw AppleStubBuilderError.ipswArchiveError("Apple CDN request failed after retries")
     }
   }
 
@@ -2312,6 +2843,14 @@
     public static let aeaMagic = Data("AEA1".utf8)
     public static let udifKolyMagic = Data("koly".utf8)
     public static let targetEmptyVolumeMaxUsedBytes: UInt64 = 16 * 1_024 * 1_024
+    /// Maximum `CapacityInUse` admitted on macOS 27.2's spontaneous ungrouped
+    /// `Update` volume in a fresh startup container. Real stub `Update` volumes
+    /// have been observed around ~4.4 MiB and idle macOS `Update` volumes
+    /// around 82–86 MiB; nobody has measured macOS 27.2's spontaneous `Update`
+    /// volume directly yet, and a false refusal happens after macOS has already
+    /// been shrunk. 128 MiB gives headroom over an idle macOS `Update` volume
+    /// while still rejecting gigabyte-scale staged macOS updates.
+    public static let targetEmptyUpdateVolumeMaxUsedBytes: UInt64 = 128 * 1_024 * 1_024
     public static let maxAdminUserRecoveryInfoBytes = 4 * 1_024 * 1_024
 
     public static let criticalAPFSRoles = ["Preboot", "Recovery", "Data", "System"]
@@ -2714,10 +3253,11 @@
       _ volumes: [APFSContainerVolumeRecord]
     ) throws -> ClassifiedAPFSContainerRoles {
       var byRole: [String: [APFSContainerVolumeRecord]] = [:]
+      var updateVolumes = [APFSContainerVolumeRecord]()
       var unroled = [APFSContainerVolumeRecord]()
 
       for volume in volumes {
-        let normalizedRoles = volume.roles.filter { !$0.isEmpty }
+        let normalizedRoles = APFSBareStubVolumeRule.normalizedRoles(volume.roles)
         if normalizedRoles.isEmpty {
           unroled.append(volume)
           continue
@@ -2733,6 +3273,15 @@
         for role in criticalHits {
           byRole[role, default: []].append(volume)
         }
+        if normalizedRoles == ["Update"] {
+          if !APFSBareStubVolumeRule.isUngrouped(volume.volumeGroupUUID) {
+            throw AppleStubBuilderError.ambiguousAPFSVolumeRoles(
+              volume: volume.deviceIdentifier,
+              roles: normalizedRoles
+            )
+          }
+          updateVolumes.append(volume)
+        }
       }
 
       for role in criticalAPFSRoles {
@@ -2745,11 +3294,21 @@
         }
       }
 
+      if updateVolumes.count > 1 {
+        throw AppleStubBuilderError.duplicateAPFSVolumeRole(
+          role: "Update",
+          volumes: updateVolumes.map(\.deviceIdentifier).sorted()
+        )
+      }
+
       for volume in volumes {
-        let normalizedRoles = volume.roles.filter { !$0.isEmpty }
+        let normalizedRoles = APFSBareStubVolumeRule.normalizedRoles(volume.roles)
+        if normalizedRoles.isEmpty || normalizedRoles == ["Update"] {
+          continue
+        }
         let uniqueRoles = Set(normalizedRoles)
         let criticalHits = criticalAPFSRoles.filter { uniqueRoles.contains($0) }
-        if criticalHits.count > 1 || (!criticalHits.isEmpty && uniqueRoles.count > 1) {
+        if criticalHits.count != 1 || uniqueRoles.count > 1 {
           throw AppleStubBuilderError.ambiguousAPFSVolumeRoles(
             volume: volume.deviceIdentifier,
             roles: normalizedRoles
@@ -2762,6 +3321,7 @@
         recovery: byRole["Recovery"]?.first,
         data: byRole["Data"]?.first,
         system: byRole["System"]?.first,
+        update: updateVolumes.first,
         unroled: unroled
       )
     }
@@ -3538,16 +4098,19 @@
       defer { try? FileManager.default.removeItem(at: runStagingDir) }
 
       // Phase A: Initial target & source admission before touching network/IPSW.
+      try Task.checkCancellation()
       _ = try inspectAndAdmitTargetAndSource(request: request, validated: validated)
 
       // Phase B: Open IPSW/OTA archive and select host BuildIdentity (verifying
       // pinned byte length, BuildManifest SHA-256, and BuildNumber before any
       // disk mutation).
+      try Task.checkCancellation()
       let archive = try ipswFetcher.openArchive(
         source: request.ipsw,
         stagingDirectory: runStagingDir,
         expectedPin: request.expectedPin
       )
+      try Task.checkCancellation()
       if let expectedPin = request.expectedPin, let actualSize = archive.archiveSizeBytes,
         actualSize != expectedPin.sourceBytes
       {
@@ -3561,11 +4124,13 @@
         host: request.host,
         expectedPin: request.expectedPin
       )
+      try Task.checkCancellation()
 
       // Phase C: Re-verify target & source immediately before APFS mutation.
       let admitted = try inspectAndAdmitTargetAndSource(request: request, validated: validated)
 
       // Phase D: Prepare APFS volume group (Data, System, Preboot, Recovery) & mount.
+      try Task.checkCancellation()
       let mountedStub = try prepareAndMountVolumeGroup(
         targetPartition: admitted.targetPartition,
         containerReference: admitted.targetContainerReference,
@@ -4433,6 +4998,10 @@
       }
 
       // Empty target verification (omarchy_stub_worker.py:3608-3675).
+      // macOS 27.2 may spontaneously create one ungrouped Update-role volume in
+      // a fresh APFS container. Accept at most one unroled volume plus at most
+      // one ungrouped Update volume; refuse two Update volumes, any grouped
+      // Update volume, or any other unexpected volume.
       let targetVolumes = Self.parseContainerVolumes(from: targetContainerDict)
       let targetVGsData = try diskRunner.runDiskutilPlist([
         "apfs", "listVolumeGroups", targetContainerRef, "-plist",
@@ -4443,13 +5012,41 @@
           "target APFS container already contains a volume group"
         )
       }
-      if targetVolumes.count > 1 {
+      let unroledTargetVolumes = targetVolumes.filter {
+        APFSBareStubVolumeRule.isUnroled($0.roles)
+      }
+      let updateTargetVolumes = targetVolumes.filter {
+        APFSBareStubVolumeRule.isUpdateOnly($0.roles)
+      }
+      let unexpectedTargetVolumes = targetVolumes.filter {
+        !APFSBareStubVolumeRule.isUnroled($0.roles)
+          && !APFSBareStubVolumeRule.isUpdateOnly($0.roles)
+      }
+      if !unexpectedTargetVolumes.isEmpty {
+        throw AppleStubBuilderError.targetPartitionNotEmpty(
+          "target APFS container already holds role-assigned volumes"
+        )
+      }
+      if updateTargetVolumes.count > 1 {
+        throw AppleStubBuilderError.targetPartitionNotEmpty(
+          "target APFS container already holds multiple Update volumes"
+        )
+      }
+      if unroledTargetVolumes.count > 1 {
         throw AppleStubBuilderError.targetPartitionNotEmpty(
           "target APFS container already holds multiple volumes"
         )
       }
-      for vol in targetVolumes {
-        if !vol.roles.isEmpty {
+      for updateVol in updateTargetVolumes {
+        try verifyEmptyUngroupedUpdateVolume(
+          updateVol,
+          sourceOSVolumeGroupUUID: validated.sourceOSVolumeGroupUUID,
+          checkUsageCap: true,
+          invalidStateOnFailure: false
+        )
+      }
+      for vol in unroledTargetVolumes {
+        if !APFSBareStubVolumeRule.isUnroled(vol.roles) {
           throw AppleStubBuilderError.targetPartitionNotEmpty(
             "target APFS container already holds role-assigned volumes"
           )
@@ -4705,7 +5302,8 @@
       // Refresh and verify exact volume group readiness (.28/stub.py:98-112).
       volumes = try fetchContainerVolumes(containerReference: containerReference)
       classified = try Self.validateAndClassifyContainerRoles(volumes)
-      guard let systemVol = classified.system,
+      guard classified.unroled.isEmpty,
+        let systemVol = classified.system,
         let finalDataVol = classified.data,
         let prebootVol = classified.preboot,
         let recoveryVol = classified.recovery
@@ -4715,14 +5313,28 @@
         )
       }
 
+      if let updateVol = classified.update {
+        try verifyEmptyUngroupedUpdateVolume(
+          updateVol,
+          sourceOSVolumeGroupUUID: nil,
+          checkUsageCap: false,
+          invalidStateOnFailure: true
+        )
+      }
+
       let vgData = try diskRunner.runDiskutilPlist([
         "apfs", "listVolumeGroups", containerReference, "-plist",
       ])
       let vgs = try Self.parseVolumeGroups(from: vgData)
       guard vgs.count == 1,
         let vg = vgs.first,
+        !vg.hasMalformedMember,
+        vg.rawMemberCount == 2,
         vg.systemDeviceIdentifier == systemVol.deviceIdentifier,
-        vg.dataDeviceIdentifier == finalDataVol.deviceIdentifier
+        vg.dataDeviceIdentifier == finalDataVol.deviceIdentifier,
+        vg.memberDeviceIdentifiers.count == 2,
+        Set(vg.memberDeviceIdentifiers)
+          == Set([systemVol.deviceIdentifier, finalDataVol.deviceIdentifier])
       else {
         throw AppleStubBuilderError.invalidVolumeGroupState(
           "expected 1 APFS volume group in \(containerReference) binding \(systemVol.deviceIdentifier) and \(finalDataVol.deviceIdentifier)"
@@ -4790,6 +5402,108 @@
             command: "diskutil \(args.joined(separator: " "))",
             detail:
               "addVolume reported Mounting APFS Volume and \(expectedRoleName) volume was not created"
+          )
+        }
+      }
+    }
+
+    /// Fail-closed validation for macOS 27.2's spontaneous ungrouped `Update`
+    /// volume in a fresh startup container. Enforces ungrouped state, explicit
+    /// `FileVault == false && Locked == false`, empty cryptographic users
+    /// (`diskutil apfs listUsers`) whenever `Encryption` is true or unspecified,
+    /// and (at pre-mutation admission) `CapacityInUse <= 128 MiB`.
+    ///
+    /// Unlike the unroled target volume, we intentionally do not require the
+    /// `Update` volume root directory to match `ignoredEmptyVolumeEntries`:
+    /// real macOS `Update` volumes are unmounted and hold Apple update metadata,
+    /// so an unroled-style root-entry allowlist would reject valid macOS 27.2
+    /// installs. After preparation, the usage check is skipped so macOS
+    /// background activity on `Update` cannot fail an already-shrunk install,
+    /// while ungrouped, protection, and crypto-user checks still hold.
+    private func verifyEmptyUngroupedUpdateVolume(
+      _ updateVol: APFSContainerVolumeRecord,
+      sourceOSVolumeGroupUUID: String?,
+      checkUsageCap: Bool,
+      invalidStateOnFailure: Bool
+    ) throws {
+      func fail(_ message: String) -> AppleStubBuilderError {
+        invalidStateOnFailure
+          ? .invalidVolumeGroupState(message)
+          : .targetPartitionNotEmpty(message)
+      }
+
+      if updateVol.hasMalformedEncryptionMetadata {
+        throw fail("target APFS Update volume encryption metadata is malformed or unverifiable")
+      }
+      if updateVol.isFileVault == true || updateVol.isLocked == true {
+        throw fail("target APFS Update volume is FileVault-protected or locked")
+      }
+      let updateInfo = try fetchVolumeInfoPlist(updateVol.deviceIdentifier)
+      let observedUpdateVGID =
+        ((updateInfo["APFSVolumeGroupID"] as? String) ?? updateVol.volumeGroupUUID)?.uppercased()
+      if !APFSBareStubVolumeRule.isUngrouped(observedUpdateVGID), let vg = observedUpdateVGID {
+        if let sourceVGID = sourceOSVolumeGroupUUID, vg == sourceVGID {
+          throw AppleStubBuilderError.targetOverlapsSource(
+            "target APFS Update volume belongs to source macOS volume group"
+          )
+        }
+        throw fail(
+          "stub APFS Update volume \(updateVol.deviceIdentifier) already belongs to volume group \(vg)"
+        )
+      }
+      if checkUsageCap {
+        guard
+          let used = updateVol.capacityInUseBytes ?? Self.uint64Value(updateInfo["CapacityInUse"])
+        else {
+          throw fail("target APFS Update volume usage is missing or unverifiable")
+        }
+        if used > Self.targetEmptyUpdateVolumeMaxUsedBytes {
+          throw fail("target APFS Update volume already contains \(used) bytes of data")
+        }
+      }
+      for key in ["Encryption", "FileVault", "Locked"] {
+        if let raw = updateInfo[key], Self.strictBoolValue(raw) == nil {
+          throw fail("target APFS Update volume encryption metadata is malformed or unverifiable")
+        }
+      }
+      let infoEncrypted = Self.strictBoolValue(updateInfo["Encryption"])
+      let infoFileVault = Self.strictBoolValue(updateInfo["FileVault"])
+      let infoLocked = Self.strictBoolValue(updateInfo["Locked"])
+      if infoFileVault == true || infoLocked == true {
+        throw fail("target APFS Update volume is FileVault-protected or locked")
+      }
+      let fileVaultExplicitlyFalse = (updateVol.isFileVault == false) || (infoFileVault == false)
+      let lockedExplicitlyFalse = (updateVol.isLocked == false) || (infoLocked == false)
+      guard fileVaultExplicitlyFalse && lockedExplicitlyFalse else {
+        throw fail("target APFS Update volume FileVault or lock state is missing or unverifiable")
+      }
+      let encryptionExplicitlyFalse = (updateVol.isEncrypted == false) || (infoEncrypted == false)
+      if updateVol.isEncrypted == true || infoEncrypted == true || !encryptionExplicitlyFalse {
+        let usersData: Data
+        do {
+          usersData = try diskRunner.runDiskutilPlist([
+            "apfs", "listUsers", updateVol.deviceIdentifier, "-plist",
+          ])
+        } catch {
+          throw fail(
+            "target APFS Update volume is encrypted and its cryptographic users could not be verified"
+          )
+        }
+        guard
+          let usersDict = try? PropertyListSerialization.propertyList(
+            from: usersData,
+            options: [],
+            format: nil
+          ) as? [String: Any],
+          let cryptoUsers = usersDict["Users"] as? [[String: Any]]
+        else {
+          throw fail(
+            "target APFS Update volume is encrypted and its cryptographic users could not be verified"
+          )
+        }
+        if !cryptoUsers.isEmpty {
+          throw fail(
+            "target APFS Update volume has cryptographic users and cannot be admitted in an empty stub"
           )
         }
       }
@@ -5126,12 +5840,18 @@
       let parentURL = parentComponents.reduce(root) {
         $0.appendingPathComponent($1, isDirectory: true)
       }
-      let data = try archive.readEntry(at: memberPath)
-      try StubFilesystemGuard.atomicWriteFile(
-        data,
+      try StubFilesystemGuard.atomicWriteStream(
         to: parentURL.appendingPathComponent(fileName, isDirectory: false),
         mode: mode
-      )
+      ) { fd in
+        try archive.streamEntry(at: memberPath, chunkSize: 1_048_576) { chunk in
+          try StubFilesystemGuard.writeAll(
+            fd: fd,
+            data: chunk,
+            operation: "write(archive_extract)"
+          )
+        }
+      }
     }
 
     private static func extractArchiveTree(
@@ -5252,6 +5972,9 @@
       let uuid: String
       let systemDeviceIdentifier: String?
       let dataDeviceIdentifier: String?
+      let memberDeviceIdentifiers: [String]
+      let rawMemberCount: Int
+      let hasMalformedMember: Bool
     }
 
     private static func strictBoolValue(_ raw: Any?) -> Bool? {
@@ -5322,18 +6045,42 @@
           else {
             continue
           }
-          let members = (group["Volumes"] as? [[String: Any]]) ?? []
+          let rawMembers = group["Volumes"] as? [Any]
+          let members = rawMembers?.compactMap { $0 as? [String: Any] } ?? []
+          let rawMemberCount = rawMembers?.count ?? 0
           let systemDevs = members.compactMap { entry -> String? in
-            (entry["Role"] as? String) == "System" ? (entry["DeviceIdentifier"] as? String) : nil
+            guard (entry["Role"] as? String) == "System",
+              let dev = entry["DeviceIdentifier"] as? String, !dev.isEmpty
+            else {
+              return nil
+            }
+            return dev
           }
           let dataDevs = members.compactMap { entry -> String? in
-            (entry["Role"] as? String) == "Data" ? (entry["DeviceIdentifier"] as? String) : nil
+            guard (entry["Role"] as? String) == "Data",
+              let dev = entry["DeviceIdentifier"] as? String, !dev.isEmpty
+            else {
+              return nil
+            }
+            return dev
           }
+          let memberDevs = members.compactMap { entry -> String? in
+            guard let dev = entry["DeviceIdentifier"] as? String, !dev.isEmpty else {
+              return nil
+            }
+            return dev
+          }
+          let hasMalformedMember =
+            (rawMembers == nil) || (members.count != rawMemberCount)
+            || (memberDevs.count != rawMemberCount)
           result.append(
             ParsedAPFSVolumeGroup(
               uuid: canonical,
               systemDeviceIdentifier: systemDevs.count == 1 ? systemDevs[0] : nil,
-              dataDeviceIdentifier: dataDevs.count == 1 ? dataDevs[0] : nil
+              dataDeviceIdentifier: dataDevs.count == 1 ? dataDevs[0] : nil,
+              memberDeviceIdentifiers: memberDevs,
+              rawMemberCount: rawMemberCount,
+              hasMalformedMember: hasMalformedMember
             )
           )
         }
@@ -5432,6 +6179,19 @@
 
     static func closeFD(_ fd: Int32) {
       while Darwin.close(fd) < 0 && errno == EINTR {}
+    }
+
+    /// Closes `fd` once and throws on non-`EINTR` errors. Never retries after
+    /// `EINTR`: on Darwin/POSIX the descriptor may already be closed and
+    /// reassigned to another thread, so `EINTR` is treated as closed.
+    static func closeFDChecked(
+      _ fd: Int32,
+      operation: String,
+      closeFile: (Int32) -> Int32 = { Darwin.close($0) }
+    ) throws {
+      if closeFile(fd) < 0 && errno != EINTR {
+        throw AppleStubBuilderError.ioFailed(operation: operation, detail: "errno \(errno)")
+      }
     }
 
     static func fsyncFD(_ fd: Int32, operation: String) throws {
@@ -5629,6 +6389,17 @@
     }
 
     static func atomicWriteFile(_ data: Data, to destination: URL, mode: mode_t) throws {
+      try atomicWriteStream(to: destination, mode: mode) { fd in
+        try writeAll(fd: fd, data: data, operation: "write(atomic_temp)")
+      }
+    }
+
+    static func atomicWriteStream(
+      to destination: URL,
+      mode: mode_t,
+      closeFile: (Int32) -> Int32 = { Darwin.close($0) },
+      write: (Int32) throws -> Void
+    ) throws {
       let standardized = destination.standardizedFileURL
       let fileName = standardized.lastPathComponent
       guard !fileName.isEmpty, fileName != ".", fileName != "..", !fileName.contains("/") else {
@@ -5667,13 +6438,13 @@
         if !published { _ = unlinkat(parentFD, tempName, 0) }
       }
 
-      try writeAll(fd: fd, data: data, operation: "write(atomic_temp)")
+      try write(fd)
       guard fchmod(fd, mode) == 0 else {
         throw AppleStubBuilderError.ioFailed(operation: "fchmod", detail: "errno \(errno)")
       }
       try fsyncFD(fd, operation: "fsync(atomic_temp)")
-      closeFD(fd)
       closed = true
+      try closeFDChecked(fd, operation: "close(atomic_temp)", closeFile: closeFile)
 
       guard renameat(parentFD, tempName, parentFD, fileName) == 0 else {
         throw AppleStubBuilderError.ioFailed(operation: "renameat", detail: "errno \(errno)")
@@ -5688,7 +6459,8 @@
     static func replaceConfinedRegularFile(
       from source: URL,
       replacing target: URL,
-      mode: mode_t
+      mode: mode_t,
+      closeFile: (Int32) -> Int32 = { Darwin.close($0) }
     ) throws {
       let parentURL = target.deletingLastPathComponent()
       let targetName = target.lastPathComponent
@@ -5762,8 +6534,10 @@
           if errno == EINTR { continue }
           throw POSIXErrorCodeWrapper(code: errno, operation: "fsync(replace_tmp)")
         }
-        closeFD(dstFD)
         closed = true
+        if closeFile(dstFD) < 0 && errno != EINTR {
+          throw POSIXErrorCodeWrapper(code: errno, operation: "close(replace_tmp)")
+        }
         staged = true
         return tempName
       }
