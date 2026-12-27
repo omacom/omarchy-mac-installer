@@ -1,0 +1,60 @@
+{
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "description": "Repository contract: autonomy and authorization boundaries, fail-closed board admission, iteration lifecycle, verification commands, and style conventions."
+    },
+    {
+      "path": "CONTRIBUTING.md",
+      "description": "Contributor setup, portable/Swift/Recovery/image-builder verification commands, CI workflow overview, and PR conventions."
+    },
+    {
+      "path": "docs/architecture.md",
+      "description": "SwiftPM module map, XPC and SMJobBless privilege boundaries, Check-to-Recovery state machine, non-Swift subsystems, and active doc index."
+    },
+    {
+      "path": "agents/skills/installer-releases.md",
+      "description": "Identity and trust-root parity, supported-models channel admission, pipeline pin ordering, and release authorization gates.",
+      "scope": [
+        "Packaging/identity.conf",
+        "Release/**",
+        "scripts/supported-models.json",
+        ".github/mac-release-pipeline.json",
+        ".github/workflows/**"
+      ]
+    },
+    {
+      "path": "docs/validation.md",
+      "description": "Portable vs macOS CI boundaries, disposable disk-image tests, and simulation handoff.",
+      "scope": [
+        "test/**",
+        "Tests/**",
+        ".github/workflows/checks.yml"
+      ]
+    },
+    {
+      "path": "docs/catalog-release.md",
+      "description": "Signed channel catalog schema, publishing, and promotion verification rules.",
+      "scope": [
+        "Release/**",
+        "scripts/catalog_release.py",
+        "scripts/make-unsigned-catalog.py",
+        "scripts/publish-channels"
+      ]
+    },
+    {
+      "path": "docs/engine-versions.md",
+      "description": "Pinned Asahi engine lock and reproducibility rules.",
+      "scope": [
+        "Engine/**"
+      ]
+    },
+    {
+      "path": "docs/image-producer.md",
+      "description": "Single Aurora Linux image producer architecture and verification contract.",
+      "scope": [
+        "image-builder/**"
+      ]
+    }
+  ]
+}

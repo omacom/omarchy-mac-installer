@@ -1,0 +1,111 @@
+{
+  "strictness": 2,
+  "commentTypes": [
+    "logic",
+    "syntax"
+  ],
+  "effort": "auto",
+  "autoReview": [
+    "open",
+    "push",
+    "rebase"
+  ],
+  "statusCheck": false,
+  "fixWithAI": true,
+  "ignorePatterns": "**/*.png\n**/*.jpg\n**/*.webp\n**/*.icns\n**/*.dc.html\n**/evidence/**",
+  "summarySection": {
+    "included": true,
+    "collapsible": false,
+    "defaultOpen": true
+  },
+  "issuesTableSection": {
+    "included": true,
+    "collapsible": false,
+    "defaultOpen": true
+  },
+  "confidenceScoreSection": {
+    "included": true,
+    "collapsible": false,
+    "defaultOpen": true
+  },
+  "sequenceDiagramSection": {
+    "included": true,
+    "collapsible": true,
+    "defaultOpen": false
+  },
+  "context": {
+    "repos": [
+      "omacom/omarchy-mac-pkgs",
+      "omacom/omarchy-pkgs",
+      "omacom/homebrew-mac"
+    ]
+  },
+  "instructions": "This repository is Omarchy Mac Installer: the Swift macOS app and SMJobBless privileged helper (Sources/, Package.swift), macOS 13 Recovery app (Recovery/), pinned Asahi Python engine and RestoreImage helper (Engine/), signed channel catalog tooling (Release/, scripts/), packaging (Packaging/), and Linux image builder (image-builder/). Focus on real logic, APFS/partition/boot mutation safety, XPC privilege boundaries, Ed25519 catalog/signature verification, fail-closed board admission, pin consistency, and workflow security. Name exact files, lines, and concrete triggering inputs for every finding. Follow AGENTS.md, CONTRIBUTING.md, docs/architecture.md, and agents/skills/installer-releases.md. Do not repeat checks already enforced cleanly by bash test/all or swift-format unless the PR modifies those checks.",
+  "rules": [
+    {
+      "id": "disk-and-privilege-safety",
+      "rule": "Destructive disk, APFS resize, EFI, and removal steps in Sources/, Engine/, and Recovery/ must stay bound to the inspected disk-layout digest, fail closed on unfinished install/removal journals under /var/db/<INSTALLER_APP_IDENTIFIER>, enforce reciprocal code-signature verification between app and SMJobBless helper, and reject --simulate in release builds. Flag any path that weakens layout-digest binding, bypasses helper XPC client authentication, lets a retry resize the disk, or stores admin/recovery passwords in logs or journals.",
+      "scope": [
+        "Sources/**",
+        "Engine/**",
+        "Recovery/**"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "catalog-and-board-fail-closed",
+      "rule": "Public builds must keep unqualified Apple Silicon boards fail-closed: only the Ed25519-signed catalog (derived from scripts/supported-models.json) and engine chip/board tables admit a board, never a hardcoded board check in app code. Channel monotonicity (stable subset of rc subset of edge) and minimum app version floors must hold. Flag any change that bypasses Ed25519 verification, allows unauthenticated catalog URLs, or leaks developer-only boards into public channels.",
+      "scope": [
+        "Sources/**",
+        "Release/**",
+        "scripts/**"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "identity-and-trust-root-parity",
+      "rule": "Packaging/identity.conf is the single source of truth for bundle/helper/team/catalog identifiers and Release/trust-root.ed25519.pub is the sole Ed25519 trust root. Flag changes to Packaging/identity.conf, Release/, Engine/source-lock.json, or .github/mac-release-pipeline.json that desynchronize Release/release.json, relax hash/signature verification, or omit downstream coordination with omacom/homebrew-mac when rotating the trust root.",
+      "scope": [
+        "Packaging/**",
+        "Release/**",
+        "Engine/source-lock.json",
+        ".github/mac-release-pipeline.json"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "unprivileged-portable-tests",
+      "rule": "test/all and automated test suites must stay strictly unprivileged and deterministic using fixtures and mocks — never invoking live diskutil mutations, SMJobBless helper registration, production signing/notarization, or live release publication.",
+      "scope": [
+        "test/**",
+        "Tests/**",
+        "scripts/tests/**",
+        "Engine/tests/**",
+        "Engine/overlay/tests/**",
+        "Packaging/release/tests/**"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "image-builder-contract",
+      "rule": "image-builder/ must verify authenticated package inputs, enforce Stage 2 size limits and boot/Recovery contracts, and keep shell scripts portable across Ubuntu and macOS (Bash 5, quote RHS variables in [[ == ]] / [[ != ]]). Flag any path that accepts unverified archives or relaxes pacman resolution checks.",
+      "scope": [
+        "image-builder/**"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "workflow-pinning-and-secrets",
+      "rule": "GitHub Actions in .github/workflows/ must pin external actions to full commit SHAs, set explicit least-privilege permissions, keep production signing/catalog secrets confined to protected release environments, and never execute untrusted PR code with release secrets.",
+      "scope": [
+        ".github/workflows/**"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "docs-match-code",
+      "rule": "When a PR changes module boundaries, trust/release contracts, or test entrypoints so that AGENTS.md, CONTRIBUTING.md, docs/architecture.md, or agents/skills/installer-releases.md becomes inaccurate, update the matching doc in the same PR and keep .greptile/files.json in sync.",
+      "severity": "medium"
+    }
+  ]
+}
