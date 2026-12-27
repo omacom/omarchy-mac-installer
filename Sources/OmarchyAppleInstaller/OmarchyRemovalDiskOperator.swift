@@ -40,6 +40,8 @@
     var installJournals: URL?
     var readInterruptedInstalls: @Sendable (URL) -> [RemovalInterruptedInstall] =
       Self.interruptedInstalls(in:)
+    var readCompletedInstallReceipts: @Sendable (URL) -> [RemovalCompletedInstallReceipt] =
+      Self.completedInstallReceipts(in:)
     var readInterruptedStubInstalls: @Sendable (URL) -> RemovalInterruptedStubScan =
       Self.interruptedStubInstalls(in:)
     var safetyProbe: (any RemovalHostSafetyProbing)?
@@ -173,6 +175,82 @@
         }
         return RemovalInterruptedInstall.parse(
           transcript: transcript, target: target, receipt: receipt)
+      }
+    }
+
+    /// Every root-owned completed Stage 1 journal there from an affected #317..#357
+    /// engine build whose EFI log omitted `New partition:` records. Files and the
+    /// enclosing directory must be private (`0o700` / `0o600`), unlinked (`nlink == 1`),
+    /// and non-symlinked. If another journal in the directory also records the same
+    /// startup-container UUID in `apfs-target-prepared.evidence` (for example with a
+    /// damaged receipt), that startup container is treated as ambiguous and omitted.
+    static func completedInstallReceipts(in directory: URL) -> [RemovalCompletedInstallReceipt] {
+      completedInstallReceipts(in: directory, owner: 0)
+    }
+
+    static func completedInstallReceipts(in directory: URL, owner: uid_t)
+      -> [RemovalCompletedInstallReceipt]
+    {
+      guard case .opened(let folder, let names, _) = openJournalDirectory(directory, owner: owner)
+      else { return [] }
+      defer { close(folder) }
+      var dirStatus = stat()
+      guard fstat(folder, &dirStatus) == 0, (dirStatus.st_mode & 0o7777) == 0o700 else {
+        return []
+      }
+      var parsed = [(name: String, receipt: RemovalCompletedInstallReceipt)]()
+      var conflictingStubUUIDs = Set<String>()
+      for name in names {
+        let targetResult = read(
+          name + ".apfs-target-prepared.evidence", in: folder, owner: owner, limit: 65536,
+          privateOnly: true)
+        let targetStubUUID: String?
+        let targetDataForConflict: Data?
+        if case .read(let data) = targetResult {
+          targetDataForConflict = data
+        } else if case .read(let data) = read(
+          name + ".apfs-target-prepared.evidence", in: folder, owner: owner, limit: 65536,
+          privateOnly: false)
+        {
+          targetDataForConflict = data
+        } else {
+          targetDataForConflict = nil
+        }
+        if let targetData = targetDataForConflict,
+          let obj = try? JSONSerialization.jsonObject(with: targetData) as? [String: Any],
+          let rawUUID = obj["uuid"] as? String,
+          let uuid = UUID(uuidString: rawUUID)
+        {
+          targetStubUUID = uuid.uuidString
+        } else {
+          targetStubUUID = nil
+        }
+
+        guard
+          case .read(let transcript) = read(
+            name, in: folder, owner: owner, limit: 4 << 20, privateOnly: true),
+          case .read(let target) = targetResult,
+          case .read(let installed) = read(
+            name + ".stub-and-esp-installed.evidence", in: folder, owner: owner, limit: 262_144,
+            privateOnly: true),
+          case .read(let handoff) = read(
+            name + ".recovery-handoff-prepared.evidence", in: folder, owner: owner, limit: 65536,
+            privateOnly: true),
+          case .read(let receipt) = read(
+            name + ".partitions.receipt", in: folder, owner: owner, limit: 65536, privateOnly: true),
+          let completed = RemovalCompletedInstallReceipt.parse(
+            transcript: transcript, target: target, installed: installed, handoff: handoff,
+            receipt: receipt)
+        else {
+          if let targetStubUUID {
+            conflictingStubUUIDs.insert(targetStubUUID)
+          }
+          continue
+        }
+        parsed.append((name, completed))
+      }
+      return parsed.compactMap { entry in
+        conflictingStubUUIDs.contains(entry.receipt.stubUUID) ? nil : entry.receipt
       }
     }
 
@@ -317,15 +395,17 @@
       case absent, unsuitable
     }
 
-    private static func read(_ name: String, in folder: Int32, owner: uid_t, limit: Int)
-      -> ProtectedFile
-    {
+    private static func read(
+      _ name: String, in folder: Int32, owner: uid_t, limit: Int, privateOnly: Bool = false
+    ) -> ProtectedFile {
       let fd = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
       guard fd >= 0 else { return errno == ENOENT ? .absent : .unsuitable }
       let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
       var status = stat()
       guard fstat(fd, &status) == 0, status.st_mode & S_IFMT == S_IFREG,
-        status.st_uid == owner, status.st_mode & 0o022 == 0,
+        status.st_uid == owner,
+        privateOnly ? (status.st_mode & 0o7777) == 0o600 : (status.st_mode & 0o022) == 0,
+        !privateOnly || status.st_nlink == 1,
         status.st_size > 0, status.st_size <= limit,
         let bytes = try? handle.read(upToCount: limit + 1), bytes.count == Int(status.st_size)
       else { return .unsuitable }
@@ -532,6 +612,7 @@
           espBootObject: esp.0, stubInfo: esp.1, installerLog: esp.2, stubHasLibrary: stub.0,
           stubBootObject: stub.1,
           interruptedInstalls: installJournals.map(readInterruptedInstalls) ?? [],
+          completedInstallReceipts: installJournals.map(readCompletedInstallReceipts) ?? [],
           espOmarchyInstallConf: esp.3, stubInstallConfig: stub.2,
           stubRecoveryAppInfoPlist: stub.3))
     }

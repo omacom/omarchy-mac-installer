@@ -569,6 +569,10 @@
           notes.append(
             "An earlier install stopped partway, before it finished writing to its EFI partition. This installer’s own record of that install identifies these partitions."
           )
+        } else if evidence?.provenByCompletedInstallReceipt(installation) == true {
+          notes.append(
+            "This installation’s EFI log omitted its partition entries. This installer’s own verified install record identifies these partitions."
+          )
         }
       } else if let bareStub {
         deletions.append(

@@ -307,6 +307,10 @@
     /// The helper's own records of installations that stopped while installing
     /// the startup container and ESP, before asahi/ on the ESP was written.
     var interruptedInstalls: [RemovalInterruptedInstall] = []
+    /// The helper's own verified records of completed (or post-stub/ESP)
+    /// installations from the #317..#357 engine builds whose `asahi/installer.log`
+    /// omitted `New partition:` lines (#345).
+    var completedInstallReceipts: [RemovalCompletedInstallReceipt] = []
     /// Positive Omarchy provenance markers (absent on generic Asahi / Fedora installs).
     var espOmarchyInstallConf: Data? = nil
     var stubInstallConfig: Data? = nil
@@ -481,6 +485,294 @@
         number.int64Value == exact
       else { return nil }
       return UInt64(exact)
+    }
+  }
+
+  /// One root-owned completed Stage 1 install journal from an affected #317..#357
+  /// engine build whose `DiskUtil.addPartition` retry wrapper omitted
+  /// `New partition:` lines from `asahi/installer.log` (#345).
+  /// Authenticates the transcript through `EngineTranscriptDecoder`, verifies all
+  /// three Stage 1 checkpoint evidence files (`apfs-target-prepared`,
+  /// `stub-and-esp-installed`, `recovery-handoff-prepared`), and cross-binds
+  /// `.partitions.receipt` to all four created partitions.
+  struct RemovalCompletedInstallReceipt: Codable, Equatable, Hashable, Sendable {
+    let journal: SHA256Digest
+    let targetEvidence: SHA256Digest
+    let installedEvidence: SHA256Digest
+    let handoffEvidence: SHA256Digest
+    let receipt: SHA256Digest
+    let stubUUID: String
+    let stubOffset: UInt64
+    let stubSize: UInt64
+    let planOffset: UInt64
+    let planLength: UInt64
+    let engineVersion: String
+    let apfsVGID: String
+    let efiPartitionUUID: String
+    /// The startup container, EFI, boot, and root partitions, in that order.
+    let partitions: [RemovalRecordedPartition]
+
+    /// Exact published and main-branch engine versions between #317 (2026-12-16)
+    /// and #357 (2026-12-26) whose `harden_diskutil_partition_lookup` wrapper
+    /// omitted `New partition:` entries from `asahi/installer.log`.
+    static let affectedEngineVersions: Set<String> = [
+      "v0.9.2-omarchy.20261216.c150f3d51c00",
+      "v0.9.2-omarchy.20261216.12a0cadddbbd",
+      "v0.9.2-omarchy.20261219.9f877747764c",
+      "v0.9.2-omarchy.20261219.0dc827028cb8",
+      "v0.9.2-omarchy.20261219.c9f5616536df",
+      "v0.9.2-omarchy.20261219.c1990b7d33e0",
+      "v0.9.2-omarchy.20261222.9347131d2f9a",
+      "v0.9.2-omarchy.20261223.f682ec0434ee",
+    ]
+
+    /// nil unless `transcript` decodes through `EngineTranscriptDecoder` as a
+    /// complete Stage 1 journal (`awaiting_recovery`) from an affected engine,
+    /// every checkpoint evidence file matches its SHA-256 digest and contract
+    /// schema, and `receipt` names all four partitions consistently with both
+    /// checkpoints and the approved plan extent.
+    static func parse(
+      transcript: Data,
+      target: Data,
+      installed: Data,
+      handoff: Data,
+      receipt: Data
+    ) -> RemovalCompletedInstallReceipt? {
+      guard transcript.last == 10 else { return nil }
+      let rawLines = transcript.split(separator: 10, omittingEmptySubsequences: false).dropLast()
+      guard rawLines.count == 10 || rawLines.count == 12,
+        rawLines.allSatisfy({ !$0.isEmpty }),
+        let envelopes = try? EngineTranscriptDecoder().decode(transcript),
+        envelopes.count == rawLines.count,
+        case .inspection(let inspection) = envelopes[0].message,
+        case .inventory = envelopes[1].message,
+        case .plan(let plan) = envelopes[2].message,
+        inspection.support == "supported",
+        inspection.deviceIdentifier == plan.deviceIdentifier,
+        ["free", "resize", "replace"].contains(plan.candidateKind),
+        affectedEngineVersions.contains(plan.engineVersion)
+      else { return nil }
+
+      let trailing = Array(envelopes.dropFirst(3))
+      let cursor: Int
+      if plan.candidateKind == "replace" {
+        guard trailing.count == 9,
+          case .event(let removalStart) = trailing[0].message,
+          removalStart.planDigest == plan.planDigest,
+          removalStart.name == "existing_removal_started",
+          case .checkpoint(let removalDone) = trailing[1].message,
+          removalDone.planDigest == plan.planDigest,
+          removalDone.identifier == "existing-install-removed",
+          removalDone.phase == "existing_removal",
+          SHA256Digest(rawValue: removalDone.evidenceDigest) != nil
+        else { return nil }
+        cursor = 2
+      } else {
+        guard trailing.count == 7 else { return nil }
+        cursor = 0
+      }
+
+      guard case .event(let apfsStart) = trailing[cursor].message,
+        apfsStart.planDigest == plan.planDigest,
+        apfsStart.name == "apfs_preparation_started",
+        case .checkpoint(let apfsDone) = trailing[cursor + 1].message,
+        apfsDone.planDigest == plan.planDigest,
+        apfsDone.identifier == "apfs-target-prepared",
+        apfsDone.phase == "apfs_preparation",
+        let targetEvidence = SHA256Digest(rawValue: apfsDone.evidenceDigest),
+        case .event(let stubStart) = trailing[cursor + 2].message,
+        stubStart.planDigest == plan.planDigest,
+        stubStart.name == "stub_and_esp_started",
+        case .checkpoint(let stubDone) = trailing[cursor + 3].message,
+        stubDone.planDigest == plan.planDigest,
+        stubDone.identifier == "stub-and-esp-installed",
+        stubDone.phase == "stub_and_esp",
+        let installedEvidence = SHA256Digest(rawValue: stubDone.evidenceDigest),
+        case .event(let handoffStart) = trailing[cursor + 4].message,
+        handoffStart.planDigest == plan.planDigest,
+        handoffStart.name == "recovery_handoff_started",
+        case .checkpoint(let handoffDone) = trailing[cursor + 5].message,
+        handoffDone.planDigest == plan.planDigest,
+        handoffDone.identifier == "recovery-handoff-prepared",
+        handoffDone.phase == "awaiting_recovery",
+        let handoffEvidence = SHA256Digest(rawValue: handoffDone.evidenceDigest),
+        case .completion(let completion) = trailing[cursor + 6].message,
+        completion.planDigest == plan.planDigest,
+        completion.outcome == "awaiting_recovery"
+      else { return nil }
+
+      let planDigest = plan.planDigest
+      let planOffset = plan.offsetBytes
+      let planLength = plan.lengthBytes
+
+      // Verify `apfs-target-prepared.evidence`.
+      guard SHA256Digest(hashing: target) == targetEvidence,
+        let targetObject = try? JSONSerialization.jsonObject(with: target) as? [String: Any],
+        Set(targetObject.keys)
+          == ["plan_digest", "partition_identifier", "offset_bytes", "size_bytes", "uuid"],
+        targetObject["plan_digest"] as? String == planDigest,
+        let targetPartID = targetObject["partition_identifier"] as? String,
+        isPartitionIdentifier(targetPartID),
+        let rawStubUUID = targetObject["uuid"] as? String,
+        let parsedStubUUID = UUID(uuidString: rawStubUUID),
+        let stubOffset = exactNonNegativeUInt64(targetObject["offset_bytes"]),
+        stubOffset == planOffset,
+        let stubSize = exactNonNegativeUInt64(targetObject["size_bytes"]),
+        stubSize > 0, stubSize <= planLength
+      else { return nil }
+      let stubUUID = parsedStubUUID.uuidString
+
+      // Verify `recovery-handoff-prepared.evidence`.
+      guard SHA256Digest(hashing: handoff) == handoffEvidence,
+        let handoffObject = try? JSONSerialization.jsonObject(with: handoff) as? [String: Any],
+        Set(handoffObject.keys) == ["plan_digest", "outcome"],
+        handoffObject["plan_digest"] as? String == planDigest,
+        handoffObject["outcome"] as? String == "awaiting_recovery"
+      else { return nil }
+
+      // Verify `stub-and-esp-installed.evidence` keys and semantic contract
+      // (matching `omarchy_asahi.py` and `NativeStage1LiveAdapters.swift`).
+      let expectedInstalledKeys: Set<String> = [
+        "plan_digest", "apfs_vgid", "system_volume", "efi_partition",
+        "startup_volume_icon", "populated_partitions",
+      ]
+      let expectedPopulatedKeys: Set<String> = [
+        "name", "partition_identifier", "partition_uuid", "partition_size_bytes",
+        "population", "installed_bytes", "verification", "content_sha256",
+      ]
+      let expectedIconKeys: Set<String> = [
+        "member", "installed_bytes", "verification", "content_sha256",
+      ]
+      guard SHA256Digest(hashing: installed) == installedEvidence,
+        let installedObject = try? JSONSerialization.jsonObject(with: installed) as? [String: Any],
+        Set(installedObject.keys) == expectedInstalledKeys,
+        installedObject["plan_digest"] as? String == planDigest,
+        let rawVGID = installedObject["apfs_vgid"] as? String,
+        let parsedVGID = UUID(uuidString: rawVGID),
+        let systemVolume = installedObject["system_volume"] as? String,
+        isPartitionIdentifier(systemVolume),
+        let rawEFI = installedObject["efi_partition"] as? String,
+        let parsedEFI = UUID(uuidString: rawEFI),
+        rawEFI == parsedEFI.uuidString.lowercased(),
+        let iconObject = installedObject["startup_volume_icon"] as? [String: Any],
+        Set(iconObject.keys) == expectedIconKeys,
+        iconObject["member"] as? String == NativeFullOSPackageMetadata.expectedIcon,
+        let iconBytes = exactNonNegativeUInt64(iconObject["installed_bytes"]),
+        iconBytes > 0,
+        iconObject["verification"] as? String == StartupVolumeIconEvidence.expectedVerification,
+        let iconDigest = iconObject["content_sha256"] as? String,
+        SHA256Digest(hexadecimal: iconDigest) != nil,
+        let rawPopulated = installedObject["populated_partitions"] as? [[String: Any]],
+        rawPopulated.count == 3,
+        rawPopulated.map({ $0["name"] as? String }) == ["EFI", "Boot", "Root"],
+        rawPopulated.map({ $0["population"] as? String }) == ["esp", "boot.img", "root.img"]
+      else { return nil }
+      let apfsVGID = parsedVGID.uuidString
+      let efiPartitionUUID = parsedEFI.uuidString
+
+      var populated = [(uuid: String, size: UInt64)]()
+      populated.reserveCapacity(3)
+      for (idx, item) in rawPopulated.enumerated() {
+        guard Set(item.keys) == expectedPopulatedKeys,
+          let partID = item["partition_identifier"] as? String,
+          isPartitionIdentifier(partID),
+          let rawUUID = item["partition_uuid"] as? String,
+          let parsedUUID = UUID(uuidString: rawUUID),
+          rawUUID == parsedUUID.uuidString.lowercased(),
+          let size = exactNonNegativeUInt64(item["partition_size_bytes"]),
+          let installedBytes = exactNonNegativeUInt64(item["installed_bytes"]),
+          size > 0, installedBytes > 0, installedBytes <= size,
+          let verification = item["verification"] as? String,
+          let contentDigest = item["content_sha256"] as? String,
+          SHA256Digest(hexadecimal: contentDigest) != nil,
+          !populated.contains(where: { $0.uuid == parsedUUID.uuidString })
+        else { return nil }
+        switch idx {
+        case 0:
+          guard verification == PopulatedPartitionEvidence.copiedTreeVerification else {
+            return nil
+          }
+        case 1:
+          guard verification == NativeRawPartitionWriter.rawPrefixReadbackVerification else {
+            return nil
+          }
+        case 2:
+          guard
+            verification == NativeRawPartitionWriter.rawPrefixReadbackVerification
+              || verification == NativeRawPartitionWriter.writeFlushedVerification
+          else { return nil }
+        default:
+          return nil
+        }
+        populated.append((parsedUUID.uuidString, size))
+      }
+      guard populated[0].uuid == efiPartitionUUID else { return nil }
+
+      // Verify `.partitions.receipt` and cross-bind against both checkpoints.
+      guard let receiptObject = try? JSONSerialization.jsonObject(with: receipt) as? [String: Any],
+        Set(receiptObject.keys) == ["plan_digest", "partitions"],
+        receiptObject["plan_digest"] as? String == planDigest,
+        let entries = receiptObject["partitions"] as? [[String: Any]],
+        entries.count == 4
+      else { return nil }
+      var recorded = [RemovalRecordedPartition]()
+      recorded.reserveCapacity(4)
+      for entry in entries {
+        guard Set(entry.keys) == ["uuid", "offset_bytes", "size_bytes"],
+          let raw = entry["uuid"] as? String,
+          let id = UUID(uuidString: raw),
+          let start = exactNonNegativeUInt64(entry["offset_bytes"]),
+          let length = exactNonNegativeUInt64(entry["size_bytes"]),
+          length > 0,
+          start >= planOffset,
+          !start.addingReportingOverflow(length).overflow,
+          start + length <= planOffset + planLength,
+          !recorded.contains(where: { $0.uuid == id.uuidString })
+        else { return nil }
+        if let previous = recorded.last {
+          guard previous.offset + previous.size <= start else { return nil }
+        }
+        recorded.append(
+          RemovalRecordedPartition(uuid: id.uuidString, offset: start, size: length))
+      }
+      guard
+        recorded[0] == RemovalRecordedPartition(uuid: stubUUID, offset: stubOffset, size: stubSize)
+      else { return nil }
+      for idx in 0..<3 {
+        guard recorded[idx + 1].uuid == populated[idx].uuid,
+          recorded[idx + 1].size == populated[idx].size
+        else { return nil }
+      }
+
+      return RemovalCompletedInstallReceipt(
+        journal: SHA256Digest(hashing: transcript),
+        targetEvidence: targetEvidence,
+        installedEvidence: installedEvidence,
+        handoffEvidence: handoffEvidence,
+        receipt: SHA256Digest(hashing: receipt),
+        stubUUID: stubUUID,
+        stubOffset: stubOffset,
+        stubSize: stubSize,
+        planOffset: planOffset,
+        planLength: planLength,
+        engineVersion: plan.engineVersion,
+        apfsVGID: apfsVGID,
+        efiPartitionUUID: efiPartitionUUID,
+        partitions: recorded
+      )
+    }
+
+    private static func exactNonNegativeUInt64(_ value: Any?) -> UInt64? {
+      guard let number = value as? NSNumber,
+        CFGetTypeID(number as CFTypeRef) != CFBooleanGetTypeID(),
+        !CFNumberIsFloatType(number),
+        number.compare(NSNumber(value: 0)) != .orderedAscending
+      else { return nil }
+      return UInt64(exactly: number)
+    }
+
+    private static func isPartitionIdentifier(_ value: String) -> Bool {
+      value.range(of: #"^disk[0-9]+s[0-9]+(s[0-9]+)?$"#, options: .regularExpression) != nil
     }
   }
 
@@ -754,6 +1046,14 @@
     let stubEFIPartitions: [String]?
     /// Optional so removal records saved before it existed still decode.
     let interruptedInstalls: [RemovalInterruptedInstall]?
+    /// Optional so removal records saved before it existed still decode.
+    let completedInstallReceipts: [RemovalCompletedInstallReceipt]?
+    /// True (and omitted/nil otherwise) only when `asahi/installer.log` is valid
+    /// UTF-8 with zero `New partition:` lines, is not a native Swift Stage 1 log,
+    /// and contains the exact four complete, ordered `DiskUtil.addPartition(...)`
+    /// lines from the affected #317..#357 Python wrapper. Optional so older
+    /// records decode.
+    let installerLogShowsAffectedPartitionWrapper: Bool?
     /// Digest of a parsed `omarchy/install.conf` on the bound ESP; optional so
     /// removal records saved before it existed still decode.
     let espInstallConfDigest: SHA256Digest?
@@ -771,6 +1071,8 @@
           Self.createdPartitions(log: $0).map { .partitions($0) } ?? .unreadable
         }
         ?? .missing
+      let affectedLog = files.installerLog.map(Self.isAffectedOmittedPartitionLog) == true
+      installerLogShowsAffectedPartitionWrapper = affectedLog ? true : nil
       stubHasLibrary = files.stubHasLibrary
       stubBootObject = files.stubBootObject.map(SHA256Digest.init(hashing:))
       stubHasM1n1 = files.stubBootObject.map(Self.isOmarchyStage1(bootObject:)) ?? false
@@ -780,6 +1082,13 @@
         $0.journal.rawValue < $1.journal.rawValue
       }
       interruptedInstalls = interrupted.isEmpty ? nil : interrupted
+      let completed = files.completedInstallReceipts.sorted {
+        if $0.journal.rawValue != $1.journal.rawValue {
+          return $0.journal.rawValue < $1.journal.rawValue
+        }
+        return $0.stubUUID < $1.stubUUID
+      }
+      completedInstallReceipts = completed.isEmpty ? nil : completed
       if let confData = files.espOmarchyInstallConf, (try? InstallConf.parse(confData)) != nil {
         espInstallConfDigest = SHA256Digest(hashing: confData)
       } else {
@@ -885,6 +1194,51 @@
       stoppedInstallProof(for: installation) == .some(nil)
     }
 
+    /// Whether an affected #317..#357 install whose EFI log omitted its partition
+    /// entries was confirmed by the helper's verified completed install journal
+    /// and partition receipt (for the removal sheet's wording). Strictly disjoint
+    /// from `provenByStoppedInstall` and requires every ESP and startup-container
+    /// check to pass independently.
+    func provenByCompletedInstallReceipt(_ installation: RemovalInstallation) -> Bool {
+      !provenByStoppedInstall(installation)
+        && espBootObject != nil
+        && stubInfo != nil
+        && stubVolumeGroup == installation.system.group
+        && startupContainerProblem(for: installation) == nil
+        && completedInstallReceiptProof(for: installation) == .some(nil)
+    }
+
+    /// nil when no completed-install receipt applies and the EFI log decides;
+    /// .some(nil) when `asahi/installer.log` matches the affected #317..#357
+    /// Python wrapper signature and a unique, verified helper journal + receipt
+    /// matches every partition and volume-group identity on disk;
+    /// .some(reason) when a receipt matches this startup container but disagrees
+    /// with the disk.
+    private func completedInstallReceiptProof(for installation: RemovalInstallation) -> String?? {
+      guard installerRecord == .partitions([]),
+        installerLogShowsAffectedPartitionWrapper == true
+      else { return nil }
+      let matches = (completedInstallReceipts ?? []).filter {
+        $0.stubUUID == UUID(uuidString: installation.stub.uuid)?.uuidString
+      }
+      guard matches.count == 1, let record = matches.first else { return nil }
+      let mismatch =
+        "the installer’s verified record of this installation doesn’t match the disk"
+      let found = installation.members.map {
+        RemovalRecordedPartition(
+          uuid: UUID(uuidString: $0.uuid)?.uuidString ?? $0.uuid, offset: $0.offset,
+          size: $0.size)
+      }
+      guard let rawGroup = installation.system.group,
+        let group = UUID(uuidString: rawGroup)?.uuidString,
+        group == record.apfsVGID,
+        let esp = UUID(uuidString: installation.esp.uuid)?.uuidString,
+        esp == record.efiPartitionUUID,
+        found == record.partitions
+      else { return .some(mismatch) }
+      return .some(nil)
+    }
+
     /// nil when no journal applies and the ESP records decide; .some(nil) when
     /// the journal proves the installation; .some(reason) when it applies but
     /// doesn't match the disk.
@@ -943,6 +1297,9 @@
         return
           "the installer record on its EFI partition (asahi/installer.log) has entries that couldn’t be read"
       case .partitions(let created):
+        if created.isEmpty, let proof = completedInstallReceiptProof(for: installation) {
+          return proof
+        }
         let found = installation.members.map {
           RemovalCreatedPartition(uuid: $0.uuid, type: $0.type)
         }
@@ -996,8 +1353,11 @@
 
     /// asahi-installer logs `New partition: Partition(name=..., type=..., uuid=...)`
     /// for every partition it adds, and copies the log to the ESP's asahi/.
-    /// Any record that doesn't parse, or a repeated UUID, makes the whole log unreadable.
+    /// Any invalid UTF-8, truncated/malformed `New partition:` record, or repeated
+    /// UUID makes the whole log unreadable.
     static func createdPartitions(log: Data) -> [RemovalCreatedPartition]? {
+      guard let text = String(data: log, encoding: .utf8) else { return nil }
+      let shortMarker = "New partition:"
       let marker = "New partition: Partition("
       guard
         let pattern = try? NSRegularExpression(
@@ -1006,8 +1366,9 @@
         )
       else { return nil }
       var created = [RemovalCreatedPartition]()
-      for line in String(decoding: log, as: UTF8.self).split(whereSeparator: \.isNewline) {
-        guard let range = line.range(of: marker) else { continue }
+      for line in text.split(whereSeparator: \.isNewline) {
+        guard line.contains(shortMarker) else { continue }
+        guard let range = line.range(of: marker) else { return nil }
         let rest = String(line[range.upperBound...])
         let whole = NSRange(rest.startIndex..., in: rest)
         guard let match = pattern.firstMatch(in: rest, range: whole),
@@ -1020,6 +1381,43 @@
         created.append(entry)
       }
       return created
+    }
+
+    /// True only when `asahi/installer.log` is valid UTF-8 with zero `New partition:`
+    /// lines, is not a native Swift Stage 1 log, and contains the exact four
+    /// complete, ordered `DiskUtil.addPartition(...)` calls logged by the affected
+    /// #317..#357 Python retry wrapper (`omarchy_asahi.py` + `osinstall.py`):
+    /// `(apfs, Omarchy)`, `(%EFI%, %noformat%)`, `(%Linux%, %noformat%)`,
+    /// `(%Linux%, %noformat%)`. Any truncated or malformed `DiskUtil.addPartition(`
+    /// line fails closed.
+    static func isAffectedOmittedPartitionLog(_ log: Data) -> Bool {
+      guard let text = String(data: log, encoding: .utf8),
+        createdPartitions(log: log) == [],
+        !text.contains("Omarchy native Swift Stage 1 installation log")
+      else { return false }
+      let marker = "DiskUtil.addPartition("
+      guard
+        let pattern = try? NSRegularExpression(
+          pattern:
+            #"^[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} root +INFO +DiskUtil\.addPartition\(disk[0-9]+s[0-9]+, ([^,\r\n]+), ([^,\r\n]+), ([1-9][0-9]*)\)$"#
+        )
+      else { return false }
+      var calls = [(fs: String, label: String)]()
+      for rawLine in text.split(whereSeparator: \.isNewline) {
+        let line = String(rawLine)
+        guard line.contains(marker) else { continue }
+        let range = NSRange(line.startIndex..., in: line)
+        guard let match = pattern.firstMatch(in: line, range: range),
+          let fsRange = Range(match.range(at: 1), in: line),
+          let labelRange = Range(match.range(at: 2), in: line)
+        else { return false }
+        calls.append((String(line[fsRange]), String(line[labelRange])))
+      }
+      return calls.count == 4
+        && calls[0].fs == "apfs" && calls[0].label == "Omarchy"
+        && calls[1].fs == "%EFI%" && calls[1].label == "%noformat%"
+        && calls[2].fs == "%Linux%" && calls[2].label == "%noformat%"
+        && calls[3].fs == "%Linux%" && calls[3].label == "%noformat%"
     }
 
     /// Whether a startup container's boot object is one an Omarchy install
