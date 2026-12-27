@@ -237,6 +237,44 @@
     static func isUngroupedUpdate(roles: [String], volumeGroupUUID: String?) -> Bool {
       isUpdateOnly(roles) && isUngrouped(volumeGroupUUID)
     }
+
+    /// Matched volumes of a bare stub container: one unroled, ungrouped volume
+    /// matching `expectedName`, plus at most one ungrouped `Update` volume.
+    struct BareStubMatch<Volume> {
+      let primary: Volume
+      let update: Volume?
+    }
+
+    static func matchBareStub<Volume>(
+      in volumes: [Volume],
+      expectedName: String,
+      name: (Volume) -> String,
+      roles: (Volume) -> [String],
+      volumeGroupUUID: (Volume) -> String?
+    ) -> BareStubMatch<Volume>? {
+      var primary: Volume?
+      var update: Volume?
+      for volume in volumes {
+        let normalized = normalizedRoles(roles(volume))
+        if normalized.isEmpty {
+          guard isUngrouped(volumeGroupUUID(volume)), primary == nil else {
+            return nil
+          }
+          primary = volume
+        } else if normalized == ["Update"] {
+          guard isUngrouped(volumeGroupUUID(volume)), update == nil else {
+            return nil
+          }
+          update = volume
+        } else {
+          return nil
+        }
+      }
+      guard let primary, name(primary) == expectedName else {
+        return nil
+      }
+      return BareStubMatch(primary: primary, update: update)
+    }
   }
 
   /// Result of validating and classifying APFS volumes by critical role,

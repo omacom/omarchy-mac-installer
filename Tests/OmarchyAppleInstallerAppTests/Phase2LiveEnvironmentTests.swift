@@ -1044,6 +1044,50 @@
       XCTAssertTrue(
         singleBareDisplay.blockingReason?.contains("Choose Installation → Remove Omarchy") == true
       )
+
+      // 7. Bare stub with a single ungrouped Update volume (macOS 27.2) blocks
+      //    Welcome as an unfinished bare stub and directs to Disk Utility rather
+      //    than treating the leftover container as clean or promising Remove yet.
+      let bareWithUpdateContainer = StorageAPFSContainer(
+        containerReference: "disk4",
+        containerUUID: "44444444-4444-4444-8444-444444444444",
+        physicalStoreIdentifier: "disk0s3",
+        physicalStoreUUID: halfStub.uuid,
+        capacityCeilingBytes: halfStub.sizeBytes,
+        capacityFreeBytes: halfStub.sizeBytes - 10_000_000,
+        volumes: [
+          StorageAPFSVolume(
+            identifier: "disk4s1",
+            uuid: "99999999-9999-4999-8999-999999999999",
+            name: "Omarchy",
+            roles: []
+          ),
+          StorageAPFSVolume(
+            identifier: "disk4s2",
+            uuid: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+            name: "Update",
+            roles: ["Update"]
+          ),
+        ]
+      )
+      let bareWithUpdateTopology = makeTestTopology(
+        middle: [halfStub],
+        extraContainers: [bareWithUpdateContainer]
+      )
+      XCTAssertFalse(bareWithUpdateTopology.removalCanAcceptIncompleteLayout)
+      let bareWithUpdateDisplay = LiveInstallerEnvironment.display(
+        host: eligibleHost,
+        topology: bareWithUpdateTopology,
+        recognition: nil,
+        engine: nil,
+        engineFailure: nil,
+        unsupportedModel: nil
+      )
+      XCTAssertTrue(bareWithUpdateDisplay.blockingReason?.contains("Disk Utility") == true)
+      XCTAssertFalse(
+        bareWithUpdateDisplay.blockingReason?.contains("Choose Installation → Remove Omarchy")
+          == true
+      )
     }
 
     // MARK: - B5: LiveInstallerEnvironment Execution Authorization Wiring

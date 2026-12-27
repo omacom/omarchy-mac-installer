@@ -680,18 +680,17 @@
       guard partition.contentType == "Apple_APFS",
         Self.stubSizeRanges.contains(where: { $0.contains(partition.sizeBytes) }),
         let container = container(forPhysicalStore: partition.identifier),
-        container.volumes.count == 1
+        let match = APFSBareStubVolumeRule.matchBareStub(
+          in: container.volumes,
+          expectedName: expectedLabel,
+          name: \.name,
+          roles: \.roles,
+          volumeGroupUUID: \.volumeGroupUUID
+        )
       else {
         return nil
       }
-      let volume = container.volumes[0]
-      guard volume.roles.isEmpty,
-        volume.volumeGroupUUID == nil,
-        volume.name == expectedLabel
-      else {
-        return nil
-      }
-      return volume.name
+      return match.primary.name
     }
   }
 
