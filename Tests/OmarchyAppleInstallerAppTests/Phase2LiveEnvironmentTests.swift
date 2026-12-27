@@ -1088,6 +1088,147 @@
         bareWithUpdateDisplay.blockingReason?.contains("Choose Installation → Remove Omarchy")
           == true
       )
+
+      // 8. A complete 4-partition Omarchy install next to a foreign partition is
+      //    refused by RemovalLayout.recognize -> Welcome must block with Disk
+      //    Utility guidance (and leave existingInstalls empty) instead of sending
+      //    the user to Remove Omarchy only for Remove to refuse.
+      let completeStub = StoragePartition(
+        identifier: "disk0s3",
+        uuid: "33333333-3333-4333-8333-333333333333",
+        contentType: "Apple_APFS",
+        offsetBytes: 700_000_000_000,
+        sizeBytes: FirmwareCatalog.defaultStubSizeBytes
+      )
+      let completeESP = StoragePartition(
+        identifier: "disk0s4",
+        uuid: "44444444-4444-4444-8444-444444444444",
+        contentType: "EFI",
+        offsetBytes: completeStub.offsetBytes + completeStub.sizeBytes,
+        sizeBytes: 524_288_000,
+        volumeName: "EFI - OMARC"
+      )
+      let completeBoot = StoragePartition(
+        identifier: "disk0s5",
+        uuid: "55555555-5555-4555-8555-555555555555",
+        contentType: "Linux Filesystem",
+        offsetBytes: completeESP.offsetBytes + completeESP.sizeBytes,
+        sizeBytes: 2_147_483_648
+      )
+      let completeRoot = StoragePartition(
+        identifier: "disk0s6",
+        uuid: "66666666-6666-4666-8666-666666666666",
+        contentType: "Linux Filesystem",
+        offsetBytes: completeBoot.offsetBytes + completeBoot.sizeBytes,
+        sizeBytes: 120_000_000_000
+      )
+      let foreignTrailing = StoragePartition(
+        identifier: "disk0s7",
+        uuid: "77777777-7777-4777-8777-777777777777",
+        contentType: "Linux Filesystem",
+        offsetBytes: completeRoot.offsetBytes + completeRoot.sizeBytes,
+        sizeBytes: 10_000_000_000
+      )
+      let completeVG = "88888888-8888-4888-8888-888888888888"
+      let completeStubContainer = StorageAPFSContainer(
+        containerReference: "disk4",
+        containerUUID: "99999999-9999-4999-8999-999999999999",
+        physicalStoreIdentifier: "disk0s3",
+        physicalStoreUUID: completeStub.uuid,
+        capacityCeilingBytes: completeStub.sizeBytes,
+        capacityFreeBytes: 1_500_000_000,
+        volumes: [
+          StorageAPFSVolume(
+            identifier: "disk4s1",
+            uuid: "AAAAAAAA-1111-4111-8111-AAAAAAAAAAAA",
+            name: "Omarchy",
+            roles: ["System"],
+            volumeGroupUUID: completeVG
+          ),
+          StorageAPFSVolume(
+            identifier: "disk4s2",
+            uuid: "AAAAAAAA-2222-4222-8222-AAAAAAAAAAAA",
+            name: "Omarchy - Data",
+            roles: ["Data"],
+            volumeGroupUUID: completeVG
+          ),
+          StorageAPFSVolume(
+            identifier: "disk4s3",
+            uuid: "AAAAAAAA-3333-4333-8333-AAAAAAAAAAAA",
+            name: "Preboot",
+            roles: ["Preboot"]
+          ),
+          StorageAPFSVolume(
+            identifier: "disk4s4",
+            uuid: "AAAAAAAA-4444-4444-8444-AAAAAAAAAAAA",
+            name: "Recovery",
+            roles: ["Recovery"]
+          ),
+        ],
+        osInstallations: [
+          StorageAPFSOSInstallation(
+            volumeGroupUUID: completeVG,
+            label: "Omarchy",
+            isStub: true,
+            version: "13.5",
+            systemVolumeIdentifier: "disk4s1",
+            dataVolumeIdentifier: "disk4s2",
+            inspectionState: .verifiedMounted
+          )
+        ]
+      )
+      // Alone: RemovalLayout accepts -> existingInstalls populated and removable.
+      let completeAloneTopology = makeTestTopology(
+        middle: [completeStub, completeESP, completeBoot, completeRoot],
+        extraContainers: [completeStubContainer]
+      )
+      XCTAssertTrue(completeAloneTopology.removalCanAcceptIncompleteLayout)
+      let completeAloneDisplay = LiveInstallerEnvironment.display(
+        host: eligibleHost,
+        topology: completeAloneTopology,
+        recognition: nil,
+        engine: nil,
+        engineFailure: nil,
+        unsupportedModel: nil
+      )
+      XCTAssertEqual(completeAloneDisplay.existingInstalls.map(\.sourceIdentifier), ["disk0s3"])
+      XCTAssertTrue(completeAloneDisplay.existingInstallRemovable)
+      XCTAssertNil(completeAloneDisplay.blockingReason)
+      let removableGuidance = PlainLanguage.existingInstallRemovalGuidance(
+        removable: completeAloneDisplay.existingInstallRemovable
+      )
+      XCTAssertTrue(removableGuidance.contains("Installation → Remove Omarchy"))
+
+      // Beside a foreign partition: RemovalLayout refuses -> keep existingInstalls
+      // populated so InstallerSession still enters .existingInstallRefused and
+      // loads any pending Recovery handoff, while existingInstallRemovable == false
+      // switches the panel copy to Disk Utility without promising Remove or blaming
+      // "other partitions" (since multiple installs can also be non-removable).
+      let completeWithForeignTopology = makeTestTopology(
+        middle: [completeStub, completeESP, completeBoot, completeRoot, foreignTrailing],
+        extraContainers: [completeStubContainer]
+      )
+      XCTAssertFalse(completeWithForeignTopology.removalCanAcceptIncompleteLayout)
+      let completeWithForeignDisplay = LiveInstallerEnvironment.display(
+        host: eligibleHost,
+        topology: completeWithForeignTopology,
+        recognition: nil,
+        engine: nil,
+        engineFailure: nil,
+        unsupportedModel: nil
+      )
+      XCTAssertEqual(
+        completeWithForeignDisplay.existingInstalls.map(\.sourceIdentifier),
+        ["disk0s3"]
+      )
+      XCTAssertFalse(completeWithForeignDisplay.existingInstallRemovable)
+      XCTAssertNil(completeWithForeignDisplay.blockingReason)
+      let nonRemovableGuidance = PlainLanguage.existingInstallRemovalGuidance(
+        removable: completeWithForeignDisplay.existingInstallRemovable
+      )
+      XCTAssertTrue(nonRemovableGuidance.contains("Disk Utility"))
+      XCTAssertFalse(nonRemovableGuidance.contains("Installation → Remove Omarchy"))
+      XCTAssertFalse(nonRemovableGuidance.contains("other partitions"))
     }
 
     // MARK: - B5: LiveInstallerEnvironment Execution Authorization Wiring

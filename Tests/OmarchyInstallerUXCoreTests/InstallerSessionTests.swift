@@ -1980,6 +1980,38 @@
       XCTAssertFalse(session.canStartInstallation)
     }
 
+    func testUnremovableExistingInstallStillLoadsPendingRecoveryHandoff() async {
+      let environment = MockInstallerEnvironment()
+      let install = ExistingInstallDisplay(
+        sourceIdentifier: "disk0s3",
+        sizeDescription: "128 GB"
+      )
+      environment.host = HostDisplay(
+        chipAndSpace: MockInstallerEnvironment.supportedHost.chipAndSpace,
+        supported: true,
+        existingInstalls: [install],
+        existingInstallRemovable: false
+      )
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy",
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444"
+      )
+      environment.accountReply = RecoveryAccountReply(ticket: "bound-ticket", target: target)
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+
+      guard case .existingInstallRefused(let host) = session.phase else {
+        return XCTFail("Expected existingInstallRefused, got \(session.phase)")
+      }
+      XCTAssertEqual(host.existingInstalls, [install])
+      XCTAssertFalse(host.existingInstallRemovable)
+      XCTAssertEqual(session.recoveryAccount?.ticket, "bound-ticket")
+      XCTAssertEqual(session.recoveryAccount?.target, target)
+    }
+
     func testAnExistingInstallFoundWhilePlanningIsRefusedToo() async {
       let environment = MockInstallerEnvironment()
       let install = ExistingInstallDisplay(

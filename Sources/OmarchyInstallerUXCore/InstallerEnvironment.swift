@@ -20,6 +20,10 @@
     /// download, from the bundled validation engine's inventory; the session
     /// refuses to go further when this is not empty.
     public let existingInstalls: [ExistingInstallDisplay]
+    /// Whether `RemovalLayout.recognize` accepts the current partition layout
+    /// for automatic `Installation → Remove Omarchy`. Defaults to `true` when
+    /// no topology was evaluated (for example in previews).
+    public let existingInstallRemovable: Bool
     /// Why the bundled engine's inventory cannot hold Omarchy. Known before
     /// any download; the session stops here instead of fetching a release
     /// that could not be installed.
@@ -46,6 +50,7 @@
       supported: Bool,
       blockingReason: String? = nil,
       existingInstalls: [ExistingInstallDisplay] = [],
+      existingInstallRemovable: Bool = true,
       spaceShortfall: InstallerAllocationRecommendationError? = nil,
       unsupportedModel: UnsupportedModelDisplay? = nil,
       activeWork: ActiveWorkDisplay? = nil,
@@ -60,6 +65,7 @@
       self.powerButtonGuide = powerButtonGuide
       self.blockingReason = blockingReason
       self.existingInstalls = existingInstalls
+      self.existingInstallRemovable = existingInstallRemovable
       self.spaceShortfall = spaceShortfall
       self.unsupportedModel = unsupportedModel
       self.activeWork = activeWork

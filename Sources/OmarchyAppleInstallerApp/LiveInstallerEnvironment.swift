@@ -973,12 +973,13 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     let effectiveRecognition = recognition ?? topology?.recognizeForInstall()
+    let removalCanAccept = topology?.removalCanAcceptIncompleteLayout
     let existing = Self.existingInstalls(in: engine, recognition: effectiveRecognition)
     let incompleteReason =
       existing.isEmpty
       ? Self.incompleteInstallBlockingReason(
         for: effectiveRecognition,
-        removalCanAcceptLayout: topology?.removalCanAcceptIncompleteLayout
+        removalCanAcceptLayout: removalCanAccept
       )
       : nil
     let space =
@@ -1007,6 +1008,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         engineFailure: incompleteReason ?? engineFailure ?? metricsBlockingReason
       ),
       existingInstalls: existing,
+      existingInstallRemovable: removalCanAccept ?? true,
       spaceShortfall: space?.shortfall,
       unsupportedModel: unsupportedModel,
       powerButtonGuide: MacPowerButtonGuide(
