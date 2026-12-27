@@ -941,7 +941,8 @@
       )
       func makeTestTopology(
         middle: [StoragePartition],
-        extraContainers: [StorageAPFSContainer]
+        extraContainers: [StorageAPFSContainer],
+        recovery: StoragePartition = recoveryPart
       ) -> StorageTopology {
         StorageTopology(
           diskIdentifier: "disk0",
@@ -958,7 +959,7 @@
           macOSContainerFreeBytes: 300 * Self.gib,
           macOSPhysicalStoreSizeBytes: macOSPart.sizeBytes,
           macOSResizeLimits: APFSResizeLimits(minimumPreferredSizeBytes: 200 * Self.gib),
-          partitions: [isc, macOSPart] + middle + [recoveryPart],
+          partitions: [isc, macOSPart] + middle + [recovery],
           containers: [macOSContainer] + extraContainers
         )
       }
@@ -1097,37 +1098,51 @@
         identifier: "disk0s3",
         uuid: "33333333-3333-4333-8333-333333333333",
         contentType: "Apple_APFS",
-        offsetBytes: 700_000_000_000,
+        offsetBytes: macOSPart.endBytes,
         sizeBytes: FirmwareCatalog.defaultStubSizeBytes
       )
       let completeESP = StoragePartition(
         identifier: "disk0s4",
         uuid: "44444444-4444-4444-8444-444444444444",
         contentType: "EFI",
-        offsetBytes: completeStub.offsetBytes + completeStub.sizeBytes,
+        offsetBytes: completeStub.endBytes,
         sizeBytes: 524_288_000,
         volumeName: "EFI - OMARC"
       )
       let completeBoot = StoragePartition(
         identifier: "disk0s5",
-        uuid: "55555555-5555-4555-8555-555555555555",
+        uuid: "55551111-5555-4555-8555-555555555555",
         contentType: "Linux Filesystem",
-        offsetBytes: completeESP.offsetBytes + completeESP.sizeBytes,
+        offsetBytes: completeESP.endBytes,
         sizeBytes: 2_147_483_648
       )
       let completeRoot = StoragePartition(
         identifier: "disk0s6",
-        uuid: "66666666-6666-4666-8666-666666666666",
+        uuid: "66661111-6666-4666-8666-666666666666",
         contentType: "Linux Filesystem",
-        offsetBytes: completeBoot.offsetBytes + completeBoot.sizeBytes,
+        offsetBytes: completeBoot.endBytes,
         sizeBytes: 120_000_000_000
       )
       let foreignTrailing = StoragePartition(
         identifier: "disk0s7",
-        uuid: "77777777-7777-4777-8777-777777777777",
+        uuid: "77771111-7777-4777-8777-777777777777",
         contentType: "Linux Filesystem",
-        offsetBytes: completeRoot.offsetBytes + completeRoot.sizeBytes,
+        offsetBytes: completeRoot.endBytes,
         sizeBytes: 10_000_000_000
+      )
+      let completeAloneRecovery = StoragePartition(
+        identifier: "disk0s7",
+        uuid: recoveryPart.uuid,
+        contentType: "Apple_APFS_Recovery",
+        offsetBytes: recoveryPart.offsetBytes,
+        sizeBytes: recoveryPart.sizeBytes
+      )
+      let completeWithForeignRecovery = StoragePartition(
+        identifier: "disk0s8",
+        uuid: recoveryPart.uuid,
+        contentType: "Apple_APFS_Recovery",
+        offsetBytes: recoveryPart.offsetBytes,
+        sizeBytes: recoveryPart.sizeBytes
       )
       let completeVG = "88888888-8888-4888-8888-888888888888"
       let completeStubContainer = StorageAPFSContainer(
@@ -1180,7 +1195,8 @@
       // Alone: RemovalLayout accepts -> existingInstalls populated and removable.
       let completeAloneTopology = makeTestTopology(
         middle: [completeStub, completeESP, completeBoot, completeRoot],
-        extraContainers: [completeStubContainer]
+        extraContainers: [completeStubContainer],
+        recovery: completeAloneRecovery
       )
       XCTAssertTrue(completeAloneTopology.removalCanAcceptIncompleteLayout)
       let completeAloneDisplay = LiveInstallerEnvironment.display(
@@ -1206,7 +1222,8 @@
       // "other partitions" (since multiple installs can also be non-removable).
       let completeWithForeignTopology = makeTestTopology(
         middle: [completeStub, completeESP, completeBoot, completeRoot, foreignTrailing],
-        extraContainers: [completeStubContainer]
+        extraContainers: [completeStubContainer],
+        recovery: completeWithForeignRecovery
       )
       XCTAssertFalse(completeWithForeignTopology.removalCanAcceptIncompleteLayout)
       let completeWithForeignDisplay = LiveInstallerEnvironment.display(
