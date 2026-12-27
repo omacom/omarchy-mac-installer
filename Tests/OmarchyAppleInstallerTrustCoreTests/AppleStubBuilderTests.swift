@@ -2245,6 +2245,208 @@
       XCTAssertEqual(cancelState.headAttempts, 1)
     }
 
+    func testAppleCDNRangeArchiveCancelsInFlightHTTPRequestAndRejectsPostCancel206() async throws {
+      let payload = Data(repeating: 0xCD, count: 65_536)
+      let zipBytes = try Self.makeZIPArchive([("ExclaveOS.dmg.aea", payload, false)])
+      let url = try XCTUnwrap(
+        URL(string: "https://updates.cdn-apple.com/2026WinterFCS/fullrestores/000-00001/Test.ipsw")
+      )
+      let config = URLSessionConfiguration.ephemeral
+      config.protocolClasses = [MockAppleCDNURLProtocol.self]
+      defer { MockAppleCDNURLProtocol.reset() }
+
+      final class CancelProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        let started = DispatchSemaphore(value: 0)
+        let stopped = DispatchSemaphore(value: 0)
+        var wasStopped = false
+        var cancelAction: (@Sendable () -> Void)?
+
+        func markStarted() { started.signal() }
+        func markStopped() {
+          lock.withLock { wasStopped = true }
+          stopped.signal()
+        }
+        func stoppedObserved() -> Bool { lock.withLock { wasStopped } }
+        func setCancel(_ fn: @escaping @Sendable () -> Void) { lock.withLock { cancelAction = fn } }
+        func triggerCancel() {
+          let fn = lock.withLock { cancelAction }
+          fn?()
+        }
+      }
+
+      // 1. Task cancellation while a URLSessionDataTask is in flight on an
+      //    already-open archive cancels the active task directly via
+      //    task.cancel() (not via init()'s session.invalidateAndCancel()) and
+      //    throws CancellationError promptly without waiting for URLSession's
+      //    request/resource timeout.
+      MockAppleCDNURLProtocol.install { request in
+        if request.httpMethod == "HEAD" {
+          return .http(
+            url: url,
+            statusCode: 200,
+            headers: ["Content-Length": String(zipBytes.count)],
+            body: Data()
+          )
+        }
+        guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+          let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+        else {
+          return .http(url: url, statusCode: 400, headers: [:], body: Data())
+        }
+        let slice = zipBytes.subdata(in: start..<(end + 1))
+        return .http(
+          url: url,
+          statusCode: 206,
+          headers: [
+            "Content-Range": "bytes \(start)-\(end)/\(zipBytes.count)",
+            "Content-Length": String(slice.count),
+          ],
+          body: slice
+        )
+      }
+      let openArchive = try AppleCDNRangeIPSWArchive(
+        url: url,
+        isOTA: false,
+        sessionConfiguration: config,
+        maxAttempts: 4
+      )
+      let hangProbe = CancelProbe()
+      MockAppleCDNURLProtocol.install { _ in
+        .hang(
+          onStart: { hangProbe.markStarted() },
+          onStop: { hangProbe.markStopped() }
+        )
+      }
+      let inFlightTask = Task.detached {
+        try openArchive.streamEntry(at: "ExclaveOS.dmg.aea", chunkSize: 65_536) { _ in }
+      }
+      XCTAssertEqual(
+        hangProbe.started.wait(timeout: .now() + .seconds(5)),
+        .success,
+        "In-flight range GET request should start"
+      )
+      inFlightTask.cancel()
+      do {
+        try await inFlightTask.value
+        XCTFail("Expected CancellationError when cancelled during in-flight HTTP request")
+      } catch is CancellationError {
+        // Expected
+      } catch {
+        XCTFail("Expected CancellationError, got \(error)")
+      }
+      // Keep `openArchive` (and its URLSession) alive across the stopLoading()
+      // assertion so only `task.cancel()` in performSingleSynchronousAttempt
+      // can satisfy it.
+      withExtendedLifetime(openArchive) {
+        XCTAssertEqual(
+          hangProbe.stopped.wait(timeout: .now() + .seconds(2)),
+          .success,
+          "Active URLSessionDataTask must be cancelled via task.cancel() -> stopLoading()"
+        )
+        XCTAssertTrue(hangProbe.stoppedObserved())
+      }
+
+      // 2. If the task is cancelled just as an HTTP 206 range response completes
+      //    cleanly, performSynchronousRequest must still throw CancellationError.
+      let raceProbe = CancelProbe()
+      let raceReady = DispatchSemaphore(value: 0)
+      let memberStart = 30 + "ExclaveOS.dmg.aea".utf8.count
+      let memberRange = "bytes=\(memberStart)-\(memberStart + payload.count - 1)"
+      MockAppleCDNURLProtocol.install { request in
+        if request.httpMethod == "HEAD" {
+          return .http(
+            url: url,
+            statusCode: 200,
+            headers: ["Content-Length": String(zipBytes.count)],
+            body: Data()
+          )
+        }
+        guard let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+          let (start, end) = MockAppleCDNURLProtocol.parseByteRange(rangeHeader)
+        else {
+          return .http(url: url, statusCode: 400, headers: [:], body: Data())
+        }
+        if rangeHeader == memberRange {
+          _ = raceReady.wait(timeout: .now() + .seconds(5))
+          raceProbe.triggerCancel()
+        }
+        let slice = zipBytes.subdata(in: start..<(end + 1))
+        return .http(
+          url: url,
+          statusCode: 206,
+          headers: [
+            "Content-Range": "bytes \(start)-\(end)/\(zipBytes.count)",
+            "Content-Length": String(slice.count),
+          ],
+          body: slice
+        )
+      }
+      let archive = try AppleCDNRangeIPSWArchive(
+        url: url,
+        isOTA: false,
+        sessionConfiguration: config,
+        maxAttempts: 4
+      )
+      let raceTask = Task.detached {
+        try archive.streamEntry(at: "ExclaveOS.dmg.aea", chunkSize: 65_536) { _ in }
+      }
+      raceProbe.setCancel { raceTask.cancel() }
+      raceReady.signal()
+      do {
+        try await raceTask.value
+        XCTFail("Expected CancellationError when HTTP 206 completes after task cancellation")
+      } catch is CancellationError {
+        // Expected
+      } catch {
+        XCTFail("Expected CancellationError, got \(error)")
+      }
+    }
+
+    func testBuildStubStopsBeforePhaseDAPFSMutationWhenCancelledDuringIPSWRead() async throws {
+      final class TaskCanceller: @unchecked Sendable {
+        private let lock = NSLock()
+        private var action: (@Sendable () -> Void)?
+        func set(_ fn: @escaping @Sendable () -> Void) { lock.withLock { action = fn } }
+        func cancel() {
+          let fn = lock.withLock { action }
+          fn?()
+        }
+      }
+
+      let canceller = TaskCanceller()
+      let ready = DispatchSemaphore(value: 0)
+      let fixture = try makeStubTestFixture(
+        host: m1ProHost,
+        onReadIPSWEntry: { path in
+          if path == "BuildManifest.plist" {
+            _ = ready.wait(timeout: .now() + .seconds(5))
+            canceller.cancel()
+          }
+        }
+      )
+      let builder = fixture.builder
+      let request = fixture.request
+      let buildTask = Task {
+        try await builder.buildStub(request)
+      }
+      canceller.set { buildTask.cancel() }
+      ready.signal()
+
+      do {
+        _ = try await buildTask.value
+        XCTFail("Expected CancellationError before Phase D APFS mutation")
+      } catch is CancellationError {
+        // Expected
+      } catch {
+        XCTFail("Expected CancellationError, got \(error)")
+      }
+      XCTAssertTrue(
+        fixture.diskRunner.recordedActions.isEmpty,
+        "Cancelled buildStub must not execute Phase D APFS mutations: \(fixture.diskRunner.recordedActions)"
+      )
+    }
+
     func testAppleCDNRangeArchiveNeverRetriesNonTransientHostCertCancel4xxSizeOrHashErrors() throws
     {
       let payload = Data(repeating: 0xAB, count: 65_536)
@@ -4186,7 +4388,8 @@
       extraTargetVolumes: [[String: Any]] = [],
       extraTargetVolumeInfo: [String: [String: Any]] = [:],
       extraTargetVolumeCryptoUsers: [String: [[String: Any]]] = [:],
-      injectPostPrepUpdateVolume: [String: Any]? = nil
+      injectPostPrepUpdateVolume: [String: Any]? = nil,
+      onReadIPSWEntry: (@Sendable (String) -> Void)? = nil
     ) throws -> StubTestFixture {
       let fm = FileManager.default
       let fixtureRoot = tempRoot.appendingPathComponent(
@@ -4293,7 +4496,8 @@
         plainBaseSystemDMG: plainDMG,
         isOTA: isOTA,
         omitBaseSystemMember: omitBaseSystemMember,
-        omitBootabilityTree: omitBootabilityTree
+        omitBootabilityTree: omitBootabilityTree,
+        onReadEntry: onReadIPSWEntry
       )
       let fetcher = MockStubIPSWFetcher(archive: archive)
       let decryptor = MockStubImageDecryptor(decryptedDMG: plainDMG)
@@ -4349,7 +4553,8 @@
       plainBaseSystemDMG: Data? = nil,
       isOTA: Bool = false,
       omitBaseSystemMember: Bool = false,
-      omitBootabilityTree: Bool = false
+      omitBootabilityTree: Bool = false,
+      onReadEntry: (@Sendable (String) -> Void)? = nil
     ) throws -> InMemoryStubIPSWArchive {
       let baseDMGPayload: Data
       if aeaEncryptedRecovery {
@@ -4496,7 +4701,8 @@
       return InMemoryStubIPSWArchive(
         isOTA: isOTA,
         files: files,
-        forbidReadEntryPaths: forbidReadPaths
+        forbidReadEntryPaths: forbidReadPaths,
+        onReadEntry: onReadEntry
       )
     }
 
@@ -4791,11 +4997,18 @@
     let isOTA: Bool
     let files: [String: Data]
     let forbidReadEntryPaths: Set<String>
+    let onReadEntry: (@Sendable (String) -> Void)?
 
-    init(isOTA: Bool, files: [String: Data], forbidReadEntryPaths: Set<String> = []) {
+    init(
+      isOTA: Bool,
+      files: [String: Data],
+      forbidReadEntryPaths: Set<String> = [],
+      onReadEntry: (@Sendable (String) -> Void)? = nil
+    ) {
       self.isOTA = isOTA
       self.files = files
       self.forbidReadEntryPaths = forbidReadEntryPaths
+      self.onReadEntry = onReadEntry
     }
 
     func listEntryPaths() throws -> [String] {
@@ -4817,6 +5030,7 @@
     }
 
     func readEntry(at path: String) throws -> Data {
+      onReadEntry?(path)
       if forbidReadEntryPaths.contains(path) {
         throw AppleStubBuilderError.ipswArchiveError(
           "readEntry forbidden for large streaming member: \(path)"
@@ -5443,11 +5657,14 @@
     enum Response: Sendable {
       case http(url: URL, statusCode: Int, headers: [String: String], body: Data)
       case error(any Error)
+      case hang(onStart: @Sendable () -> Void, onStop: @Sendable () -> Void)
     }
 
     private static let lock = NSLock()
     // Guarded by `lock`.
     nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) -> Response)?
+    private let callbackLock = NSLock()
+    nonisolated(unsafe) private var stopCallback: (@Sendable () -> Void)?
 
     static func install(_ newHandler: @escaping @Sendable (URLRequest) -> Response) {
       lock.withLock { handler = newHandler }
@@ -5491,9 +5708,19 @@
           client?.urlProtocol(self, didLoad: body)
         }
         client?.urlProtocolDidFinishLoading(self)
+      case .hang(let onStart, let onStop):
+        callbackLock.withLock { stopCallback = onStop }
+        onStart()
       }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+      let callback = callbackLock.withLock { () -> (@Sendable () -> Void)? in
+        let cb = stopCallback
+        stopCallback = nil
+        return cb
+      }
+      callback?()
+    }
   }
 #endif

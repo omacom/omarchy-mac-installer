@@ -2125,6 +2125,7 @@
       _ request: URLRequest,
       session: URLSession
     ) throws -> (Data, HTTPURLResponse) {
+      try Task.checkCancellation()
       let box = SyncHTTPResultBox()
       let sem = DispatchSemaphore(value: 0)
       let task = session.dataTask(with: request) { data, response, error in
@@ -2132,7 +2133,14 @@
         sem.signal()
       }
       task.resume()
-      sem.wait()
+      while sem.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
+        if Task.isCancelled {
+          task.cancel()
+          _ = sem.wait(timeout: .now() + .seconds(2))
+          throw CancellationError()
+        }
+      }
+      try Task.checkCancellation()
       let (data, response, error) = box.load()
       if let error {
         throw error
@@ -2170,7 +2178,9 @@
         let response: HTTPURLResponse
         do {
           (data, response) = try performSingleSynchronousAttempt(request, session: session)
+          try Task.checkCancellation()
         } catch {
+          try Task.checkCancellation()
           if attempt < attempts && isRetryableTransportError(error) {
             let delay = retryDelayNanoseconds(afterAttempt: attempt)
             try retryBudget.consumeRetry(
@@ -4022,16 +4032,19 @@
       defer { try? FileManager.default.removeItem(at: runStagingDir) }
 
       // Phase A: Initial target & source admission before touching network/IPSW.
+      try Task.checkCancellation()
       _ = try inspectAndAdmitTargetAndSource(request: request, validated: validated)
 
       // Phase B: Open IPSW/OTA archive and select host BuildIdentity (verifying
       // pinned byte length, BuildManifest SHA-256, and BuildNumber before any
       // disk mutation).
+      try Task.checkCancellation()
       let archive = try ipswFetcher.openArchive(
         source: request.ipsw,
         stagingDirectory: runStagingDir,
         expectedPin: request.expectedPin
       )
+      try Task.checkCancellation()
       if let expectedPin = request.expectedPin, let actualSize = archive.archiveSizeBytes,
         actualSize != expectedPin.sourceBytes
       {
@@ -4045,11 +4058,13 @@
         host: request.host,
         expectedPin: request.expectedPin
       )
+      try Task.checkCancellation()
 
       // Phase C: Re-verify target & source immediately before APFS mutation.
       let admitted = try inspectAndAdmitTargetAndSource(request: request, validated: validated)
 
       // Phase D: Prepare APFS volume group (Data, System, Preboot, Recovery) & mount.
+      try Task.checkCancellation()
       let mountedStub = try prepareAndMountVolumeGroup(
         targetPartition: admitted.targetPartition,
         containerReference: admitted.targetContainerReference,
