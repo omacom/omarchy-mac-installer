@@ -96,7 +96,7 @@ The app can read one of three catalogs, all signed with the Omacom catalog key. 
 
 The channels match Omarchy's. Dev is a developer choice made after installation, not an installer channel.
 
-To switch channel, open the **Release channel** menu in the menu bar and pick one. Entries read "Couldn't load", "No Mac release yet", "Couldn't verify" or "Not available for this Mac" when that channel cannot be used right now; **Check Channels Again** re-reads them. The choice lives in memory only: every launch opens on the default (stable), and a choice never persists to another run. The menu locks once preparation, authorization or installation has started, so a plan made against one channel is never installed from another. The three catalog addresses are baked into the signed app; the menu cannot point at a source the app was not built to trust. Developer and private-test builds hide this menu.
+To switch channel, open the **Release channel** menu in the menu bar and pick one. Entries read "Couldn't load", "No Mac release yet", "Couldn't verify" or "Not available for this Mac" when that channel cannot be used right now; **Check Channels Again** re-reads them. The choice lives in memory only: every launch opens on the default (stable), and a choice never persists to another run. The menu locks during preparation, authorization and installation. Switching channels at plan review starts a fresh check and builds a new plan. The three catalog addresses are baked into the signed app; the menu cannot point at a source the app was not built to trust. Developer and private-test builds hide this menu.
 
 ## What the installer does
 
@@ -154,49 +154,11 @@ Open an issue at [omacom/omarchy-mac-installer issues](https://github.com/omacom
 
 ## Contributing
 
-There is no `CONTRIBUTING.md`; the conventions below come from `AGENTS.md` and `docs/validation.md`.
-
-**Build and test from source.**
-
-- Portable suite, on Linux or macOS with Bash 5+, Python 3.12+, Git and GNU `sha256sum`. It uses temporary fixtures and mocked publishing/SSH commands and installs nothing:
-
-  ```bash
-  bash test/all
-  ```
-
-  On macOS, use a Bash 5 installation explicitly if the system Bash is older.
-- Swift package: macOS 15+ and Swift 6.2+ (Xcode 26.2 in CI):
-
-  ```bash
-  xcrun swift-format lint --strict --recursive Package.swift Sources Tests
-  xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug
-  xcodebuildmcp swift-package test --package-path "$PWD" --configuration release
-  ```
-
-  [XcodeBuildMCP](docs/validation.md#macos-build-handoff) 2.7.0 is what CI and the validation notes use.
-- Recovery app: on macOS run `Recovery/test-all.sh <output>`; build with `Recovery/build-recovery.sh` (real) or `Recovery/build-preview.sh` (preview, cannot enroll).
-- Simulation: `Development/Run Simulation.command` launches the debug app with `--simulate`, which uses an in-memory environment and never touches the disk, the helper or real credentials. Release builds refuse `--simulate`. See [Simulation guide](Development/Simulation.md).
-- Packaging needs an authenticated engine archive, see [Packaging/README.md](Packaging/README.md) and [the extraction prerequisites](docs/extraction.md#inherited-prerequisites-and-open-issues).
-
-**CI.** [Installer checks](.github/workflows/checks.yml) runs on every pull request and on pushes to `main`: portable checks on Ubuntu 24.04 and macOS checks (strict Swift formatting, debug and release tests) on an Apple Silicon macOS runner. Details: [`docs/validation.md`](docs/validation.md#continuous-integration). The release pipeline is in [`docs/mac-release-pipeline.md`](docs/mac-release-pipeline.md).
-
-**Conventions** (from `AGENTS.md`):
-
-- Python: four-space indentation; validate with `py_compile` and the focused engine tests.
-- Swift: format with Xcode's bundled `swift-format`, strict lint.
-- Shell: two-space indentation, `#!/bin/bash`, Bash 5 `[[ ]]` and `(( ))`; quote the right-hand variable in `[[ == ]]` comparisons.
-- Markdown: keep lines unwrapped except at structural boundaries.
-- `./test/all` stays unprivileged and must never run live disk, helper registration, signing, publication or deployment operations.
-- Preserve the engine lock, release trust configuration and host restrictions; changes to those need a separate review.
-- Record validation against the exact commit with toolchain and host details. Linux results do not count for macOS requirements.
-- Get the owner's explicit authorization before helper registration, privileged execution, disk or boot-policy changes, production signing or notarization, publication, deployment or physical-device work.
-
-**Pin pull requests.** Publishing an app or engine release opens a pull request that moves the pins in `.github/mac-release-pipeline.json` (for example [#160](https://github.com/omacom/omarchy-mac-installer/pull/160)). Merge it after `mac-mirror.yml` has copied the release to the mirror. See [`docs/mac-release-pipeline.md`](docs/mac-release-pipeline.md).
-
-The preserved release and cutover tools keep the original publisher's endpoints and signing identity and need review before operational use ([`docs/extraction.md`](docs/extraction.md)). Publishing, signing and physical installation need separate preparation and authorization.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for local build and test commands (`bash test/all`, Swift strict lint/tests, Recovery, `image-builder/`, and `--simulate`), [`AGENTS.md`](AGENTS.md) for engineering invariants and authorization boundaries, and [`docs/architecture.md`](docs/architecture.md) for the module and trust-boundary map.
 
 Further reading:
 
+- [Architecture overview](docs/architecture.md)
 - [Extraction provenance and boundaries](docs/extraction.md)
 - [Validation and macOS handoff](docs/validation.md)
 - [Catalog release](docs/catalog-release.md) and [release pipeline](docs/mac-release-pipeline.md)

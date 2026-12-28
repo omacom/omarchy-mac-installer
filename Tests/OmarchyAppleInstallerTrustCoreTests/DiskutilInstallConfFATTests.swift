@@ -9,7 +9,7 @@
     func testExistingFATMountUsesTheRealVerifier() throws {
       let volume = try FATMountFixture()
       defer { XCTAssertNoThrow(try volume.remove()) }
-      let disks = DiskutilInstallConfESPOperator()
+      let disks = isolatedFATOperator()
       let descriptor = try disks.mount(volume.identifier, at: volume.destination)
       Darwin.close(descriptor)
     }
@@ -17,7 +17,7 @@
     func testFreshPrivateFATMountAndRemountUseTheRealVerifier() throws {
       let volume = try FATMountFixture()
       defer { XCTAssertNoThrow(try volume.remove()) }
-      let disks = DiskutilInstallConfESPOperator()
+      let disks = isolatedFATOperator()
       try disks.unmount(volume.identifier)
       for _ in 0..<2 {
         let descriptor = try disks.mount(volume.identifier, at: volume.destination)
@@ -51,12 +51,140 @@
       XCTAssertEqual(
         try FileManager.default.contentsOfDirectory(atPath: directory.path), [InstallConf.fileName])
     }
+
+    func testRealNonSpotlightBusyFATUnmountDoesNotRestartSpotlight() throws {
+      let volume = try FATMountFixture()
+      defer { XCTAssertNoThrow(try volume.remove()) }
+      let openFD = Darwin.open(volume.existingMountPoint.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(openFD, 0)
+      guard openFD >= 0 else { return }
+      defer { Darwin.close(openFD) }
+      final class Observation: @unchecked Sendable {
+        var restarts = 0
+        var capturedStderr = ""
+      }
+      let observation = Observation()
+      let currentPID = getpid()
+      let disks = DiskutilInstallConfESPOperator(
+        commands: { arguments in
+          let result = try BoundedProcessRunner.runCapturingResult(
+            executable: "/usr/sbin/diskutil",
+            arguments: arguments,
+            timeout: 30,
+            drainStderrOnSuccess: false
+          )
+          guard result.exitedNormally, result.terminationStatus == 0 else {
+            let stderr = String(result.stderrText.prefix(1024))
+            observation.capturedStderr = stderr
+            throw DiskutilCommandError.nonZeroExit(
+              status: result.terminationStatus,
+              stdout: String(result.stdoutText.prefix(1024)),
+              stderr: stderr
+            )
+          }
+          return result.stdout
+        },
+        restartSpotlightServer: {
+          observation.restarts += 1
+          return true
+        },
+        retryDelays: [0.05, 0.1],
+        sleep: { _ in }
+      )
+      XCTAssertThrowsError(try disks.unmountAfterWrite(volume.identifier)) {
+        XCTAssertEqual($0 as? InstallConfESPError, .unmountFailed)
+      }
+      XCTAssertEqual(observation.restarts, 0)
+      XCTAssertTrue(
+        observation.capturedStderr.contains("dissented by PID \(currentPID) ("),
+        "expected live diskutil unmount to attribute busy refusal to PID \(currentPID), got: \(observation.capturedStderr)"
+      )
+    }
+
+    func testRealBusyFATUnmountMatchesDiagnosticAndRecoversWhenHolderCloses() throws {
+      let volume = try FATMountFixture()
+      defer { XCTAssertNoThrow(try volume.remove()) }
+      final class Holder: @unchecked Sendable {
+        var fd: Int32
+        var restarts = 0
+        var sawRealDissenterOutput = false
+        init(_ fd: Int32) { self.fd = fd }
+        deinit {
+          if fd >= 0 { Darwin.close(fd) }
+        }
+      }
+      let openFD = Darwin.open(volume.existingMountPoint.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(openFD, 0)
+      guard openFD >= 0 else { return }
+      let holder = Holder(openFD)
+      let disks = DiskutilInstallConfESPOperator(
+        commands: { arguments in
+          let result = try BoundedProcessRunner.runCapturingResult(
+            executable: "/usr/sbin/diskutil",
+            arguments: arguments,
+            timeout: 30,
+            drainStderrOnSuccess: false
+          )
+          guard result.exitedNormally, result.terminationStatus == 0 else {
+            let rawStderr = String(result.stderrText.prefix(1024))
+            // Real macOS 27 diskutil attributes the open FD to the test host
+            // binary; rewrite that host path to Spotlight's mds while keeping
+            // every other character of the real diagnostic intact.
+            let rewrittenStderr: String
+            if let range = rawStderr.range(
+              of: #"dissented by PID [0-9]+ \([^\r\n]+\)"#,
+              options: .regularExpression)
+            {
+              holder.sawRealDissenterOutput = true
+              let prefix = rawStderr[range].prefix { $0 != "(" }
+              rewrittenStderr = rawStderr.replacingCharacters(
+                in: range,
+                with:
+                  "\(prefix)(/System/Library/Frameworks/CoreServices.framework/Frameworks/Metadata.framework/Versions/A/Support/mds)"
+              )
+            } else {
+              rewrittenStderr = rawStderr
+            }
+            throw DiskutilCommandError.nonZeroExit(
+              status: result.terminationStatus,
+              stdout: String(result.stdoutText.prefix(1024)),
+              stderr: rewrittenStderr
+            )
+          }
+          return result.stdout
+        },
+        restartSpotlightServer: {
+          holder.restarts += 1
+          if holder.fd >= 0 {
+            Darwin.close(holder.fd)
+            holder.fd = -1
+          }
+          return true
+        },
+        retryDelays: [0.05, 0.1],
+        sleep: { _ in }
+      )
+      try disks.unmountAfterWrite(volume.identifier)
+      XCTAssertTrue(holder.sawRealDissenterOutput)
+      XCTAssertEqual(holder.restarts, 1)
+    }
   }
 
-  /// Only the locator's plan metadata is stubbed; mounts and writes are real.
+  private func isolatedFATOperator() -> DiskutilInstallConfESPOperator {
+    DiskutilInstallConfESPOperator(
+      restartSpotlightServer: {
+        XCTFail("FAT fixture test must never restart host Spotlight")
+        return false
+      },
+      sleep: { _ in }
+    )
+  }
+
+  /// Only the locator's plan metadata and the host Spotlight restart guard are
+  /// stubbed; mounts and writes are real.
   private struct FATWriterDisks: InstallConfESPDiskOperating {
     let identifier: String
-    private let disks = DiskutilInstallConfESPOperator()
+    private let disks = isolatedFATOperator()
     var storeIdentifier: String {
       identifier.replacingOccurrences(of: #"s[0-9]+$"#, with: "", options: .regularExpression)
     }
@@ -74,6 +202,8 @@
     }
 
     func unmount(_ identifier: String) throws { try disks.unmount(identifier) }
+
+    func unmountAfterWrite(_ identifier: String) throws { try disks.unmountAfterWrite(identifier) }
   }
 
   /// Only the disk image created here is attached, mounted or detached.

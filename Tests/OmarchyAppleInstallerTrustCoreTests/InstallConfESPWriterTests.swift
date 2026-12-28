@@ -201,7 +201,7 @@
             identifier: "disk0s5", storeIdentifier: "disk0", type: "EFI",
             name: "EFI - OMARC", offsetBytes: 100, lengthBytes: 50)
         ],
-        unmountFailuresRemaining: 2
+        unmountFailuresRemaining: 1
       )
       let writer = InstallConfESPMountWriter(disks: disks, workingDirectory: root)
       XCTAssertThrowsError(
@@ -209,6 +209,7 @@
           try InstallConf(encrypt: false, lane: "rc"),
           storeIdentifier: "disk0", offsetBytes: 50, lengthBytes: 200)
       ) { XCTAssertEqual($0 as? InstallConfESPError, .unmountFailed) }
+      XCTAssertEqual(disks.unmountCalls, 1)
       XCTAssertEqual(disks.mountPoints.count, 1)
       let first = disks.mountPoints[0]
       let sentinel = first.appendingPathComponent("sentinel")
@@ -216,6 +217,7 @@
       try writer.write(
         try InstallConf(encrypt: true, lane: "stable"),
         storeIdentifier: "disk0", offsetBytes: 50, lengthBytes: 200)
+      XCTAssertEqual(disks.unmountCalls, 2)
       XCTAssertEqual(disks.mountPoints.count, 2)
       XCTAssertNotEqual(disks.mountPoints[0], disks.mountPoints[1])
       XCTAssertEqual(try Data(contentsOf: sentinel), Data("keep".utf8))
