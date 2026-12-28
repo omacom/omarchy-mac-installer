@@ -79,6 +79,15 @@
     }
 
     public var isSimulation: Bool { environment.isSimulation }
+
+    /// A resize found on relaunch needs the installer's live activity monitor.
+    public var relaunchResizeWork: ActiveWorkDisplay? {
+      guard !isSimulation, case .unsupported(let failure) = phase,
+        let work = failure.device?.activeWork, work.activeResizeStoreIdentifier != nil
+      else { return nil }
+      return work
+    }
+
     /// Covers helper credential verification, execution, and final app handoff.
     /// Waiting for the payload never prevents closing or quitting the app.
     /// Unlike hasExecutionStarted, it clears on terminal outcomes so shutdown works.

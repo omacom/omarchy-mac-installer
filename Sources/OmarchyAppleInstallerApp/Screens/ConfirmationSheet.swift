@@ -8,6 +8,8 @@ struct ConfirmationSheet: View {
   let title: String
   let message: String
   let action: String
+  /// Return cancels, for a choice the person should make deliberately.
+  var cancelIsDefault = false
   let onConfirm: () -> Void
   let onCancel: () -> Void
 
@@ -24,15 +26,20 @@ struct ConfirmationSheet: View {
       HStack(spacing: Space.s) {
         Spacer(minLength: 0)
         Button(PlainLanguage.cancel, action: onCancel)
-          .omarchySecondaryButton(size: .large)
-          .keyboardShortcut(.cancelAction)
+          .buttonStyle(
+            OmarchyBorderedButtonStyle(role: cancelIsDefault ? .primary : .secondary, size: .large)
+          )
+          .keyboardShortcut(cancelIsDefault ? .defaultAction : .cancelAction)
           .focusEffectDisabled()
         Button(action, action: onConfirm)
-          .omarchyPrimaryButton(size: .large)
-          .keyboardShortcut(.defaultAction)
+          .buttonStyle(
+            OmarchyBorderedButtonStyle(role: cancelIsDefault ? .secondary : .primary, size: .large)
+          )
+          .keyboardShortcut(cancelIsDefault ? nil : .defaultAction)
       }
       .padding(.top, Space.s)
     }
+    .onExitCommand(perform: onCancel)
     .padding(Space.l + Space.xs)
     .frame(width: 400)
     .omarchyTypography()

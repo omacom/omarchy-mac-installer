@@ -33,6 +33,7 @@ Preserve the imported engine lock (`Engine/source-lock.json`), release trust con
 - Swift packages (macOS 15+, Swift 6.2+): run `xcrun swift-format lint --strict --recursive Package.swift Sources Plugins Tests` (and `Recovery/Package.swift Recovery/Sources Recovery/Tests Engine/RestoreImage` when touched), then run the [debug and release commands](CONTRIBUTING.md#build--test-from-source) used in CI. If XcodeBuildMCP is unavailable, run `swift test` and `swift test -c release`.
 - Image builder: run `bash image-builder/test/all` when touching `image-builder/`.
 - Verify focused Python tests, Swift debug and release tests, packaging structure, code-signing requirements, and unsupported-host rejection as applicable. Record validation against `git rev-parse HEAD` with toolchain and host details. Linux checks do not satisfy macOS requirements, and a source build is not physical installation proof.
+- Every mechanism ships with its check in CI. A change that adds a build step, a pinned input, a protocol or a file format adds a CI check for it in the same pull request. CI covers everything that can be checked without a real Mac install or a booted VM, and the pull request says what it did not cover. `docs/validation.md` lists what CI runs.
 
 ## Language & style conventions
 
