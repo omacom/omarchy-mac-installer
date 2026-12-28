@@ -40,14 +40,13 @@ def team_requirement(identifier: str) -> str:
     return f'anchor apple generic and identifier "{identifier}" and certificate leaf[subject.OU] = "{TEAM}"'
 
 
-def macho(sections: dict[tuple[str, str], bytes] | None = None, libraries: tuple[str, ...] = ()) -> bytes:
-    """A minimal thin arm64 Mach-O: one LC_SEGMENT_64 holding the sections,
-    then one LC_LOAD_DYLIB per library."""
+def macho(sections: dict[tuple[str, str], bytes] | None = None, libraries: tuple[tuple[int, str], ...] = ()) -> bytes:
+    """A thin arm64 Mach-O with one LC_SEGMENT_64 followed by the supplied library commands."""
     import struct
     sections = sections or {}
     commands = []
     segment_size = 72 + 80 * len(sections)
-    dylib_sizes = [(24 + len(name) + 1 + 7) // 8 * 8 for name in libraries]
+    dylib_sizes = [(24 + len(name) + 1 + 7) // 8 * 8 for _, name in libraries]
     data_at = 32 + segment_size + sum(dylib_sizes)
     entries, payload = b"", b""
     for (segment, section), body in sections.items():
@@ -56,8 +55,8 @@ def macho(sections: dict[tuple[str, str], bytes] | None = None, libraries: tuple
         payload += body
     commands.append(struct.pack("<II16sQQQQiiII", 0x19, segment_size, b"__TEXT", 0, 0, 0, 0, 0, 0,
                                 len(sections), 0) + entries)
-    for name, size in zip(libraries, dylib_sizes):
-        commands.append(struct.pack("<IIIIII", 0xC, size, 24, 0, 0, 0) + name.encode().ljust(size - 24, b"\0"))
+    for (cmd, name), size in zip(libraries, dylib_sizes):
+        commands.append(struct.pack("<IIIIII", cmd, size, 24, 0, 0, 0) + name.encode().ljust(size - 24, b"\0"))
     body = b"".join(commands)
     header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, len(commands), len(body), 0, 0)
     return header + body + payload
@@ -271,12 +270,16 @@ class ReleaseGuardTest(unittest.TestCase):
         executable = app / "Contents/MacOS/OmarchyRecovery"
         executable.write_bytes(b"unreadable")
         self.assertRefused("Recovery executable is not a readable Mach-O")
-        executable.write_bytes(macho(libraries=("/usr/lib/libSystem.B.dylib",)))
+        libsystem = (0xC, "/usr/lib/libSystem.B.dylib")
+        executable.write_bytes(macho(libraries=(libsystem,)))
         self.assertEqual(self.findings(), [])
         for framework in ("CryptoKit", "CryptoTokenKit"):
-            executable.write_bytes(macho(libraries=(
-                "/usr/lib/libSystem.B.dylib", f"/System/Library/Frameworks/{framework}.framework/Versions/A/{framework}")))
-            self.assertRefused(f"the Recovery executable links {framework}")
+            path = f"/System/Library/Frameworks/{framework}.framework/Versions/A/{framework}"
+            for kind, cmd in (("load", 0xC), ("weak", 0x80000018), ("re-export", 0x8000001F),
+                              ("lazy", 0x20), ("upward", 0x80000023)):
+                with self.subTest(framework=framework, kind=kind):
+                    executable.write_bytes(macho(libraries=(libsystem, (cmd, path))))
+                    self.assertRefused(f"the Recovery executable links {framework}")
 
     def test_the_derived_requirements_match_the_helper(self):
         # RestoreImageHelper.developerIDRequirement and RecoveryTemplateIdentity.developerIDRequirement.
