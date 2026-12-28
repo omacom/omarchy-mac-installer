@@ -181,9 +181,11 @@
     /// Every root-owned completed Stage 1 journal there from an affected #317..#357
     /// engine build whose EFI log omitted `New partition:` records. Files and the
     /// enclosing directory must be private (`0o700` / `0o600`), unlinked (`nlink == 1`),
-    /// and non-symlinked. If another journal in the directory also records the same
-    /// startup-container UUID in `apfs-target-prepared.evidence` (for example with a
-    /// damaged receipt), that startup container is treated as ambiguous and omitted.
+    /// and non-symlinked. If any other journal or leftover companion evidence/receipt
+    /// in the directory (even without its `.jsonl` or with missing/corrupt target
+    /// evidence) also records the same startup-container UUID in
+    /// `.apfs-target-prepared.evidence` or `.partitions.receipt`, that startup
+    /// container is treated as ambiguous and omitted.
     static func completedInstallReceipts(in directory: URL) -> [RemovalCompletedInstallReceipt] {
       completedInstallReceipts(in: directory, owner: 0)
     }
@@ -191,7 +193,9 @@
     static func completedInstallReceipts(in directory: URL, owner: uid_t)
       -> [RemovalCompletedInstallReceipt]
     {
-      guard case .opened(let folder, let names, _) = openJournalDirectory(directory, owner: owner)
+      guard
+        case .opened(let folder, let names, let allEntries) = openJournalDirectory(
+          directory, owner: owner)
       else { return [] }
       defer { close(folder) }
       var dirStatus = stat()
@@ -199,55 +203,73 @@
         return []
       }
       var parsed = [(name: String, receipt: RemovalCompletedInstallReceipt)]()
-      var conflictingStubUUIDs = Set<String>()
+      var acceptedFileIdentities = Set<FileIdentity>()
       for name in names {
-        let targetResult = read(
+        let targetRead = readWithIdentity(
           name + ".apfs-target-prepared.evidence", in: folder, owner: owner, limit: 65536,
           privateOnly: true)
-        let targetStubUUID: String?
-        let targetDataForConflict: Data?
-        if case .read(let data) = targetResult {
-          targetDataForConflict = data
-        } else if case .read(let data) = read(
-          name + ".apfs-target-prepared.evidence", in: folder, owner: owner, limit: 65536,
-          privateOnly: false)
-        {
-          targetDataForConflict = data
-        } else {
-          targetDataForConflict = nil
-        }
-        if let targetData = targetDataForConflict,
-          let obj = try? JSONSerialization.jsonObject(with: targetData) as? [String: Any],
-          let rawUUID = obj["uuid"] as? String,
-          let uuid = UUID(uuidString: rawUUID)
-        {
-          targetStubUUID = uuid.uuidString
-        } else {
-          targetStubUUID = nil
-        }
-
+        let receiptRead = readWithIdentity(
+          name + ".partitions.receipt", in: folder, owner: owner, limit: 65536, privateOnly: true)
         guard
           case .read(let transcript) = read(
             name, in: folder, owner: owner, limit: 4 << 20, privateOnly: true),
-          case .read(let target) = targetResult,
+          case .read(let target) = targetRead.file,
           case .read(let installed) = read(
             name + ".stub-and-esp-installed.evidence", in: folder, owner: owner, limit: 262_144,
             privateOnly: true),
           case .read(let handoff) = read(
             name + ".recovery-handoff-prepared.evidence", in: folder, owner: owner, limit: 65536,
             privateOnly: true),
-          case .read(let receipt) = read(
-            name + ".partitions.receipt", in: folder, owner: owner, limit: 65536, privateOnly: true),
+          case .read(let receipt) = receiptRead.file,
           let completed = RemovalCompletedInstallReceipt.parse(
             transcript: transcript, target: target, installed: installed, handoff: handoff,
             receipt: receipt)
         else {
-          if let targetStubUUID {
-            conflictingStubUUIDs.insert(targetStubUUID)
-          }
           continue
         }
+        if let targetIdentity = targetRead.identity {
+          acceptedFileIdentities.insert(targetIdentity)
+        }
+        if let receiptIdentity = receiptRead.identity {
+          acceptedFileIdentities.insert(receiptIdentity)
+        }
         parsed.append((name, completed))
+      }
+
+      var conflictingStubUUIDs = Set<String>()
+      let targetSuffix = ".apfs-target-prepared.evidence"
+      let receiptSuffix = ".partitions.receipt"
+      for entry in allEntries {
+        let lower = entry.lowercased()
+        if lower.hasSuffix(targetSuffix) {
+          let inspected = readWithIdentity(
+            entry, in: folder, owner: owner, limit: 65536, privateOnly: false)
+          if let identity = inspected.identity, acceptedFileIdentities.contains(identity) {
+            continue
+          }
+          if case .read(let data) = inspected.file,
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let rawUUID = obj["uuid"] as? String,
+            let uuid = UUID(uuidString: rawUUID)
+          {
+            conflictingStubUUIDs.insert(uuid.uuidString)
+          }
+        } else if lower.hasSuffix(receiptSuffix) {
+          let inspected = readWithIdentity(
+            entry, in: folder, owner: owner, limit: 65536, privateOnly: false)
+          if let identity = inspected.identity, acceptedFileIdentities.contains(identity) {
+            continue
+          }
+          if case .read(let data) = inspected.file,
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let partitions = obj["partitions"] as? [Any],
+            let firstPartition = partitions.first as? [String: Any],
+            let rawUUID = firstPartition["uuid"] as? String,
+            let uuid = UUID(uuidString: rawUUID)
+          {
+            conflictingStubUUIDs.insert(uuid.uuidString)
+          }
+        }
       }
       return parsed.compactMap { entry in
         conflictingStubUUIDs.contains(entry.receipt.stubUUID) ? nil : entry.receipt
@@ -390,6 +412,11 @@
       }
     }
 
+    private struct FileIdentity: Hashable {
+      let device: dev_t
+      let inode: ino_t
+    }
+
     enum ProtectedFile {
       case read(Data)
       case absent, unsuitable
@@ -398,8 +425,14 @@
     private static func read(
       _ name: String, in folder: Int32, owner: uid_t, limit: Int, privateOnly: Bool = false
     ) -> ProtectedFile {
+      readWithIdentity(name, in: folder, owner: owner, limit: limit, privateOnly: privateOnly).file
+    }
+
+    private static func readWithIdentity(
+      _ name: String, in folder: Int32, owner: uid_t, limit: Int, privateOnly: Bool = false
+    ) -> (file: ProtectedFile, identity: FileIdentity?) {
       let fd = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-      guard fd >= 0 else { return errno == ENOENT ? .absent : .unsuitable }
+      guard fd >= 0 else { return (errno == ENOENT ? .absent : .unsuitable, nil) }
       let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
       var status = stat()
       guard fstat(fd, &status) == 0, status.st_mode & S_IFMT == S_IFREG,
@@ -408,8 +441,8 @@
         !privateOnly || status.st_nlink == 1,
         status.st_size > 0, status.st_size <= limit,
         let bytes = try? handle.read(upToCount: limit + 1), bytes.count == Int(status.st_size)
-      else { return .unsuitable }
-      return .read(bytes)
+      else { return (.unsuitable, nil) }
+      return (.read(bytes), FileIdentity(device: status.st_dev, inode: status.st_ino))
     }
 
     func snapshot() throws -> RemovalSnapshot {

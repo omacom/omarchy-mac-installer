@@ -1353,11 +1353,8 @@
 
     /// asahi-installer logs `New partition: Partition(name=..., type=..., uuid=...)`
     /// for every partition it adds, and copies the log to the ESP's asahi/.
-    /// Any invalid UTF-8, truncated/malformed `New partition:` record, or repeated
-    /// UUID makes the whole log unreadable.
+    /// Any record that doesn't parse, or a repeated UUID, makes the whole log unreadable.
     static func createdPartitions(log: Data) -> [RemovalCreatedPartition]? {
-      guard let text = String(data: log, encoding: .utf8) else { return nil }
-      let shortMarker = "New partition:"
       let marker = "New partition: Partition("
       guard
         let pattern = try? NSRegularExpression(
@@ -1366,9 +1363,8 @@
         )
       else { return nil }
       var created = [RemovalCreatedPartition]()
-      for line in text.split(whereSeparator: \.isNewline) {
-        guard line.contains(shortMarker) else { continue }
-        guard let range = line.range(of: marker) else { return nil }
+      for line in String(decoding: log, as: UTF8.self).split(whereSeparator: \.isNewline) {
+        guard let range = line.range(of: marker) else { continue }
         let rest = String(line[range.upperBound...])
         let whole = NSRange(rest.startIndex..., in: rest)
         guard let match = pattern.firstMatch(in: rest, range: whole),
@@ -1384,18 +1380,20 @@
     }
 
     /// True only when `asahi/installer.log` is valid UTF-8 with zero `New partition:`
-    /// lines, is not a native Swift Stage 1 log, and contains the exact four
-    /// complete, ordered `DiskUtil.addPartition(...)` calls logged by the affected
-    /// #317..#357 Python retry wrapper (`omarchy_asahi.py` + `osinstall.py`):
+    /// lines (including truncated or non-`Partition(` variants), is not a native Swift
+    /// Stage 1 log, and contains the exact four complete, ordered
+    /// `DiskUtil.addPartition(...)` calls logged by the affected #317..#357 Python
+    /// retry wrapper (`omarchy_asahi.py` + `osinstall.py`):
     /// `(apfs, Omarchy)`, `(%EFI%, %noformat%)`, `(%Linux%, %noformat%)`,
-    /// `(%Linux%, %noformat%)`. Any truncated or malformed `DiskUtil.addPartition(`
+    /// `(%Linux%, %noformat%)`. Any truncated or malformed `DiskUtil.addPartition`
     /// line fails closed.
     static func isAffectedOmittedPartitionLog(_ log: Data) -> Bool {
       guard let text = String(data: log, encoding: .utf8),
         createdPartitions(log: log) == [],
+        !text.contains("New partition:"),
         !text.contains("Omarchy native Swift Stage 1 installation log")
       else { return false }
-      let marker = "DiskUtil.addPartition("
+      let marker = "DiskUtil.addPartition"
       guard
         let pattern = try? NSRegularExpression(
           pattern:

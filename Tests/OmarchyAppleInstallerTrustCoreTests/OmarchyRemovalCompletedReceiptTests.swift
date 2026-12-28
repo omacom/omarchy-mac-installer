@@ -718,33 +718,32 @@
     func testMalformedTruncatedNonUTF8ArbitraryOrNativeLogsNeverQualifyForCompletedReceipt() throws
     {
       let record = try XCTUnwrap(completedJournal().parsed)
+      let unmatched =
+        "the installer record on its EFI partition doesn’t match the disk: disk0s3, disk0s4, disk0s5, disk0s6 weren’t created by that installer"
 
-      // Truncated short marker (`New partition: Partit`) -> unreadable, never empty.
+      // Truncated short marker (`New partition: Partit`) -> refused by journal fallback.
       let truncatedMarker = affectedDisk([record])
       truncatedMarker.files?.installerLog = Data(
         String(decoding: Self.affectedPythonLog, as: UTF8.self).appending(
           "\n12-22 14:14 root INFO New partition: Partit\n"
         ).utf8)
-      assertRefusal(
-        truncatedMarker,
-        "the installer record on its EFI partition (asahi/installer.log) has entries that couldn’t be read"
-      )
+      assertRefusal(truncatedMarker, unmatched)
 
-      // Invalid UTF-8 bytes -> unreadable, never empty.
+      // Invalid UTF-8 bytes (standalone or appended to the affected wrapper log) -> refused by journal fallback.
       let invalidUTF8 = affectedDisk([record])
       invalidUTF8.files?.installerLog = Data([0xFF, 0xFE, 0x80, 0x0A])
-      assertRefusal(
-        invalidUTF8,
-        "the installer record on its EFI partition (asahi/installer.log) has entries that couldn’t be read"
-      )
+      assertRefusal(invalidUTF8, unmatched)
+
+      let invalidUTF8WithWrapper = affectedDisk([record])
+      var wrapperPlusBadBytes = Self.affectedPythonLog
+      wrapperPlusBadBytes.append(contentsOf: [0x0A, 0xFF, 0xFE, 0x80, 0x0A])
+      invalidUTF8WithWrapper.files?.installerLog = wrapperPlusBadBytes
+      assertRefusal(invalidUTF8WithWrapper, unmatched)
 
       // Arbitrary text with no DiskUtil.addPartition wrapper signature -> refused.
       let unrelated = affectedDisk([record])
       unrelated.files?.installerLog = Data("no records here\n".utf8)
-      assertRefusal(
-        unrelated,
-        "the installer record on its EFI partition doesn’t match the disk: disk0s3, disk0s4, disk0s5, disk0s6 weren’t created by that installer"
-      )
+      assertRefusal(unrelated, unmatched)
 
       // Truncated native Swift Stage 1 log header -> refused even when 4 valid wrapper
       // calls also appear in the log.
@@ -752,10 +751,7 @@
       nativeHeader.files?.installerLog = Data(
         ("Omarchy native Swift Stage 1 installation log\n"
           + String(decoding: Self.affectedPythonLog, as: UTF8.self)).utf8)
-      assertRefusal(
-        nativeHeader,
-        "the installer record on its EFI partition doesn’t match the disk: disk0s3, disk0s4, disk0s5, disk0s6 weren’t created by that installer"
-      )
+      assertRefusal(nativeHeader, unmatched)
 
       // Three complete calls followed by a torn fourth DiskUtil.addPartition call -> refused.
       let tornFourthCall = affectedDisk([record])
@@ -766,10 +762,14 @@
         12-22 14:13 root         INFO     DiskUtil.addPartition(disk0s4, %Linux%, %noformat%, 2147483648)
         12-22 14:13 root         INFO     DiskUtil.addPartition(disk0s5, %Linux%
         """.utf8)
-      assertRefusal(
-        tornFourthCall,
-        "the installer record on its EFI partition doesn’t match the disk: disk0s3, disk0s4, disk0s5, disk0s6 weren’t created by that installer"
-      )
+      assertRefusal(tornFourthCall, unmatched)
+
+      // Four complete calls followed by a fifth truncated DiskUtil.addPartition line missing `(` -> refused.
+      let tornFifthCall = affectedDisk([record])
+      tornFifthCall.files?.installerLog = Data(
+        (String(decoding: Self.affectedPythonLog, as: UTF8.self)
+          + "\n12-22 14:14 root         INFO     DiskUtil.addPartition\n").utf8)
+      assertRefusal(tornFifthCall, unmatched)
 
       // Fewer than 4 DiskUtil.addPartition calls (for example resumed 3-call log) -> refused.
       let threeWrapperCalls = affectedDisk([record])
@@ -779,10 +779,34 @@
         12-22 14:13 root         INFO     DiskUtil.addPartition(disk0s4, %Linux%, %noformat%, 2147483648)
         12-22 14:13 root         INFO     DiskUtil.addPartition(disk0s5, %Linux%, %noformat%, 132300000000)
         """.utf8)
-      assertRefusal(
-        threeWrapperCalls,
-        "the installer record on its EFI partition doesn’t match the disk: disk0s3, disk0s4, disk0s5, disk0s6 weren’t created by that installer"
-      )
+      assertRefusal(threeWrapperCalls, unmatched)
+    }
+
+    func testNormalInstallLogsWithDebugVolumeNameOrInvalidUTF8StayRemovable() throws {
+      let validFourLines = Self.members.map { part in
+        "12-22 14:14 root INFO New partition: Partition(name='\(part.identifier)', offset=\(part.offset), size=\(part.size), free=False, type='\(part.type)', uuid='\(part.uuid)', desc=None)"
+      }.joined(separator: "\n")
+
+      // A DEBUG diskutil line naming a volume `New partition: Scratch` alongside four valid
+      // creation records must still parse and keep an ordinary install removable.
+      let withDebugVolumeName = affectedDisk([])
+      withDebugVolumeName.files?.installerLog = Data(
+        ("12-22 14:11 root DEBUG VolumeName: 'New partition: Scratch'\n" + validFourLines + "\n")
+          .utf8)
+      let planWithVolumeName = try OmarchyRemovalPlan(disks: withDebugVolumeName)
+      XCTAssertEqual(planWithVolumeName.kind, .installation)
+      XCTAssertEqual(planWithVolumeName.members.map(\.uuid), Self.members.map(\.uuid))
+
+      // An invalid UTF-8 byte in an unrelated log line alongside four valid creation records
+      // must keep parity with `NativeRawPartitionWriter.parseInstallerLog` and stay removable.
+      let withInvalidUTF8 = affectedDisk([])
+      var bytes = Data("12-22 14:11 root DEBUG raw=".utf8)
+      bytes.append(contentsOf: [0xFF, 0xFE, 0x0A])
+      bytes.append(Data((validFourLines + "\n").utf8))
+      withInvalidUTF8.files?.installerLog = bytes
+      let planWithInvalidUTF8 = try OmarchyRemovalPlan(disks: withInvalidUTF8)
+      XCTAssertEqual(planWithInvalidUTF8.kind, .installation)
+      XCTAssertEqual(planWithInvalidUTF8.members.map(\.uuid), Self.members.map(\.uuid))
     }
 
     func testAllESPAndStartupContainerChecksStillApplyWithCompletedReceipt() throws {
@@ -996,11 +1020,16 @@
       try FileManager.default.createSymbolicLink(at: link, withDestinationURL: directory)
       XCTAssertEqual(MacRemovalDiskOperator.completedInstallReceipts(in: link, owner: getuid()), [])
 
-      // Unrelated older journal naming a DIFFERENT stub UUID is cleanly ignored.
+      // Unrelated older journal naming a DIFFERENT stub and partition UUIDs is cleanly ignored.
       let otherName = String(repeating: "3", count: 64) + ".jsonl"
       var other = completedJournal()
       other.engine = Self.olderEngine
-      other.stubUUID = F.id(950)
+      other.recorded = Self.members.enumerated().map { idx, part in
+        RemovalPartition(
+          identifier: part.identifier, uuid: F.id(950 + idx), type: part.type, offset: part.offset,
+          size: part.size, name: part.name)
+      }
+      other.stub = other.recorded[0]
       try write(other.transcript, otherName)
       try write(other.target, otherName + ".apfs-target-prepared.evidence")
       try write(other.installed, otherName + ".stub-and-esp-installed.evidence")
@@ -1014,6 +1043,65 @@
       try write(journal.target, siblingName + ".apfs-target-prepared.evidence")
       try write(Data("{corrupt".utf8), siblingName + ".partitions.receipt")
       XCTAssertEqual(read(), [])
+      try FileManager.default.removeItem(at: directory.appendingPathComponent(siblingName))
+      try FileManager.default.removeItem(
+        at: directory.appendingPathComponent(siblingName + ".apfs-target-prepared.evidence"))
+      try FileManager.default.removeItem(
+        at: directory.appendingPathComponent(siblingName + ".partitions.receipt"))
+      XCTAssertEqual(read(), [try XCTUnwrap(journal.parsed)])
+
+      // Leftover sibling `.apfs-target-prepared.evidence` WITHOUT its `.jsonl` still vetoes.
+      let orphanTargetBase = String(repeating: "5", count: 64) + ".jsonl"
+      let orphanTargetURL = directory.appendingPathComponent(
+        orphanTargetBase + ".apfs-target-prepared.evidence")
+      try write(journal.target, orphanTargetBase + ".apfs-target-prepared.evidence")
+      XCTAssertEqual(read(), [])
+      try FileManager.default.removeItem(at: orphanTargetURL)
+      XCTAssertEqual(read(), [try XCTUnwrap(journal.parsed)])
+
+      // Sibling with missing/corrupt target evidence whose `.partitions.receipt` names the same
+      // startup partition (even with different Linux partitions) still vetoes.
+      let siblingReceiptName = String(repeating: "6", count: 64) + ".jsonl"
+      var conflictingReceiptJournal = completedJournal()
+      conflictingReceiptJournal.recorded[3] = RemovalPartition(
+        identifier: Self.members[3].identifier, uuid: F.id(960), type: Self.members[3].type,
+        offset: Self.members[3].offset, size: Self.members[3].size, name: Self.members[3].name)
+      try write(conflictingReceiptJournal.transcript, siblingReceiptName)
+      try write(Data("{corrupt".utf8), siblingReceiptName + ".apfs-target-prepared.evidence")
+      try write(conflictingReceiptJournal.receipt, siblingReceiptName + ".partitions.receipt")
+      XCTAssertEqual(read(), [])
+      // Also vetoes when target evidence AND `.jsonl` are both missing, leaving only the receipt.
+      try FileManager.default.removeItem(at: directory.appendingPathComponent(siblingReceiptName))
+      try FileManager.default.removeItem(
+        at: directory.appendingPathComponent(siblingReceiptName + ".apfs-target-prepared.evidence"))
+      XCTAssertEqual(read(), [])
+      try FileManager.default.removeItem(
+        at: directory.appendingPathComponent(siblingReceiptName + ".partitions.receipt"))
+      XCTAssertEqual(read(), [try XCTUnwrap(journal.parsed)])
+
+      // A damaged sibling receipt whose first partition names the same startup UUID followed by
+      // a corrupt (`null`) second element still vetoes.
+      let damagedReceiptName =
+        String(repeating: "7", count: 64) + ".jsonl.PARTITIONS.RECEIPT"
+      let damagedReceipt = Data(
+        #"{"plan_digest":"deadbeef","partitions":[{"uuid":"\#(journal.stub.uuid)","offset_bytes":0,"size_bytes":1},null]}"#
+          .utf8)
+      try write(damagedReceipt, damagedReceiptName)
+      XCTAssertEqual(read(), [])
+      try FileManager.default.removeItem(at: directory.appendingPathComponent(damagedReceiptName))
+      XCTAssertEqual(read(), [try XCTUnwrap(journal.parsed)])
+
+      // An unrelated sibling receipt whose first UUID is a different startup partition does NOT
+      // falsely veto even if a later (non-startup) slot happens to mention the candidate UUID.
+      let nonStartupSlotReceiptName =
+        String(repeating: "8", count: 64) + ".jsonl.partitions.receipt"
+      let nonStartupSlotReceipt = Data(
+        #"{"plan_digest":"deadbeef","partitions":[{"uuid":"\#(F.id(970))","offset_bytes":0,"size_bytes":1},{"uuid":"\#(journal.stub.uuid)","offset_bytes":1,"size_bytes":1}]}"#
+          .utf8)
+      try write(nonStartupSlotReceipt, nonStartupSlotReceiptName)
+      XCTAssertEqual(read(), [try XCTUnwrap(journal.parsed)])
+      try FileManager.default.removeItem(
+        at: directory.appendingPathComponent(nonStartupSlotReceiptName))
     }
 
     func testHelperEndToEndRemovesAffectedInstallAndRetiresCompletedJournal() async throws {
