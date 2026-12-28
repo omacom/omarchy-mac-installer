@@ -166,8 +166,10 @@ class ReleaseGuardTest(unittest.TestCase):
         self.assertEqual(self.findings(), [])
 
     def test_a_blessed_helper_must_carry_the_client_requirement_in_its_embedded_job(self):
-        # 2.3.0 to 2.3.2: right in the package's daemon plist, missing from
-        # the job SMJobBless runs, so DMG installs could not stage Recovery.
+        # SMJobBless runs the job embedded in the helper binary, not the package's
+        # daemon plist; the helper derives its decoder and Recovery-template
+        # requirements from the embedded client requirement (Swift logic tested in
+        # RecoveryTemplateIdentityTests).
         helper = self.app / f"Contents/Library/LaunchServices/{HELPER_ID}"
         for environment in (None, {}, {"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": f'identifier "{APP_ID}"'}):
             helper.write_bytes(blessed_helper(environment))
