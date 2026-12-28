@@ -302,9 +302,10 @@ if [[ $(uname) == Darwin ]] && command -v hdiutil >/dev/null; then
   flow=$test_tmp/flow
   mkdir -p "$flow/bin"
   # A public app as build-app.sh assembles it for the Developer ID.
-  python3 - "$flow/$INSTALLER_APP_NAME.app" "$INSTALLER_APP_IDENTIFIER" "$INSTALLER_HELPER_IDENTIFIER" \
+  PYTHONPATH="$release/tests" python3 -B - "$flow/$INSTALLER_APP_NAME.app" "$INSTALLER_APP_IDENTIFIER" "$INSTALLER_HELPER_IDENTIFIER" \
     "$INSTALLER_TEAM_ID" "$INSTALLER_CATALOG_BASE" <<'PY'
 import hashlib, json, os, plistlib, sys
+from test_release_guard import blessed_helper
 app, app_id, helper_id, team, base = sys.argv[1:]
 c = os.path.join(app, "Contents")
 for d in ("MacOS", "Helpers", "Resources/Release", "Library/LaunchDaemons", "Library/LaunchServices"):
@@ -312,10 +313,11 @@ for d in ("MacOS", "Helpers", "Resources/Release", "Library/LaunchDaemons", "Lib
 req = lambda i: f'anchor apple generic and identifier "{i}" and certificate leaf[subject.OU] = "{team}"'
 plistlib.dump({"CFBundleIdentifier": app_id, "CFBundleShortVersionString": "2.2.0",
                "SMPrivilegedExecutables": {helper_id: req(helper_id)}}, open(os.path.join(c, "Info.plist"), "wb"))
-plistlib.dump({"EnvironmentVariables": {"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": req(app_id)}},
+environment = {"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": req(app_id)}
+plistlib.dump({"EnvironmentVariables": environment},
               open(os.path.join(c, f"Library/LaunchDaemons/{helper_id}.plist"), "wb"))
 open(os.path.join(c, "MacOS/app"), "wb").write(b"app")
-open(os.path.join(c, f"Library/LaunchServices/{helper_id}"), "wb").write(b"helper")
+open(os.path.join(c, f"Library/LaunchServices/{helper_id}"), "wb").write(blessed_helper(environment))
 open(os.path.join(c, "Helpers/omarchy-restore-image"), "wb").write(b"\xcf\xfa\xed\xfe decoder")
 key = bytes(range(1, 33))
 open(os.path.join(c, "Resources/Release/trust-root.ed25519.pub"), "wb").write(key)
