@@ -501,7 +501,8 @@
         let matchingStubs = container.osInstallations.filter { install in
           let matchesStub =
             install.isVerifiedStub
-            || (includeUnmountedStubCandidates && install.isUnmountedUnverified)
+            || (includeUnmountedStubCandidates
+              && (install.isUnmountedUnverified || install.isUnreadablePermissionDenied))
           return matchesStub && install.label == osLabel
         }
         guard matchingStubs.count == 1 else {
@@ -592,11 +593,14 @@
         }
         if let container = container(forPhysicalStore: partition.identifier) {
           if container.osInstallations.contains(where: {
-            ($0.isVerifiedStub || $0.isUnmountedUnverified) && $0.label == osLabel
+            ($0.isVerifiedStub || $0.isUnmountedUnverified || $0.isUnreadablePermissionDenied)
+              && $0.label == osLabel
           }) {
             return true
           }
-          if bareStubVolumeName(for: partition, expectedLabel: osLabel) != nil {
+          if bareStubVolumeName(for: partition, expectedLabel: osLabel) != nil
+            || hasUnroledStubVolumeMarker(for: partition, expectedLabel: osLabel)
+          {
             return true
           }
         }
@@ -655,6 +659,22 @@
       )
     }
 
+    /// Whether `RemovalLayout.recognize` accepts this topology as a removable
+    /// installation or bare stub rather than refusing it as foreign or partial.
+    public var removalCanAcceptIncompleteLayout: Bool {
+      guard let snapshot = removalSnapshot(),
+        let layout = try? RemovalLayout.recognize(snapshot)
+      else {
+        return false
+      }
+      switch layout {
+      case .installation, .bareStub:
+        return true
+      case .freeSpace, .trappedSpace:
+        return false
+      }
+    }
+
     private func bareStubVolumeName(
       for partition: StoragePartition,
       expectedLabel: String
@@ -662,18 +682,40 @@
       guard partition.contentType == "Apple_APFS",
         Self.stubSizeRanges.contains(where: { $0.contains(partition.sizeBytes) }),
         let container = container(forPhysicalStore: partition.identifier),
-        container.volumes.count == 1
+        let match = APFSBareStubVolumeRule.matchBareStub(
+          in: container.volumes,
+          expectedName: expectedLabel,
+          name: \.name,
+          roles: \.roles,
+          volumeGroupUUID: \.volumeGroupUUID
+        )
       else {
         return nil
       }
-      let volume = container.volumes[0]
-      guard volume.roles.isEmpty,
-        volume.volumeGroupUUID == nil,
-        volume.name == expectedLabel
+      return match.primary.name
+    }
+
+    /// Matches a stub-sized APFS container holding an unroled, ungrouped volume
+    /// named `expectedLabel` alongside unexpected companion volumes (such as
+    /// two `Update` volumes or a grouped `Update` volume) that
+    /// `bareStubVolumeName` intentionally rejects. Routing these into
+    /// `.partialInstall` blocks Welcome from shrinking macOS a second time
+    /// while `RemovalLayout` stays strict (Remove remains disabled).
+    private func hasUnroledStubVolumeMarker(
+      for partition: StoragePartition,
+      expectedLabel: String
+    ) -> Bool {
+      guard partition.contentType == "Apple_APFS",
+        Self.stubSizeRanges.contains(where: { $0.contains(partition.sizeBytes) }),
+        let container = container(forPhysicalStore: partition.identifier)
       else {
-        return nil
+        return false
       }
-      return volume.name
+      return container.volumes.contains {
+        APFSBareStubVolumeRule.isUnroled($0.roles)
+          && APFSBareStubVolumeRule.isUngrouped($0.volumeGroupUUID)
+          && $0.name == expectedLabel
+      }
     }
   }
 

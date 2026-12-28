@@ -394,9 +394,10 @@
             }
           }
           startPrefetchIfNeeded()
-        case .existingInstallChoice(let options):
+        case .existingInstallChoice(let options, let removable):
           // Never replace, never install alongside: say what was found and
-          // stop. The only way forward is to remove the existing copy first.
+          // stop. Carry the fresh scan's installs and removal eligibility so
+          // the panel wording matches the current layout, not Welcome's scan.
           stopPrefetch()
           guard let host, !options.isEmpty else {
             // A choice without the host context (or without options) has no
@@ -409,7 +410,9 @@
             )
             return
           }
-          phase = .existingInstallRefused(host: host)
+          let updatedHost = host.withExistingInstalls(options, removable: removable)
+          lastHost = updatedHost
+          phase = .existingInstallRefused(host: updatedHost)
         }
       } catch {
         // Even after a size change: the failed page only offers a fresh
