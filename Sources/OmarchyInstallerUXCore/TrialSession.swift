@@ -21,6 +21,10 @@
     func shutDown()
     /// Moves the VM in the default folder to the Trash.
     func deleteVM() throws
+    /// The run configuration and the selected kit both allow exports.
+    var offersNativeExports: Bool { get }
+    /// A finished export waits in the VM's outbox, published when it stops.
+    func hasExportInOutbox() -> Bool
     /// The kit's bridged-networking daemon, which this app registers as itself.
     func bridgedNetwork() -> TrialBridgedNetwork
     func registerBridgedNetwork() throws
@@ -253,9 +257,13 @@
     private var afterExit: [() -> Void] = []
     private var launched = false
     private var vmBytesRefresh: Task<Void, Never>?
-    /// Migrate to Native's notice, before a native install that leaves the
-    /// VM's files where they are.
-    public private(set) var showsMigrationNotice = false
+    /// Migrate to Native's sheet, which brings an export of the VM's home
+    /// into the install.
+    public var showsMigrationNotice: Bool { migrationRequest != nil }
+    /// A new sheet or a VM exit needs a fresh look at published exports.
+    public private(set) var migrationRequest: UUID?
+    /// Omarchy holds a finished export that its shutdown publishes.
+    public private(set) var exportWaitsInOutbox = false
     /// The space last read, for the landing page.
     private var lastSpace: TrialSpace?
     private var pendingInstall: (() -> Void)?
@@ -277,6 +285,11 @@
       case .starting, .running, .stopping: true
       case .hidden, .ready, .failed: false
       }
+    }
+
+    public var offersNativeExports: Bool {
+      guard case .running = phase else { return false }
+      return environment.offersNativeExports
     }
 
     /// Shut Down in the menu, while Omarchy starts or runs.
@@ -518,8 +531,7 @@
     }
 
     /// The left button and the menu item. Once a VM exists they read Migrate
-    /// to Native, which first says that moving the VM's files is still to
-    /// come.
+    /// to Native, which first offers to bring an export of the VM's home.
     public func chooseInstall(then install: @escaping () -> Void) {
       guard canInstall else { return }
       guard hasVM else {
@@ -527,20 +539,27 @@
         return
       }
       pendingInstall = install
-      showsMigrationNotice = true
+      exportWaitsInOutbox = isActive && environment.hasExportInOutbox()
+      migrationRequest = UUID()
       showsWindow = true
     }
 
-    /// Install Without Migrating: the VM stays where it is, and the install
-    /// goes ahead as Install on this Mac does.
-    public func installWithoutMigrating() {
+    public func shutDownToPublishExport() {
+      guard showsMigrationNotice, exportWaitsInOutbox, isActive else { return }
+      shutDown()
+    }
+
+    /// Install with These Files, or Install Without Migrating: the VM stays
+    /// where it is, and the install goes ahead as Install on this Mac does.
+    public func continueToInstall() {
       guard showsMigrationNotice, let install = pendingInstall else { return }
       dismissMigrationNotice()
       leaveForInstall(then: install)
     }
 
     public func dismissMigrationNotice() {
-      showsMigrationNotice = false
+      migrationRequest = nil
+      exportWaitsInOutbox = false
       pendingInstall = nil
     }
 
@@ -672,6 +691,10 @@
       case .error(let error):
         lastError = error
       case .exited(let status):
+        // The launcher publishes on guest shutdown too. Only an open
+        // sheet should look again, regardless of who requested the stop.
+        exportWaitsInOutbox = false
+        if showsMigrationNotice { migrationRequest = UUID() }
         if let lastError {
           phase = .failed(Self.failure(for: lastError))
         } else if status != 0 && !shutdownRequested {
