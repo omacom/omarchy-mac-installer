@@ -479,7 +479,10 @@
     /// Boards with no non-27.2 IPSW at or above their hardware minimum always
     /// allow 27.2 without being listed here.
     public static let default272DeviceClasses: Set<String> = [
-      "j815ap"
+      // M4 MacBook Pro
+      "j604ap", "j614cap", "j616cap",
+      // M5 Air
+      "j815ap",
     ]
 
     /// Boards blocked from selecting macOS 27.2 in every mode (normal,
