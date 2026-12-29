@@ -32,7 +32,7 @@ defaults:
 jobs:
   fixture:
     name: Make a fake image
-    # Namespace's runners are ours: nothing a pull request starts reaches them.
+    # Namespace's pipeline Linux runners are ours: nothing a pull request starts reaches them.
     if: >-
       github.repository == 'omacom/omarchy-mac-installer' &&
       github.event_name != 'pull_request' &&

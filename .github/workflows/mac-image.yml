@@ -253,8 +253,8 @@ jobs:
   build:
     name: Build the ${{ inputs.lane || 'edge' }} image
     needs: [check, recovery-cache, recovery]
-    # Namespace's runners are ours: nothing a pull request starts reaches
-    # them, and a build starts only from main, as the acceptance of its image.
+    # Namespace's pipeline Linux runners are ours: nothing a pull request starts
+    # reaches them, and a build starts only from main, as the acceptance of its image.
     if: >-
       !cancelled() &&
       needs.check.result == 'success' &&

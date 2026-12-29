@@ -62,12 +62,36 @@ def lines(path: Path) -> list[str]:
 def triggers(path: Path) -> set[str]:
     found, inside = set(), False
     for line in lines(path):
-        if line == "on:":
+        stripped = line.split("#", 1)[0].rstrip()
+        if re.fullmatch(r"""(?:on|"on"|'on'):""", stripped):
             inside = True
+        elif re.match(r"""^(?:on|"on"|'on'):\s+\S""", stripped):
+            raw = stripped.split(":", 1)[1].strip()
+            if raw.startswith("[") and raw.endswith("]"):
+                found.update(item.strip().strip("'\"") for item in raw[1:-1].split(",") if item.strip())
+            elif raw.startswith("{") and raw.endswith("}"):
+                depth, token, parts = 0, [], []
+                for ch in raw[1:-1]:
+                    if ch in "{[":
+                        depth += 1
+                    elif ch in "}]":
+                        depth = max(0, depth - 1)
+                    elif ch == "," and depth == 0:
+                        parts.append("".join(token))
+                        token = []
+                        continue
+                    token.append(ch)
+                parts.append("".join(token))
+                for part in parts:
+                    key = part.split(":", 1)[0].strip().strip("'\"")
+                    if key:
+                        found.add(key)
+            else:
+                found.add(raw.strip("'\""))
         elif inside and line and not line.startswith(" "):
             break
-        elif inside and re.match(r"^  [a-z_]+:", line):
-            found.add(line.strip().split(":")[0])
+        elif inside and (match := re.match(r"""^  (?:-\s+)?['"]?([a-z_]+)['"]?\s*(?::|$)""", stripped)):
+            found.add(match.group(1))
     return found
 
 
@@ -751,28 +775,61 @@ def namespace_macos(job: str) -> bool:
     return runs_on(job) == NAMESPACE_MACOS_RUNNER
 
 
-def effective_permissions(workflow: Path, job_body: str) -> dict[str, str]:
-    job_match = re.search(r"(?m)^    permissions:(?: (\{\})|\n((?:      .*\n?)+))", job_body + "\n")
-    if job_match:
-        if job_match.group(1):
-            return {}
-        block = job_match.group(2)
-    else:
-        wf_text = text(workflow)
-        wf_match = re.search(r"(?m)^permissions:(?: (\{\})|\n((?:  .*\n?)+))", wf_text + "\n")
-        if not wf_match:
-            return {"<default>": "unspecified"}
-        if wf_match.group(1):
-            return {}
-        block = wf_match.group(2)
-    perms: dict[str, str] = {}
-    for line in block.splitlines():
-        cleaned = line.split("#", 1)[0].strip()
-        if not cleaned:
+def workflow_non_job_lines(workflow: Path) -> list[str]:
+    kept, in_jobs = [], False
+    for line in lines(workflow):
+        if line == "jobs:":
+            in_jobs = True
             continue
-        key, value = cleaned.split(":", 1)
-        perms[key.strip()] = value.strip()
-    return perms
+        if in_jobs and line and not line.startswith(" "):
+            in_jobs = False
+        if not in_jobs:
+            kept.append(line)
+    return kept
+
+
+def _parse_permissions_block(raw_lines: list[str], indent: int) -> dict[str, str] | None:
+    pattern = re.compile(rf"""^{" " * indent}(?:permissions|"permissions"|'permissions'):(.*)$""")
+    for idx, line in enumerate(raw_lines):
+        match = pattern.match(line)
+        if not match:
+            continue
+        rest = match.group(1).split("#", 1)[0].strip()
+        if rest == "{}":
+            return {}
+        if rest:
+            return {"<inline>": rest}
+        perms: dict[str, str] = {}
+        for sub in raw_lines[idx + 1:]:
+            if not sub.strip():
+                continue
+            lead = len(sub) - len(sub.lstrip(" "))
+            if lead <= indent:
+                break
+            cleaned = sub.split("#", 1)[0].strip()
+            if not cleaned:
+                continue
+            if ":" not in cleaned:
+                return {"<malformed>": cleaned}
+            key, value = cleaned.split(":", 1)
+            perms[key.strip().strip("'\"")] = value.strip().strip("'\"")
+        return perms
+    return None
+
+
+def effective_permissions(workflow: Path, job_body: str) -> dict[str, str]:
+    job_lines = [line for line in job_body.splitlines() if not line.lstrip().startswith("#")]
+    job_perms = _parse_permissions_block(job_lines, 4)
+    if job_perms is not None:
+        return job_perms
+    wf_perms = _parse_permissions_block(workflow_non_job_lines(workflow), 0)
+    if wf_perms is not None:
+        return wf_perms
+    return {"<default>": "unspecified"}
+
+
+SECRET_REF_RE = re.compile(r"\bsecrets(?:\s*\.|\s*\[)", re.IGNORECASE)
+ENVIRONMENT_KEY_RE = re.compile(r"""(?m)^    (?:environment|"environment"|'environment'):""")
 
 
 class AcceptanceJobs(unittest.TestCase):
@@ -803,6 +860,22 @@ class AcceptanceJobs(unittest.TestCase):
         self.assertEqual(runs_on(self.jobs["acceptance"]), "${{ fromJSON(needs.guard.outputs.runner) }}")
         self.assertEqual(field(self.jobs["guard"], "if"), "github.repository == 'omacom/omarchy-mac-installer'")
 
+    def assert_readonly_namespace_macos(self, workflow: Path, body: str) -> None:
+        self.assertNotIn("pull_request_target", triggers(workflow))
+        wf_non_job = "\n".join(workflow_non_job_lines(workflow))
+        self.assertIsNone(SECRET_REF_RE.search(wf_non_job), f"workflow-level secret reference in {workflow.name}")
+        self.assertIsNone(SECRET_REF_RE.search(body), f"job-level secret reference in {workflow.name}")
+        self.assertIsNone(ENVIRONMENT_KEY_RE.search(body), f"job environment set in {workflow.name}")
+        perms = effective_permissions(workflow, body)
+        self.assertLessEqual(set(perms.items()), {("contents", "read")})
+
+    def test_checks_macos_job_keeps_required_name_and_namespace_runner(self):
+        job = jobs(WORKFLOWS / "checks.yml")["macos"]
+        self.assertEqual(field(job, "name"), "macOS checks")
+        self.assertEqual(runs_on(job), NAMESPACE_MACOS_RUNNER)
+        self.assertIn("DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer", job)
+        self.assertIn("DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer", job)
+
     def test_every_job_off_github_hosted_runners_refuses_pull_requests(self):
         # Pipeline Namespace runners (Linux/KVM image build, acceptance, upload)
         # must never be reachable from pull requests: each waits for a
@@ -814,17 +887,12 @@ class AcceptanceJobs(unittest.TestCase):
         refusal = ("github.repository == 'omacom/omarchy-mac-installer'",
                    "github.event_name != 'pull_request'", "github.event_name != 'pull_request_target'")
         for workflow in sorted(WORKFLOWS.glob("*.yml")):
-            wf_triggers = triggers(workflow)
             for job, body in jobs(workflow).items():
                 if field(body, "uses") or hosted(body):
                     continue
                 with self.subTest(f"{workflow.name} {job}"):
                     if namespace_macos(body):
-                        self.assertNotIn("pull_request_target", wf_triggers)
-                        self.assertNotIn("secrets.", body)
-                        self.assertEqual(field(body, "environment"), "")
-                        perms = effective_permissions(workflow, body)
-                        self.assertLessEqual(set(perms.items()), {("contents", "read")})
+                        self.assert_readonly_namespace_macos(workflow, body)
                     elif "guard" in field(body, "needs"):
                         guard = jobs(workflow)["guard"]
                         self.assertTrue(hosted(guard))
@@ -850,10 +918,7 @@ class AcceptanceJobs(unittest.TestCase):
                         f"{job} runs on {runs_on(body)}",
                     )
                     if namespace_macos(body):
-                        self.assertNotIn("secrets.", body)
-                        self.assertEqual(field(body, "environment"), "")
-                        perms = effective_permissions(workflow, body)
-                        self.assertLessEqual(set(perms.items()), {("contents", "read")})
+                        self.assert_readonly_namespace_macos(workflow, body)
                 self.assertNotIn("omarchy-m2-lab", text(workflow))
                 self.assertNotIn("self-hosted", text(workflow))
                 self.assertNotIn("mac-acceptance.yml", text(workflow))
