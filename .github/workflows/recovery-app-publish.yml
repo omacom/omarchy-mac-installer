@@ -6,9 +6,9 @@ name: Publish native Recovery app
 #
 # `mac-image.yml` verifies both GitHub build provenance attestations (from this
 # workflow on `refs/heads/main`, GitHub-hosted runner only) and reuses the
-# attested artifact on `ubuntu-24.04`, keeping OS image releases off the
-# capacity-constrained GitHub-hosted `macos-26` queue unless Recovery inputs
-# themselves changed. Uses no repository or environment credentials.
+# attested artifact on `ubuntu-24.04`, keeping OS image releases off the macOS
+# runner queue unless Recovery inputs themselves changed. Uses no repository
+# or environment credentials.
 
 on:
   push:

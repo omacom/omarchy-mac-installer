@@ -99,7 +99,7 @@ jobs:
 
   macos:
     name: macOS checks
-    runs-on: macos-26
+    runs-on: ${{ github.repository_owner == 'omacom' && 'namespace-profile-macos-26-4x7' || 'macos-26' }}
     timeout-minutes: 40
     env:
       # Use an explicit Swift 6.2 toolchain, independent of the image default.

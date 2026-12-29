@@ -734,12 +734,45 @@ ok - second-boot: Limine's command line asks for the disk password
 """
 
 
+NAMESPACE_MACOS_RUNNER = (
+    "${{ github.repository_owner == 'omacom' && 'namespace-profile-macos-26-4x7' || 'macos-26' }}"
+)
+
+
 def runs_on(job: str) -> str:
     return field(job, "runs-on")
 
 
 def hosted(job: str) -> bool:
     return re.fullmatch(r"(ubuntu|macos|windows)-[0-9a-z.-]+", runs_on(job)) is not None
+
+
+def namespace_macos(job: str) -> bool:
+    return runs_on(job) == NAMESPACE_MACOS_RUNNER
+
+
+def effective_permissions(workflow: Path, job_body: str) -> dict[str, str]:
+    job_match = re.search(r"(?m)^    permissions:(?: (\{\})|\n((?:      .*\n?)+))", job_body + "\n")
+    if job_match:
+        if job_match.group(1):
+            return {}
+        block = job_match.group(2)
+    else:
+        wf_text = text(workflow)
+        wf_match = re.search(r"(?m)^permissions:(?: (\{\})|\n((?:  .*\n?)+))", wf_text + "\n")
+        if not wf_match:
+            return {"<default>": "unspecified"}
+        if wf_match.group(1):
+            return {}
+        block = wf_match.group(2)
+    perms: dict[str, str] = {}
+    for line in block.splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if not cleaned:
+            continue
+        key, value = cleaned.split(":", 1)
+        perms[key.strip()] = value.strip()
+    return perms
 
 
 class AcceptanceJobs(unittest.TestCase):
@@ -771,18 +804,28 @@ class AcceptanceJobs(unittest.TestCase):
         self.assertEqual(field(self.jobs["guard"], "if"), "github.repository == 'omacom/omarchy-mac-installer'")
 
     def test_every_job_off_github_hosted_runners_refuses_pull_requests(self):
-        # Namespace's runners are ours. A job on one either waits for a
-        # GitHub-hosted guard (acceptance's, which also checks its inputs and
-        # picks the runner) or carries the same refusal in its own condition,
-        # which GitHub evaluates before the job reaches a runner.
+        # Pipeline Namespace runners (Linux/KVM image build, acceptance, upload)
+        # must never be reachable from pull requests: each waits for a
+        # GitHub-hosted guard or carries the refusal in its own condition.
+        # Read-only Namespace macOS jobs (namespace-profile-macos-26-4x7 on
+        # omacom, macos-26 fallback on forks) may run without that guard only
+        # when they hold no secrets, environment, or write/id-token permissions
+        # and never trigger on pull_request_target.
         refusal = ("github.repository == 'omacom/omarchy-mac-installer'",
                    "github.event_name != 'pull_request'", "github.event_name != 'pull_request_target'")
         for workflow in sorted(WORKFLOWS.glob("*.yml")):
+            wf_triggers = triggers(workflow)
             for job, body in jobs(workflow).items():
                 if field(body, "uses") or hosted(body):
                     continue
                 with self.subTest(f"{workflow.name} {job}"):
-                    if "guard" in field(body, "needs"):
+                    if namespace_macos(body):
+                        self.assertNotIn("pull_request_target", wf_triggers)
+                        self.assertNotIn("secrets.", body)
+                        self.assertEqual(field(body, "environment"), "")
+                        perms = effective_permissions(workflow, body)
+                        self.assertLessEqual(set(perms.items()), {("contents", "read")})
+                    elif "guard" in field(body, "needs"):
                         guard = jobs(workflow)["guard"]
                         self.assertTrue(hosted(guard))
                         self.assertEqual(field(guard, "if"), refusal[0])
@@ -796,14 +839,26 @@ class AcceptanceJobs(unittest.TestCase):
 
     def test_no_pull_request_workflow_can_reach_the_lab_runner(self):
         for workflow in sorted(WORKFLOWS.glob("*.yml")):
-            if not triggers(workflow) & {"pull_request", "pull_request_target"}:
+            wf_triggers = triggers(workflow)
+            if not wf_triggers & {"pull_request", "pull_request_target"}:
                 continue
             with self.subTest(workflow.name):
+                self.assertNotIn("pull_request_target", wf_triggers)
                 for job, body in jobs(workflow).items():
-                    self.assertTrue(hosted(body) or field(body, "uses").startswith("./"), f"{job} runs on {runs_on(body)}")
+                    self.assertTrue(
+                        hosted(body) or namespace_macos(body) or field(body, "uses").startswith("./"),
+                        f"{job} runs on {runs_on(body)}",
+                    )
+                    if namespace_macos(body):
+                        self.assertNotIn("secrets.", body)
+                        self.assertEqual(field(body, "environment"), "")
+                        perms = effective_permissions(workflow, body)
+                        self.assertLessEqual(set(perms.items()), {("contents", "read")})
                 self.assertNotIn("omarchy-m2-lab", text(workflow))
                 self.assertNotIn("self-hosted", text(workflow))
                 self.assertNotIn("mac-acceptance.yml", text(workflow))
+                self.assertNotIn("namespace-profile-arm64-linux-", text(workflow))
+                self.assertNotIn("namespace-profile-linux-", text(workflow))
 
     def test_the_default_runner_is_the_lab_label_in_every_place(self):
         body = text(ACCEPTANCE)
@@ -1255,7 +1310,7 @@ esac
 
     def test_the_recovery_app_is_built_on_macos_and_recorded(self):
         job = jobs(RECOVERY_APP)["recovery"]
-        self.assertEqual(runs_on(job), "macos-26")
+        self.assertEqual(runs_on(job), NAMESPACE_MACOS_RUNNER)
         self.assertIn("DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer", job)
         script = step_script(RECOVERY_APP, "Build and record the Recovery source and native tools")
         for line in ('bash Recovery/build-recovery.sh "$out/template"', "git rev-parse HEAD)",

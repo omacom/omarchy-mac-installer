@@ -123,7 +123,7 @@ jobs:
   build:
     name: Build the unsigned app
     needs: [plan, engine]
-    runs-on: macos-26
+    runs-on: ${{ github.repository_owner == 'omacom' && 'namespace-profile-macos-26-4x7' || 'macos-26' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -220,7 +220,7 @@ jobs:
     name: Sign ad hoc and package (dry run)
     needs: [plan, build]
     if: needs.plan.outputs.signing == 'ad-hoc'
-    runs-on: macos-26
+    runs-on: ${{ github.repository_owner == 'omacom' && 'namespace-profile-macos-26-4x7' || 'macos-26' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -257,6 +257,7 @@ jobs:
     name: Sign with the Developer ID, notarize and package
     needs: [plan, build]
     if: needs.plan.outputs.signing == 'developer-id'
+    # Keep Developer ID signing and notarization secrets on GitHub-hosted macOS.
     runs-on: macos-26
     timeout-minutes: 150
     environment: macos-release
@@ -362,6 +363,7 @@ jobs:
     name: Attest and publish the draft release
     needs: [plan, sign]
     if: needs.plan.outputs.dry-run == 'false' && needs.plan.outputs.signing == 'developer-id' && startsWith(github.ref, 'refs/tags/v')
+    # Keep attestation (id-token) on GitHub-hosted macOS for --deny-self-hosted-runners.
     runs-on: macos-26
     timeout-minutes: 15
     permissions:

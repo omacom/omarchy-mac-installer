@@ -414,6 +414,17 @@ grep -q '^permissions: {}$' "$workflow" || fail "the workflow grants no permissi
   fail "the sign job uses only GitHub's checkout and artifact actions"
 pass "only the sign job reads secrets, in macos-release, and it installs nothing"
 
+namespace_macos="    runs-on: \${{ github.repository_owner == 'omacom' && 'namespace-profile-macos-26-4x7' || 'macos-26' }}"
+for job in build sign-ad-hoc; do
+  job_of "$job" | grep -qxF "$namespace_macos" ||
+    fail "$job runs on Namespace macOS in omacom with a macos-26 fallback on forks" "$(job_of "$job" | grep 'runs-on:')"
+done
+for job in sign publish; do
+  job_of "$job" | grep -qxF "    runs-on: macos-26" ||
+    fail "$job stays on GitHub-hosted macos-26" "$(job_of "$job" | grep 'runs-on:')"
+done
+pass "build and sign-ad-hoc use Namespace macOS (with fork fallback) while sign and publish stay on GitHub-hosted macos-26"
+
 [[ $(job_of sign | grep -B3 'name: signed-dmg' | head -1) == "      - if: needs.plan.outputs.dry-run == 'false'" ]] ||
   fail "a notarized dmg leaves the sign job only for a release"
 publish_if=$(job_of publish | grep '^    if: ')

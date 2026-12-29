@@ -36,7 +36,7 @@ defaults:
 jobs:
   recovery:
     name: Build the native Recovery app
-    runs-on: macos-26
+    runs-on: ${{ github.repository_owner == 'omacom' && 'namespace-profile-macos-26-4x7' || 'macos-26' }}
     timeout-minutes: 45
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
