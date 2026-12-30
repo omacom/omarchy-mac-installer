@@ -99,9 +99,9 @@ def engine_document() -> dict:
 
 
 def installer_document() -> dict:
-    # At least 2.4.3: edge offers M3 Ultra, M5, and M6 Macs, whose app_minimum is that.
-    return {"minimumVersion": "2.4.3", "latestVersion": "2.4.3",
-            "downloadURL": f"{release_base('app-v2.4.3')}/Omarchy-Installer.dmg"}
+    # At least 2.5.0: edge offers M3 Ultra, M5, and M6 Macs, whose app_minimum is that.
+    return {"minimumVersion": "2.5.0", "latestVersion": "2.5.0",
+            "downloadURL": f"{release_base('app-v2.5.0')}/Omarchy-Installer.dmg"}
 
 
 def evidence_document(image_sha256: str = sha(PAYLOAD)) -> dict:
@@ -1899,9 +1899,9 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
         tombstone_installer = self.write(
             "tombstone-stable-installer.json",
             {
-                "minimumVersion": "2.5.0",
-                "latestVersion": "2.5.0",
-                "downloadURL": f"{release_base('app-v2.5.0')}/Omarchy-Installer.dmg",
+                "minimumVersion": "2.6.0",
+                "latestVersion": "2.6.0",
+                "downloadURL": f"{release_base('app-v2.6.0')}/Omarchy-Installer.dmg",
             },
         )
         later = "2026-10-15T00:00:00Z"
@@ -1974,9 +1974,9 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
         source = json.loads(catalog_path.read_text())
         now = datetime.datetime(2026, 10, 15, tzinfo=datetime.timezone.utc)
         tombstone_installer = {
-            "minimumVersion": "2.5.0",
-            "latestVersion": "2.5.0",
-            "downloadURL": f"{release_base('app-v2.5.0')}/Omarchy-Installer.dmg",
+            "minimumVersion": "2.6.0",
+            "latestVersion": "2.6.0",
+            "downloadURL": f"{release_base('app-v2.6.0')}/Omarchy-Installer.dmg",
         }
 
         # Empty models[] source must be refused (never emit models: []).
@@ -1996,9 +1996,14 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
                 release.build_tombstone_catalog(source, "edge", non_upgrading, now)
 
         # Equal Schema-4 source floor (2.5.0 -> 2.5.0) must be refused (must strictly upgrade).
-        s4_250 = dict(source, installer=dict(tombstone_installer))
+        s4_250_installer = {
+            "minimumVersion": "2.5.0",
+            "latestVersion": "2.5.0",
+            "downloadURL": f"{release_base('app-v2.5.0')}/Omarchy-Installer.dmg",
+        }
+        s4_250 = dict(source, installer=dict(s4_250_installer))
         with self.assertRaisesRegex(release.Refusal, "must strictly exceed"):
-            release.build_tombstone_catalog(s4_250, "edge", tombstone_installer, now)
+            release.build_tombstone_catalog(s4_250, "edge", s4_250_installer, now)
 
         # Schema-5 source with per-board minimumInstallerVersion 2.6.0 cannot be downgraded to 2.5.0.
         s5_models = [dict(m) for m in source["models"]]
@@ -2014,24 +2019,20 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
             models=s5_models,
         )
         with self.assertRaisesRegex(release.Refusal, "highest floor 2.6.0"):
-            release.build_tombstone_catalog(s5_source, "edge", tombstone_installer, now)
+            release.build_tombstone_catalog(s5_source, "edge", s4_250_installer, now)
         # Upgrading to 2.6.0 succeeds.
         tomb_260 = release.build_tombstone_catalog(
             s5_source,
             "edge",
-            {
-                "minimumVersion": "2.6.0",
-                "latestVersion": "2.6.0",
-                "downloadURL": f"{release_base('app-v2.6.0')}/Omarchy-Installer.dmg",
-            },
+            tombstone_installer,
             now,
         )
         self.assertEqual(tomb_260["installer"]["minimumVersion"], "2.6.0")
 
-        # downloadURL embedding a mismatched version (2.3.17 while latestVersion is 2.5.0) is refused.
+        # downloadURL embedding a mismatched version (2.3.17 while latestVersion is 2.6.0) is refused.
         mismatched_url = {
-            "minimumVersion": "2.5.0",
-            "latestVersion": "2.5.0",
+            "minimumVersion": "2.6.0",
+            "latestVersion": "2.6.0",
             "downloadURL": f"{release_base('app-v2.3.17')}/Omarchy-Installer.dmg",
         }
         with self.assertRaisesRegex(release.Refusal, "does not match installer.latestVersion"):
@@ -2090,8 +2091,16 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
 
         # B2.1: Direct `publish-channels envelope --tombstone` rejects a 2.3.17 floor and missing installer block.
         seed = base64.b64decode(self.key)
+        low_floor_catalog = dict(
+            source,
+            installer={
+                "minimumVersion": "2.3.17",
+                "latestVersion": "2.3.17",
+                "downloadURL": f"{release_base('app-v2.3.17')}/Omarchy-Installer.dmg",
+            },
+        )
         for label, bad_catalog in (
-            ("low-floor", source),  # installer.minimumVersion is 2.3.17
+            ("low-floor", low_floor_catalog),  # installer.minimumVersion is 2.3.17
             ("no-installer", {k: v for k, v in source.items() if k != "installer"}),
             ("missing-engine-version", dict(missing_engine_version, installer=tombstone_installer)),
         ):
@@ -2134,9 +2143,9 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
         now = datetime.datetime(2026, 10, 15, tzinfo=datetime.timezone.utc)
         seed = base64.b64decode(self.key)
         tombstone_installer = {
-            "minimumVersion": "2.5.0",
-            "latestVersion": "2.5.0",
-            "downloadURL": f"{release_base('app-v2.5.0')}/Omarchy-Installer.dmg",
+            "minimumVersion": "2.6.0",
+            "latestVersion": "2.6.0",
+            "downloadURL": f"{release_base('app-v2.6.0')}/Omarchy-Installer.dmg",
         }
 
         # B2.2: Trailing newline in digests / versions / revisions / filenames is rejected (\Z + fullmatch).
@@ -2495,11 +2504,11 @@ class AutoSignVerificationTests(unittest.TestCase):
             "engine": real_cfg["engine"],
             "installer": {
                 "minimumVersion": "2.3.17",
-                "latestVersion": "2.4.3",
-                "downloadURL": f"{names['INSTALLER_CATALOG_BASE']}/installer/2.4.3/"
-                               f"{names['INSTALLER_FILE_STEM']}-2.4.3.dmg",
+                "latestVersion": "2.5.0",
+                "downloadURL": f"{names['INSTALLER_CATALOG_BASE']}/installer/2.5.0/"
+                               f"{names['INSTALLER_FILE_STEM']}-2.5.0.dmg",
             },
-            "channelMinimumVersions": {"edge": "2.4.3", "rc": "2.4.1"},
+            "channelMinimumVersions": {"edge": "2.5.0", "rc": "2.4.1"},
         }
         cfg_file = self.directory / "channel-floor-pipeline.json"
         cfg_file.write_text(json.dumps(cfg))
@@ -2540,10 +2549,10 @@ class AutoSignVerificationTests(unittest.TestCase):
                 doc["channel"] = channel
             return doc
 
-        # Edge requires 2.4.3, rc requires 2.4.1, and stable stays at 2.3.17 (both Schema 4 and Schema 5).
+        # Edge requires 2.5.0, rc requires 2.4.1, and stable stays at 2.3.17 (both Schema 4 and Schema 5).
         for schema_version in (4, 5):
             with self.subTest(schema_version=schema_version):
-                self.assertIn("pipeline_pins=verified", release.check_catalog_pipeline_pins(make_catalog("edge", "2.4.3", schema_version), cfg_file))
+                self.assertIn("pipeline_pins=verified", release.check_catalog_pipeline_pins(make_catalog("edge", "2.5.0", schema_version), cfg_file))
                 self.assertIn("pipeline_pins=verified", release.check_catalog_pipeline_pins(make_catalog("rc", "2.4.1", schema_version), cfg_file))
                 self.assertIn("pipeline_pins=verified", release.check_catalog_pipeline_pins(make_catalog("stable", "2.3.17", schema_version), cfg_file))
 
@@ -2552,7 +2561,7 @@ class AutoSignVerificationTests(unittest.TestCase):
                 with self.assertRaisesRegex(release.Refusal, "installer block does not match"):
                     release.check_catalog_pipeline_pins(make_catalog("rc", "2.3.17", schema_version), cfg_file)
                 with self.assertRaisesRegex(release.Refusal, "installer block does not match"):
-                    release.check_catalog_pipeline_pins(make_catalog("stable", "2.4.3", schema_version), cfg_file)
+                    release.check_catalog_pipeline_pins(make_catalog("stable", "2.5.0", schema_version), cfg_file)
 
         # A channel-less catalog cannot bypass channelMinimumVersions.
         with self.assertRaisesRegex(release.Refusal, "declares no channel"):
@@ -2570,14 +2579,14 @@ class AutoSignVerificationTests(unittest.TestCase):
             "engine": real_cfg["engine"],
             "installer": {
                 "minimumVersion": "2.3.17",
-                "latestVersion": "2.4.3",
-                "downloadURL": f"{names['INSTALLER_CATALOG_BASE']}/installer/2.4.3/"
-                               f"{names['INSTALLER_FILE_STEM']}-2.4.3.dmg",
+                "latestVersion": "2.5.0",
+                "downloadURL": f"{names['INSTALLER_CATALOG_BASE']}/installer/2.5.0/"
+                               f"{names['INSTALLER_FILE_STEM']}-2.5.0.dmg",
             },
-            "channelMinimumVersions": {"edge": "2.4.3", "rc": "2.4.1"},
+            "channelMinimumVersions": {"edge": "2.5.0", "rc": "2.4.1"},
         }
         engine = release.pipeline_engine(cfg["engine"])
-        self.assertEqual(release.pipeline_installer(cfg, "edge", engine)["minimumVersion"], "2.4.3")
+        self.assertEqual(release.pipeline_installer(cfg, "edge", engine)["minimumVersion"], "2.5.0")
         self.assertEqual(release.pipeline_installer(cfg, "rc", engine)["minimumVersion"], "2.4.1")
         self.assertEqual(release.pipeline_installer(cfg, "stable", engine)["minimumVersion"], "2.3.17")
         self.assertEqual(release.pipeline_installer({**cfg, "channelMinimumVersions": {}}, "edge", engine)["minimumVersion"], "2.3.17")
@@ -2587,13 +2596,13 @@ class AutoSignVerificationTests(unittest.TestCase):
         for bad, pattern in (
             (None, "JSON object"),
             (["edge"], "JSON object"),
-            ({"developer": "2.4.3"}, "unknown channel"),
+            ({"developer": "2.5.0"}, "unknown channel"),
             ({"edge": "2.4"}, "X.Y.Z"),
             ({"edge": 243}, "X.Y.Z"),
             ({"edge": True}, "X.Y.Z"),
             ({"edge": None}, "X.Y.Z"),
             ({"edge": "2.3.16"}, "older than installer.minimumVersion"),
-            ({"edge": "2.4.4"}, "newer than installer.latestVersion"),
+            ({"edge": "2.5.1"}, "newer than installer.latestVersion"),
         ):
             with self.subTest(bad=bad), self.assertRaisesRegex(release.Refusal, pattern):
                 release.pipeline_installer({**cfg, "channelMinimumVersions": bad}, "edge", engine)
@@ -2612,7 +2621,7 @@ class AutoSignVerificationTests(unittest.TestCase):
             self.assertEqual([label for label, _ in probed], ["engine", "installer", "installer.sha256"])
 
             mirrored_bad = self.directory / "mirrored-bad.json"
-            mirrored_bad.write_text(json.dumps({**cfg, "channelMinimumVersions": {"edge": "2.4.4"}}))
+            mirrored_bad.write_text(json.dumps({**cfg, "channelMinimumVersions": {"edge": "2.5.1"}}))
             with self.assertRaisesRegex(release.Refusal, "newer than installer.latestVersion"):
                 release.check_mirrored_config(mirrored_bad)
         finally:

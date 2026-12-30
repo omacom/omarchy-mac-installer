@@ -56,12 +56,12 @@ class TodaysManifestTests(unittest.TestCase):
     def test_every_m4_and_272_board_names_its_required_app_minimum(self) -> None:
         # Older apps (< 2.3.17) lack AuraStage1 in native Recovery for M4 and
         # Neo. The 17 newly enabled M3 Ultra / M5 / M6 edge boards and the M6
-        # iMac developer board need the Wave 1+2 native Swift installer (2.4.3).
+        # iMac developer board need the Wave 1+2 + #359 native Swift installer (2.5.0).
         floor_2317 = M4_BOARDS | {"apple,j700"}
-        floor_243 = NEW_272_EDGE_BOARDS | {"apple,j833ct"}
+        floor_250 = NEW_272_EDGE_BOARDS | {"apple,j833ct"}
         expected_minimums = {
             **dict.fromkeys(floor_2317, "2.3.17"),
-            **dict.fromkeys(floor_243, "2.4.3"),
+            **dict.fromkeys(floor_250, "2.5.0"),
         }
         self.assertEqual(supported_models.app_minimums(), expected_minimums)
         self.assertEqual(
@@ -74,12 +74,12 @@ class TodaysManifestTests(unittest.TestCase):
         self.assertEqual(
             supported_models.app_minimum_errors("2.4.2", supported_models.boards_for("edge")),
             [
-                f"{board} needs app 2.4.3 or newer, but the catalog admits 2.4.2"
+                f"{board} needs app 2.5.0 or newer, but the catalog admits 2.4.2"
                 for board in sorted(NEW_272_EDGE_BOARDS)
             ],
         )
         self.assertEqual(
-            supported_models.app_minimum_errors("2.4.3", supported_models.boards_for("edge")), []
+            supported_models.app_minimum_errors("2.5.0", supported_models.boards_for("edge")), []
         )
         # rc and stable offer the MacBook Neo, so they require 2.3.17 as well.
         self.assertEqual(

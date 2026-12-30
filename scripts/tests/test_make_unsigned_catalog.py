@@ -275,13 +275,13 @@ class CatalogGeneratorTests(unittest.TestCase):
             ("apple,j999", "not in scripts/supported-models.json"),
         ):
             document = json.loads(json.dumps(self.inputs))
-            document["installer"].update(minimum_version="2.4.3", latest_version="2.4.3")
+            document["installer"].update(minimum_version="2.5.0", latest_version="2.5.0")
             document["device_identifiers"].append(identifier)
             self.assertRejected(document, fragment)
-        # Newly enabled 27.2 edge boards require app 2.4.3.
+        # Newly enabled 27.2 edge boards require app 2.5.0.
         document = json.loads(json.dumps(self.inputs))
         document["device_identifiers"].append("apple,j804")
-        self.assertRejected(document, "apple,j804 needs app 2.4.3 or newer")
+        self.assertRejected(document, "apple,j804 needs app 2.5.0 or newer")
 
     def test_the_manifest_is_every_m1_m2_and_m3_mac_and_the_neo(self) -> None:
         macs = json.loads(MANIFEST.read_text())["macs"]
@@ -394,7 +394,7 @@ class CatalogGeneratorTests(unittest.TestCase):
         # Developer boards (apple,j833ct) are admitted in a developer group when
         # the app floor satisfies their app_minimum.
         document = self.with_neo()
-        document["installer"].update(minimum_version="2.4.3", latest_version="2.4.3")
+        document["installer"].update(minimum_version="2.5.0", latest_version="2.5.0")
         (self.assets / "installer_data-dev.json").write_bytes(b"dev-metadata" * 8)
         document["developer_models"].append({
             "payload_name": self.inputs["payload_name"],

@@ -352,7 +352,7 @@ PY
 }
 edge_catalog="
 catalog['channel'] = 'edge'
-catalog['installer'] = {'minimumVersion': '2.4.3'}
+catalog['installer'] = {'minimumVersion': '2.5.0'}
 for mac, record in macs.items():
     if record.get('qualified') == 'edge':
         models.append(dict(models[0], deviceIdentifier=mac, previewNote=record['note']))
@@ -361,7 +361,7 @@ refused_promotion edge rc "$edge_catalog" "signed for edge, not rc"
 refused_promotion unnamed stable "$edge_catalog
 del catalog['channel']" "stable does not offer apple,j616s"
 refused_promotion developer edge "
-catalog['installer'] = {'minimumVersion': '2.4.3'}
+catalog['installer'] = {'minimumVersion': '2.5.0'}
 models.append(dict(models[0], deviceIdentifier='apple,j833ct'))" "edge does not offer apple,j833ct"
 refused_promotion noted stable "models[0]['previewNote'] = 'careful'" "carries a preview note"
 stage_payload os-v4.0.2-mac.1.20260902-repeated 128

@@ -1678,31 +1678,31 @@ class CatalogInputs(unittest.TestCase):
 
     def test_an_edge_run_needs_its_macs_app_floor_before_the_upload(self):
         # Every lane offers the MacBook Neo (apple,j700, 2.3.17), and edge also
-        # offers the M4 (2.3.17) and M3 Ultra/M5/M6 (2.4.3) Macs.
-        older = {"minimumVersion": "2.3.16", "latestVersion": "2.4.3",
-                 "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.4.3/app.dmg"}
+        # offers the M4 (2.3.17) and M3 Ultra/M5/M6 (2.5.0) Macs.
+        older = {"minimumVersion": "2.3.16", "latestVersion": "2.5.0",
+                 "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.5.0/app.dmg"}
         status, output = self.run_step(older, "false", lane="edge")
         self.assertNotEqual(status, 0)
         self.assertIn("apple,j616s needs app 2.3.17 or newer", output)
         self.assertIn("apple,j700 needs app 2.3.17 or newer", output)
-        self.assertIn("apple,j804 needs app 2.4.3 or newer", output)
+        self.assertIn("apple,j804 needs app 2.5.0 or newer", output)
         for lane in ("rc", "stable"):
             status, output = self.run_step(older, "false", lane=lane)
             self.assertNotEqual(status, 0, lane)
             self.assertIn("apple,j700 needs app 2.3.17 or newer", output)
-        # 2.3.17, 2.4.2, and the post-2.4.3 auto-pin state (min 2.3.17, latest 2.4.3)
-        # pass rc/stable but stay refused on Schema 4 edge until minimumVersion moves to 2.4.3.
-        for minimum, latest in (("2.3.17", "2.3.17"), ("2.4.2", "2.4.2"), ("2.3.17", "2.4.3")):
+        # 2.3.17, 2.4.2, and the post-2.5.0 auto-pin state (min 2.3.17, latest 2.5.0)
+        # pass rc/stable but stay refused on Schema 4 edge until edge's floor moves to 2.5.0.
+        for minimum, latest in (("2.3.17", "2.3.17"), ("2.4.2", "2.4.2"), ("2.3.17", "2.5.0")):
             pre_native = {"minimumVersion": minimum, "latestVersion": latest,
                           "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v{latest}/app.dmg"}
             status, output = self.run_step(pre_native, "false", lane="edge")
             self.assertNotEqual(status, 0, (minimum, latest))
-            self.assertIn("apple,j804 needs app 2.4.3 or newer", output)
+            self.assertIn("apple,j804 needs app 2.5.0 or newer", output)
             for lane in ("rc", "stable"):
                 status, output = self.run_step(pre_native, "false", lane=lane)
                 self.assertEqual(status, 0, output)
-        edge_ready = {"minimumVersion": "2.4.3", "latestVersion": "2.4.3",
-                      "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.4.3/app.dmg"}
+        edge_ready = {"minimumVersion": "2.5.0", "latestVersion": "2.5.0",
+                      "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.5.0/app.dmg"}
         for lane in ("edge", "rc", "stable"):
             status, output = self.run_step(edge_ready, "false", lane=lane)
             self.assertEqual(status, 0, output)
@@ -1715,15 +1715,15 @@ class CatalogInputs(unittest.TestCase):
         self.assertEqual(json.loads(lines["installer"]), self.installer())
 
     def test_channel_minimum_versions_raises_only_the_configured_lane(self):
-        installer = {"minimumVersion": "2.3.17", "latestVersion": "2.4.3",
-                     "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.4.3/app.dmg"}
-        overrides = {"edge": "2.4.3"}
+        installer = {"minimumVersion": "2.3.17", "latestVersion": "2.5.0",
+                     "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.5.0/app.dmg"}
+        overrides = {"edge": "2.5.0"}
 
         status, output = self.run_step(installer, "false", lane="edge", channel_minimums=overrides)
         self.assertEqual(status, 0, output)
         edge_lines = dict(line.split("=", 1) for line in self.github_output.splitlines() if "=" in line)
         self.assertEqual(json.loads(edge_lines["engine"]), self.pinned)
-        self.assertEqual(json.loads(edge_lines["installer"]), {**installer, "minimumVersion": "2.4.3"})
+        self.assertEqual(json.loads(edge_lines["installer"]), {**installer, "minimumVersion": "2.5.0"})
 
         for lane in ("rc", "stable"):
             status, output = self.run_step(installer, "false", lane=lane, channel_minimums=overrides)
@@ -1732,8 +1732,8 @@ class CatalogInputs(unittest.TestCase):
             self.assertEqual(json.loads(lane_lines["installer"]), installer)
 
         # Invalid channelMinimumVersions or unknown top-level config keys stop every lane before upload.
-        for bad in ({"edge": "2.4.4"}, {"edge": "2.3.16"}, {"developer": "2.4.3"},
-                    {"edge": "not-a-version"}, {"edge": 243}, []):
+        for bad in ({"edge": "2.5.1"}, {"edge": "2.3.16"}, {"developer": "2.5.0"},
+                    {"edge": "not-a-version"}, {"edge": 250}, []):
             with self.subTest(bad=bad):
                 self.assertNotEqual(self.run_step(installer, "false", lane="stable", channel_minimums=bad)[0], 0)
                 self.assertEqual(self.github_output, "")
