@@ -291,6 +291,7 @@ host_main() {
   else
     # The set is verified and frozen before any network access or container.
     python3 "$ROOT/builder/candidate_set.py" import --input "$candidates" --output "$host_work/candidates" \
+      --lane "$(record_field omarchy_channel "$inputs")" \
       --receipt-sha256 "$(record_field candidate_receipt_sha256 "$inputs")" \
       --manifest-sha256 "$(record_field candidate_manifest_sha256 "$inputs")" \
       --source-commit "$(record_field candidate_source_commit "$inputs")" >"$host_work/import.txt" ||

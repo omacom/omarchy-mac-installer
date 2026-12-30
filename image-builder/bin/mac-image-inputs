@@ -290,7 +290,7 @@ resolve() {
     recovery_app_manifest=$(python3 "$ROOT/builder/recovery_app.py" "$recovery_app") || fail "invalid Recovery app input"
   fi
   if [[ -z $channel_mode ]]; then
-    described=$(python3 "$ROOT/builder/candidate_set.py" describe --input "$candidates") ||
+    described=$(python3 "$ROOT/builder/candidate_set.py" describe --input "$candidates" --lane "$omarchy_channel") ||
       fail "the candidate set in $candidates does not verify"
     candidate_set=$(sed -n 's/^set=//p' <<<"$described")
     candidate_source_commit=$(sed -n 's/^source_commit=//p' <<<"$described")

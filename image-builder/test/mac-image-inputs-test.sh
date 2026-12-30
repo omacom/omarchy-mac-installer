@@ -304,3 +304,40 @@ expected=$(cd "$work/aurora/edge/packages" && ls | sort)
 [[ $(cd "$work/aurora-packages" && ls | grep -v '\.sig$' | sort) == "$expected" ]] || fail "the fetch selects exactly the Aurora set"
 ls "$work/aurora-packages" | grep -q '^speakerguardd-' || fail "the fetch takes the Aurora support packages"
 pass "package fetch takes the whole Aurora set"
+
+# An edge candidate set with uboot-aurora below the edge floor is refused during
+# resolve before any download, while a candidate set verified without a lane
+# (or meeting the floor on edge) still verifies.
+cand_root=$work/candidate-root
+mkdir -p "$cand_root"
+cp -R "$ROOT/bin" "$ROOT/builder" "$cand_root/"
+python3 - "$ROOT" "$work/candidate-fixtures" "$cand_root/builder/candidate-trust" <<'PY'
+import shutil, sys
+from pathlib import Path
+root, out, trust_dest = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+sys.path.insert(0, str(root / "test"))
+import fixtures
+signer = fixtures.Signer(out / "signer")
+try:
+    fixtures.make_set(out / "aurora12", signer, versions={"uboot-aurora": "2026.07.aurora12-1"})
+    fixtures.make_set(out / "aurora13", signer, versions={"uboot-aurora": "2026.07.aurora13-1"})
+    for item in ("policy.json", "public.asc"):
+        shutil.copy2(signer.trust / item, trust_dest / item)
+finally:
+    signer.close()
+PY
+if "$BASH" "$cand_root/bin/mac-image-inputs" resolve "$work/edge-old-inputs" \
+    --candidates "$work/candidate-fixtures/aurora12" --channel edge \
+    --omarchy-server https://pkgs.invalid/edge >"$work/out" 2>&1; then
+  fail "resolve accepts an edge candidate set with uboot-aurora 2026.07.aurora12-1"
+fi
+grep -Fq "uboot-aurora 2026.07.aurora12-1 is below the minimum 2026.07.aurora13" "$work/out" ||
+  fail "resolve names the edge uboot-aurora minimum on refusal: $(cat "$work/out")"
+! grep -Fq "could not download" "$work/out" ||
+  fail "resolve downloads nothing when refusing an under-floor edge candidate set"
+[[ ! -e $work/edge-old-inputs ]] || fail "resolve writes no record for an under-floor edge candidate set"
+python3 "$cand_root/builder/candidate_set.py" describe --input "$work/candidate-fixtures/aurora12" >/dev/null ||
+  fail "candidate_set.py describe without --lane still accepts uboot-aurora 2026.07.aurora12-1"
+python3 "$cand_root/builder/candidate_set.py" describe --input "$work/candidate-fixtures/aurora13" --lane edge >/dev/null ||
+  fail "candidate_set.py describe --lane edge accepts uboot-aurora 2026.07.aurora13-1"
+pass "resolve refuses an edge candidate set with uboot-aurora below 2026.07.aurora13 before any download"

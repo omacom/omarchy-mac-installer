@@ -1316,3 +1316,70 @@ declare -f build_payload | awk '/prepare_toolchain/ { toolchain = NR } /mac-imag
   END { exit !(toolchain && check > toolchain) }' ||
   fail "build_payload checks /inputs after prepare_toolchain"
 pass "the in-container inputs check waits for the toolchain's python3"
+
+# An edge candidate build refuses uboot-aurora below the edge floor during host
+# import (including --dry-run) before any container or download, while aurora13
+# on edge and aurora12 on rc still pass --dry-run.
+cand_root=$scratch/cand-root
+mkdir -p "$cand_root"
+cp -R "$here/bin" "$here/builder" "$cand_root/"
+python3 - "$here" "$scratch/cand-fixtures" "$cand_root/builder/candidate-trust" <<'PY'
+import json, shutil, sys
+from pathlib import Path
+root, out, trust_dest = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+sys.path.insert(0, str(root / "test"))
+import fixtures
+signer = fixtures.Signer(out / "signer")
+try:
+    for label, version in (("aurora12", "2026.07.aurora12-1"), ("aurora13", "2026.07.aurora13-1")):
+        d = out / label
+        receipt_sha = fixtures.make_set(d, signer, versions={"uboot-aurora": version})
+        receipt = json.loads((d / "signing.json").read_text())
+        manifest = json.loads((d / "manifest.json").read_text())
+        for lane, extra, omarchy_url, alarm_url in (
+            ("edge", "", "https://pkgs.omarchy.org/edge/$arch", "https://ca.us.mirror.archlinuxarm.org/$arch/$repo"),
+            ("rc", "release_tag=v4.5.0-rc2\nmac_revision=1\n", "https://pkgs.omarchy.org/rc/$arch",
+             "https://arm-rc-mirror.omarchy.org/$arch/$repo"),
+        ):
+            (out / f"{label}-{lane}.inputs").write_text(
+                f"format=3\n"
+                f"resolved_at=2026-10-14T00:00:00Z\n"
+                f"candidate_set={manifest['set']}\n"
+                f"candidate_source_commit={fixtures.SOURCE}\n"
+                f"candidate_signer={signer.fingerprint}\n"
+                f"candidate_receipt_sha256={receipt_sha}\n"
+                f"candidate_manifest_sha256={receipt['manifest_sha256']}\n"
+                f"omarchy_channel={lane}\n"
+                f"omarchy_server={omarchy_url}\n"
+                f"omarchy_db_sha256={'1' * 64}\n"
+                f"{extra}"
+                f"alarm_server={alarm_url}\n"
+                f"alarm_core_db_sha256={'3' * 64}\n"
+                f"alarm_extra_db_sha256={'4' * 64}\n"
+                f"alarm_alarm_db_sha256={'5' * 64}\n"
+                f"alarm_aur_db_sha256={'6' * 64}\n"
+                f"alarm_rootfs_sha256={'9' * 64}\n"
+            )
+    for item in ("policy.json", "public.asc"):
+        shutil.copy2(signer.trust / item, trust_dest / item)
+finally:
+    signer.close()
+PY
+refusal=$( (ROOT=$cand_root; command() { return 0; }; fail() { builder_fail "$@"; }
+  host_main --inputs "$scratch/cand-fixtures/aurora12-edge.inputs" \
+    --candidates "$scratch/cand-fixtures/aurora12" --dry-run "$scratch/out-edge-old") 2>&1 >/dev/null) &&
+  fail "build-mac-image --dry-run accepts an edge candidate set with uboot-aurora 2026.07.aurora12-1"
+[[ $refusal == *"uboot-aurora 2026.07.aurora12-1 is below the minimum 2026.07.aurora13"* ]] ||
+  fail "build-mac-image --dry-run names the edge uboot-aurora minimum on refusal: $refusal"
+[[ ! -e $scratch/out-edge-old ]] || fail "a refused candidate dry-run creates no output directory"
+ok_edge=$( (ROOT=$cand_root; command() { return 0; }; fail() { builder_fail "$@"; }
+  host_main --inputs "$scratch/cand-fixtures/aurora13-edge.inputs" \
+    --candidates "$scratch/cand-fixtures/aurora13" --dry-run "$scratch/out-edge-ok") 2>&1) ||
+  fail "build-mac-image --dry-run accepts an edge candidate set with uboot-aurora 2026.07.aurora13-1: $ok_edge"
+[[ $ok_edge == *"Would build the Apple Silicon image of"* ]] || fail "edge aurora13 dry-run output: $ok_edge"
+ok_rc=$( (ROOT=$cand_root; command() { return 0; }; fail() { builder_fail "$@"; }
+  host_main --inputs "$scratch/cand-fixtures/aurora12-rc.inputs" \
+    --candidates "$scratch/cand-fixtures/aurora12" --dry-run "$scratch/out-rc-old") 2>&1) ||
+  fail "build-mac-image --dry-run accepts an rc candidate set with uboot-aurora 2026.07.aurora12-1: $ok_rc"
+[[ $ok_rc == *"Would build the Apple Silicon image of"* ]] || fail "rc aurora12 dry-run output: $ok_rc"
+pass "build-mac-image --dry-run refuses an edge candidate set with uboot-aurora below 2026.07.aurora13 while allowing aurora13 on edge and aurora12 on rc"
