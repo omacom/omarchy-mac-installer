@@ -298,6 +298,14 @@ def device_trees(policy, lane=None):
     return trees
 
 
+def minimum_versions(policy, lane=None):
+    """Minimum package versions for LANE (adding edge-only floors on edge)."""
+    versions = dict(policy.get('minimum_versions', {}))
+    if lane == 'edge':
+        versions.update(policy.get('edge_minimum_versions', {}))
+    return versions
+
+
 def verify_payloads(payloads, policy, loader=DEFAULT_BOOT_LOADER, lane=None):
     """Every installed file has one owner, each boot payload the image needs its
     expected one (LOADER's for Stage 2 and the raw Stage 1), and the kernel

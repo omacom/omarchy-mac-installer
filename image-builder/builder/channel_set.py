@@ -329,7 +329,7 @@ def snapshot(database, database_sha256, lane, packages, destination, trust=TRUST
             path = destination / filename
             fields_of[role] = verify_archive(home, path, entry, channel)
             payloads[role] = candidate_set.payload_paths(path)
-            minimum = policy['minimum_versions'].get(entry['NAME'][0])
+            minimum = candidate_set.minimum_versions(policy, lane).get(entry['NAME'][0])
             require(minimum is None or candidate_set.vercmp(entry['VERSION'][0], minimum) >= 0,
                     f"{entry['NAME'][0]} {entry['VERSION'][0]} is below the minimum {minimum}")
             if group == 'runtime':

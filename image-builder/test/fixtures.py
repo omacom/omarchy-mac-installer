@@ -67,7 +67,7 @@ VERSIONS = {
     "linux-aurora-headers": "7.0.0.aurora1-1",
     "limine-mkinitcpio-hook": "1.39.0-2",
     "m1n1-aurora": "1.6.1.aurora20-3",
-    "uboot-aurora": "2026.07.asahi2-1",
+    "uboot-aurora": "2026.07.aurora13-1",
     "aurora-audio": "4.1.aurora2-1",
     "alsa-ucm-conf-aurora": "10.aurora2-1",
     "speakerguardd": "0.1.0.aurora2-1",
