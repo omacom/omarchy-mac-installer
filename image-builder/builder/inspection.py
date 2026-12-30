@@ -259,14 +259,15 @@ def check_apple_packages(root: Path, report: dict) -> str:
     return f"all {len(names)} packages of {path.name} installed"
 
 
-def check_minimum_versions(root: Path, policy: dict, loader: dict = candidate_set.DEFAULT_BOOT_LOADER) -> str:
+def check_minimum_versions(root: Path, policy: dict, loader: dict = candidate_set.DEFAULT_BOOT_LOADER,
+                           channel: str | None = None) -> str:
     """Every minimum holds for the installed package. The boot loader packages LOADER does not
     install are exempt: one is refused, and a Stage 1 source's archive met its minimum when the set
     was frozen."""
     versions = installed_versions(root)
     details = []
     exempt = set(candidate_set.STAGE1_PATHS) - {loader["stage2"]}
-    for name, minimum in sorted(policy["minimum_versions"].items()):
+    for name, minimum in sorted(candidate_set.minimum_versions(policy, channel).items()):
         if name in exempt:
             continue
         installed = versions.get(name)
@@ -941,7 +942,7 @@ def inspect(root: Path, candidates_dir: Path, channel: str, factory: Path | None
         ("candidate-versions", lambda: check_candidate_versions(root, candidates, report)),
         ("runtime-sources", lambda: check_runtime_sources(root, candidates, report)),
         ("boot-loader", lambda: check_boot_loader(candidates, policy)),
-        ("minimum-versions", lambda: check_minimum_versions(root, policy, candidates.loader)),
+        ("minimum-versions", lambda: check_minimum_versions(root, policy, candidates.loader, channel)),
         ("refused-packages", lambda: check_refused(root, policy, candidates.loader)),
         ("apple-packages", lambda: check_apple_packages(root, report)),
         ("installed-boot-payloads", lambda: check_installed_payloads(root, candidates)),

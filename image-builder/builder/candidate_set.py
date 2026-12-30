@@ -29,8 +29,8 @@ it lives since omacom/omarchy#14431, or omacom/omarchy-mac, the fork sets named
 before that (it serves the same commits).
 
   candidate_set.py import --input DIR --output DIR --receipt-sha256 HEX
-                          --manifest-sha256 HEX --source-commit HEX
-  candidate_set.py describe --input DIR
+                          --manifest-sha256 HEX --source-commit HEX [--lane LANE]
+  candidate_set.py describe --input DIR [--lane LANE]
 """
 import argparse
 import hashlib
@@ -298,6 +298,14 @@ def device_trees(policy, lane=None):
     return trees
 
 
+def minimum_versions(policy, lane=None):
+    """Minimum package versions for LANE (adding edge-only floors on edge)."""
+    versions = dict(policy.get('minimum_versions', {}))
+    if lane == 'edge':
+        versions.update(policy.get('edge_minimum_versions', {}))
+    return versions
+
+
 def verify_payloads(payloads, policy, loader=DEFAULT_BOOT_LOADER, lane=None):
     """Every installed file has one owner, each boot payload the image needs its
     expected one (LOADER's for Stage 2 and the raw Stage 1), and the kernel
@@ -328,10 +336,11 @@ def verify_payloads(payloads, policy, loader=DEFAULT_BOOT_LOADER, lane=None):
     return owners
 
 
-def snapshot(root, destination, receipt_sha256, source_commit, manifest_sha256=None, trust=TRUST):
+def snapshot(root, destination, receipt_sha256, source_commit, manifest_sha256=None, trust=TRUST, lane=None):
     require(HEX64.fullmatch(receipt_sha256) is not None, 'invalid receipt hash')
     require(manifest_sha256 is None or HEX64.fullmatch(manifest_sha256) is not None, 'invalid manifest hash')
     require(HEX40.fullmatch(source_commit) is not None, 'invalid source commit')
+    require(lane is None or lane in LANE_DEVICE_TREES, f'unknown lane {lane}: a lane is edge, rc or stable')
     require(root.is_dir() and not root.is_symlink(), 'unsafe input directory')
     policy = load_policy(trust)
     destination.mkdir(mode=0o700)  # Exclusive: a failed import is never reused.
@@ -420,7 +429,7 @@ def snapshot(root, destination, receipt_sha256, source_commit, manifest_sha256=N
             else:
                 require(from_channel(origin, filename), 'unknown closure package source: ' + name)
                 origins[name] = 'channel'
-            minimum = policy['minimum_versions'].get(name)
+            minimum = minimum_versions(policy, lane).get(name)
             require(minimum is None or vercmp(package['version'], minimum) >= 0,
                     f'{name} {package["version"]} is below the minimum {minimum}')
             versions[name] = package['version']
@@ -463,13 +472,13 @@ def snapshot(root, destination, receipt_sha256, source_commit, manifest_sha256=N
     return summary
 
 
-def describe(root, trust=TRUST):
+def describe(root, trust=TRUST, lane=None):
     """Verifies the set in a scratch copy and prints the values an inputs record pins."""
     receipt = json.loads((root / 'signing.json').read_text())
     manifest = json.loads((root / 'manifest.json').read_text())
     with tempfile.TemporaryDirectory(prefix='candidate-describe-') as scratch:
         summary = snapshot(root, Path(scratch) / 'set', digest(root / 'signing.json'),
-                           manifest.get('source', {}).get('commit', ''), receipt.get('manifest_sha256'), trust)
+                           manifest.get('source', {}).get('commit', ''), receipt.get('manifest_sha256'), trust, lane)
         for path in (Path(scratch) / 'set').iterdir():
             path.chmod(0o644)
         (Path(scratch) / 'set').chmod(0o755)
@@ -485,14 +494,17 @@ def main(argv=None):
     imported.add_argument('--receipt-sha256', required=True)
     imported.add_argument('--manifest-sha256', required=True)
     imported.add_argument('--source-commit', required=True)
+    imported.add_argument('--lane', choices=('edge', 'rc', 'stable'))
     described = commands.add_parser('describe')
     described.add_argument('--input', type=Path, required=True)
+    described.add_argument('--lane', choices=('edge', 'rc', 'stable'))
     args = parser.parse_args(argv)
     try:
         if args.command == 'import':
-            summary = snapshot(args.input, args.output, args.receipt_sha256, args.source_commit, args.manifest_sha256)
+            summary = snapshot(args.input, args.output, args.receipt_sha256, args.source_commit, args.manifest_sha256,
+                               lane=args.lane)
         else:
-            summary = describe(args.input)
+            summary = describe(args.input, lane=args.lane)
     except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
         print(f'candidate_set: {error}', file=sys.stderr)
         return 1

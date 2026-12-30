@@ -437,6 +437,29 @@ class ChannelSetTest(unittest.TestCase):
         database, sha256 = self.snapshot()
         self.refused("unknown lane beta", database, sha256, "beta")
 
+    def test_edge_requires_uboot_aurora_2026_07_aurora13_while_rc_and_stable_do_not(self):
+        # Edge images advertise macOS 27.2 in supported_fw, which needs uboot-aurora >= 2026.07.aurora13.
+        db12, sha12 = fixtures.make_channel(self.work / "edge-12", self.channel,
+                                            versions={"uboot-aurora": "2026.07.aurora12-1"})
+        with self.assertRaisesRegex(
+            ValueError, "uboot-aurora 2026.07.aurora12-1 is below the minimum 2026.07.aurora13"
+        ):
+            channel_set.snapshot(db12, sha12, "edge", self.work / "edge-12/packages",
+                                 self.work / "set-edge-12", self.trust)
+        db13, sha13 = fixtures.make_channel(self.work / "edge-13", self.channel,
+                                            versions={"uboot-aurora": "2026.07.aurora13-1"})
+        self.assertEqual(channel_set.snapshot(db13, sha13, "edge", self.work / "edge-13/packages",
+                                              self.work / "set-edge-13", self.trust)["channel"], "edge")
+        rc_db, rc_sha = self.rc_snapshot(versions={"uboot-aurora": "2026.07.aurora12-1"})
+        self.assertEqual(channel_set.snapshot(rc_db, rc_sha, "rc", self.work / "rc/packages",
+                                              self.work / "set-rc", self.trust,
+                                              release_tag=fixtures.RC_RELEASE)["channel"], "rc")
+        stable_db, stable_sha = fixtures.make_channel(self.work / "stable", self.channel, lane="stable",
+                                                      versions={"uboot-aurora": "2026.07.aurora12-1"})
+        self.assertEqual(channel_set.snapshot(stable_db, stable_sha, "stable", self.work / "stable/packages",
+                                              self.work / "set-stable", self.trust,
+                                              release_tag=fixtures.STABLE_RELEASE)["channel"], "stable")
+
     def test_each_lane_takes_its_runtime_from_its_own_policy_entry(self):
         # The edge database also lists the clean pair: edge still takes only its -dev one.
         database, sha256 = self.snapshot(extra=[("omarchy", "4.5.0rc2-1"), ("omarchy-settings", "4.5.0rc2-1")])

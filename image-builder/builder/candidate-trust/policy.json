@@ -48,6 +48,9 @@
     "m1n1-aurora": "1.6.1.aurora20-3",
     "aura": "1.0.0b18.r20261203-2"
   },
+  "edge_minimum_versions": {
+    "uboot-aurora": "2026.07.aurora13"
+  },
   "channel": {
     "repository": "omarchy",
     "primary_fingerprint": "40DFB630FF42BCFFB047046CF0134EE680CAC571",

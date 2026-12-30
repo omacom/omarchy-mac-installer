@@ -474,6 +474,28 @@ class CandidateSetTest(unittest.TestCase):
         self.assertEqual(summary["receipt_sha256"], self.receipt)
         self.assertEqual(summary["source_commit"], fixtures.SOURCE)
 
+    def test_edge_lane_enforces_edge_minimum_versions_while_other_lanes_and_no_lane_do_not(self):
+        old_dir, old_receipt = self.variant(versions={"uboot-aurora": "2026.07.aurora12-1"})
+        with self.assertRaisesRegex(ValueError, r"uboot-aurora 2026\.07\.aurora12-1 is below the minimum 2026\.07\.aurora13"):
+            c.snapshot(old_dir, self.work / "out-edge-old", old_receipt, fixtures.SOURCE, None,
+                       self.signer.trust, lane="edge")
+        with self.assertRaisesRegex(ValueError, r"uboot-aurora 2026\.07\.aurora12-1 is below the minimum 2026\.07\.aurora13"):
+            c.describe(old_dir, self.signer.trust, lane="edge")
+        for label, lane in (("no-lane", None), ("rc", "rc"), ("stable", "stable")):
+            with self.subTest(lane=label):
+                summary = c.snapshot(old_dir, self.work / f"out-{label}", old_receipt, fixtures.SOURCE, None,
+                                     self.signer.trust, lane=lane)
+                self.assertEqual(summary["receipt_sha256"], old_receipt)
+                self.assertEqual(c.describe(old_dir, self.signer.trust, lane=lane)["receipt_sha256"], old_receipt)
+        # An edge candidate set meeting the floor verifies on edge.
+        edge_ok = c.snapshot(self.input, self.work / "out-edge-ok", self.receipt, fixtures.SOURCE, None,
+                             self.signer.trust, lane="edge")
+        self.assertEqual(edge_ok["receipt_sha256"], self.receipt)
+        self.assertEqual(c.describe(self.input, self.signer.trust, lane="edge")["receipt_sha256"], self.receipt)
+        with self.assertRaisesRegex(ValueError, "unknown lane nightly"):
+            c.snapshot(self.input, self.work / "out-bad-lane", self.receipt, fixtures.SOURCE, None,
+                       self.signer.trust, lane="nightly")
+
 
 class VercmpTest(unittest.TestCase):
     def test_pacman_ordering(self):

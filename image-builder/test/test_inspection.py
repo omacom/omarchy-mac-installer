@@ -347,6 +347,26 @@ class InspectionTest(unittest.TestCase):
         with self.assertRaisesRegex(inspection.InspectionError, "t8152-j833ct"):
             inspection.check_supported_models(self.root, candidates, {}, policy, "edge")
 
+    def test_edge_minimum_versions_requires_uboot_aurora13_on_edge_alone(self):
+        # An image carrying uboot-aurora older than 2026.07.aurora13 fails edge inspection,
+        # while rc and stable remain unaffected.
+        desc = next((self.root / "var/lib/pacman/local").glob("uboot-aurora-*/desc"))
+        original = desc.read_text()
+        desc.write_text(original.replace("2026.07.aurora13-1", "2026.07.aurora12-1"))
+        try:
+            for channel in (None, "rc", "stable"):
+                with self.subTest(channel=channel):
+                    inspection.check_minimum_versions(self.root, fixtures.POLICY, channel=channel)
+            with self.assertRaisesRegex(
+                inspection.InspectionError,
+                "uboot-aurora 2026.07.aurora12-1 is below the minimum 2026.07.aurora13",
+            ):
+                inspection.check_minimum_versions(self.root, fixtures.POLICY, channel="edge")
+        finally:
+            desc.write_text(original)
+        self.assertIn("uboot-aurora 2026.07.aurora13-1 >= 2026.07.aurora13",
+                      inspection.check_minimum_versions(self.root, fixtures.POLICY, channel="edge"))
+
     def test_limine_loader_menu_and_uki(self):
         esp = type("Esp", (), {"__truediv__": lambda _, rel: self.root / "boot/efi" / rel})()
         cases = {
