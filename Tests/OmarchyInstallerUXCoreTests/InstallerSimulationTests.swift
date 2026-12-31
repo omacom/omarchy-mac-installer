@@ -124,7 +124,7 @@
       XCTAssertEqual(transcript.completion, .awaitingRecovery)
     }
 
-    func testTryExportScenarioOffersOneIntactAndOneTamperedExport() async {
+    func testTryExportScenarioOffersOneIntactAndOneTamperedExport() async throws {
       let environment = InstallerSimulationEnvironment(scenario: .tryExport, delay: .zero)
       let session = InstallerSession(environment: environment)
       await session.inspect()
@@ -136,12 +136,49 @@
       await session.chooseTryExport(exports[1].id)
       XCTAssertEqual(
         session.tryExportCheck, .failed(PlainLanguage.tryExportFailure(.digestMismatch)))
+      await session.continueToPlan()
+      guard case .welcome = session.phase else { return XCTFail("Expected blocked planning") }
+
+      await session.chooseTryExport(exports[0].id)
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      guard case .planReview(let plan, _) = session.phase else { return XCTFail("Expected plan") }
+      XCTAssertEqual(plan.tryExport, .comesAlong)
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+      await session.submit(
+        try MachineOwnerAuthorization(username: "simulation", password: Data("test".utf8)))
+      guard case .awaitingRecovery(let handoff) = session.phase else {
+        return XCTFail("Expected Recovery handoff")
+      }
+      XCTAssertEqual(
+        handoff.tryExport, PlainLanguage.tryExportStaging(.staged(exportID: exports[0].id)))
 
       let other = InstallerSimulationEnvironment(scenario: .success, delay: .zero)
       let plain = InstallerSession(environment: other)
       await plain.inspect()
       await plain.refreshTryExports()
       XCTAssertEqual(plain.tryExports, .none)
+    }
+
+    func testSimulationDoesNotStageAnUnverifiedExport() async throws {
+      let environment = InstallerSimulationEnvironment(scenario: .tryExport, delay: .zero)
+      environment.useTryExportForInstall(
+        InstallerSimulationEnvironment.simulatedTryExports[1].id, verified: false)
+      let outcome = try await environment.preparePlan(omarchyBytes: nil, progress: { _ in })
+      guard case .plan(let plan) = outcome else { return XCTFail("Expected plan") }
+      XCTAssertEqual(plan.tryExport, .notVerified)
+
+      try environment.approve()
+      let result = try await environment.execute(
+        operation: .install,
+        authorization: MachineOwnerAuthorization(
+          username: "simulation", password: Data("test".utf8)),
+        encryptLinuxDisk: true, journal: { _ in })
+      let handoff = try XCTUnwrap(result.handoff)
+      XCTAssertNil(handoff.tryExport)
+      XCTAssertNil(result.tryExport)
     }
 
     func testOnlyTheThisMacScenarioReadsAnExportsFolder() async {

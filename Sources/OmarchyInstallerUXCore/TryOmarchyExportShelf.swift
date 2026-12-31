@@ -5,6 +5,7 @@
   protocol TryExportReader: Sendable {
     func discover() -> Result<TryOmarchyExportDiscoveryResult, TryOmarchyExportProblem>
     func verify(_ export: TryOmarchyExport, isCancelled: () -> Bool) throws -> TryOmarchyExport
+    func openForStaging(_ export: TryOmarchyExport) throws -> (bundle: FileHandle, receipt: Data)
   }
 
   extension TryOmarchyExportDiscovery: TryExportReader {}
@@ -45,7 +46,9 @@
       switch result {
       case .success(let found):
         exports = Dictionary(
-          uniqueKeysWithValues: found.exports.map { ($0.receipt.exportID, $0) }
+          uniqueKeysWithValues: found.exports.map {
+            ($0.receipt.exportID, $0.keepingVerification(of: exports[$0.receipt.exportID]))
+          }
         )
         return .found(
           found.exports.map(TryOmarchyExportDisplay.init),
@@ -80,6 +83,18 @@
       case .failure:
         return .failed(PlainLanguage.tryExportMissing)
       }
+    }
+
+    /// The checked export's receipt and open bundle, unless either changed.
+    public nonisolated func openForStaging(_ export: TryOmarchyExport) throws -> (
+      bundle: FileHandle, receipt: Data
+    ) {
+      try reader.openForStaging(export)
+    }
+
+    /// The export with this id, once a check passed.
+    public func verifiedExport(id: String) -> TryOmarchyExport? {
+      exports[id].flatMap { $0.verified ? $0 : nil }
     }
 
     /// Stops the check under way, if any; its answer is no longer wanted.

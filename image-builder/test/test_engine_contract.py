@@ -95,9 +95,11 @@ def engine_metadata(package: str) -> dict:
     templates = [t for t in metadata["os_list"] if t.get("omarchy_target") == omarchy_asahi.TARGET]
     assert len(templates) == 1, "Engine/installer_data.json has exactly one full-OS target"
     # 27.2 stays held off edge until uboot-aurora carries the M2/M3/M4 27.2 MTP
-    # fixes and passes lab verification.
+    # fixes and passes lab verification. The image also declares that it claims
+    # a staged Try export, which the engine ignores.
     supported_fw = ["13.5", "14.8.3", "26.5.1", "26.6.2"]
-    templates[0].update(package=package, supported_fw=supported_fw)
+    templates[0].update(package=package, supported_fw=supported_fw,
+                        native_import="omarchy-migration/staging/1")
     return metadata
 
 

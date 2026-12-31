@@ -67,6 +67,47 @@ final class InstallerAllocationRecommendationTests: XCTestCase {
     }
   }
 
+  func testFreeSpaceCountsTheRecommendationTowardTheExportOnlyWhenIncluded() throws {
+    let free = candidate(
+      kind: "free", source: "disk0s3", length: 75 * gib,
+      minimumInstall: 71 * gib, recommendedInstall: 71 * gib)
+    let resize = candidate(
+      kind: "resize", source: "disk0s2", length: 400 * gib,
+      minimumInstall: 37 * gib, minimumContainer: 200 * gib, recommendedInstall: 71 * gib)
+    let small = try InstallerAllocationRecommendation(
+      inventory: inventory([free, resize]), additionalMinimumBytes: 13 * gib,
+      recommendedExtraBytes: 34 * gib)
+    XCTAssertEqual(small.candidate.kind, "free")
+    XCTAssertEqual(small.minimumBytes, 71 * gib)
+    let large = try InstallerAllocationRecommendation(
+      inventory: inventory([free, resize]), additionalMinimumBytes: 40 * gib,
+      recommendedExtraBytes: 34 * gib)
+    XCTAssertEqual(large.candidate.kind, "resize")
+    XCTAssertEqual(large.minimumBytes, 77 * gib)
+    let tight = candidate(
+      kind: "free", source: "disk0s3", length: 49 * gib,
+      minimumInstall: 37 * gib, recommendedInstall: 71 * gib)
+    XCTAssertThrowsError(
+      try InstallerAllocationRecommendation(
+        inventory: inventory([tight]), additionalMinimumBytes: 13 * gib,
+        recommendedExtraBytes: 34 * gib))
+  }
+
+  func testATryExportRaisesTheMinimumAndRefusesWhenItCannotFit() throws {
+    let resize = candidate(
+      kind: "resize", source: "disk0s2", length: 400 * gib,
+      minimumInstall: 32 * gib, minimumContainer: 200 * gib, recommendedInstall: 62 * gib)
+    let plain = try InstallerAllocationRecommendation(inventory: inventory([resize]))
+    let exporting = try InstallerAllocationRecommendation(
+      inventory: inventory([resize]), additionalMinimumBytes: 40 * gib)
+    XCTAssertEqual(plain.minimumBytes, 62 * gib)
+    XCTAssertEqual(exporting.minimumBytes, 72 * gib)
+    XCTAssertGreaterThanOrEqual(exporting.requestedLengthBytes, exporting.minimumBytes)
+    XCTAssertThrowsError(
+      try InstallerAllocationRecommendation(
+        inventory: inventory([resize]), additionalMinimumBytes: 190 * gib))
+  }
+
   func testLegacyRecommendationDoesNotShrinkCeilingOrFreezeAtFloor() throws {
     var previousMaximum: UInt64 = 0
     for available: UInt64 in 31...100 {

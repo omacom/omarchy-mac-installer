@@ -39,6 +39,11 @@
         if isCancelled() { throw CancellationError() }
         return export
       }
+
+      func openForStaging(_ export: TryOmarchyExport) throws -> (bundle: FileHandle, receipt: Data)
+      {
+        throw TryOmarchyExportProblem.changedDuringVerification
+      }
     }
 
     private func found(inode: UInt64 = 1, request: String = "first") -> Reader.Answer {

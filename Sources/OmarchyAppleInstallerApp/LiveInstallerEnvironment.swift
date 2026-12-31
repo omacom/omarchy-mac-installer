@@ -24,6 +24,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var planApproval: CandidateBoundPlanApproval?
   private var reusableAssets: PreparedInstallerAssets?
   private var releaseConfiguration: InstallerReleaseConfiguration?
+  private var tryExportForInstall: (id: String, verified: Bool)?
+  /// The export the prepared plan has room for.
+  private var plannedTryExport: TryOmarchyExport?
+  /// Set once the helper staged it for the prepared plan.
+  private var stagedTryExport: TryExportStagingOutcome?
   private let buildProfile = InstallerBuildProfile.current
   private var selectedLane = ReleaseChannel.stable.rawValue
   private let prefetch = PayloadPrefetchOrchestrator()
@@ -322,6 +327,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   func cancelTryOmarchyExportCheck() { tryExportShelf.cancelVerification() }
 
+  func useTryExportForInstall(_ exportID: String?, verified: Bool) {
+    lock.withLock { tryExportForInstall = exportID.map { ($0, verified) } }
+  }
+
   /// Every channel's catalog, checked side by side for this Mac. A channel
   /// whose rollback state cannot be read counts as unverifiable rather than
   /// skipping the rollback check.
@@ -399,6 +408,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       preparedPlan = nil
       planApproval = nil
       releaseConfiguration = nil
+      plannedTryExport = nil
+      stagedTryExport = nil
       return retained
     }
 
@@ -484,6 +495,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let planCoordinator: InstallerPlanPreparationCoordinator
     let effectiveRecognition: StorageInstallRecognition
     let activeTopology: StorageTopology
+    var recommendedExtraBytes: UInt64 = 0
     if release.assets.repairManifest != nil {
       let stagedEngine = release.assets.engine
       let archive = try PinnedAsahiEngineArchive(
@@ -502,6 +514,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         try IOKitHostFirmwareReader().read()
       }.value
       let metadata = try InstallerPayloadMetadata.load(from: release.assets.metadata.fileURL)
+      recommendedExtraBytes = metadata.recommendedOSBytes - metadata.minimumOSBytes
       lock.withLock { plannedVolumeName = metadata.defaultOSName }
       let signedHardwareProfile = release.assets.resolvedHardwareProfile
       let topologyRecognition = freshTopology.recognizeForInstall(osLabel: metadata.defaultOSName)
@@ -624,15 +637,50 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       }
       throw error
     }
-    let recommendation = try InstallerAllocationRecommendation(
-      inventory: inventory,
-      targetBytes: omarchyBytes ?? InstallerAllocationRecommendation.balancedTargetBytes,
-      reservedBytes: planningReserve,
-      additionalMinimumContainerBytesBySource: noGuardFloors,
-      snapshotConstraint: {
-        APFSSnapshotInspector().constraint(in: activeTopology)
+    let selection = lock.withLock { tryExportForInstall }
+    let chosenExport: TryOmarchyExport? =
+      if let selection, selection.verified {
+        await tryExportShelf.verifiedExport(id: selection.id)
+      } else {
+        nil
       }
-    )
+    func recommend(additionalMinimumBytes: UInt64) throws -> InstallerAllocationRecommendation {
+      try InstallerAllocationRecommendation(
+        inventory: inventory,
+        targetBytes: omarchyBytes ?? InstallerAllocationRecommendation.balancedTargetBytes,
+        reservedBytes: planningReserve,
+        additionalMinimumBytes: additionalMinimumBytes,
+        recommendedExtraBytes: recommendedExtraBytes,
+        additionalMinimumContainerBytesBySource: noGuardFloors,
+        snapshotConstraint: {
+          APFSSnapshotInspector().constraint(in: activeTopology)
+        }
+      )
+    }
+    var tryExportPlan: TryExportPlan? = nil
+    let recommendation: InstallerAllocationRecommendation
+    if selection != nil, chosenExport == nil {
+      recommendation = try recommend(additionalMinimumBytes: 0)
+      tryExportPlan = .notVerified
+    } else if chosenExport != nil,
+      !TryExportImageSupport.claimsExports(metadataURL: release.assets.metadata.fileURL)
+    {
+      recommendation = try recommend(additionalMinimumBytes: 0)
+      tryExportPlan = .releaseCannotImport
+    } else if let chosenExport {
+      do {
+        recommendation = try recommend(
+          additionalMinimumBytes: TryExportStagingRegion.additionalInstallBytes(
+            bundleBytes: UInt64(chosenExport.receipt.bundleBytes),
+            expandedBytes: UInt64(chosenExport.receipt.expandedBytes)))
+        tryExportPlan = .comesAlong
+      } catch {
+        recommendation = try recommend(additionalMinimumBytes: 0)
+        tryExportPlan = .noRoom
+      }
+    } else {
+      recommendation = try recommend(additionalMinimumBytes: 0)
+    }
     let candidate = recommendation.candidate
     let requestedLengthBytes = recommendation.requestedLengthBytes
 
@@ -658,12 +706,13 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       preparedPlan = prepared
       planReview = prepared.review
       releaseConfiguration = configuration
+      plannedTryExport = tryExportPlan == .comesAlong ? chosenExport : nil
     }
 
     return .plan(
       Self.planDisplay(
         review: prepared.review, host: freshHost, recommendation: recommendation,
-        reservedBytes: planningReserve
+        reservedBytes: planningReserve, tryExport: tryExportPlan
       ))
   }
 
@@ -923,6 +972,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       throw EngineXPCSubmissionError.engineFailed(notice)
     }
     var installConf: InstallConfHandoff = .recorded
+    var tryExport: TryExportStagingOutcome?
     let handoffOperation: EngineHandoffOperation =
       operation == .retryRecoveryAuthorization ? .retryRecoveryAuthorization : .install
     if InstallConfRecordPolicy.shouldRecord(
@@ -934,6 +984,19 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         authorization: authorization,
         encrypt: encryptLinuxDisk
       )
+      // A Recovery retry stages too: an install that failed at Recovery
+      // authorization stopped before staging.
+      if let export = lock.withLock({ plannedTryExport }) {
+        if let staged = lock.withLock({ stagedTryExport }) {
+          tryExport = staged
+        } else {
+          let outcome = await stageTryExport(
+            export, configuration: configuration, plan: prepared.review.plan,
+            authorization: authorization)
+          if case .staged = outcome { lock.withLock { stagedTryExport = outcome } }
+          tryExport = outcome
+        }
+      }
       if operation == .install {
         let elapsed = ProcessInfo.processInfo.systemUptime - executionStarted
         let nonShrinkSeconds = max(0, elapsed - journalStream.totalShrinkSeconds)
@@ -944,8 +1007,33 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     return Self.completionDisplay(
       progress,
       installConf: installConf,
-      volumeName: volumeName
+      volumeName: volumeName,
+      tryExport: tryExport
     )
+  }
+
+  /// Any failure leaves the export in Exports and the install as it is.
+  private func stageTryExport(
+    _ export: TryOmarchyExport,
+    configuration: InstallerReleaseConfiguration,
+    plan: ValidatedEnginePlan,
+    authorization: MachineOwnerAuthorization
+  ) async -> TryExportStagingOutcome {
+    guard let (bundle, receipt) = try? tryExportShelf.openForStaging(export) else {
+      return .notStaged(.bundleChanged)
+    }
+    do {
+      let submitter = try AuthenticatedEngineXPCSubmitter(
+        machServiceName: configuration.helperMachServiceName,
+        helperCodeSigningRequirement: configuration.helperCodeSigningRequirement
+      )
+      return try await submitter.stageTryExport(
+        bundle: bundle, receipt: receipt, storeIdentifier: plan.storeIdentifier,
+        offsetBytes: plan.offsetBytes, lengthBytes: plan.lengthBytes,
+        authorization: authorization)
+    } catch {
+      return .notStaged(.helperFailed)
+    }
   }
 
   static func authorizeMachineOwner(
@@ -1300,7 +1388,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     review: InstallerPlanReview,
     host: AppleSiliconHostInspection,
     recommendation: InstallerAllocationRecommendation,
-    reservedBytes: UInt64 = 0
+    reservedBytes: UInt64 = 0,
+    tryExport: TryExportPlan? = nil
   ) -> PlanDisplay {
     let length = review.plan.lengthBytes
     let total =
@@ -1321,20 +1410,23 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         && recommendation.candidate.sourceIdentifier == host.storage.physicalStoreIdentifier
         ? host.storage.containerFreeBytes - min(host.storage.containerFreeBytes, reservedBytes)
         : nil,
-      recommendedOmarchyBytes: recommendation.candidate.recommendedInstallBytes
+      recommendedOmarchyBytes: recommendation.candidate.recommendedInstallBytes,
+      tryExport: tryExport
     )
   }
 
   static func completionDisplay(
     _ progress: InstallerExecutionProgress,
     installConf: InstallConfHandoff = .recorded,
-    volumeName: String = "Omarchy"
+    volumeName: String = "Omarchy",
+    tryExport: TryExportStagingOutcome? = nil
   ) -> CompletionDisplay {
     completionDisplay(
       nextAction: progress.nextAction,
       requiredHumanSteps: progress.requiredHumanSteps,
       installConf: installConf,
-      volumeName: volumeName
+      volumeName: volumeName,
+      tryExport: tryExport
     )
   }
 
@@ -1342,10 +1434,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     nextAction: InstallerNextAction,
     requiredHumanSteps: [String],
     installConf: InstallConfHandoff = .recorded,
-    volumeName: String = "Omarchy"
+    volumeName: String = "Omarchy",
+    tryExport: TryExportStagingOutcome? = nil
   ) -> CompletionDisplay {
     let handoff: HandoffDisplay?
     let warning = PlainLanguage.installConfWarning(installConf)
+    let tryExportLine = tryExport.map(PlainLanguage.tryExportStaging)
     switch nextAction {
     case .enterRecovery:
       handoff = HandoffDisplay(
@@ -1354,7 +1448,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           for: requiredHumanSteps,
           volumeName: volumeName
         ),
-        warning: warning
+        warning: warning,
+        tryExport: tryExportLine
       )
     case .attachInstallationMedia:
       handoff = HandoffDisplay(
@@ -1363,7 +1458,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           for: requiredHumanSteps,
           volumeName: volumeName
         ),
-        warning: warning
+        warning: warning,
+        tryExport: tryExportLine
       )
     default:
       handoff = nil
@@ -1376,7 +1472,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       subheadline: PlainLanguage.nextActionMessage(
         nextAction, installConf: installConf),
       verified: PlainLanguage.doneVerifiedRows,
-      handoff: handoff
+      handoff: handoff,
+      tryExport: tryExportLine
     )
   }
 

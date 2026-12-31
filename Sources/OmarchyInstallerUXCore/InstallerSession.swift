@@ -469,6 +469,7 @@
       defer { isBusy = false }
 
       do {
+        environment.useTryExportForInstall(chosenTryExportID, verified: tryExportCheck == .verified)
         let outcome = try await environment.preparePlan(omarchyBytes: omarchyBytes) {
           [weak self] update in
           Task { @MainActor in
@@ -760,6 +761,7 @@
           throw InstallerPreSubmissionFailure(PayloadPrefetchError.cancelled)
         }
         isExecutionInProgress = true
+        environment.useTryExportForInstall(chosenTryExportID, verified: tryExportCheck == .verified)
         let completion = try await environment.execute(
           operation: context.kind,
           authorization: authorization,

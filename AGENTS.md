@@ -1,6 +1,6 @@
 # Apple installer development
 
-This repository holds the macOS **Omarchy Installer** app and privileged helper, the macOS 13 native **Recovery** app, the pinned Asahi-based Python **Engine** and Swift `omarchy-restore-image` helper, signed channel catalog tooling, and the Linux **`image-builder/`** producer. For the wider Apple Silicon repository map, see [omacom/omarchy-mac-pkgs CONTRIBUTING.md](https://github.com/omacom/omarchy-mac-pkgs/blob/main/CONTRIBUTING.md).
+This repository holds the macOS **Omarchy Installer** app and privileged helper, the macOS 13 native **Recovery** app, the pinned Asahi-based Python **Engine** and Swift `omarchy-restore-image` helper, signed channel catalog tooling, the Linux **`image-builder/`** producer, and **`packages/omarchy-migration/`** for [native import](docs/native-import.md). For the wider Apple Silicon repository map, see [omacom/omarchy-mac-pkgs CONTRIBUTING.md](https://github.com/omacom/omarchy-mac-pkgs/blob/main/CONTRIBUTING.md).
 
 ## Start here (disclosed references)
 
@@ -30,6 +30,7 @@ Preserve the imported engine lock (`Engine/source-lock.json`), release trust con
 ## Verification
 
 - Portable suite (Git checkout, Bash 5+, Python 3.12+, `shasum`, GNU `sha256sum`): run `bash test/all` (on macOS, invoke Homebrew Bash 5 explicitly if system Bash is older). `./test/all` must remain unprivileged and must never run live disk, helper registration, signing, publication, or deployment operations.
+- On Linux the portable suite includes `packages/omarchy-migration/test/all`. CI runs the privileged loop-disk claim test separately in a disposable container.
 - Swift packages (macOS 15+, Swift 6.2+): run `xcrun swift-format lint --strict --recursive Package.swift Sources Plugins Tests` (and `Recovery/Package.swift Recovery/Sources Recovery/Tests Engine/RestoreImage` when touched), then run the [debug and release commands](CONTRIBUTING.md#build--test-from-source) used in CI. If XcodeBuildMCP is unavailable, run `swift test` and `swift test -c release`.
 - Image builder: run `bash image-builder/test/all` when touching `image-builder/`.
 - Verify focused Python tests, Swift debug and release tests, packaging structure, code-signing requirements, and unsupported-host rejection as applicable. Record validation against `git rev-parse HEAD` with toolchain and host details. Linux checks do not satisfy macOS requirements, and a source build is not physical installation proof.

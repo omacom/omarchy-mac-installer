@@ -17,6 +17,8 @@ Read [AGENTS.md](AGENTS.md) for engineering invariants and authorization boundar
 bash test/all
 ```
 
+  On Linux this includes `packages/omarchy-migration/test/all`. Run as an unprivileged user. For encryption tests, configure the [pinned age binary](packages/omarchy-migration/docs/PROBE.md).
+
   On macOS, invoke Homebrew Bash 5 (`/opt/homebrew/bin/bash test/all`) when `/bin/bash` is older.
 - **Swift packages** (macOS 15+, Swift 6.2+):
 
@@ -34,7 +36,7 @@ xcodebuildmcp swift-package test --package-path "$PWD" --configuration release
 
 ## Continuous integration & PRs
 
-[Installer checks](.github/workflows/checks.yml) runs on every PR to `main` across four jobs: **Portable checks** (Ubuntu 24.04), **macOS checks** (Apple Silicon macOS: Swift strict format, debug/release tests, `RestoreImage` reproducibility, engine reproduction, Recovery build, and app assembly inspection), **Image builder source checks** (including Arch container pacman resolution), and **Native Recovery image contract**.
+[Installer checks](.github/workflows/checks.yml) runs on every PR to `main` across five jobs including **Portable checks** (Ubuntu 24.04), **Native import claim** (a separate privileged Arch container with a loop disk), **macOS checks** (Apple Silicon macOS: Swift strict format, debug/release tests, `RestoreImage` reproducibility, engine reproduction, Recovery build, and app assembly inspection), **Image builder source checks** (including Arch container pacman resolution), and **Native Recovery image contract**.
 
 - Keep PRs scoped to one coherent change and target `main`.
 - Record exact validation commands, host/toolchain versions, and commit SHA (`git rev-parse HEAD`); do not present Linux checks or source builds as macOS or physical-device proof.
