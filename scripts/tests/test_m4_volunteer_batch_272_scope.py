@@ -1,7 +1,7 @@
-"""Guardrail test for the combined J713 + J773g + J575c + J614s 27.2 volunteer branch.
+"""Guardrail test for the combined J713 + J773g + J575c + J614s + J514c 27.2 volunteer branch.
 
-Fails if any board other than j713ap, j773gap, j575cap, and j614sap changes
-firmware selection relative to installer PR #366 head (f486bf2474b3), or if
+Fails if any board other than j713ap, j773gap, j575cap, j614sap, and j514cap
+changes firmware selection relative to installer PR #366 head (f486bf2474b3), or if
 scripts/supported-models.json diverges from f486bf2474b3's 2.5.0 catalog notes.
 """
 
@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PLANNER_PATH = REPO_ROOT / "Sources" / "OmarchyAppleInstaller" / "NativeInstallPlanner.swift"
 SUPPORTED_MODELS_PATH = REPO_ROOT / "scripts" / "supported-models.json"
 
-TARGET_DEVICE_CLASSES = frozenset({"j713ap", "j773gap", "j575cap", "j614sap"})
+TARGET_DEVICE_CLASSES = frozenset({"j713ap", "j773gap", "j575cap", "j614sap", "j514cap"})
 
 # Exact baseline on installer #366 head (f486bf2474b3).
 BASE_DEFAULT_272 = frozenset({"j604ap", "j614cap", "j616cap", "j815ap"})
@@ -121,7 +121,7 @@ def _extract_devices_minimum_versions(source: str) -> dict[str, str]:
 
 
 class M4VolunteerBatch272ScopeTests(unittest.TestCase):
-    def test_only_four_volunteer_boards_added_to_default272(self) -> None:
+    def test_only_five_volunteer_boards_added_to_default272(self) -> None:
         source = PLANNER_PATH.read_text(encoding="utf-8")
         default_272 = _extract_swift_string_set(source, "default272DeviceClasses")
         forbidden_272 = _extract_swift_string_set(source, "forbidden272DeviceClasses")
@@ -129,9 +129,12 @@ class M4VolunteerBatch272ScopeTests(unittest.TestCase):
         self.assertEqual(
             default_272,
             BASE_DEFAULT_272 | TARGET_DEVICE_CLASSES,
-            "Only j713ap, j773gap, j575cap, and j614sap may be added to default272DeviceClasses",
+            "Only j713ap, j773gap, j575cap, j614sap, and j514cap may be added to default272DeviceClasses",
         )
-        for held in ("j616sap", "j715ap", "j773sap", "j623ap", "j624ap"):
+        for held in (
+            "j616sap", "j715ap", "j773sap", "j623ap", "j624ap",
+            "j514sap", "j516sap", "j516cap", "j514map", "j516map",
+        ):
             self.assertNotIn(held, default_272)
         self.assertEqual(forbidden_272, BASE_FORBIDDEN_272)
 

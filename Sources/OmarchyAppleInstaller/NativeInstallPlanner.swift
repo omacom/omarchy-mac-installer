@@ -483,6 +483,8 @@
       "j604ap", "j614cap", "j616cap",
       // M4 volunteer 27.2 batch (13-inch Air, M4 mini, M4 Max Studio, 14-inch M4 Pro)
       "j713ap", "j773gap", "j575cap", "j614sap",
+      // M3 Max volunteer 27.2 test (14-inch, 16-core)
+      "j514cap",
       // M5 Air
       "j815ap",
     ]
