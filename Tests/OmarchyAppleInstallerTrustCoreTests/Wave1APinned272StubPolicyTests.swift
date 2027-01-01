@@ -70,7 +70,7 @@
       let catalog = FirmwareCatalog.current
       XCTAssertEqual(catalog.devices.count, 65)
       XCTAssertEqual(deviceChipIDs.count, 65)
-      XCTAssertEqual(FirmwareCatalog.default272DeviceClasses, ["j815ap"])
+      XCTAssertEqual(FirmwareCatalog.default272DeviceClasses, ["j773gap", "j815ap"])
       XCTAssertEqual(FirmwareCatalog.forbidden272DeviceClasses, ["j514map", "j516map"])
 
       let expected272OnlyBoards: Set<String> = [
@@ -79,7 +79,7 @@
         "k114cap", "k114sap", "k116cap", "k116sap",
       ]
       let expected272Boards = expected272OnlyBoards.union(FirmwareCatalog.default272DeviceClasses)
-      XCTAssertEqual(expected272Boards.count, 18)
+      XCTAssertEqual(expected272Boards.count, 19)
 
       let separate26B7124: Set<String> = ["j804ap", "j833ctap"]
       let separate26B8125: Set<String> = ["k114cap", "k114sap", "k116cap", "k116sap"]
@@ -318,6 +318,85 @@
       XCTAssertEqual(
         try catalog.defaultIPSW(host: host2651, supportedFirmware: stableSupportedFW)?.version,
         "26.5.1"
+      )
+    }
+
+    func testJ773gSelects272OnlyWhenQualifiedAndKeeps2662WhenUnqualifiedOrStable() throws {
+      let catalog = FirmwareCatalog.current
+      let host272 = hostProfile(
+        deviceClass: "j773gap",
+        macOS: "27.2",
+        boot: "mBoot-20457.41.3",
+        sfr: "26.2.123.0.0,0"
+      )
+      XCTAssertTrue(catalog.allowsDefault272(for: host272))
+
+      // An Edge image without `aura_macho_stage1` qualifying `j773gap` (such as
+      // the Dec 31 Edge image) filters 27.2 out and keeps `j773gap` on 26.6.2.
+      let unqualifiedMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: edgeSupportedFW,
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions
+      )
+      let unqualifiedFW = try unqualifiedMeta.effectiveSupportedFirmware(for: "j773gap")
+      XCTAssertEqual(unqualifiedFW, stableSupportedFW)
+      XCTAssertEqual(
+        try catalog.defaultIPSW(host: host272, supportedFirmware: unqualifiedFW)?.version,
+        "26.6.2"
+      )
+      // Other 27.2 boards keep `"27.2"` when `aura_macho_stage1` is omitted.
+      XCTAssertEqual(
+        try unqualifiedMeta.effectiveSupportedFirmware(for: "j815ap"),
+        edgeSupportedFW
+      )
+
+      // Once the Edge image explicitly qualifies `j773gap` in `aura_macho_stage1`,
+      // `>= 27.2` hosts select `27.2` (`26B123`) and `< 27.2` hosts ask for a
+      // macOS update rather than installing the dark-HDMI `26.6.2` stub.
+      let qualifiedMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: edgeSupportedFW,
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions,
+        auraMachOStage1: MachOStage1Policy(qualifiedMachines: ["j773gap": ["27.2"]])
+      )
+      let qualifiedFW = try qualifiedMeta.effectiveSupportedFirmware(for: "j773gap")
+      XCTAssertEqual(qualifiedFW, edgeSupportedFW)
+      let edgePick272 = try catalog.defaultIPSW(host: host272, supportedFirmware: qualifiedFW)
+      XCTAssertEqual(edgePick272?.version, "27.2")
+      XCTAssertEqual(edgePick272?.pin?.build, "26B123")
+
+      let host2675 = hostProfile(
+        deviceClass: "j773gap",
+        macOS: "26.7.5",
+        boot: "mBoot-18000.161.10",
+        sfr: "25.7.450.0.0,0"
+      )
+      let oldEdgeResult = try catalog.availableIPSWs(
+        host: host2675,
+        supportedFirmware: qualifiedFW
+      )
+      XCTAssertThrowsError(
+        try catalog.requireAvailable(
+          host: host2675,
+          minver: oldEdgeResult.minver,
+          available: oldEdgeResult.available
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? FirmwareEligibilityError,
+          .systemFirmwareOlderThanMacOS("27.2")
+        )
+      }
+      XCTAssertEqual(
+        try catalog.defaultIPSW(host: host2675, supportedFirmware: stableSupportedFW)?.version,
+        "26.6.2"
+      )
+      XCTAssertEqual(
+        try catalog.defaultIPSWForPreservedInstall(
+          host: host2675,
+          supportedFirmware: qualifiedFW
+        )?.version,
+        "26.6.2"
       )
     }
 

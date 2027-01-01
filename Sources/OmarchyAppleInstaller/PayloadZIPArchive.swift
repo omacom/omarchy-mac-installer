@@ -82,7 +82,51 @@
     public let rootPartition: NativeMetadataPartitionSpec
     public let recoveryGUI: String?
     public let auroraStage1: CommonStage1Policy?
+    public let auraMachOStage1: MachOStage1Policy?
     public let requiredNeoPeripherals: Set<FirmwarePeripheralRequirement>
+
+    public init(
+      packageName: String,
+      defaultOSName: String,
+      bootObject: String,
+      nextObject: String,
+      icon: String,
+      supportedFirmware: [String],
+      allowedDeviceClasses: [String]?,
+      excludedDeviceClasses: [String]?,
+      efiPartition: NativeMetadataPartitionSpec,
+      bootPartition: NativeMetadataPartitionSpec,
+      rootPartition: NativeMetadataPartitionSpec,
+      recoveryGUI: String?,
+      auroraStage1: CommonStage1Policy?,
+      auraMachOStage1: MachOStage1Policy? = nil,
+      requiredNeoPeripherals: Set<FirmwarePeripheralRequirement>
+    ) {
+      self.packageName = packageName
+      self.defaultOSName = defaultOSName
+      self.bootObject = bootObject
+      self.nextObject = nextObject
+      self.icon = icon
+      self.supportedFirmware = supportedFirmware
+      self.allowedDeviceClasses = allowedDeviceClasses
+      self.excludedDeviceClasses = excludedDeviceClasses
+      self.efiPartition = efiPartition
+      self.bootPartition = bootPartition
+      self.rootPartition = rootPartition
+      self.recoveryGUI = recoveryGUI
+      self.auroraStage1 = auroraStage1
+      self.auraMachOStage1 = auraMachOStage1
+      self.requiredNeoPeripherals = requiredNeoPeripherals
+    }
+
+    public func effectiveSupportedFirmware(for deviceClass: String) throws -> [String] {
+      if supportedFirmware.contains("27.2"),
+        !(try MachOStage1Policy.allows272(deviceClass: deviceClass, policy: auraMachOStage1))
+      {
+        return supportedFirmware.filter { $0 != "27.2" }
+      }
+      return supportedFirmware
+    }
 
     public var usesNativeRecoveryPayload: Bool {
       recoveryGUI == Self.nativeRecoveryGUIMode
@@ -176,6 +220,15 @@
         throw PayloadZIPArchiveError.invalidMetadata("invalid aurora_stage1 contract: \(error)")
       }
 
+      let auraMachOStage1: MachOStage1Policy?
+      do {
+        auraMachOStage1 = try MachOStage1Policy.parse(from: entry["aura_macho_stage1"])
+      } catch {
+        throw PayloadZIPArchiveError.invalidMetadata(
+          "invalid aura_macho_stage1 contract: \(error)"
+        )
+      }
+
       var requiredNeoPeripherals = Set<FirmwarePeripheralRequirement>()
       if let rawRequired = entry["required_neo_peripherals"] {
         guard let values = rawRequired as? [String] else {
@@ -252,6 +305,7 @@
         rootPartition: rootPart,
         recoveryGUI: recoveryGUI,
         auroraStage1: auroraStage1,
+        auraMachOStage1: auraMachOStage1,
         requiredNeoPeripherals: requiredNeoPeripherals
       )
     }
@@ -281,7 +335,8 @@
           ),
         ],
         allowedDeviceClasses: allowedDeviceClasses,
-        excludedDeviceClasses: excludedDeviceClasses ?? []
+        excludedDeviceClasses: excludedDeviceClasses ?? [],
+        auraMachOStage1: auraMachOStage1
       )
     }
 

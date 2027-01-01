@@ -1878,6 +1878,141 @@
       try Data("LINK firmware\n".utf8).write(
         to: esp.appendingPathComponent("vendorfw/manifest.txt"))
     }
+
+    func testMachOStage1QualificationPolicyRunsAfterConfinedResolution() throws {
+      let metadata = try NativeFullOSPackageMetadata.parse(
+        from: try JSONSerialization.data(
+          withJSONObject: [
+            "os_list": [
+              [
+                "omarchy_target": "apple-silicon-full-os",
+                "default_os_name": "Omarchy",
+                "boot_object": "m1n1.bin",
+                "next_object": "m1n1/boot.bin",
+                "icon": "omarchy-volume.icns",
+                "package": "payload.zip",
+                "supported_fw": ["26.6.2", "27.2"],
+                "aurora_stage1": [
+                  "kind": "common-raw-v1",
+                  "qualified_machines": ["j314sap": ["27.2"]],
+                ],
+                "aura_macho_stage1": [
+                  "kind": "aura-macho-v1",
+                  "qualified_machines": ["j773gap": ["27.2"]],
+                ],
+                "partitions": [
+                  [
+                    "name": "EFI", "type": "EFI", "size": "500MB", "format": "fat",
+                    "source": "esp", "copy_firmware": true, "copy_installer_data": true,
+                  ],
+                  ["name": "Boot", "type": "Linux", "size": "1GB", "image": "boot.img"],
+                  [
+                    "name": "Root", "type": "Linux", "size": "10GB", "image": "root.img",
+                    "expand": true,
+                  ],
+                ],
+              ]
+            ]
+          ]
+        )
+      )
+      let policy = try XCTUnwrap(metadata.auraMachOStage1)
+      let rawPolicy = try XCTUnwrap(metadata.auroraStage1)
+      let espMembers = [
+        "esp/aurora/stage1.macho",
+        "esp/aurora/stage1.bin",
+        "esp/m1n1/boot-ctxr-j773g.bin",
+        "esp/m1n1/boot.bin",
+      ]
+
+      // Confined execute-window M4 (`0x8132`, `j773gap`) resolves `.confinedMachO`
+      // after `resolveConfinedStage1` without tripping `CommonStage1Policy`, and
+      // passes `MachOStage1Policy` when `aura_macho_stage1` qualifies `j773gap`.
+      let admitted = try Stage1BootObjectBuilder.resolveStrategy(
+        deviceClass: "j773gap",
+        chipID: 0x8132,
+        osFirmware: "27.2",
+        espMembers: espMembers,
+        commonStage1Policy: rawPolicy,
+        machoStage1Policy: policy
+      )
+      XCTAssertEqual(
+        admitted,
+        .confinedMachO(
+          ConfinedStage1Selection(
+            stage1Member: "esp/aurora/stage1.macho",
+            stage2Member: "esp/m1n1/boot-ctxr-j773g.bin"
+          )
+        )
+      )
+      XCTAssertNoThrow(
+        try Stage1BootObjectBuilder.verifyMachOQualification(
+          strategy: admitted,
+          deviceClass: "j773gap",
+          osFirmware: "27.2",
+          machoStage1Policy: policy
+        )
+      )
+
+      // Omitting `aura_macho_stage1` (nil) on 27.2 refuses `j773gap` so images
+      // lacking J773g bootloader qualification never stage 27.2 Mach-O Stage 1.
+      XCTAssertThrowsError(
+        try Stage1BootObjectBuilder.resolveStrategy(
+          deviceClass: "j773gap",
+          chipID: 0x8132,
+          osFirmware: "27.2",
+          espMembers: espMembers,
+          commonStage1Policy: rawPolicy,
+          machoStage1Policy: nil
+        )
+      ) {
+        if case BootAndRecoveryStagingError.unsupportedBootStrategy = $0 {
+        } else {
+          XCTFail("expected unsupportedBootStrategy when policy is nil on j773gap 27.2, got \($0)")
+        }
+      }
+
+      // Unqualified firmware or board under an explicit `aura-macho-v1` policy
+      // fails closed before any boot object write.
+      XCTAssertThrowsError(
+        try Stage1BootObjectBuilder.resolveStrategy(
+          deviceClass: "j773gap",
+          chipID: 0x8132,
+          osFirmware: "26.6.2",
+          espMembers: espMembers,
+          commonStage1Policy: rawPolicy,
+          machoStage1Policy: policy
+        )
+      ) {
+        if case BootAndRecoveryStagingError.unsupportedBootStrategy = $0 {
+        } else {
+          XCTFail("expected unsupportedBootStrategy, got \($0)")
+        }
+      }
+
+      // Unread chipID on macOS 27.2 refuses instead of falling through to
+      // standardMachO or legacyM1N1.
+      for allowStandard in [true, false] {
+        XCTAssertThrowsError(
+          try Stage1BootObjectBuilder.resolveStrategy(
+            deviceClass: "j773gap",
+            chipID: nil,
+            osFirmware: "27.2",
+            espMembers: espMembers,
+            commonStage1Policy: rawPolicy,
+            machoStage1Policy: policy,
+            allowStandardMachO: allowStandard
+          )
+        ) {
+          if case BootAndRecoveryStagingError.unsupportedBootStrategy = $0 {
+          } else {
+            XCTFail(
+              "expected unsupportedBootStrategy (allowStandard=\(allowStandard)), got \($0)"
+            )
+          }
+        }
+      }
+    }
   }
 
   private struct StaticHostFirmwareReader: HostFirmwareReading {

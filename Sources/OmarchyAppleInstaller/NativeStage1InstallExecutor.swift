@@ -751,10 +751,13 @@
         }
 
         let catalog = effectiveFirmwareCatalog(profile: package.resolvedHardwareProfile)
+        let resumeSupportedFW = try fullMetadata.effectiveSupportedFirmware(
+          for: hostFirmware.deviceClass
+        )
         let selectedIPSW = try selectDefaultIPSW(
           catalog: catalog,
           host: hostFirmware,
-          supportedFirmware: fullMetadata.supportedFirmware
+          supportedFirmware: resumeSupportedFW
         )
         let hasNativeRecovery =
           fullMetadata.usesNativeRecoveryPayload || package.recoveryTemplateURL != nil
@@ -769,6 +772,7 @@
           osFirmware: selectedIPSW.version,
           espMembers: payloadZIP.nonDirectoryESPMembers,
           commonStage1Policy: fullMetadata.auroraStage1,
+          machoStage1Policy: fullMetadata.auraMachOStage1,
           nativeRecoveryGUI: hasNativeRecovery,
           allowStandardMachO: resumeSupportedBootModes.contains(.standard)
         )
@@ -785,6 +789,7 @@
             osFirmware: selectedIPSW.version,
             espMembers: payloadZIP.nonDirectoryESPMembers,
             commonStage1Policy: fullMetadata.auroraStage1,
+            machoStage1Policy: fullMetadata.auraMachOStage1,
             nativeRecoveryGUI: hasNativeRecovery,
             allowStandardMachO: false
           ),
@@ -1177,22 +1182,25 @@
         }
 
         let catalog = effectiveFirmwareCatalog(profile: package.resolvedHardwareProfile)
+        let effectiveSupportedFW = try fullMetadata.effectiveSupportedFirmware(
+          for: hostFirmware.deviceClass
+        )
         if requireDeviceAndFirmwareChecks {
           try fullMetadata.toPlannerMetadata().validateDeviceQualification(
             deviceClass: hostFirmware.deviceClass)
           let (minver, available) = try catalog.availableIPSWs(
             host: hostFirmware,
-            supportedFirmware: fullMetadata.supportedFirmware,
+            supportedFirmware: effectiveSupportedFW,
             expert: false
           )
           try catalog.requireAvailable(host: hostFirmware, minver: minver, available: available)
           try FirmwareCatalog.current.validateSignedHardwareProfileCompatibility(
             host: hostFirmware,
-            supportedFirmware: fullMetadata.supportedFirmware,
+            supportedFirmware: effectiveSupportedFW,
             signedHardwareProfile: package.resolvedHardwareProfile,
             compiledAvailable: try FirmwareCatalog.current.availableIPSWs(
               host: hostFirmware,
-              supportedFirmware: fullMetadata.supportedFirmware,
+              supportedFirmware: effectiveSupportedFW,
               expert: false
             ).available
           )
@@ -1201,7 +1209,7 @@
         let selectedIPSW = try selectDefaultIPSW(
           catalog: catalog,
           host: hostFirmware,
-          supportedFirmware: fullMetadata.supportedFirmware
+          supportedFirmware: effectiveSupportedFW
         )
         guard let selectedIPSWURL = URL(string: selectedIPSW.url),
           Self.isAllowedSelectedRestoreURL(selectedIPSWURL)
@@ -1210,7 +1218,7 @@
         }
         let stubSizeBytes = catalog.stubSizeBytes(
           host: hostFirmware,
-          supportedFirmware: fullMetadata.supportedFirmware
+          supportedFirmware: effectiveSupportedFW
         )
 
         // Validate host firmware metadata eagerly (checking sfrRestoreVersion).
@@ -1243,6 +1251,7 @@
           osFirmware: selectedIPSW.version,
           espMembers: payloadZIP.nonDirectoryESPMembers,
           commonStage1Policy: fullMetadata.auroraStage1,
+          machoStage1Policy: fullMetadata.auraMachOStage1,
           nativeRecoveryGUI: hasNativeRecovery,
           allowStandardMachO: recoveryTemplate.supportsStandardMachO
         )
@@ -2034,6 +2043,12 @@
         )
 
         // 6. Finalize Stage 1 boot object at `stubResult.bootObjectURL` BEFORE Recovery staging.
+        try Stage1BootObjectBuilder.verifyMachOQualification(
+          strategy: preflight.strategy,
+          deviceClass: hostFirmware.deviceClass,
+          osFirmware: preflight.selectedIPSW.version,
+          machoStage1Policy: fullMetadata.auraMachOStage1
+        )
         let finalizedBootObject = try buildFinalizedStage1BootObject(
           strategy: preflight.strategy,
           package: package,

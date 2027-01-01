@@ -475,11 +475,18 @@
     public static let minimumHostMacOSVersion = "13.5"
 
     /// Multi-firmware boards explicitly opted into macOS 27.2 as their default
-    /// stub firmware when the image lists `"27.2"` in `supported_fw`.
+    /// stub firmware when the image lists `"27.2"` in `supported_fw` (and, for
+    /// boards in `MachOStage1Policy.boardsRequiringExplicit272Qualification`,
+    /// explicitly qualifies `"27.2"` in `aura_macho_stage1`):
+    /// - `j773gap` (M4 Mac mini): `t8132-j773g.dts` gates HDMI (`dcpext0`) and
+    ///   rear USB-C DisplayPort (`dcpext1`) on the 27.2 OS firmware path; images
+    ///   without `j773gap` 27.2 bootloader qualification and preserved-install
+    ///   resets retain `26.6.2` (`25G83`).
+    /// - `j815ap` (15-inch M5 MacBook Air).
     /// Boards with no non-27.2 IPSW at or above their hardware minimum always
     /// allow 27.2 without being listed here.
     public static let default272DeviceClasses: Set<String> = [
-      "j815ap"
+      "j773gap", "j815ap",
     ]
 
     /// Boards blocked from selecting macOS 27.2 in every mode (normal,
@@ -1321,19 +1328,35 @@
     public let partitions: [PartitionSpec]
     public let allowedDeviceClasses: [String]?
     public let excludedDeviceClasses: [String]
+    public let auraMachOStage1: MachOStage1Policy?
 
     public init(
       defaultOSName: String,
       supportedFirmware: [String]?,
       partitions: [PartitionSpec],
       allowedDeviceClasses: [String]? = nil,
-      excludedDeviceClasses: [String] = []
+      excludedDeviceClasses: [String] = [],
+      auraMachOStage1: MachOStage1Policy? = nil
     ) {
       self.defaultOSName = defaultOSName
       self.supportedFirmware = supportedFirmware
       self.partitions = partitions
       self.allowedDeviceClasses = allowedDeviceClasses
       self.excludedDeviceClasses = excludedDeviceClasses
+      self.auraMachOStage1 = auraMachOStage1
+    }
+
+    /// Filters `"27.2"` out of `supportedFirmware` when `deviceClass` requires
+    /// explicit `aura_macho_stage1` qualification (such as `j773gap`) and the
+    /// image metadata omits or withholds that qualification.
+    public func effectiveSupportedFirmware(for deviceClass: String) throws -> [String]? {
+      guard let supportedFirmware else { return nil }
+      if supportedFirmware.contains("27.2"),
+        !(try MachOStage1Policy.allows272(deviceClass: deviceClass, policy: auraMachOStage1))
+      {
+        return supportedFirmware.filter { $0 != "27.2" }
+      }
+      return supportedFirmware
     }
 
     /// Enforces `omarchy_asahi.py:1598-1602` (`allowed_device_classes` /
@@ -1478,12 +1501,19 @@
         let expand = (item["expand"] as? Bool) ?? false
         return PartitionSpec(name: name, type: type, sizeBytes: sizeBytes, expand: expand)
       }
+      let auraMachOStage1: MachOStage1Policy?
+      do {
+        auraMachOStage1 = try MachOStage1Policy.parse(from: template["aura_macho_stage1"])
+      } catch {
+        throw NativePlanningError.invalidMetadata("invalid aura_macho_stage1 contract")
+      }
       return InstallerPayloadMetadata(
         defaultOSName: defaultOSName,
         supportedFirmware: supportedFW,
         partitions: partitions,
         allowedDeviceClasses: allowedDeviceClasses,
-        excludedDeviceClasses: excludedDeviceClasses
+        excludedDeviceClasses: excludedDeviceClasses,
+        auraMachOStage1: auraMachOStage1
       )
     }
 
@@ -1766,11 +1796,14 @@
         )
       }
 
+      let effectiveSupportedFW = try metadata.effectiveSupportedFirmware(
+        for: firmware.deviceClass
+      )
       if requireFirmwareEligibility {
         try metadata.validateDeviceQualification(deviceClass: firmware.deviceClass)
         let (minver, available) = try firmwareCatalog.availableIPSWs(
           host: firmware,
-          supportedFirmware: metadata.supportedFirmware,
+          supportedFirmware: effectiveSupportedFW,
           expert: false
         )
         try firmwareCatalog.requireAvailable(
@@ -1780,7 +1813,7 @@
         )
         try firmwareCatalog.validateSignedHardwareProfileCompatibility(
           host: firmware,
-          supportedFirmware: metadata.supportedFirmware,
+          supportedFirmware: effectiveSupportedFW,
           signedHardwareProfile: signedHardwareProfile,
           compiledAvailable: available
         )
@@ -1825,7 +1858,7 @@
 
       let stubSize = firmwareCatalog.stubSizeBytes(
         host: firmware,
-        supportedFirmware: metadata.supportedFirmware
+        supportedFirmware: effectiveSupportedFW
       )
       let (floor, recommended) = try installBounds(stubSize: stubSize, metadata: metadata)
       let candidates = try collectCandidates(

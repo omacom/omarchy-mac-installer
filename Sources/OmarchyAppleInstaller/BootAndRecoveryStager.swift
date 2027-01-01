@@ -122,6 +122,74 @@
     }
   }
 
+  /// Qualification policy carried in image metadata (`aura_macho_stage1`)
+  /// gating Mach-O Stage 1 (`esp/aurora/stage1.macho`) per board and OS
+  /// firmware version, evaluated after confined Mach-O resolution and checked
+  /// again prior to Stage 1 boot-object emission.
+  public struct MachOStage1Policy: Equatable, Sendable {
+    public static let expectedKind = "aura-macho-v1"
+    /// Boards that must not select or emit macOS 27.2 Mach-O Stage 1 unless
+    /// the image metadata explicitly qualifies them in `aura_macho_stage1`.
+    public static let boardsRequiringExplicit272Qualification: Set<String> = [
+      "j773gap"
+    ]
+
+    public let kind: String
+    public let qualifiedMachines: [String: [String]]
+
+    public init(
+      kind: String = MachOStage1Policy.expectedKind,
+      qualifiedMachines: [String: [String]]
+    ) {
+      self.kind = kind
+      self.qualifiedMachines = qualifiedMachines
+    }
+
+    public func isAllowed(deviceClass: String, osFirmware: String) throws -> Bool {
+      guard kind == Self.expectedKind else {
+        throw BootAndRecoveryStagingError.invalidMachOStage1(
+          "unsupported Mach-O Stage 1 policy kind"
+        )
+      }
+      return qualifiedMachines[deviceClass.lowercased()]?.contains(osFirmware) ?? false
+    }
+
+    public static func allows272(
+      deviceClass: String,
+      policy: MachOStage1Policy?
+    ) throws -> Bool {
+      let normalized = deviceClass.lowercased()
+      if let policy {
+        return try policy.isAllowed(deviceClass: normalized, osFirmware: "27.2")
+      }
+      return !boardsRequiringExplicit272Qualification.contains(normalized)
+    }
+
+    public static func parse(from rawObject: Any?) throws -> MachOStage1Policy? {
+      guard let rawObject, !(rawObject is NSNull) else { return nil }
+      guard let dict = rawObject as? [String: Any],
+        Set(dict.keys) == ["kind", "qualified_machines"],
+        let kind = dict["kind"] as? String,
+        kind == expectedKind,
+        let rawMachines = dict["qualified_machines"] as? [String: Any]
+      else {
+        throw BootAndRecoveryStagingError.invalidMachOStage1(
+          "invalid Mach-O Stage 1 qualification contract"
+        )
+      }
+      var qualified = [String: [String]]()
+      for (machine, value) in rawMachines {
+        guard let versions = value as? [String] else {
+          throw BootAndRecoveryStagingError.invalidMachOStage1(
+            "invalid qualified Mach-O Stage 1 firmware list for \(machine)"
+          )
+        }
+        qualified[machine.lowercased()] = versions
+      }
+      return MachOStage1Policy(kind: kind, qualifiedMachines: qualified)
+    }
+  }
+
   /// Raw Aurora Stage 1 descriptor (board-specific or common raw).
   public struct AuroraBoardStage1Spec: Equatable, Sendable {
     public let member: String
@@ -258,6 +326,7 @@
       osFirmware: String,
       espMembers: [String],
       commonStage1Policy: CommonStage1Policy? = nil,
+      machoStage1Policy: MachOStage1Policy? = nil,
       nativeRecoveryGUI: Bool = true,
       allowStandardMachO: Bool = true
     ) throws -> Stage1BootStrategy {
@@ -282,20 +351,35 @@
             "an M4, A18 Pro or later Mac needs the native Recovery"
           )
         }
-        return .confinedMachO(confined)
+        let strategy = Stage1BootStrategy.confinedMachO(confined)
+        try verifyMachOQualification(
+          strategy: strategy,
+          deviceClass: deviceClass,
+          osFirmware: osFirmware,
+          machoStage1Policy: machoStage1Policy
+        )
+        return strategy
       }
 
       if allowStandardMachO,
         nativeRecoveryGUI,
+        chipID != nil,
         memberSet.contains(machoStage1Member),
         memberSet.contains(standardStage2Member)
       {
-        return .standardMachO(
+        let strategy = Stage1BootStrategy.standardMachO(
           StandardMachOStage1Selection(
             stage1Member: machoStage1Member,
             stage2Member: standardStage2Member
           )
         )
+        try verifyMachOQualification(
+          strategy: strategy,
+          deviceClass: deviceClass,
+          osFirmware: osFirmware,
+          machoStage1Policy: machoStage1Policy
+        )
+        return strategy
       }
 
       if commonAllowed {
@@ -316,7 +400,49 @@
         return .boardAuroraRaw(board)
       }
 
+      if osFirmware == "27.2" {
+        throw BootAndRecoveryStagingError.unsupportedBootStrategy(
+          "macOS 27.2 requires an Aurora Stage 1 boot strategy for \(deviceClass)"
+        )
+      }
+
       return .legacyM1N1
+    }
+
+    /// Enforces `aura_macho_stage1` board/firmware qualification on Mach-O
+    /// Stage 1 strategies both during preflight resolution and immediately
+    /// before writing the Stage 1 boot object. Boards listed in
+    /// `MachOStage1Policy.boardsRequiringExplicit272Qualification` fail closed
+    /// on 27.2 when `aura_macho_stage1` is omitted from image metadata.
+    public static func verifyMachOQualification(
+      strategy: Stage1BootStrategy,
+      deviceClass: String,
+      osFirmware: String,
+      machoStage1Policy: MachOStage1Policy?
+    ) throws {
+      switch strategy {
+      case .confinedMachO, .standardMachO:
+        if osFirmware == "27.2" {
+          guard
+            try MachOStage1Policy.allows272(
+              deviceClass: deviceClass,
+              policy: machoStage1Policy
+            )
+          else {
+            throw BootAndRecoveryStagingError.unsupportedBootStrategy(
+              "Mach-O Stage 1 is not qualified for \(deviceClass) on macOS \(osFirmware)"
+            )
+          }
+        } else if let machoStage1Policy,
+          !(try machoStage1Policy.isAllowed(deviceClass: deviceClass, osFirmware: osFirmware))
+        {
+          throw BootAndRecoveryStagingError.unsupportedBootStrategy(
+            "Mach-O Stage 1 is not qualified for \(deviceClass) on macOS \(osFirmware)"
+          )
+        }
+      case .commonAuroraRaw, .boardAuroraRaw, .legacyM1N1:
+        break
+      }
     }
 
     public static func resolveBoardStage1(
