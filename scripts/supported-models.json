@@ -109,7 +109,7 @@
     },
     "apple,j604": {
       "qualified": "edge",
-      "note": "MacBook Pro 14-inch (M4, 2024): edge only. Installed and tested on 27.2 (26B123) firmware through aura's Mach-O Stage 1; not qualified for rc or stable yet. Expect missing hardware support; keep macOS and a backup.",
+      "note": "MacBook Pro 14-inch (M4, 2024): untested. Edge only: installs through aura's Mach-O Stage 1 on 26.6.2 firmware, and no install has been qualified on this model. Expect missing hardware support; keep macOS and a backup.",
       "app_minimum": "2.3.17"
     },
     "apple,j623": {
@@ -154,12 +154,12 @@
     },
     "apple,j614c": {
       "qualified": "edge",
-      "note": "MacBook Pro 14-inch (M4 Max, 2024): untested. Edge only: installs through aura's Mach-O Stage 1 on 27.2 (26B123) firmware, and no install has been qualified on this model. Expect missing hardware support; keep macOS and a backup.",
+      "note": "MacBook Pro 14-inch (M4 Max, 2024): untested. Edge only: installs through aura's Mach-O Stage 1 on 26.6.2 firmware, and no install has been qualified on this model. Expect missing hardware support; keep macOS and a backup.",
       "app_minimum": "2.3.17"
     },
     "apple,j616c": {
       "qualified": "edge",
-      "note": "MacBook Pro 16-inch (M4 Max, 2024): edge only. Installed and tested on 27.2 (26B123) firmware through aura's Mach-O Stage 1; not qualified for rc or stable yet. Expect missing hardware support; keep macOS and a backup.",
+      "note": "MacBook Pro 16-inch (M4 Max, 2024): untested. Edge only: installs through aura's Mach-O Stage 1 on 26.6.2 firmware, and no install has been qualified on this model. Expect missing hardware support; keep macOS and a backup.",
       "app_minimum": "2.3.17"
     },
     "apple,j575c": {

@@ -1430,7 +1430,7 @@
     ///   in-place upgrades and raw aura installs): a non-Mach-O binary carrying
     ///   aura's "##aura_ver##" marker and exactly one valid Aurora Stage 1
     ///   config block.
-    /// Any Mach-O image (64-bit, 32-bit, byte-swapped, or fat) that is not a
+    /// After the m1n1 check, any Mach-O image that is not a
     /// 64-bit Arm MH_FILESET is refused even if it carries aura's marker and
     /// config block. Which ESP the boot object names is checked after this,
     /// the same for all three.
