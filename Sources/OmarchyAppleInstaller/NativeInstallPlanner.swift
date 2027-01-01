@@ -481,8 +481,8 @@
     public static let default272DeviceClasses: Set<String> = [
       // M4 MacBook Pro
       "j604ap", "j614cap", "j616cap",
-      // M4 volunteer 27.2 batch (13-inch Air, M4 mini, M4 Max Studio)
-      "j713ap", "j773gap", "j575cap",
+      // M4 volunteer 27.2 batch (13-inch Air, M4 mini, M4 Max Studio, 14-inch M4 Pro)
+      "j713ap", "j773gap", "j575cap", "j614sap",
       // M5 Air
       "j815ap",
     ]

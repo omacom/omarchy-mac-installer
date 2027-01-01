@@ -74,7 +74,7 @@
         FirmwareCatalog.default272DeviceClasses,
         [
           "j604ap", "j614cap", "j616cap",
-          "j713ap", "j773gap", "j575cap",
+          "j713ap", "j773gap", "j575cap", "j614sap",
           "j815ap",
         ]
       )
@@ -86,7 +86,7 @@
         "k114cap", "k114sap", "k116cap", "k116sap",
       ]
       let expected272Boards = expected272OnlyBoards.union(FirmwareCatalog.default272DeviceClasses)
-      XCTAssertEqual(expected272Boards.count, 24)
+      XCTAssertEqual(expected272Boards.count, 25)
 
       let separate26B7124: Set<String> = ["j804ap", "j833ctap"]
       let separate26B8125: Set<String> = ["k114cap", "k114sap", "k116cap", "k116sap"]
@@ -405,7 +405,7 @@
 
       // Remaining M4 boards stay on 26.6.2 even when the image lists 27.2.
       let excludedM4 = [
-        "j614sap", "j616sap", "j715ap", "j773sap", "j623ap", "j624ap",
+        "j616sap", "j715ap", "j773sap", "j623ap", "j624ap",
       ]
       for deviceClass in excludedM4 {
         let host272 = hostProfile(
@@ -423,9 +423,9 @@
       }
     }
 
-    func testM4VolunteerBatchOnlyAddsJ713J773gJ575c() throws {
+    func testM4VolunteerBatchOnlyAddsJ713J773gJ575cJ614s() throws {
       let catalog = FirmwareCatalog.current
-      let batchBoards = ["j713ap", "j773gap", "j575cap"]
+      let batchBoards = ["j713ap", "j773gap", "j575cap", "j614sap"]
       for deviceClass in batchBoards {
         var hosts = [
           hostProfile(
@@ -487,7 +487,7 @@
         ("j293ap", "13.5"),  // M1
         ("j415ap", "13.5"),  // M2
         ("j514sap", "14.8.3"),  // M3
-        ("j614sap", "26.6.2"),  // M4 Pro 14-inch
+        ("j616sap", "26.6.2"),  // M4 Pro 16-inch
         ("j715ap", "26.6.2"),  // M4 Air 15-inch
         ("j773sap", "26.6.2"),  // M4 Pro mini desktop
         ("j700ap", "26.6.2"),  // A18 Pro (Neo)
