@@ -255,7 +255,7 @@
           let message = (error as? RemovalFailure)?.message ?? "\(error)"
           XCTAssertTrue(
             message.contains(
-              "its startup container has no m1n1 boot object (Finish Installation.app or Aurora/Recovery/InstallData)"
+              "its startup container has no boot object (Finish Installation.app or Aurora/Recovery/InstallData)"
             ),
             "\(label): \(message)")
         }

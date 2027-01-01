@@ -40,6 +40,8 @@ Edge only:
 
 M4 boards require app 2.3.17 or newer, and the M3 Ultra, M5, and M6 boards install through the native Swift installer on pinned macOS 27.2 firmware (`26B123`, `26B7124`, or `26B8125`) and require app 2.5.0 or newer. On Schema 4 catalogs the floor is catalog-wide, so an edge catalog publishing these boards asks every edge user for app 2.5.0 or newer via `channelMinimumVersions.edge` in `.github/mac-release-pipeline.json` while `rc` and `stable` remain at 2.3.17. Most edge-only boards have not been qualified end-to-end yet, so keep macOS and a backup. Each edge-only board carries a warning (`previewNote`) in the catalog (decoded by the app, not yet rendered in the UI).
 
+On `edge`, installer 2.5.0 selects 26.6.2 firmware for the 14-inch MacBook Pro with M4 and the 14-inch and 16-inch MacBook Pro with M4 Max. Builds from this branch select 27.2 (`26B123`) for new installs on those models. The Mac needs system firmware from macOS 27.2 or later. It can be running an older macOS volume.
+
 The per-model names are in [`MacModelNames.swift`](Sources/OmarchyInstallerUXCore/MacModelNames.swift). A Mac whose identifier is not in the signed catalog gets the "This Mac isn't supported yet" screen and cannot be installed. A Mac can be inspected without changing anything: the app checks before it asks for a password.
 
 Not supported on public channels:
