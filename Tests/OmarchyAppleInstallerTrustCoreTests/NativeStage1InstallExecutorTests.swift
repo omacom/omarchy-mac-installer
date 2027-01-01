@@ -4319,7 +4319,7 @@
       XCTAssertTrue(ambiguous.perfLog.contains("\"wifi_source\":\"stub:centauri-unavailable\""))
     }
 
-    func testM3On1483OTAPassesPreflightAndSetsIsOTA() async throws {
+    func testM3Without272InPayloadPassesPreflightAndUses1483OTA() async throws {
       let m3Host = HostFirmwareProfile(
         deviceClass: "j514sap",
         chipID: 0x6030,
@@ -4331,7 +4331,7 @@
       let s = try buildScenario(
         candidateKind: "free",
         hostFirmware: m3Host,
-        supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"]
+        supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2"]
       )
       defer { try? FileManager.default.removeItem(at: s.workDir) }
 

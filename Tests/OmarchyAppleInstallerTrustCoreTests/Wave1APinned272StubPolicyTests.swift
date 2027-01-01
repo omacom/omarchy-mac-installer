@@ -70,16 +70,9 @@
       let catalog = FirmwareCatalog.current
       XCTAssertEqual(catalog.devices.count, 65)
       XCTAssertEqual(deviceChipIDs.count, 65)
-      XCTAssertEqual(FirmwareCatalog.default272DeviceClasses, ["j815ap"])
-      XCTAssertEqual(FirmwareCatalog.forbidden272DeviceClasses, ["j514map", "j516map"])
-
-      let expected272OnlyBoards: Set<String> = [
-        "j575dap", "j704ap", "j813ap", "j714sap", "j714cap", "j716sap", "j716cap",
-        "j775cap", "j775dap", "j804ap", "j833ctap", "j873gap", "j873sap",
-        "k114cap", "k114sap", "k116cap", "k116sap",
-      ]
-      let expected272Boards = expected272OnlyBoards.union(FirmwareCatalog.default272DeviceClasses)
-      XCTAssertEqual(expected272Boards.count, 18)
+      let blocked: Set<String> = ["j514map", "j516map"]
+      XCTAssertEqual(FirmwareCatalog.forbidden272DeviceClasses, blocked)
+      XCTAssertEqual(Set(catalog.devices.keys), Set(deviceChipIDs.keys))
 
       let separate26B7124: Set<String> = ["j804ap", "j833ctap"]
       let separate26B8125: Set<String> = ["k114cap", "k114sap", "k116cap", "k116sap"]
@@ -91,7 +84,7 @@
           boot: "mBoot-20457.41.3",
           sfr: "26.2.125.8.0,0"
         )
-        let expected272 = expected272Boards.contains(deviceClass)
+        let expected272 = !blocked.contains(deviceClass)
         XCTAssertEqual(
           catalog.allowsDefault272(for: host),
           expected272,
@@ -128,7 +121,7 @@
           }
         } else {
           XCTAssertNotEqual(
-            selected?.version, "27.2", "unlisted \(deviceClass) must stay off 27.2")
+            selected?.version, "27.2", "blocked \(deviceClass) must stay off 27.2")
           let without272 = try catalog.defaultIPSW(
             host: host, supportedFirmware: stableSupportedFW)
           XCTAssertEqual(selected?.version, without272?.version, "legacy match \(deviceClass)")
@@ -321,41 +314,29 @@
       )
     }
 
-    func testUnlistedFamiliesStayOff272InNormalAndRelaxedModes() throws {
+    func testPreservedInstallsUse272WhenAvailableAndRelaxOnOlderHosts() throws {
       let catalog = FirmwareCatalog.current
-      let families: [(String, String)] = [
-        ("j293ap", "13.5"),  // M1
-        ("j415ap", "13.5"),  // M2
-        ("j514sap", "14.8.3"),  // M3
-        ("j604ap", "26.6.2"),  // M4
-        ("j700ap", "26.6.2"),  // A18 Pro (Neo)
-      ]
-      for (deviceClass, expectedVersion) in families {
-        let host = hostProfile(
-          deviceClass: deviceClass,
-          macOS: "27.2",
-          boot: "mBoot-20457.41.3",
-          sfr: "26.2.123.0.0,0"
+      for (deviceClass, legacy) in [
+        ("j293ap", "13.5"), ("j415ap", "13.5"), ("j514sap", "14.8.3"),
+        ("j604ap", "26.6.2"), ("j700ap", "26.6.2"),
+      ] {
+        let current = hostProfile(
+          deviceClass: deviceClass, macOS: "27.2", boot: "mBoot-20457.41.3", sfr: "26.2.123.0.0,0"
         )
-        XCTAssertFalse(catalog.allowsDefault272(for: host), "unlisted \(deviceClass)")
-
-        let normal = try catalog.availableIPSWs(
-          host: host,
-          supportedFirmware: edgeSupportedFW,
-          expert: false,
-          enforceDefaultPolicy: true
-        ).available
-        XCTAssertFalse(normal.contains { $0.version == "27.2" }, "normal \(deviceClass)")
-        XCTAssertEqual(normal.last?.version, expectedVersion, "normal \(deviceClass)")
-
-        let relaxed = try catalog.availableIPSWs(
-          host: host,
-          supportedFirmware: edgeSupportedFW,
-          expert: false,
-          enforceDefaultPolicy: false
-        ).available
-        XCTAssertFalse(relaxed.contains { $0.version == "27.2" }, "relaxed \(deviceClass)")
-        XCTAssertEqual(relaxed.last?.version, expectedVersion, "relaxed \(deviceClass)")
+        let older = hostProfile(
+          deviceClass: deviceClass, macOS: "26.6.2", boot: "mBoot-18000.161.10",
+          sfr: "25.7.83.0.0,0"
+        )
+        XCTAssertEqual(
+          try catalog.defaultIPSWForPreservedInstall(
+            host: current, supportedFirmware: edgeSupportedFW)?.version,
+          "27.2", deviceClass)
+        XCTAssertNil(
+          try catalog.defaultIPSW(host: older, supportedFirmware: edgeSupportedFW), deviceClass)
+        XCTAssertEqual(
+          try catalog.defaultIPSWForPreservedInstall(
+            host: older, supportedFirmware: edgeSupportedFW)?.version,
+          legacy, deviceClass)
       }
     }
 
