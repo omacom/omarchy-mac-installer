@@ -144,6 +144,11 @@
         ("a Mach-O with wrong CPU type", Self.auraBootObject(esp: esp, cputype: 0x0100_0007)),
         ("a 32-bit Mach-O", Self.auraBootObject(esp: esp, magic: 0xFEED_FACE)),
         ("a fat Mach-O", Self.auraBootObject(esp: esp, magic: 0xCAFE_BABE)),
+        ("a 64-bit fat Mach-O", Self.auraBootObject(esp: esp, magic: 0xCAFE_BABF)),
+        ("a byte-swapped Mach-O", Self.auraBootObject(esp: esp, magic: 0xCFFA_EDFE)),
+        ("a byte-swapped 32-bit Mach-O", Self.auraBootObject(esp: esp, magic: 0xCEFA_EDFE)),
+        ("a byte-swapped fat Mach-O", Self.auraBootObject(esp: esp, magic: 0xBEBA_FECA)),
+        ("a byte-swapped 64-bit fat Mach-O", Self.auraBootObject(esp: esp, magic: 0xBFBA_FECA)),
         ("a truncated Mach-O header", Data(Self.auraBootObject(esp: esp).prefix(8))),
         (
           "a fileset without aura's marker",
@@ -219,7 +224,7 @@
       } catch {
         XCTAssertTrue(
           (error as? RemovalFailure)?.message.contains(
-            "the m1n1 boot object in its startup container doesn’t point to this EFI partition")
+            "the boot object in its startup container doesn’t point to this EFI partition")
             ?? false, "\(error)", file: file, line: line)
       }
     }
@@ -812,7 +817,7 @@
           { $0.stubHasLibrary = true }
         ),
         (
-          "its startup container has no m1n1 boot object (Finish Installation.app or Aurora/Recovery/InstallData)",
+          "its startup container has no boot object (Finish Installation.app or Aurora/Recovery/InstallData)",
           { $0.stubBootObject = nil }
         ),
         (
@@ -823,14 +828,14 @@
           }
         ),
         (
-          "the m1n1 boot object in its startup container doesn’t point to this EFI partition",
+          "the boot object in its startup container doesn’t point to this EFI partition",
           {
             $0.stubBootObject = Data(
               "##m1n1_ver##1\0STACKBOTchosen.asahi,efi-system-partition=\(other)\n\0".utf8)
           }
         ),
         (
-          "the m1n1 boot object in its startup container doesn’t point to this EFI partition",
+          "the boot object in its startup container doesn’t point to this EFI partition",
           {
             $0.stubBootObject = Data(
               "##m1n1_ver##1\0STACKBOTchosen.asahi,efi-system-partition=\(esp)\nchosen.asahi,efi-system-partition=\(esp)\n\0"
@@ -838,7 +843,7 @@
           }
         ),
         (
-          "the m1n1 boot object in its startup container doesn’t point to this EFI partition",
+          "the boot object in its startup container doesn’t point to this EFI partition",
           {
             $0.stubBootObject = Data(
               "##m1n1_ver##1\0STACKBOTchosen.asahi,efi-system-partition=\(esp)".utf8)

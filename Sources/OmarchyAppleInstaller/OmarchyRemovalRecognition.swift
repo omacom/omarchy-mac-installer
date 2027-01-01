@@ -1330,7 +1330,7 @@
       guard !stubHasLibrary else { return Self.fullSystem }
       guard stubBootObject != nil else {
         return
-          "its startup container has no m1n1 boot object (Finish Installation.app or Aurora/Recovery/InstallData)"
+          "its startup container has no boot object (Finish Installation.app or Aurora/Recovery/InstallData)"
       }
       guard stubHasM1n1 else {
         return "the boot object in its startup container isn’t m1n1 or aura’s boot object"
@@ -1339,7 +1339,7 @@
         let link = UUID(uuidString: links[0]), link.uuidString == installation.esp.uuid
       else {
         return
-          "the m1n1 boot object in its startup container doesn’t point to this EFI partition"
+          "the boot object in its startup container doesn’t point to this EFI partition"
       }
       return nil
     }

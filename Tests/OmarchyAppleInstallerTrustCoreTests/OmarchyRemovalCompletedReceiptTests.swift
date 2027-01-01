@@ -839,7 +839,7 @@
       noStubBoot.files?.stubBootObject = nil
       assertRefusal(
         noStubBoot,
-        "its startup container has no m1n1 boot object (Finish Installation.app or Aurora/Recovery/InstallData)"
+        "its startup container has no boot object (Finish Installation.app or Aurora/Recovery/InstallData)"
       )
 
       let wrongESPLink = affectedDisk([record])
@@ -848,7 +848,7 @@
           .utf8)
       assertRefusal(
         wrongESPLink,
-        "the m1n1 boot object in its startup container doesn’t point to this EFI partition")
+        "the boot object in its startup container doesn’t point to this EFI partition")
     }
 
     func testMissingUnreadableOrNonEmptyInstallerLogNeverUsesCompletedReceipt() throws {
