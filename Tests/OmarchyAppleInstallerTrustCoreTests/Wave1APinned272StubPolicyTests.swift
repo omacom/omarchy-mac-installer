@@ -175,6 +175,35 @@
       }
     }
 
+    func testRCAndStableFirmwareIsUnchangedForEveryModel() throws {
+      let expectedByChip: [UInt32: String] = [
+        0x8103: "13.5", 0x6000: "13.5", 0x6001: "13.5", 0x6002: "13.5",
+        0x8112: "13.5", 0x6020: "13.5", 0x6021: "13.5", 0x6022: "13.5",
+        0x8122: "14.8.3", 0x6030: "14.8.3", 0x6031: "14.8.3", 0x6034: "14.8.3",
+        0x8132: "26.6.2", 0x6040: "26.6.2", 0x6041: "26.6.2",
+        0x8140: "26.6.2", 0x8142: "26.6.2",
+      ]
+      // These need 27.2, which RC and Stable images don't list.
+      let chipsNeeding272: Set<UInt32> = [0x6032, 0x6050, 0x8152]
+      let modelsNeeding272: Set<String> = ["j704ap", "j813ap"]
+      let catalog = FirmwareCatalog.current
+      XCTAssertEqual(deviceChipIDs.count, 65)
+      for (deviceClass, chipID) in deviceChipIDs {
+        let needs272 = chipsNeeding272.contains(chipID) || modelsNeeding272.contains(deviceClass)
+        let expected = needs272 ? nil : expectedByChip[chipID]
+        XCTAssertEqual(expected == nil, needs272, "\(deviceClass)")
+        for (macOS, boot, sfr) in [
+          ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0"),
+          ("27.3.1", "mBoot-20457.61.4", "26.3.91.0.0,0"),
+        ] {
+          let host = hostProfile(deviceClass: deviceClass, macOS: macOS, boot: boot, sfr: sfr)
+          XCTAssertEqual(
+            try catalog.defaultIPSW(host: host, supportedFirmware: stableSupportedFW)?.version,
+            expected, "\(deviceClass) on \(macOS)")
+        }
+      }
+    }
+
     func testNilSupportedFirmwareNeverOptsInto272() throws {
       let catalog = FirmwareCatalog.current
       let host = hostProfile(

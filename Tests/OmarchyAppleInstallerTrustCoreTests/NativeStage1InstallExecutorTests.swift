@@ -4916,6 +4916,154 @@
       XCTAssertEqual(resume272.stubBuilder.lastRequest?.expectedPin?.build, "26B123")
     }
 
+    func testApp250M4ResumeOn272NeverMixesFirmwareAtRecords5And7And8() async throws {
+      // App 2.5.0 installs 26.6.2 on this M4. 26.6.2 and 27.2 share the 6 GB stub
+      // size, so the partition size can't show which one an install started on.
+      let allFirmware = ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"]
+      let host272 = HostFirmwareProfile(
+        deviceClass: "j604ap",
+        chipID: 0x8132,
+        systemFirmwareVersion: "mBoot-20457.41.3",
+        macOSVersion: "27.2",
+        sfrRestoreVersion: "26.2.123.0.0,0",
+        boardID: 0x08
+      )
+      let host2662 = HostFirmwareProfile(
+        deviceClass: "j604ap",
+        chipID: 0x8132,
+        systemFirmwareVersion: "mBoot-18000.161.10",
+        macOSVersion: "26.6.2",
+        sfrRestoreVersion: "25.7.83.0.0,0",
+        boardID: 0x08
+      )
+      XCTAssertEqual(
+        try FirmwareCatalog.current.defaultIPSW(host: host272, supportedFirmware: allFirmware)?
+          .version, "27.2")
+
+      func scenario(_ host: HostFirmwareProfile, firmware: [String]) throws -> Scenario {
+        try buildScenario(
+          candidateKind: "free",
+          hostFirmware: host,
+          customPayloadRecoveryEntries: try Self.buildRecoveryBundleZIPEntries(
+            supportedBootModes: ["raw", "macho-standard", "macho"]),
+          extraESPEntries: [
+            .init(path: "esp/aurora/stage1.macho", data: makeValidMachOStage1(), method: 0),
+            .init(path: "esp/m1n1/boot-ctxr.bin", data: Data("STAGE2_CTXR".utf8), method: 0),
+          ],
+          supportedFirmware: firmware,
+          ukiData: makeMinimalARM64PEUKI(uname: "7.3.0-24-1-ARCH"),
+          ipswPinVerifierOverride: { _, _, _, _, _ in }
+        )
+      }
+      func stubVersion(_ scenario: Scenario) throws -> String? {
+        // The installer disables the version file when it finishes the stub.
+        let coreServices = scenario.disk.stubSystemMountURL.appendingPathComponent(
+          "System/Library/CoreServices")
+        let url = try XCTUnwrap(
+          ["SystemVersion.plist", "SystemVersion-disabled.plist"]
+            .map { coreServices.appendingPathComponent($0) }
+            .first { FileManager.default.fileExists(atPath: $0.path) })
+        let plist = try PropertyListSerialization.propertyList(
+          from: Data(contentsOf: url), format: nil)
+        return (plist as? [String: Any])?["ProductVersion"] as? String
+      }
+      func bootMode(_ scenario: Scenario) throws -> String? {
+        let url = try RecoveryInstallData.configuration(
+          system: scenario.disk.stubSystemMountURL,
+          appName: InstallerProductIdentity.recoveryAppBundleName)
+        let config = try JSONSerialization.jsonObject(with: Data(contentsOf: url))
+        return (config as? [String: Any])?["bootMode"] as? String
+      }
+      func stubFiles(_ scenario: Scenario) throws -> [String: Data] {
+        let root = scenario.disk.stubSystemMountURL
+        var files: [String: Data] = [:]
+        for path in try FileManager.default.subpathsOfDirectory(atPath: root.path) {
+          let url = root.appendingPathComponent(path)
+          if try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true {
+            files[path] = try Data(contentsOf: url)
+          }
+        }
+        return files
+      }
+
+      // Record 5: the partition is made but still empty, so all of 27.2 goes in.
+      let record5 = try scenario(host272, firmware: allFirmware)
+      defer { try? FileManager.default.removeItem(at: record5.workDir) }
+      _ = try seedRecord5PreparedStubJournal(
+        scenario: record5, hostFirmware: host272,
+        stubSizeBytes: FirmwareCatalog.macOS26StubSizeBytes)
+      let transcript5 = try await record5.executor.execute(
+        record5.package, authorization: record5.authorization, operation: .install)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(transcript5).completion,
+        .awaitingRecovery)
+      XCTAssertEqual(record5.stubBuilder.lastRequest?.ipsw.version, "27.2")
+      XCTAssertEqual(record5.stubBuilder.lastRequest?.expectedPin?.build, "26B123")
+      XCTAssertEqual(try stubVersion(record5), "27.2")
+      XCTAssertEqual(try bootMode(record5), "macho")
+      let prepared = try XCTUnwrap(record5.disk.partitions.first { $0.uuid == stubPartUUID })
+      XCTAssertEqual(prepared.sizeBytes, FirmwareCatalog.macOS26StubSizeBytes)
+
+      // Record 5 with system firmware still on 26.6.2: stays on 26.6.2.
+      let older = try scenario(host2662, firmware: allFirmware)
+      defer { try? FileManager.default.removeItem(at: older.workDir) }
+      _ = try seedRecord5PreparedStubJournal(
+        scenario: older, hostFirmware: host2662,
+        stubSizeBytes: FirmwareCatalog.macOS26StubSizeBytes)
+      _ = try await older.executor.execute(
+        older.package, authorization: older.authorization, operation: .install)
+      XCTAssertEqual(older.stubBuilder.lastRequest?.ipsw.version, "26.6.2")
+      XCTAssertEqual(try stubVersion(older), "26.6.2")
+
+      // Records 7 and 8: 26.6.2 is already on disk. Leaving 27.2 out of the
+      // metadata for the first run gives the install app 2.5.0 would have made.
+      let written = try scenario(host272, firmware: allFirmware.dropLast())
+      defer { try? FileManager.default.removeItem(at: written.workDir) }
+      let transcript = try await written.executor.execute(
+        written.package, authorization: written.authorization, operation: .install)
+      XCTAssertEqual(written.stubBuilder.lastRequest?.ipsw.version, "26.6.2")
+      XCTAssertEqual(try bootMode(written), "macho")
+      let filesBefore = try stubFiles(written)
+
+      var metadata = try XCTUnwrap(
+        try JSONSerialization.jsonObject(with: Data(contentsOf: written.package.metadataURL))
+          as? [String: Any])
+      var osList = try XCTUnwrap(metadata["os_list"] as? [[String: Any]])
+      osList[0]["supported_fw"] = allFirmware
+      metadata["os_list"] = osList
+      try JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys])
+        .write(to: written.package.metadataURL)
+
+      let journal = try NativeStage1ExecutionJournal(
+        workingDirectory: written.workDir, bindingDigest: written.package.bindingDigest)
+      let lines = transcript.dropLast().split(separator: 0x0A, omittingEmptySubsequences: false)
+      XCTAssertEqual(lines.count, 10)
+      let partitionsBefore = written.disk.partitions
+      for recordCount in [7, 8] {
+        var prefix = Data()
+        for line in lines.prefix(recordCount) {
+          prefix.append(line)
+          prefix.append(0x0A)
+        }
+        try prefix.write(to: journal.journalURL)
+        _ = Darwin.chmod(journal.journalURL.path, 0o600)
+        written.stubBuilder.lastRequest = nil
+        let resumed = try await written.executor.execute(
+          written.package,
+          authorization: written.authorization,
+          operation: recordCount == 8 ? .retryRecoveryAuthorization : .install
+        )
+        XCTAssertEqual(
+          try AppleInstallerTrustCore().validateEngineTranscript(resumed).completion,
+          .awaitingRecovery)
+        XCTAssertNil(written.stubBuilder.lastRequest, "record \(recordCount) must not rebuild")
+        XCTAssertEqual(try stubVersion(written), "26.6.2", "record \(recordCount)")
+        XCTAssertEqual(try stubFiles(written), filesBefore, "record \(recordCount)")
+        XCTAssertEqual(written.disk.partitions, partitionsBefore, "record \(recordCount)")
+      }
+      XCTAssertEqual(written.blesser.callCount, 3)
+    }
+
     func testSelectedRestoreURLAllowlistRejectsUntrustedOrQueryZIPs() throws {
       let compiledOTARaw = try XCTUnwrap(
         FirmwareCatalog.current.ipswVersions.first { $0.version == "14.8.3" }?.url
