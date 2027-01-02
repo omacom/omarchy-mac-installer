@@ -84,6 +84,42 @@
       XCTAssertEqual(keepAwake.released, 1)
     }
 
+    func testHashProgressWaitsForPromotionAndIgnoresLateEvents() async throws {
+      let states = RecordingBox<PayloadPrefetchState>()
+      let controller = PayloadPrefetchController(
+        freeSpace: MockFreeSpace(bytes: 8_000_000_000),
+        keepAwake: MockKeepAwake(),
+        onState: { states.append($0) }
+      )
+      let progress: @Sendable (UInt64) -> ArtifactStagingProgress = { hashed in
+        ArtifactStagingProgress(
+          role: "payload", fileName: "os.zip", phase: .assembling,
+          bytesCompleted: 100, totalBytes: 100, bytesHashed: hashed)
+      }
+      await controller.start(requiredBytes: 200) {
+        await controller.reportStaging(progress(0))
+        await controller.reportStaging(progress(50))
+        await controller.reportStaging(progress(25))
+        await controller.reportStaging(progress(100))
+        await controller.reportStaging(
+          ArtifactStagingProgress(
+            role: "payload", fileName: "os.zip", phase: .verified,
+            bytesCompleted: 100, totalBytes: 100))
+        let beforePromotion = await controller.currentState()
+        XCTAssertEqual(beforePromotion, .hashing(completed: 50, total: 100))
+      }
+      try await controller.waitUntilVerified()
+      await controller.reportStaging(progress(75))
+      XCTAssertEqual(
+        states.values,
+        [
+          .downloading(completed: 0, total: 200),
+          .hashing(completed: 0, total: 100),
+          .hashing(completed: 50, total: 100),
+          .verified,
+        ])
+    }
+
     func testOfflineFailureRetriesThenFailsWithReason() async throws {
       let attempts = RecordingBox<Int>()
       let controller = flakyController(delays: [.zero, .zero])

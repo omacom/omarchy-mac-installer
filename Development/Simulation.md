@@ -23,6 +23,8 @@ All simulation controls live in the **Simulation** menu bar item. They are absen
 - **Dark appearance** is on by default to match Omarchy. Turn it off to test light mode.
 - **Install / Authorize** on the simulation sheet uses a dummy credential. There are no real account fields.
 
+To preview verification, enable **Slow events** and leave the successful install scenario on the disk-size screen. After downloading, the strip shows “Verifying the download…” at 25%, 50% and 75% before switching to “Download complete” at 100%.
+
 ## Scenario matrix
 
 | Group | Scenarios | Expected behavior |

@@ -134,7 +134,7 @@
         downloadingPackagesTitle
       case .paused:
         prefetchPaused
-      case .verifying:
+      case .verifying, .hashing:
         prefetchVerifying
       case .verified:
         prefetchVerified

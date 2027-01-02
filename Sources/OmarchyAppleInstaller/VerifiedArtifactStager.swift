@@ -173,6 +173,7 @@ public struct ArtifactStagingProgress: Equatable, Sendable {
   public enum Phase: String, Equatable, Sendable {
     case downloading
     case assembling
+    case verifying
     case verified
   }
 
@@ -183,6 +184,8 @@ public struct ArtifactStagingProgress: Equatable, Sendable {
   public let partCount: Int?
   public let bytesCompleted: UInt64
   public let totalBytes: UInt64
+  /// Whole-file hash progress, separate from the completed download.
+  public let bytesHashed: UInt64?
 
   public init(
     role: String,
@@ -191,7 +194,8 @@ public struct ArtifactStagingProgress: Equatable, Sendable {
     partIndex: Int? = nil,
     partCount: Int? = nil,
     bytesCompleted: UInt64,
-    totalBytes: UInt64
+    totalBytes: UInt64,
+    bytesHashed: UInt64? = nil
   ) {
     self.role = role
     self.fileName = fileName
@@ -200,6 +204,7 @@ public struct ArtifactStagingProgress: Equatable, Sendable {
     self.partCount = partCount
     self.bytesCompleted = bytesCompleted
     self.totalBytes = totalBytes
+    self.bytesHashed = bytesHashed
   }
 }
 
@@ -382,7 +387,8 @@ public struct VerifiedArtifactStager: Sendable {
         expectedDigest: artifact.expectedDigest,
         expectedSizeBytes: artifact.expectedSizeBytes,
         in: stagingDirectory,
-        onBytes: onBytes
+        onBytes: onBytes,
+        onHash: hashHandler(progress, artifact: artifact)
       )
       report(
         progress,
@@ -444,13 +450,6 @@ public struct VerifiedArtifactStager: Sendable {
       )
     }
 
-    report(
-      progress,
-      artifact: artifact,
-      phase: .assembling,
-      bytesCompleted: completedBytes
-    )
-
     let pending = stagingDirectory.appendingPathComponent(
       ".pending-\(UUID().uuidString.lowercased())",
       isDirectory: false
@@ -461,7 +460,8 @@ public struct VerifiedArtifactStager: Sendable {
       parts: partFileURLs,
       into: pending,
       expectedDigest: artifact.expectedDigest,
-      expectedSizeBytes: artifact.expectedSizeBytes
+      expectedSizeBytes: artifact.expectedSizeBytes,
+      onHash: hashHandler(progress, artifact: artifact)
     )
 
     try Task.checkCancellation()
@@ -504,7 +504,8 @@ public struct VerifiedArtifactStager: Sendable {
     expectedDigest: String,
     expectedSizeBytes: UInt64,
     in stagingDirectory: URL,
-    onBytes: ArtifactByteProgressHandler?
+    onBytes: ArtifactByteProgressHandler?,
+    onHash: ((UInt64) -> Void)? = nil
   ) async throws -> (
     fileURL: URL, materialization: ArtifactMaterialization, reused: Bool
   ) {
@@ -552,7 +553,8 @@ public struct VerifiedArtifactStager: Sendable {
       fileName: fileName,
       expectedDigest: expectedDigest,
       expectedSizeBytes: expectedSizeBytes,
-      at: pending
+      at: pending,
+      onHash: onHash
     )
 
     try Task.checkCancellation()
@@ -583,8 +585,10 @@ public struct VerifiedArtifactStager: Sendable {
     parts: [URL],
     into destination: URL,
     expectedDigest: String,
-    expectedSizeBytes: UInt64
+    expectedSizeBytes: UInt64,
+    onHash: ((UInt64) -> Void)?
   ) throws {
+    onHash?(0)
     try Task.checkCancellation()
     let fileManager = FileManager.default
     guard
@@ -614,6 +618,7 @@ public struct VerifiedArtifactStager: Sendable {
             throw ArtifactStageError.invalidExpectedSize
           }
           size = total.partialValue
+          onHash?(size)
         }
       }
       try writer.close()
@@ -681,12 +686,32 @@ public struct VerifiedArtifactStager: Sendable {
     }
   }
 
+  /// Each handler belongs to one synchronous pass. Limit UI updates to
+  /// roughly one per percent and reserve completion for verified promotion.
+  private func hashHandler(
+    _ handler: ArtifactStagingProgressHandler?,
+    artifact: PinnedInstallerArtifact
+  ) -> ((UInt64) -> Void)? {
+    guard let handler else { return nil }
+    let total = artifact.expectedSizeBytes
+    let step = (total - 1) / 100 + 1
+    var previous: UInt64 = 0
+    return { size in
+      guard size < total, size == 0 || size - previous >= step else { return }
+      previous = size
+      report(
+        handler, artifact: artifact, phase: artifact.parts.isEmpty ? .verifying : .assembling,
+        bytesCompleted: total, bytesHashed: size)
+    }
+  }
+
   private func report(
     _ handler: ArtifactStagingProgressHandler?,
     artifact: PinnedInstallerArtifact,
     phase: ArtifactStagingProgress.Phase,
     partIndex: Int? = nil,
-    bytesCompleted: UInt64
+    bytesCompleted: UInt64,
+    bytesHashed: UInt64? = nil
   ) {
     guard let handler else {
       return
@@ -699,7 +724,8 @@ public struct VerifiedArtifactStager: Sendable {
         partIndex: partIndex,
         partCount: artifact.parts.isEmpty ? nil : artifact.parts.count,
         bytesCompleted: bytesCompleted,
-        totalBytes: artifact.expectedSizeBytes
+        totalBytes: artifact.expectedSizeBytes,
+        bytesHashed: bytesHashed
       )
     )
   }
@@ -754,7 +780,8 @@ public struct VerifiedArtifactStager: Sendable {
     fileName: String,
     expectedDigest: String,
     expectedSizeBytes: UInt64,
-    at fileURL: URL
+    at fileURL: URL,
+    onHash: ((UInt64) -> Void)? = nil
   ) throws {
     let values = try fileURL.resourceValues(
       forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
@@ -763,7 +790,7 @@ public struct VerifiedArtifactStager: Sendable {
       throw ArtifactStageError.unsafeStagedFile(fileName)
     }
 
-    let result = try digestAndSize(of: fileURL)
+    let result = try digestAndSize(of: fileURL, onHash: onHash)
     guard result.size == expectedSizeBytes else {
       throw ArtifactStageError.sizeMismatch(
         expected: expectedSizeBytes,
@@ -779,8 +806,10 @@ public struct VerifiedArtifactStager: Sendable {
   }
 
   private func digestAndSize(
-    of fileURL: URL
+    of fileURL: URL,
+    onHash: ((UInt64) -> Void)?
   ) throws -> (digest: String, size: UInt64) {
+    onHash?(0)
     try Task.checkCancellation()
     let handle = try FileHandle(forReadingFrom: fileURL)
     defer { try? handle.close() }
@@ -795,6 +824,7 @@ public struct VerifiedArtifactStager: Sendable {
       }
       size += addition
       hasher.update(data: chunk)
+      onHash?(size)
     }
 
     let digest = SHA256Digest.prefixedHex(hasher.finalize())

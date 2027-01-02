@@ -464,7 +464,9 @@ final class VerifiedArtifactStagerTests: XCTestCase {
       events.map(\.bytesCompleted),
       events.map(\.bytesCompleted).sorted()
     )
-    XCTAssertTrue(events.contains { $0.phase == .assembling })
+    let assembly = events.filter { $0.phase == .assembling }
+    XCTAssertEqual(assembly.compactMap(\.bytesHashed), [0, UInt64(fixture.chunks[0].count)])
+    XCTAssertTrue(assembly.allSatisfy { $0.bytesCompleted == UInt64(data.count) })
     XCTAssertTrue(
       events.allSatisfy { $0.role == "engine" && $0.totalBytes == UInt64(data.count) }
     )
@@ -513,11 +515,13 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     let downloader = RoutedFixtureDownloader(responses: fixture.responses)
     let directory = temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
+    let recorder = ProgressRecorder()
 
     await assertThrows(
       try await VerifiedArtifactStager(downloader: downloader).stage(
         fixture.artifact,
-        in: directory
+        in: directory,
+        progress: recorder.handler
       )
     ) { error in
       guard case .digestMismatch = error as? ArtifactStageError else {
@@ -525,6 +529,8 @@ final class VerifiedArtifactStagerTests: XCTestCase {
       }
     }
 
+    XCTAssertEqual(recorder.events.last?.phase, .assembling)
+    XCTAssertFalse(recorder.events.contains { $0.phase == .verified })
     XCTAssertEqual(
       try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(),
       fixture.artifact.parts.map(\.fileName).sorted()
@@ -647,8 +653,8 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     )
   }
 
-  func testSingleFileStagingReportsDownloadThenVerifiedProgress() async throws {
-    let data = Data("pinned installer payload".utf8)
+  func testSingleFileStagingReportsDownloadThenVerificationProgress() async throws {
+    let data = Data(repeating: 0x2A, count: 1_048_577)
     let artifact = try descriptor(data: data)
     let downloader = RoutedFixtureDownloader(responses: [
       artifact.sourceURL: data
@@ -665,6 +671,8 @@ final class VerifiedArtifactStagerTests: XCTestCase {
 
     let events = recorder.events
     XCTAssertEqual(events.first?.phase, .downloading)
+    let verification = events.filter { $0.phase == .verifying }
+    XCTAssertEqual(verification.compactMap(\.bytesHashed), [0, 1_048_576])
     XCTAssertEqual(events.last?.phase, .verified)
     XCTAssertEqual(events.last?.bytesCompleted, UInt64(data.count))
     XCTAssertEqual(events.last?.totalBytes, UInt64(data.count))

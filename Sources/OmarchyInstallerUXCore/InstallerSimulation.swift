@@ -295,11 +295,19 @@
               for: generation)
           else { return }
         }
-        guard self.publishSimulatedPrefetch(.verifying, for: generation) else { return }
-        do {
-          try await Task.sleep(for: stepDuration)
-        } catch {
-          return
+        for quarter in UInt64(1)...3 {
+          guard
+            self.publishSimulatedPrefetch(
+              .hashing(
+                completed: quarter * Self.simulatedPayloadBytes / 4,
+                total: Self.simulatedPayloadBytes),
+              for: generation)
+          else { return }
+          do {
+            try await Task.sleep(for: stepDuration)
+          } catch {
+            return
+          }
         }
         _ = self.publishSimulatedPrefetch(.verified, for: generation)
       }

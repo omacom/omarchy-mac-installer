@@ -119,6 +119,7 @@
     case downloading(completed: UInt64, total: UInt64)
     case paused(completed: UInt64, total: UInt64)
     case verifying
+    case hashing(completed: UInt64, total: UInt64)
     case verified
     case failed(String)
     case cancelled
@@ -235,6 +236,26 @@
         return
       }
       setState(.verifying)
+    }
+
+    func reportStaging(_ event: ArtifactStagingProgress) {
+      guard let hashed = event.bytesHashed else {
+        reportDownload(completed: event.bytesCompleted, total: event.totalBytes)
+        if event.phase != .downloading {
+          reportVerifying()
+        }
+        return
+      }
+      guard hashed < event.totalBytes else { return }
+      switch state {
+      case .downloading:
+        break
+      case .hashing(let previous, let total):
+        guard total == event.totalBytes, hashed > previous else { return }
+      default:
+        return
+      }
+      setState(.hashing(completed: hashed, total: event.totalBytes))
     }
 
     private func reportDownload(completed: UInt64, total: UInt64, for runID: UUID) {
@@ -675,13 +696,7 @@
           let (eventStream, eventContinuation) = AsyncStream<ArtifactStagingProgress>.makeStream()
           let forwarder = Task {
             for await event in eventStream {
-              await controller.reportDownload(
-                completed: event.bytesCompleted,
-                total: event.totalBytes
-              )
-              if event.phase == .verified || event.phase == .assembling {
-                await controller.reportVerifying()
-              }
+              await controller.reportStaging(event)
             }
           }
           let staged: StagedInstallerArtifact

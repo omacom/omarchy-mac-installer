@@ -854,7 +854,8 @@ private struct PrefetchStrip: View {
 
   private var fraction: Double? {
     switch state {
-    case .downloading(let completed, let total), .paused(let completed, let total):
+    case .downloading(let completed, let total), .paused(let completed, let total),
+      .hashing(let completed, let total):
       total > 0 ? Double(completed) / Double(total) : nil
     case .verifying, .verified:
       1
@@ -868,6 +869,8 @@ private struct PrefetchStrip: View {
     case .downloading(let completed, let total), .paused(let completed, let total):
       total > 0 && completed < total
         ? "\(PlainLanguage.bytes(completed)) of \(PlainLanguage.bytes(total))" : nil
+    case .hashing:
+      fraction.map { "\(Int(min(99, ($0 * 100).rounded())))%" }
     case .verified:
       "100%"
     default:
