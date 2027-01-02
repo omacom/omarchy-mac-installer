@@ -4680,6 +4680,242 @@
       XCTAssertNil(missingStage1.stubBuilder.lastRequest)
     }
 
+    private func seedRecord5PreparedStubJournal(
+      scenario: Scenario,
+      hostFirmware: HostFirmwareProfile,
+      stubSizeBytes: UInt64
+    ) throws -> NativeStage1ExecutionJournal {
+      let metadataData = try Data(contentsOf: scenario.package.metadataURL)
+      let parsedMeta = try NativeFullOSPackageMetadata.parse(from: metadataData)
+      let planner = NativeInstallPlanner()
+      let inspection = try planner.inspect(
+        topology: scenario.disk.currentTopology(),
+        firmware: hostFirmware,
+        metadata: parsedMeta.toPlannerMetadata(),
+        requireFirmwareEligibility: false
+      )
+      let validatedInventory = try XCTUnwrap(inspection.validated.inventory)
+      let inventoryMessage = EngineInventoryMessage(
+        layoutDigest: validatedInventory.layoutDigest,
+        systemStoreIdentifier: validatedInventory.systemStoreIdentifier,
+        candidates: validatedInventory.candidates.map {
+          EngineInstallCandidate(
+            kind: $0.kind,
+            sourceIdentifier: $0.sourceIdentifier,
+            offsetBytes: $0.offsetBytes,
+            lengthBytes: $0.lengthBytes,
+            minimumInstallBytes: $0.minimumInstallBytes,
+            minimumContainerBytes: $0.minimumContainerBytes,
+            identityDigest: $0.identityDigest,
+            recommendedInstallBytes: $0.recommendedInstallBytes,
+            recommendedContainerBytes: $0.recommendedContainerBytes
+          )
+        }
+      )
+      let identity = try XCTUnwrap(scenario.package.parsedIdentity)
+      let planMessage = EnginePlanMessage(
+        planDigest: scenario.request.planDigest,
+        deviceIdentifier: scenario.request.deviceIdentifier,
+        storeIdentifier: scenario.request.storeIdentifier,
+        layoutDigest: scenario.request.layoutDigest,
+        candidateKind: scenario.request.candidateKind,
+        sourceIdentifier: scenario.request.sourceIdentifier,
+        offsetBytes: scenario.request.offsetBytes,
+        lengthBytes: scenario.request.lengthBytes,
+        engineVersion: scenario.request.engineVersion,
+        engineDigest: identity.engineDigest,
+        metadataDigest: identity.metadataDigest,
+        payloadDigest: identity.payloadDigest,
+        repairManifestDigest: identity.repairManifestDigest,
+        requiredHumanSteps: scenario.request.requiredHumanSteps
+      )
+      let journal = try NativeStage1ExecutionJournal(
+        workingDirectory: scenario.workDir,
+        bindingDigest: scenario.package.bindingDigest
+      )
+      try journal.appendInspection(
+        EngineInspectionMessage(
+          deviceIdentifier: scenario.request.deviceIdentifier,
+          support: "supported"
+        )
+      )
+      _ = try journal.recordOrMergeInventory(inventoryMessage)
+      try journal.appendPlan(planMessage)
+      try journal.appendEvent(
+        planDigest: scenario.request.planDigest, name: "apfs_preparation_started")
+      let preparedStub = StoragePartition(
+        identifier: "disk0s4",
+        uuid: stubPartUUID,
+        contentType: "Apple_APFS",
+        offsetBytes: scenario.request.offsetBytes,
+        sizeBytes: stubSizeBytes
+      )
+      scenario.disk.partitions.append(preparedStub)
+      let evidenceData = try APFSTargetPreparedEvidence(
+        offsetBytes: preparedStub.offsetBytes,
+        partitionIdentifier: preparedStub.identifier,
+        planDigest: scenario.request.planDigest,
+        sizeBytes: preparedStub.sizeBytes,
+        uuid: preparedStub.uuid
+      ).canonicalJSONData()
+      try journal.appendCheckpoint(
+        planDigest: scenario.request.planDigest,
+        identifier: "apfs-target-prepared",
+        phase: "apfs_preparation",
+        evidenceData: evidenceData
+      )
+      return journal
+    }
+
+    func testApp250ResumeOn272KeepsStarted1483FirmwareAndRefusesIncompatiblePayloadBeforeRecord6()
+      async throws
+    {
+      let host272 = HostFirmwareProfile(
+        deviceClass: "j613ap",
+        chipID: 0x8122,
+        systemFirmwareVersion: "mBoot-20457.41.3",
+        macOSVersion: "27.2",
+        sfrRestoreVersion: "26.2.123.0.0,0",
+        boardID: 0x08
+      )
+
+      // 1. App 2.5.0 created a 2.5 GB APFS stub (for 14.8.3) and stopped at Record 5.
+      //    Resuming on macOS 27.2 with the same edge catalog must keep 14.8.3 (2.5 GB)
+      //    instead of writing Record 6 and trying a 6 GB 27.2 stub in the 2.5 GB partition.
+      let resume250 = try buildScenario(
+        candidateKind: "free",
+        hostFirmware: host272,
+        customPayloadRecoveryEntries: try Self.buildRecoveryBundleZIPEntries(
+          supportedBootModes: ["raw", "macho-standard", "macho"]),
+        extraESPEntries: [
+          .init(path: "esp/aurora/stage1.macho", data: makeValidMachOStage1(), method: 0)
+        ],
+        supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"],
+        ukiData: makeMinimalARM64PEUKI(uname: "7.3.0-24-1-ARCH"),
+        ipswPinVerifierOverride: { _, _, _, _, _ in }
+      )
+      defer { try? FileManager.default.removeItem(at: resume250.workDir) }
+      _ = try seedRecord5PreparedStubJournal(
+        scenario: resume250,
+        hostFirmware: host272,
+        stubSizeBytes: FirmwareCatalog.defaultStubSizeBytes
+      )
+      let transcript1 = try await resume250.executor.execute(
+        resume250.package, authorization: resume250.authorization, operation: .install)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(transcript1).completion,
+        .awaitingRecovery)
+      XCTAssertEqual(resume250.stubBuilder.lastRequest?.ipsw.version, "14.8.3")
+      XCTAssertEqual(resume250.stubBuilder.lastRequest?.ipsw.isOTA, true)
+      XCTAssertEqual(resume250.disk.addPartitionCalls, 3)
+
+      // 2. Same 2.5 GB 14.8.3 resume without stage1.macho and with kernel 7.3.0-23:
+      //    Record 5 keeps 14.8.3 (bypassing 27.2-only Mach-O and kernel guards),
+      //    and Records 7 and 8 (Recovery retry) also keep 14.8.3 on macOS 27.2.
+      let resumeRaw1483 = try buildScenario(
+        candidateKind: "free",
+        hostFirmware: host272,
+        customPayloadRecoveryEntries: try Self.buildRecoveryBundleZIPEntries(
+          supportedBootModes: ["raw", "macho-standard", "macho"]),
+        extraESPEntries: [],
+        supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"],
+        ukiData: makeMinimalARM64PEUKI(uname: "7.3.0-23-1-ARCH"),
+        ipswPinVerifierOverride: { _, _, _, _, _ in }
+      )
+      defer { try? FileManager.default.removeItem(at: resumeRaw1483.workDir) }
+      let rawJournal = try seedRecord5PreparedStubJournal(
+        scenario: resumeRaw1483,
+        hostFirmware: host272,
+        stubSizeBytes: FirmwareCatalog.defaultStubSizeBytes
+      )
+      let rawTranscript = try await resumeRaw1483.executor.execute(
+        resumeRaw1483.package, authorization: resumeRaw1483.authorization, operation: .install)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(rawTranscript).completion,
+        .awaitingRecovery)
+      XCTAssertEqual(resumeRaw1483.stubBuilder.lastRequest?.ipsw.version, "14.8.3")
+
+      let rawLines = rawTranscript.dropLast().split(
+        separator: 0x0A, omittingEmptySubsequences: false)
+      XCTAssertEqual(rawLines.count, 10)
+      for recordCount in [7, 8] {
+        var prefix = Data()
+        for idx in 0..<recordCount {
+          prefix.append(rawLines[idx])
+          prefix.append(0x0A)
+        }
+        try prefix.write(to: rawJournal.journalURL)
+        _ = Darwin.chmod(rawJournal.journalURL.path, 0o600)
+        _ = try await resumeRaw1483.executor.execute(
+          resumeRaw1483.package,
+          authorization: resumeRaw1483.authorization,
+          operation: recordCount == 8 ? .retryRecoveryAuthorization : .install
+        )
+      }
+      XCTAssertEqual(resumeRaw1483.blesser.callCount, 3)
+
+      // 3. A 2.5 GB prepared stub resumed against a 27.2-only image (no 14.8.3 in supported_fw)
+      //    must fail closed BEFORE writing Record 6 (stub_and_esp_started) or calling buildStub.
+      let incompatible = try buildScenario(
+        candidateKind: "free",
+        hostFirmware: host272,
+        customPayloadRecoveryEntries: try Self.buildRecoveryBundleZIPEntries(
+          supportedBootModes: ["raw", "macho-standard", "macho"]),
+        extraESPEntries: [
+          .init(path: "esp/aurora/stage1.macho", data: makeValidMachOStage1(), method: 0)
+        ],
+        supportedFirmware: ["27.2"],
+        ukiData: makeMinimalARM64PEUKI(uname: "7.3.0-24-1-ARCH"),
+        ipswPinVerifierOverride: { _, _, _, _, _ in }
+      )
+      defer { try? FileManager.default.removeItem(at: incompatible.workDir) }
+      let incompatJournal = try seedRecord5PreparedStubJournal(
+        scenario: incompatible,
+        hostFirmware: host272,
+        stubSizeBytes: FirmwareCatalog.defaultStubSizeBytes
+      )
+      do {
+        _ = try await incompatible.executor.execute(
+          incompatible.package, authorization: incompatible.authorization, operation: .install)
+        XCTFail("Expected 2.5 GB prepared stub against 27.2-only payload to fail closed")
+      } catch PinnedAsahiEngineExecutionError.engineFailed {
+        // Expected preparedResumeMismatch before Record 6.
+      }
+      let linesAfterRefusal = try Data(contentsOf: incompatJournal.journalURL)
+        .dropLast()
+        .split(separator: 0x0A, omittingEmptySubsequences: false)
+      XCTAssertEqual(
+        linesAfterRefusal.count, 5, "Record 6 stub_and_esp_started must not be written")
+      XCTAssertNil(incompatible.stubBuilder.lastRequest)
+
+      // 4. A 6 GB prepared stub on macOS 27.2 stays on 27.2 (26B123, macho-standard).
+      let resume272 = try buildScenario(
+        candidateKind: "free",
+        hostFirmware: host272,
+        customPayloadRecoveryEntries: try Self.buildRecoveryBundleZIPEntries(
+          supportedBootModes: ["raw", "macho-standard", "macho"]),
+        extraESPEntries: [
+          .init(path: "esp/aurora/stage1.macho", data: makeValidMachOStage1(), method: 0)
+        ],
+        supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"],
+        ukiData: makeMinimalARM64PEUKI(uname: "7.3.0-24-1-ARCH"),
+        ipswPinVerifierOverride: { _, _, _, _, _ in }
+      )
+      defer { try? FileManager.default.removeItem(at: resume272.workDir) }
+      _ = try seedRecord5PreparedStubJournal(
+        scenario: resume272,
+        hostFirmware: host272,
+        stubSizeBytes: FirmwareCatalog.macOS26StubSizeBytes
+      )
+      let transcript272 = try await resume272.executor.execute(
+        resume272.package, authorization: resume272.authorization, operation: .install)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(transcript272).completion,
+        .awaitingRecovery)
+      XCTAssertEqual(resume272.stubBuilder.lastRequest?.ipsw.version, "27.2")
+      XCTAssertEqual(resume272.stubBuilder.lastRequest?.expectedPin?.build, "26B123")
+    }
+
     func testSelectedRestoreURLAllowlistRejectsUntrustedOrQueryZIPs() throws {
       let compiledOTARaw = try XCTUnwrap(
         FirmwareCatalog.current.ipswVersions.first { $0.version == "14.8.3" }?.url

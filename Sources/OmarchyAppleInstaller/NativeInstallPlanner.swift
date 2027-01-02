@@ -1125,12 +1125,9 @@
       return nil
     }
 
-    /// Exact port of `omarchy_firmware.stub_size`.
-    public func stubSizeBytes(
-      host: HostFirmwareProfile,
-      supportedFirmware: [String]?
-    ) -> UInt64 {
-      let chipMin = chipMinimumVersions[host.chipID] ?? "0"
+    /// Nominal stub partition size for a specific stub firmware version and chip.
+    public func stubSizeBytes(forVersion version: String?, chipID: UInt32) -> UInt64 {
+      let chipMin = chipMinimumVersions[chipID] ?? "0"
       if let chipMinKey = try? FirmwareVersionKey(chipMin),
         let threshold = try? FirmwareVersionKey(Self.macOS26Threshold),
         let comparison = try? FirmwareVersionKey.compare(chipMinKey, threshold),
@@ -1138,9 +1135,8 @@
       {
         return macOS26StubSizeBytes
       }
-      let ipsw = try? defaultIPSW(host: host, supportedFirmware: supportedFirmware)
-      if let ipsw,
-        let versionKey = try? FirmwareVersionKey(ipsw.version),
+      if let version,
+        let versionKey = try? FirmwareVersionKey(version),
         let threshold = try? FirmwareVersionKey(Self.macOS26Threshold),
         let comparison = try? FirmwareVersionKey.compare(versionKey, threshold),
         comparison != .orderedAscending
@@ -1148,6 +1144,15 @@
         return macOS26StubSizeBytes
       }
       return defaultStubSizeBytes
+    }
+
+    /// Exact port of `omarchy_firmware.stub_size`.
+    public func stubSizeBytes(
+      host: HostFirmwareProfile,
+      supportedFirmware: [String]?
+    ) -> UInt64 {
+      let ipsw = try? defaultIPSW(host: host, supportedFirmware: supportedFirmware)
+      return stubSizeBytes(forVersion: ipsw?.version, chipID: host.chipID)
     }
 
     /// Narrowly applies a signed Schema-5 `ResolvedBoardHardwareProfile` within

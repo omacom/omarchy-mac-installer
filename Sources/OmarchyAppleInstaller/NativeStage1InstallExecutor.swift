@@ -750,12 +750,25 @@
             "physical partition count exceeds 32")
         }
 
+        let apfsEvidenceData = try journal.readVerifiedEvidence(for: "apfs-target-prepared")
+        let installedEvidenceData = try journal.readVerifiedEvidence(for: "stub-and-esp-installed")
+        let apfsEvidence = try APFSTargetPreparedEvidence.decodeStrict(from: apfsEvidenceData)
+        let installedEvidence = try StubAndESPInstalledEvidence.decodeStrict(
+          from: installedEvidenceData)
+        guard apfsEvidence.planDigest == request.planDigest,
+          installedEvidence.planDigest == request.planDigest
+        else {
+          throw NativeStage1JournalError.preparedResumeMismatch(
+            "checkpoint evidence plan_digest mismatch")
+        }
+
         let catalog = effectiveFirmwareCatalog(profile: package.resolvedHardwareProfile)
-        let selectedIPSW = try selectDefaultIPSW(
+        let selectedIPSW = try selectResumeIPSW(
           catalog: catalog,
           host: hostFirmware,
-          supportedFirmware: fullMetadata.supportedFirmware
-        )
+          supportedFirmware: fullMetadata.supportedFirmware,
+          preparedStubSizeBytes: apfsEvidence.sizeBytes
+        ).ipsw
         let hasNativeRecovery =
           fullMetadata.usesNativeRecoveryPayload || package.recoveryTemplateURL != nil
         let resumeSupportedBootModes = try resolveResumeTemplateSupportedBootModes(
@@ -793,18 +806,6 @@
           legacyFallbackStrategy = candidate
         } else {
           legacyFallbackStrategy = nil
-        }
-
-        let apfsEvidenceData = try journal.readVerifiedEvidence(for: "apfs-target-prepared")
-        let installedEvidenceData = try journal.readVerifiedEvidence(for: "stub-and-esp-installed")
-        let apfsEvidence = try APFSTargetPreparedEvidence.decodeStrict(from: apfsEvidenceData)
-        let installedEvidence = try StubAndESPInstalledEvidence.decodeStrict(
-          from: installedEvidenceData)
-        guard apfsEvidence.planDigest == request.planDigest,
-          installedEvidence.planDigest == request.planDigest
-        else {
-          throw NativeStage1JournalError.preparedResumeMismatch(
-            "checkpoint evidence plan_digest mismatch")
         }
 
         let reconstructor = InstalledStubReconstructor(
@@ -952,7 +953,8 @@
           payloadZIP: payloadZIP,
           scratchDirectory: runScratch,
           journal: journal,
-          requireDeviceAndFirmwareChecks: true
+          requireDeviceAndFirmwareChecks: true,
+          preparedStubSizeBytes: apfsEvidence.sizeBytes
         )
         defer { preflight.recoveryTemplate.remove() }
 
@@ -1165,7 +1167,8 @@
       payloadZIP: PayloadZIPArchive,
       scratchDirectory: URL,
       journal: NativeStage1ExecutionJournal,
-      requireDeviceAndFirmwareChecks: Bool
+      requireDeviceAndFirmwareChecks: Bool,
+      preparedStubSizeBytes: UInt64? = nil
     ) throws -> PreflightResult {
       let start = Date()
       do {
@@ -1177,41 +1180,83 @@
         }
 
         let catalog = effectiveFirmwareCatalog(profile: package.resolvedHardwareProfile)
-        if requireDeviceAndFirmwareChecks {
-          try fullMetadata.toPlannerMetadata().validateDeviceQualification(
-            deviceClass: hostFirmware.deviceClass)
-          let (minver, available) = try catalog.availableIPSWs(
+        let selectedIPSW: FirmwareIPSWEntry
+        let stubSizeBytes: UInt64
+        if let preparedStubSizeBytes {
+          if requireDeviceAndFirmwareChecks {
+            try fullMetadata.toPlannerMetadata().validateDeviceQualification(
+              deviceClass: hostFirmware.deviceClass)
+          }
+          let resumed = try selectResumeIPSW(
+            catalog: catalog,
             host: hostFirmware,
             supportedFirmware: fullMetadata.supportedFirmware,
-            expert: false
+            preparedStubSizeBytes: preparedStubSizeBytes
           )
-          try catalog.requireAvailable(host: hostFirmware, minver: minver, available: available)
-          try FirmwareCatalog.current.validateSignedHardwareProfileCompatibility(
-            host: hostFirmware,
-            supportedFirmware: fullMetadata.supportedFirmware,
-            signedHardwareProfile: package.resolvedHardwareProfile,
-            compiledAvailable: try FirmwareCatalog.current.availableIPSWs(
+          selectedIPSW = resumed.ipsw
+          stubSizeBytes = resumed.stubSizeBytes
+          if requireDeviceAndFirmwareChecks, package.resolvedHardwareProfile != nil {
+            guard catalog.isSupported(host: hostFirmware, expert: false) else {
+              throw FirmwareEligibilityError.unsupportedDevice(hostFirmware.deviceClass)
+            }
+            let compiled = try selectResumeIPSW(
+              catalog: FirmwareCatalog.current,
+              host: hostFirmware,
+              supportedFirmware: fullMetadata.supportedFirmware,
+              preparedStubSizeBytes: preparedStubSizeBytes
+            )
+            guard compiled.stubSizeBytes == stubSizeBytes else {
+              throw NativePlanningError.signedProfileStubSizeDivergence(
+                compiledBytes: compiled.stubSizeBytes,
+                profileBytes: stubSizeBytes
+              )
+            }
+            guard compiled.ipsw.version == selectedIPSW.version,
+              compiled.ipsw.url == selectedIPSW.url
+            else {
+              throw NativePlanningError.signedProfileFirmwareSelectionDivergence(
+                compiledVersion: compiled.ipsw.version,
+                profileVersion: selectedIPSW.version
+              )
+            }
+          }
+        } else {
+          if requireDeviceAndFirmwareChecks {
+            try fullMetadata.toPlannerMetadata().validateDeviceQualification(
+              deviceClass: hostFirmware.deviceClass)
+            let (minver, available) = try catalog.availableIPSWs(
               host: hostFirmware,
               supportedFirmware: fullMetadata.supportedFirmware,
               expert: false
-            ).available
+            )
+            try catalog.requireAvailable(host: hostFirmware, minver: minver, available: available)
+            try FirmwareCatalog.current.validateSignedHardwareProfileCompatibility(
+              host: hostFirmware,
+              supportedFirmware: fullMetadata.supportedFirmware,
+              signedHardwareProfile: package.resolvedHardwareProfile,
+              compiledAvailable: try FirmwareCatalog.current.availableIPSWs(
+                host: hostFirmware,
+                supportedFirmware: fullMetadata.supportedFirmware,
+                expert: false
+              ).available
+            )
+          }
+
+          selectedIPSW = try selectDefaultIPSW(
+            catalog: catalog,
+            host: hostFirmware,
+            supportedFirmware: fullMetadata.supportedFirmware
+          )
+          stubSizeBytes = catalog.stubSizeBytes(
+            forVersion: selectedIPSW.version,
+            chipID: hostFirmware.chipID
           )
         }
-
-        let selectedIPSW = try selectDefaultIPSW(
-          catalog: catalog,
-          host: hostFirmware,
-          supportedFirmware: fullMetadata.supportedFirmware
-        )
         guard let selectedIPSWURL = URL(string: selectedIPSW.url),
           Self.isAllowedSelectedRestoreURL(selectedIPSWURL)
         else {
           throw AppleStubBuilderError.disallowedIPSWURL(selectedIPSW.url)
         }
-        let stubSizeBytes = catalog.stubSizeBytes(
-          host: hostFirmware,
-          supportedFirmware: fullMetadata.supportedFirmware
-        )
 
         // Validate host firmware metadata eagerly (checking sfrRestoreVersion).
         _ = try buildFirmwareHostMetadata(
@@ -2468,6 +2513,76 @@
         throw FirmwareEligibilityError.noFittingFirmware
       }
       return selected
+    }
+
+    /// Selects the stub IPSW and nominal stub size for a resumed install whose
+    /// APFS stub partition was already created at `apfs-target-prepared`.
+    ///
+    /// Keeps the normal default IPSW whenever its nominal stub size matches the
+    /// prepared partition. When the default firmware policy shifted after Stage 1
+    /// (for example, an M3 install started on 14.8.3 with a 2.5 GB stub under an
+    /// older app or macOS version, then resumed on macOS 27.2 where the default
+    /// is 27.2 with a 6 GB stub), keeps the highest eligible firmware whose
+    /// nominal stub size matches the prepared partition. Fails closed with
+    /// `preparedResumeMismatch` if no eligible firmware fits the prepared stub.
+    private func selectResumeIPSW(
+      catalog: FirmwareCatalog,
+      host: HostFirmwareProfile,
+      supportedFirmware: [String],
+      preparedStubSizeBytes: UInt64
+    ) throws -> (ipsw: FirmwareIPSWEntry, stubSizeBytes: UInt64) {
+      let (_, defaultAvailable) = try catalog.availableIPSWs(
+        host: host,
+        supportedFirmware: supportedFirmware,
+        expert: false,
+        enforceDefaultPolicy: true
+      )
+      if let defaultSelected = defaultAvailable.last {
+        let defaultStubSize = catalog.stubSizeBytes(
+          forVersion: defaultSelected.version,
+          chipID: host.chipID
+        )
+        let defaultTolerance = try NativeTargetPartitioner.stubSizeToleranceRange(
+          for: defaultStubSize
+        )
+        if defaultTolerance.contains(preparedStubSizeBytes) {
+          return (defaultSelected, defaultStubSize)
+        }
+      }
+
+      let (relaxedMinver, relaxedAvailable) = try catalog.availableIPSWs(
+        host: host,
+        supportedFirmware: supportedFirmware,
+        expert: false,
+        enforceDefaultPolicy: false
+      )
+      let matchingAvailable = try relaxedAvailable.filter { entry in
+        let nominal = catalog.stubSizeBytes(forVersion: entry.version, chipID: host.chipID)
+        return try NativeTargetPartitioner.stubSizeToleranceRange(for: nominal).contains(
+          preparedStubSizeBytes)
+      }
+      if let matched = matchingAvailable.last {
+        let matchedStubSize = catalog.stubSizeBytes(
+          forVersion: matched.version,
+          chipID: host.chipID
+        )
+        return (matched, matchedStubSize)
+      }
+
+      if defaultAvailable.isEmpty {
+        let matchingMinver = try relaxedMinver.filter { entry in
+          let nominal = catalog.stubSizeBytes(forVersion: entry.version, chipID: host.chipID)
+          return try NativeTargetPartitioner.stubSizeToleranceRange(for: nominal).contains(
+            preparedStubSizeBytes)
+        }
+        if !matchingMinver.isEmpty {
+          try catalog.requireAvailable(host: host, minver: matchingMinver, available: [])
+        }
+      }
+
+      throw NativeStage1JournalError.preparedResumeMismatch(
+        "prepared APFS stub partition (\(preparedStubSizeBytes) bytes) does not fit any eligible firmware"
+      )
     }
 
     private struct PlanEnvelope<P: Encodable>: Encodable {
