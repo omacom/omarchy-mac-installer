@@ -253,7 +253,8 @@ class UnifiedFirmwareTest(unittest.TestCase):
                 _, avail = self.table.available_ipsws(self.table.IPSW_VERSIONS, chip_min, sysinfo,
                                                       device, supported_with_272, False,
                                                       self.table.split_ver)
-                self.assertNotIn("27.2", [ipsw.version for ipsw in avail])
+                self.assertEqual("27.2" in [ipsw.version for ipsw in avail],
+                                 device_class == "j516cap")
                 picked = self.table.default_ipsw(self.table.IPSW_VERSIONS, chip_min, sysinfo,
                                                  device, metadata, self.table.split_ver)
                 self.assertEqual(picked.version, expected)
