@@ -368,8 +368,8 @@ for kind in touchid-on keybag catacomb-master catacomb-bag \
     refkey) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/aurora-sep-refkey.bin" ;;
     refkey-v2) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/aurora-sep-refkey-v2.bin" ;;
     fprint-apple-sep)
-      mkdir -p "$FX_T/var/lib/fprint/scott/apple-sep/0"
-      printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/fprint/scott/apple-sep/0/right-index-finger"
+      mkdir -p "$FX_T/var/lib/fprint/user/apple-sep/0"
+      printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/fprint/user/apple-sep/0/right-index-finger"
       ;;
     modprobe-conf) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/etc/modprobe.d/omarchy-mac-touchid.conf" ;;
     dev-sep-bio) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/dev/sep-bio" ;;
@@ -410,10 +410,10 @@ done
 FX_T_OK="$TMP/fx-touchid-allowed"
 setup_fixture "$FX_T_OK" "j613" "t8122" "14.8.3"
 rmdir "$FX_T_OK/etc/omarchy-mac"
-mkdir -p "$FX_T_OK/var/lib/fprint/scott/goodixmoc/0" "$FX_T_OK/etc/pam.d" \
+mkdir -p "$FX_T_OK/var/lib/fprint/user/goodixmoc/0" "$FX_T_OK/etc/pam.d" \
   "$FX_T_OK/sys/module/apple_sep/parameters" \
   "$FX_T_OK/sys/bus/platform/drivers/apple_sep/240000000.sep/diag"
-printf 'usb-reader-print\n' >"$FX_T_OK/var/lib/fprint/scott/goodixmoc/0/right-index-finger"
+printf 'usb-reader-print\n' >"$FX_T_OK/var/lib/fprint/user/goodixmoc/0/right-index-finger"
 printf -- '-auth optional pam_aurora_touchid.so\n' >"$FX_T_OK/etc/pam.d/sudo"
 ln -s /dev/null "$FX_T_OK/etc/modprobe.d/omarchy-mac-touchid.conf"
 printf '1\n' >"$FX_T_OK/sys/module/apple_sep/parameters/keystore_only"
