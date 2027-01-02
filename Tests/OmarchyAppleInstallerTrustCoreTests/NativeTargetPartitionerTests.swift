@@ -789,6 +789,110 @@
       XCTAssertFalse(FileManager.default.fileExists(atPath: receiptURL.path))
     }
 
+    func testLiveTargetPartitionCommandRunnerCaptures69606AcrossOutputFormats() throws {
+      let cases: [(name: String, stderr: String, stdout: String, expectedLine: String)] = [
+        (
+          "single-line stderr",
+          "Error: -69606: A problem occurred while resizing APFS Container structures\n",
+          "Started APFS operation\n",
+          "Error: -69606: A problem occurred while resizing APFS Container structures"
+        ),
+        (
+          "multiline stderr with trailing underlying error",
+          "Error: -69606: A problem occurred while resizing APFS Container structures\nUnderlying error: 35\n",
+          "",
+          "Error: -69606: A problem occurred while resizing APFS Container structures"
+        ),
+        (
+          "stdout-routed -69606",
+          "",
+          "Started APFS operation\nAligning shrink delta\nError: -69606: A problem occurred while resizing APFS Container structures\n",
+          "Error: -69606: A problem occurred while resizing APFS Container structures"
+        ),
+        (
+          "localized stderr",
+          "Erreur : -69606 : Un probleme est survenu lors du redimensionnement\n",
+          "",
+          "Erreur : -69606 : Un probleme est survenu lors du redimensionnement"
+        ),
+      ]
+
+      for tc in cases {
+        let runner = LiveTargetPartitionCommandRunner(
+          runProcess: { executable, arguments, _, _, _ in
+            XCTAssertEqual(executable, "/usr/sbin/diskutil")
+            XCTAssertEqual(arguments, ["apfs", "resizeContainer", "disk0s2", "238385451008"])
+            return BoundedProcessResult(
+              stdout: Data(tc.stdout.utf8),
+              stderr: Data(tc.stderr.utf8),
+              exitedNormally: true,
+              terminationStatus: 1
+            )
+          }
+        )
+        XCTAssertThrowsError(
+          try runner.resizeAPFSContainer(
+            partitionIdentifier: "disk0s2",
+            newSizeBytes: 238_385_451_008
+          ),
+          tc.name
+        ) { error in
+          XCTAssertEqual(
+            error as? NativeStage1LiveAdapterError,
+            .commandFailed(
+              command: "diskutil apfs resizeContainer",
+              detail: tc.expectedLine
+            ),
+            tc.name
+          )
+        }
+      }
+
+      // Non-69606 diskutil error preserves BoundedProcessError.nonZeroExit behavior.
+      let otherRunner = LiveTargetPartitionCommandRunner(
+        runProcess: { _, _, _, _, _ in
+          BoundedProcessResult(
+            stdout: Data(),
+            stderr: Data("Error: -69716: Storage system verify or repair failed\n".utf8),
+            exitedNormally: true,
+            terminationStatus: 1
+          )
+        }
+      )
+      XCTAssertThrowsError(
+        try otherRunner.resizeAPFSContainer(
+          partitionIdentifier: "disk0s2",
+          newSizeBytes: 238_385_451_008
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? BoundedProcessError,
+          .nonZeroExit(
+            status: 1,
+            stderrLastLine: "Error: -69716: Storage system verify or repair failed"
+          )
+        )
+      }
+
+      // Exit status 0 succeeds cleanly.
+      let okRunner = LiveTargetPartitionCommandRunner(
+        runProcess: { _, _, _, _, _ in
+          BoundedProcessResult(
+            stdout: Data("Finished APFS operation\n".utf8),
+            stderr: Data(),
+            exitedNormally: true,
+            terminationStatus: 0
+          )
+        }
+      )
+      XCTAssertNoThrow(
+        try okRunner.resizeAPFSContainer(
+          partitionIdentifier: "disk0s2",
+          newSizeBytes: 344_384_950_272
+        )
+      )
+    }
+
     private func makeBaseResizeRunner(
       ceiling: UInt64,
       limits: APFSResizeLimits,

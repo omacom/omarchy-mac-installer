@@ -34,15 +34,47 @@
     public static let topologyRetryAttempts = 6
     public static let topologyRetryDelaySeconds: TimeInterval = 0.5
 
+    typealias ProcessRunner =
+      @Sendable (
+        _ executable: String,
+        _ arguments: [String],
+        _ timeout: TimeInterval?,
+        _ outputLimit: Int,
+        _ errorLimit: Int
+      ) throws -> BoundedProcessResult
+
     public let resizeTimeout: TimeInterval?
     private let probeFactory: @Sendable () -> StorageTopologyProbe
+    private let runProcess: ProcessRunner
 
     public init(
       resizeTimeout: TimeInterval? = Self.diskutilResizeTimeout,
       probeFactory: @escaping @Sendable () -> StorageTopologyProbe = { StorageTopologyProbe() }
     ) {
+      self.init(
+        resizeTimeout: resizeTimeout,
+        probeFactory: probeFactory,
+        runProcess: { executable, arguments, timeout, outputLimit, errorLimit in
+          try BoundedProcessRunner.runCapturingResult(
+            executable: executable,
+            arguments: arguments,
+            timeout: timeout,
+            outputLimit: outputLimit,
+            errorLimit: errorLimit,
+            drainStderrOnSuccess: false
+          )
+        }
+      )
+    }
+
+    init(
+      resizeTimeout: TimeInterval? = Self.diskutilResizeTimeout,
+      probeFactory: @escaping @Sendable () -> StorageTopologyProbe = { StorageTopologyProbe() },
+      runProcess: @escaping ProcessRunner
+    ) {
       self.resizeTimeout = resizeTimeout
       self.probeFactory = probeFactory
+      self.runProcess = runProcess
     }
 
     public func readLiveDiskState(storeIdentifier: String) throws -> LiveTargetDiskState {
@@ -86,12 +118,31 @@
         partitionIdentifier: partitionIdentifier,
         newSizeBytes: newSizeBytes
       )
-      _ = try BoundedProcessRunner.run(
-        executable: "/usr/sbin/diskutil",
-        arguments: args,
-        timeout: resizeTimeout,
-        outputLimit: Self.diskutilOutputLimit
+      let result = try runProcess(
+        "/usr/sbin/diskutil",
+        args,
+        resizeTimeout,
+        Self.diskutilOutputLimit,
+        16_384
       )
+      guard result.exitedNormally, result.terminationStatus == 0 else {
+        if let matchedLine = EngineFailureReason.apfsResizeBlockedDiagnosticLine(
+          stderr: result.stderrText,
+          stdout: result.stdoutText
+        ) {
+          throw NativeStage1LiveAdapterError.commandFailed(
+            command: "diskutil apfs resizeContainer",
+            detail: matchedLine
+          )
+        }
+        throw BoundedProcessError.nonZeroExit(
+          status: result.terminationStatus,
+          stderrLastLine: result.stderrLastLine
+        )
+      }
+      guard !result.outputTruncated else {
+        throw BoundedProcessError.outputTruncated
+      }
     }
 
     public func addPartition(

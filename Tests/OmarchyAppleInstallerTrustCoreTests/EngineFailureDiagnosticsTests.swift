@@ -427,6 +427,119 @@
       )
     }
 
+    func testAPFSResizeBlocked69606DetectionAcrossOutputFormatsAndFalsePositives() {
+      XCTAssertEqual(EngineFailureReason.apfsResizeBlocked.rawValue, 10)
+
+      let matchingInputs = [
+        "Error: -69606: A problem occurred while resizing APFS Container structures",
+        "Error: -69606: A problem occurred while resizing APFS Container structures\nUnderlying error: 35",
+        "Started APFS operation\nError: -69606: A problem occurred while resizing APFS Container structures",
+        "Erreur : -69606 : Un probleme est survenu lors du redimensionnement",
+        "Fehler: -69606: Beim Aendern der Groesse ist ein Problem aufgetreten",
+        "storagekitd: got resizeErr=49187=0xc023 DMErr=-69606",
+        "APFS Container resize failed (-69606)",
+        "-69606",
+        "nonZeroExit(status: 1, stderrLastLine: Optional(\"Error: -69606: A problem occurred while resizing APFS Container structures\"))",
+      ]
+      for input in matchingInputs {
+        XCTAssertTrue(
+          EngineFailureReason.isAPFSResizeBlockedError(input),
+          "Expected -69606 match for: \(input)"
+        )
+      }
+
+      let nonMatchingInputs = [
+        "",
+        "Error: -69716: Storage system verify or repair failed",
+        "Error: -69605: There is not enough free space in the APFS Container",
+        "Error: -69742: The target disk is too small for this operation",
+        "Error: -69888: Couldn't unmount disk",
+        "Error: -69519: The target disk is too small",
+        "Error: -696060: synthetic longer code",
+        "Error: -169606: synthetic prefixed code",
+        "69606",
+        "https://updates.cdn-apple.com/2023SummerFCS/fullrestores/032-69606/UniversalMac_13.5_22G74_Restore.ipsw",
+        "foo-69606",
+        "--69606",
+      ]
+      for input in nonMatchingInputs {
+        XCTAssertFalse(
+          EngineFailureReason.isAPFSResizeBlockedError(input),
+          "Must not match non-69606 text: \(input)"
+        )
+      }
+
+      XCTAssertEqual(
+        EngineFailureReason.apfsResizeBlockedDiagnosticLine(
+          stderr:
+            "Error: -69606: A problem occurred while resizing APFS Container structures\nUnderlying error: 35\n",
+          stdout: "Started APFS operation\n"
+        ),
+        "Error: -69606: A problem occurred while resizing APFS Container structures"
+      )
+      XCTAssertEqual(
+        EngineFailureReason.apfsResizeBlockedDiagnosticLine(
+          stderr: "",
+          stdout:
+            "Started APFS operation\nError: -69606: A problem occurred while resizing APFS Container structures\n"
+        ),
+        "Error: -69606: A problem occurred while resizing APFS Container structures"
+      )
+      XCTAssertNil(
+        EngineFailureReason.apfsResizeBlockedDiagnosticLine(
+          stderr: "Error: -69716: Storage system verify or repair failed\n",
+          stdout: "Started APFS operation\n"
+        )
+      )
+    }
+
+    func testPythonFallbackResizeContainer69606Detection() {
+      let cmd =
+        "Command '['diskutil', 'apfs', 'resizeContainer', 'disk0s2', '238385451008']' returned non-zero exit status 1."
+      XCTAssertTrue(
+        EngineFailureReason.isPythonResizeContainerBlocked69606(
+          exception: "CalledProcessError",
+          message: cmd,
+          stderr: "Error: -69606: A problem occurred while resizing APFS Container structures\n",
+          stdout: ""
+        )
+      )
+      XCTAssertTrue(
+        EngineFailureReason.isPythonResizeContainerBlocked69606(
+          exception: "CalledProcessError",
+          message: cmd,
+          stderr: "",
+          stdout:
+            "Started APFS operation\nError: -69606: A problem occurred while resizing APFS Container structures\n"
+        )
+      )
+      XCTAssertFalse(
+        EngineFailureReason.isPythonResizeContainerBlocked69606(
+          exception: "CalledProcessError",
+          message: cmd,
+          stderr: "Error: -69716: Storage system verify or repair failed\n",
+          stdout: ""
+        )
+      )
+      XCTAssertFalse(
+        EngineFailureReason.isPythonResizeContainerBlocked69606(
+          exception: "CalledProcessError",
+          message:
+            "Command '['diskutil', 'addPartition', 'disk0s2', 'apfs', 'Omarchy', '2500000000']' returned non-zero exit status 1.",
+          stderr: "Error: -69606: A problem occurred while resizing APFS Container structures\n",
+          stdout: ""
+        )
+      )
+      XCTAssertFalse(
+        EngineFailureReason.isPythonResizeContainerBlocked69606(
+          exception: "RuntimeError",
+          message: cmd,
+          stderr: "Error: -69606: A problem occurred while resizing APFS Container structures\n",
+          stdout: ""
+        )
+      )
+    }
+
     private func temporaryDirectory() throws -> URL {
       let url = FileManager.default.temporaryDirectory.appendingPathComponent(
         "omarchy-engine-diagnostics-\(UUID().uuidString.lowercased())", isDirectory: true)

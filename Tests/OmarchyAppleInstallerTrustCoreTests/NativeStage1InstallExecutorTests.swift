@@ -102,6 +102,7 @@
       var readResizeLimitsCalls = 0
       var failResizeOnCallNumber: Int = 1
       var failResizeError: Error?
+      var failResizeContainerError: Error?
       var addPartitionCalls = 0
       var failAddPartitionOnCallNumber: Int = 1
       var failAddPartitionError: Error?
@@ -307,6 +308,7 @@
       }
 
       func resizeAPFSContainer(partitionIdentifier: String, newSizeBytes: UInt64) throws {
+        if let err = failResizeContainerError { throw err }
         if let err = failResizeError { throw err }
         guard let idx = partitions.firstIndex(where: { $0.identifier == partitionIdentifier })
         else {
@@ -2148,6 +2150,89 @@
       let layoutClass = s.executor.classifyFailure(
         NativePlanningError.invalidPlanRequest("candidate unavailable in inventory"))
       XCTAssertEqual(layoutClass.reason, .diskLayoutChanged)
+
+      let apfs69606Class = s.executor.classifyFailure(
+        TargetPartitioningError.mutationFailedAfterStart(
+          stage: .resizeContainer(
+            partitionIdentifier: "disk0s2", newSizeBytes: 238_385_451_008),
+          detail: String(
+            describing: NativeStage1LiveAdapterError.commandFailed(
+              command: "diskutil apfs resizeContainer",
+              detail:
+                "Error: -69606: A problem occurred while resizing APFS Container structures"
+            )
+          ),
+          createdPartitionsSoFar: []
+        )
+      )
+      XCTAssertEqual(apfs69606Class.reason, .apfsResizeBlocked)
+      XCTAssertEqual(
+        apfs69606Class.summary,
+        EngineFailureReason.apfsResizeBlockedCanonicalSummary
+      )
+
+      let apfs69606FromBounded = s.executor.classifyFailure(
+        TargetPartitioningError.mutationFailedAfterStart(
+          stage: .resizeContainer(
+            partitionIdentifier: "disk0s2", newSizeBytes: 238_385_451_008),
+          detail: String(
+            describing: BoundedProcessError.nonZeroExit(
+              status: 1,
+              stderrLastLine:
+                "Error: -69606: A problem occurred while resizing APFS Container structures"
+            )
+          ),
+          createdPartitionsSoFar: []
+        )
+      )
+      XCTAssertEqual(apfs69606FromBounded.reason, .apfsResizeBlocked)
+
+      let apfsOtherResizeClass = s.executor.classifyFailure(
+        TargetPartitioningError.mutationFailedAfterStart(
+          stage: .resizeContainer(
+            partitionIdentifier: "disk0s2", newSizeBytes: 238_385_451_008),
+          detail: String(
+            describing: BoundedProcessError.nonZeroExit(
+              status: 1,
+              stderrLastLine: "Error: -69716: Storage system verify or repair failed"
+            )
+          ),
+          createdPartitionsSoFar: []
+        )
+      )
+      XCTAssertEqual(apfsOtherResizeClass.reason, .unclassified)
+
+      let nonResizeStage69606Class = s.executor.classifyFailure(
+        TargetPartitioningError.mutationFailedAfterStart(
+          stage: .addStubPartition(afterIdentifier: "disk0s2", sizeBytes: 2_500_000_000),
+          detail: "Error: -69606: A problem occurred while resizing APFS Container structures",
+          createdPartitionsSoFar: []
+        )
+      )
+      XCTAssertEqual(nonResizeStage69606Class.reason, .unclassified)
+
+      // 2b. End-to-end resizeContainer -69606 classifies as .apfsResizeBlocked and keeps the
+      //     4-line uncommitted journal (diskUnchanged == false, never rolled back prematurely).
+      let resize69606S = try buildScenario(candidateKind: "resize")
+      defer { try? FileManager.default.removeItem(at: resize69606S.workDir) }
+      resize69606S.disk.failResizeContainerError = NativeStage1LiveAdapterError.commandFailed(
+        command: "diskutil apfs resizeContainer",
+        detail: "Error: -69606: A problem occurred while resizing APFS Container structures"
+      )
+      do {
+        _ = try await resize69606S.executor.execute(
+          resize69606S.package, authorization: resize69606S.authorization, operation: .install)
+        XCTFail("expected apfsResizeBlocked failure")
+      } catch let PinnedAsahiEngineExecutionError.engineFailed(report) {
+        XCTAssertEqual(report.notice.reason, .apfsResizeBlocked)
+        XCTAssertFalse(report.notice.diskUnchanged)
+        XCTAssertTrue(report.notice.summary.contains("-69606"))
+      }
+      let resize69606Journal = try NativeStage1ExecutionJournal(
+        workingDirectory: resize69606S.workDir,
+        bindingDigest: resize69606S.package.bindingDigest
+      )
+      XCTAssertEqual(resize69606Journal.records.count, 4)
 
       // 3. Password redaction in error tail/summary!
       let leakS = try buildScenario(authorizeOwnerOverride: { auth in

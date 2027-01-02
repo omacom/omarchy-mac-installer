@@ -33,8 +33,14 @@
     case insufficientMacOSFreeSpace = 8
     /// This Mac's firmware version is below the release's minimum supported firmware.
     case firmwareBelowRelease = 9
+    /// `diskutil apfs resizeContainer` failed with `-69606` because macOS APFS
+    /// could not relocate fixed/allocated extents out of the requested shrink
+    /// range even though `resizeContainer limits` permitted the target size.
+    case apfsResizeBlocked = 10
 
     static let firmwareTooOldPrefix = "system firmware is older than macOS "
+    public static let apfsResizeBlockedCanonicalSummary =
+      "diskutil apfs resizeContainer: Error: -69606: A problem occurred while resizing APFS Container structures"
 
     /// Exact final-exception messages raised by admission or resume checks in
     /// `omarchy_execution.admit_execution`, `omarchy_runtime` and the Asahi
@@ -92,6 +98,49 @@
       guard let range = summary.range(of: ": " + firmwareTooOldPrefix) else { return nil }
       return requiredMacOSVersion(
         inMessage: String(summary[summary.index(range.lowerBound, offsetBy: 2)...]))
+    }
+
+    /// Matches macOS DiskManagement APFS container resize error `-69606`
+    /// (`kDMErrorAPFSContainerResize`) as a standalone negative error code,
+    /// rejecting adjacent digits or hyphenated identifiers such as `-696060`
+    /// or `032-69606`.
+    public static func isAPFSResizeBlockedError(_ text: String) -> Bool {
+      text.firstMatch(of: /(?:^|[^0-9A-Za-z_-])-69606(?![0-9])/) != nil
+    }
+
+    /// Extracts the first `-69606` diagnostic line from `diskutil` stderr or
+    /// stdout so multiline output (e.g. a trailing `Underlying error: 35`) or
+    /// stdout-routed diagnostics never mask the `-69606` error code.
+    static func apfsResizeBlockedDiagnosticLine(
+      stderr: String,
+      stdout: String
+    ) -> String? {
+      for stream in [stderr, stdout] {
+        for rawLine in stream.split(whereSeparator: \.isNewline) {
+          let line = rawLine.trimmingCharacters(in: .whitespaces)
+          if !line.isEmpty, isAPFSResizeBlockedError(line) {
+            return String(line.prefix(300))
+          }
+        }
+      }
+      return nil
+    }
+
+    /// Matches Python fallback failures where `subprocess.CalledProcessError`
+    /// came from `diskutil ... resizeContainer` and stderr or stdout reported `-69606`.
+    static func isPythonResizeContainerBlocked69606(
+      exception: String,
+      message: String,
+      stderr: String,
+      stdout: String
+    ) -> Bool {
+      guard exception == "CalledProcessError",
+        message.contains("diskutil"),
+        message.contains("resizeContainer")
+      else {
+        return false
+      }
+      return isAPFSResizeBlockedError(stderr) || isAPFSResizeBlockedError(stdout)
     }
   }
 

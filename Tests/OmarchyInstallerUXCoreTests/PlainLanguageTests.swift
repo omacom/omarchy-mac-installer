@@ -283,6 +283,94 @@
       XCTAssertFalse(fwDisplay.remedy?.contains("to start over") ?? false)
     }
 
+    func testAPFSResizeBlockedExplainsUnmovableDataAndSuggestsSmallerSize() throws {
+      let notice = EngineFailureNotice(
+        reason: .apfsResizeBlocked,
+        exitStatus: 1,
+        diskUnchanged: false,
+        summary: EngineFailureReason.apfsResizeBlockedCanonicalSummary
+      )
+
+      // 1. Default fail-closed (diskUnchanged == false, preCheckpointVerified == false):
+      //    directs the user to Remove Omarchy before retrying, without suggesting reopening first.
+      let failClosed = PlainLanguage.failure(for: EngineXPCSubmissionError.engineFailed(notice))
+      XCTAssertEqual(failClosed.headline, "macOS couldn’t shrink its disk to that size")
+      XCTAssertTrue(failClosed.plainDetail.contains("-69606"))
+      XCTAssertTrue(failClosed.plainDetail.contains("couldn’t move"))
+      XCTAssertFalse(failClosed.plainDetail.contains("No disk changes were made."))
+      XCTAssertTrue(
+        failClosed.plainDetail.contains("couldn’t confirm whether disk changes started"))
+      let failClosedRemedy = try XCTUnwrap(failClosed.remedy)
+      XCTAssertTrue(failClosedRemedy.hasPrefix("Save the error details"))
+      XCTAssertTrue(failClosedRemedy.contains("Choose Installation → Remove Omarchy…"))
+      XCTAssertTrue(failClosedRemedy.contains("smaller size for Omarchy"))
+      XCTAssertTrue(failClosedRemedy.contains("snapshots"))
+      XCTAssertFalse(failClosedRemedy.contains("Reopen this installer"))
+      XCTAssertFalse(failClosed.replanAvailable)
+
+      // 2. Verified pre-checkpoint journal (diskUnchanged == false, preCheckpointVerified == true):
+      //    aligns with OnePageInstallerView's pre-checkpoint guidance to reopen and verify first.
+      let preCheckpoint = PlainLanguage.failure(
+        for: EngineXPCSubmissionError.engineFailed(notice),
+        preCheckpointVerified: true
+      )
+      XCTAssertEqual(preCheckpoint.headline, failClosed.headline)
+      XCTAssertEqual(preCheckpoint.plainDetail, failClosed.plainDetail)
+      let preCheckpointRemedy = try XCTUnwrap(preCheckpoint.remedy)
+      XCTAssertTrue(
+        preCheckpointRemedy.hasPrefix("Reopen this installer to verify the disk layout"))
+      XCTAssertTrue(preCheckpointRemedy.contains("smaller size for Omarchy"))
+      XCTAssertTrue(preCheckpointRemedy.contains("Installation → Remove Omarchy…"))
+      XCTAssertTrue(preCheckpointRemedy.contains("snapshots"))
+      XCTAssertFalse(preCheckpointRemedy.contains("Save the error details"))
+      XCTAssertFalse(preCheckpoint.replanAvailable)
+
+      // 3. Proven disk-unchanged (diskUnchanged == true): suggests Check again regardless of
+      //    preCheckpointVerified.
+      for preCheckpointFlag in [false, true] {
+        let unchangedDisplay = PlainLanguage.engineFailure(
+          EngineFailureNotice(
+            reason: .apfsResizeBlocked,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary: notice.summary
+          ),
+          technicalDetail: "detail",
+          preCheckpointVerified: preCheckpointFlag
+        )
+        XCTAssertTrue(unchangedDisplay.plainDetail.contains("No disk changes were made."))
+        let unchangedRemedy = try XCTUnwrap(unchangedDisplay.remedy)
+        XCTAssertTrue(
+          unchangedRemedy.hasPrefix("Choose Check again and try a smaller size for Omarchy."))
+        XCTAssertFalse(unchangedRemedy.contains("Reopen this installer"))
+        XCTAssertFalse(unchangedRemedy.contains("Installation → Remove Omarchy…"))
+      }
+
+      // TypedHelperErrorPayload forwards preCheckpointVerified identically.
+      let typedPayload = TypedHelperErrorPayload(
+        category: .engineFailed,
+        code: "engine_failed",
+        diskUnchanged: false,
+        exitStatus: 1,
+        engineReasonRawValue: EngineFailureReason.apfsResizeBlocked.rawValue,
+        summary: notice.summary
+      )
+      let typedFailClosed = PlainLanguage.failure(
+        for: EngineXPCSubmissionError.typedHelperError(typedPayload)
+      )
+      XCTAssertEqual(typedFailClosed.headline, failClosed.headline)
+      XCTAssertEqual(typedFailClosed.plainDetail, failClosed.plainDetail)
+      XCTAssertEqual(typedFailClosed.remedy, failClosed.remedy)
+
+      let typedPreCheckpoint = PlainLanguage.failure(
+        for: EngineXPCSubmissionError.typedHelperError(typedPayload),
+        preCheckpointVerified: true
+      )
+      XCTAssertEqual(typedPreCheckpoint.headline, preCheckpoint.headline)
+      XCTAssertEqual(typedPreCheckpoint.plainDetail, preCheckpoint.plainDetail)
+      XCTAssertEqual(typedPreCheckpoint.remedy, preCheckpoint.remedy)
+    }
+
     func testUnsupportedModelNamesTheMacAndTheCatalogFamilies() throws {
       let display = PlainLanguage.failure(
         for: InstallerAssetPreparationError.notInCatalog(

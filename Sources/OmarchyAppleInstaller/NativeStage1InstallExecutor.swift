@@ -2801,6 +2801,12 @@
             .diskLayoutChanged,
             "omarchy_asahi.AsahiAdapterError: disk layout changed"
           )
+        case .mutationFailedAfterStart(.resizeContainer, let detail, _)
+        where EngineFailureReason.isAPFSResizeBlockedError(detail):
+          return (
+            .apfsResizeBlocked,
+            EngineFailureReason.apfsResizeBlockedCanonicalSummary
+          )
         default:
           return (.unclassified, "TargetPartitioningError: \(partError)")
         }

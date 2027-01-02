@@ -797,7 +797,8 @@
       phase = .failed(
         PlainLanguage.failure(
           for: error,
-          retryRecoveryAvailable: recoveryRetryAvailable
+          retryRecoveryAvailable: recoveryRetryAvailable,
+          preCheckpointVerified: journal.isPreCheckpointVerified
         )
       )
     }

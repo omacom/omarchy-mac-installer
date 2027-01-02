@@ -131,6 +131,19 @@
         && completion == nil
     }
 
+    /// True when the advisory journal stream cleanly decoded at least the
+    /// initial plan prefix (inspection, inventory, plan) without degradation
+    /// and has not recorded any disk checkpoint or completion yet.
+    ///
+    /// Empty, truncated, degraded, or post-checkpoint streams all evaluate to
+    /// `false` so failure guidance fails closed to removal instructions.
+    public var isPreCheckpointVerified: Bool {
+      decodedLineCount >= 3
+        && checkpoints.isEmpty
+        && completion == nil
+        && !degraded
+    }
+
     public var stageFractions: [Double] {
       Self.stagePhases.map { phase in
         checkpoints.contains { $0.phase == phase } ? 1 : 0

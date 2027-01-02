@@ -546,13 +546,11 @@ struct OnePageInstallerView: View {
               "This installation can’t be started again yet. Review the installation record below, and keep this Mac plugged in."
           )
           .padding(.top, Space.xs)
-          if session.canOpenRemoval && !session.canRetryRecoveryAuthorization {
-            Text(
-              "To start over, choose Installation → Remove Omarchy… to remove what this installation left on the disk, then install again. Retrying without removing it won’t work."
-            )
-            .font(OmarchyTheme.body)
-            .foregroundStyle(OmarchyTheme.secondaryText)
-            .fixedSize(horizontal: false, vertical: true)
+          if let note = Self.postStartRemovalNote(for: session) {
+            Text(note)
+              .font(OmarchyTheme.body)
+              .foregroundStyle(OmarchyTheme.secondaryText)
+              .fixedSize(horizontal: false, vertical: true)
           }
           DisclosureGroup("Last verified steps") {
             VStack(alignment: .leading, spacing: Space.s) {
@@ -603,6 +601,18 @@ struct OnePageInstallerView: View {
           .padding(.top, Space.xs)
       }
     }
+  }
+
+  static func postStartRemovalNote(for session: InstallerSession) -> String? {
+    guard session.canOpenRemoval && !session.canRetryRecoveryAuthorization else {
+      return nil
+    }
+    if session.journal.isPreCheckpointVerified {
+      return
+        "If no disk changes were left behind, reopening the installer can verify the disk layout and let you try again. If partial changes remain on disk, choose Installation → Remove Omarchy… first."
+    }
+    return
+      "To start over, choose Installation → Remove Omarchy… to remove what this installation left on the disk, then install again. Retrying without removing it won’t work."
   }
 
   static func existingInstallRecoveryNote(for session: InstallerSession) -> String? {

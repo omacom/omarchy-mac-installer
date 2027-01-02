@@ -396,18 +396,35 @@
         secrets: secrets
       )
       let final = EngineStandardErrorRedactor.finalException(in: redactedStderr)
-      let reason =
+      let classifiedReason =
         final.map {
           EngineFailureReason.classify(exception: $0.exception, message: $0.message)
         } ?? .unclassified
+      let reason: EngineFailureReason
       let summary: String
-      if let final {
+      if classifiedReason != .unclassified, let final {
+        reason = classifiedReason
+        summary = EngineStandardErrorRedactor.summary(from: final.line, secrets: secrets)
+      } else if let final,
+        EngineFailureReason.isPythonResizeContainerBlocked69606(
+          exception: final.exception,
+          message: final.message,
+          stderr: redactedStderr,
+          stdout: redactedStdout
+        )
+      {
+        reason = .apfsResizeBlocked
+        summary = EngineFailureReason.apfsResizeBlockedCanonicalSummary
+      } else if let final {
+        reason = .unclassified
         summary = EngineStandardErrorRedactor.summary(from: final.line, secrets: secrets)
       } else if let upstreamSummary = EngineStandardErrorRedactor.upstreamStandardOutputSummary(
         in: redactedStdout
       ) {
+        reason = .unclassified
         summary = EngineStandardErrorRedactor.summary(from: upstreamSummary, secrets: secrets)
       } else {
+        reason = .unclassified
         summary = ""
       }
       return EngineFailureReport(

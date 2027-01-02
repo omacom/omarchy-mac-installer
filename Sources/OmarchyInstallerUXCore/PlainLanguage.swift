@@ -700,9 +700,13 @@
 
     /// Plain wording for a typed engine failure. The disk-unchanged sentence
     /// appears only when the helper proved it from the installation journal.
+    /// `preCheckpointVerified` defaults fail-closed to `false` and should only
+    /// be `true` when the advisory journal cleanly verified a pre-checkpoint
+    /// state (`LiveInstallJournalModel.isPreCheckpointVerified`).
     public static func engineFailure(
       _ notice: EngineFailureNotice,
-      technicalDetail: String
+      technicalDetail: String,
+      preCheckpointVerified: Bool = false
     ) -> FailureDisplay {
       let unchanged = notice.diskUnchanged
       let diskState =
@@ -806,6 +810,25 @@
             ? "Update macOS in System Settings → General → Software Update, then open this installer again."
             : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)"
         )
+      case .apfsResizeBlocked:
+        let remedy: String
+        if unchanged {
+          remedy =
+            "Choose Check again and try a smaller size for Omarchy. If you need more space, free up space or remove local APFS snapshots in macOS before trying again. \(engineDiagnosticsLocation)"
+        } else if preCheckpointVerified {
+          remedy =
+            "Reopen this installer to verify the disk layout, then try a smaller size for Omarchy (if partial disk changes remain, choose Installation → Remove Omarchy… first). If you need more space, free up space or remove local APFS snapshots in macOS (or run First Aid in macOS Recovery) before trying again. \(engineDiagnosticsLocation)"
+        } else {
+          remedy =
+            "Save the error details and check the verified installation record below. Choose Installation → Remove Omarchy… before trying again with a smaller size for Omarchy, and free up space or remove local APFS snapshots in macOS (or run First Aid in macOS Recovery) if you need more room. \(engineDiagnosticsLocation)"
+        }
+        return FailureDisplay(
+          headline: "macOS couldn’t shrink its disk to that size",
+          plainDetail:
+            "macOS APFS couldn’t move some files or fixed data out of the space requested for Omarchy (error -69606), even though enough free space appears available. \(diskState)",
+          technicalDetail: technicalDetail,
+          remedy: remedy
+        )
       case .unclassified:
         return FailureDisplay(
           headline: "The installer engine stopped with an error",
@@ -847,7 +870,8 @@
     /// lost behind the plain-language headline.
     public static func failure(
       for error: any Error,
-      retryRecoveryAvailable: Bool = false
+      retryRecoveryAvailable: Bool = false,
+      preCheckpointVerified: Bool = false
     ) -> FailureDisplay {
       let technical = String(describing: error)
 
@@ -926,9 +950,17 @@
               "Keep your Mac connected to power. Save the error details and check the verified installation record before trying again."
           )
         case .engineFailed(let notice):
-          return engineFailure(notice, technicalDetail: technical)
+          return engineFailure(
+            notice,
+            technicalDetail: technical,
+            preCheckpointVerified: preCheckpointVerified
+          )
         case .typedHelperError(let payload):
-          return typedHelperFailure(payload, technicalDetail: technical)
+          return typedHelperFailure(
+            payload,
+            technicalDetail: technical,
+            preCheckpointVerified: preCheckpointVerified
+          )
         case .helperRejected(let domain, let code):
           let replaced = ClosedEngineHelperError.beingReplaced as NSError
           if domain == replaced.domain, code == replaced.code {
@@ -1355,7 +1387,8 @@
 
     private static func typedHelperFailure(
       _ payload: TypedHelperErrorPayload,
-      technicalDetail: String
+      technicalDetail: String,
+      preCheckpointVerified: Bool = false
     ) -> FailureDisplay {
       if payload.category == .engineFailed {
         return engineFailure(
@@ -1366,7 +1399,8 @@
             diskUnchanged: payload.diskUnchanged,
             summary: payload.summary
           ),
-          technicalDetail: technicalDetail
+          technicalDetail: technicalDetail,
+          preCheckpointVerified: preCheckpointVerified
         )
       }
       if payload.diskUnchanged,

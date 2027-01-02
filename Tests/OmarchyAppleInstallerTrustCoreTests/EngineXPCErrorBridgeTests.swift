@@ -119,5 +119,31 @@
         .helperRejected(domain: busy.domain, code: busy.code)
       )
     }
+
+    func testAPFSResizeBlockedRoundTripsAcrossXPC() throws {
+      let report = EngineFailureReport(
+        notice: EngineFailureNotice(
+          reason: .apfsResizeBlocked,
+          exitStatus: 1,
+          diskUnchanged: false,
+          summary: EngineFailureReason.apfsResizeBlockedCanonicalSummary
+        ),
+        redactedStandardErrorTail:
+          "Error: -69606: A problem occurred while resizing APFS Container structures"
+      )
+      let bridged = EngineXPCErrorBridge.serviceError(
+        for: PinnedAsahiEngineExecutionError.engineFailed(report)
+      )
+      XCTAssertEqual(bridged.code, EngineFailureReason.apfsResizeBlocked.rawValue)
+
+      let archived = try NSKeyedArchiver.archivedData(
+        withRootObject: bridged, requiringSecureCoding: true)
+      let decoded = try XCTUnwrap(
+        NSKeyedUnarchiver.unarchivedObject(ofClass: NSError.self, from: archived))
+      XCTAssertEqual(
+        EngineXPCErrorBridge.submissionError(decoded),
+        .engineFailed(report.notice)
+      )
+    }
   }
 #endif
