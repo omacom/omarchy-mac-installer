@@ -15,6 +15,8 @@ HID_CONF="${OMARCHY_272_HID_CONF:-/etc/mkinitcpio.conf.d/92-omarchy-mac-hid.conf
 DT_ROOT="${OMARCHY_272_DT_ROOT:-/proc/device-tree}"
 SEP_READONLY_BIN="${OMARCHY_272_SEP_READONLY:-/usr/lib/omarchy-mac/sep-readonly}"
 BOOT_CHECK_BIN="${OMARCHY_272_BOOT_CHECK_BIN:-/usr/bin/omarchy-apple-silicon-boot-check}"
+TOUCHID_ETC_DIR="${OMARCHY_272_TOUCHID_ETC_DIR:-/etc/omarchy-mac}"
+TOUCHID_VAR_LIB_DIR="${OMARCHY_272_TOUCHID_VAR_LIB_DIR:-/var/lib}"
 KVER="${OMARCHY_272_KVER:-$(uname -r)}"
 
 MIN_SYSFW_VER="27.2"
@@ -643,6 +645,30 @@ check_deep_sleep_not_regressed() {
   fi
 }
 
+check_touchid_not_configured() {
+  local msg="Touch ID is set up in Omarchy, which is not supported by the 27.2 upgrade yet; nothing was changed."
+  [ -d "$TOUCHID_VAR_LIB_DIR" ] && [ -r "$TOUCHID_VAR_LIB_DIR" ] && [ -x "$TOUCHID_VAR_LIB_DIR" ] \
+    || fail "cannot check $TOUCHID_VAR_LIB_DIR to confirm Touch ID is off; nothing was changed."
+  if [ -e "$TOUCHID_ETC_DIR" ] || [ -L "$TOUCHID_ETC_DIR" ]; then
+    [ -d "$TOUCHID_ETC_DIR" ] && [ -r "$TOUCHID_ETC_DIR" ] && [ -x "$TOUCHID_ETC_DIR" ] \
+      || fail "cannot check $TOUCHID_ETC_DIR to confirm Touch ID is off; nothing was changed."
+  fi
+
+  # Check existence/symlink metadata only; never read, print, or copy file contents.
+  if [ -e "$TOUCHID_ETC_DIR/touchid-on" ] || [ -L "$TOUCHID_ETC_DIR/touchid-on" ]; then
+    fail "$msg"
+  fi
+  if [ -e "$TOUCHID_VAR_LIB_DIR/aurora-sep-keybag.bin" ] || [ -L "$TOUCHID_VAR_LIB_DIR/aurora-sep-keybag.bin" ]; then
+    fail "$msg"
+  fi
+  local p
+  for p in "$TOUCHID_VAR_LIB_DIR"/apple-sep-catacomb-*; do
+    if [ -e "$p" ] || [ -L "$p" ]; then
+      fail "$msg"
+    fi
+  done
+}
+
 check_esp1_free_space() {
   local s1_sz needed avail_bytes used_pct
   s1_sz="$(stat -c %s "$STAGE1_SRC")"
@@ -683,6 +709,7 @@ manifest = {
     "ubootVersion": uboot_ver,
     "dwc3InUKI": True,
     "deepSleepRegressed": False,
+    "touchIDOff": True,
     "stage1Path": "omarchy/upgrade-272/aura-boot.macho",
     "stage1SHA256": s1_sha,
     "stage2Path": stage2_rel,
@@ -714,7 +741,7 @@ esp1, manifest_p, expect_kver, expect_chip, expect_stage2 = sys.argv[1:6]
 data = json.load(open(manifest_p, "r", encoding="utf-8"))
 required = {
     "schema", "targetFirmware", "chip", "generatedAt", "kernelVersion", "ubootVersion",
-    "dwc3InUKI", "deepSleepRegressed", "stage1Path", "stage1SHA256", "stage2Path", "stage2SHA256",
+    "dwc3InUKI", "deepSleepRegressed", "touchIDOff", "stage1Path", "stage1SHA256", "stage2Path", "stage2SHA256",
     "ukiPath", "ukiSHA256", "limineConfPath", "limineConfSHA256", "bootAA64Path", "bootAA64SHA256",
     "vendorfwTarSHA256", "vendorfwCpioSHA256", "vendorfwManifestSHA256",
 }
@@ -724,7 +751,7 @@ if not required.issubset(keys) or not keys.issubset(required | optional):
     raise SystemExit(f"manifest keys mismatch: {sorted(keys)}")
 if data["schema"] != 1 or data["targetFirmware"] != "27.2" or data["chip"] != expect_chip:
     raise SystemExit("invalid schema/targetFirmware/chip")
-if data["dwc3InUKI"] is not True or data["deepSleepRegressed"] is not False:
+if data["dwc3InUKI"] is not True or data["deepSleepRegressed"] is not False or data["touchIDOff"] is not True:
     raise SystemExit("invalid boolean flags")
 if data["stage1Path"] != "omarchy/upgrade-272/aura-boot.macho" or data["stage2Path"] != expect_stage2:
     raise SystemExit("unexpected stage1Path or stage2Path")
@@ -764,6 +791,7 @@ cmd_prepare() {
   require_root
   detect_mac_identity
   detect_esp1_and_require_booted
+  check_touchid_not_configured
   check_system_firmware_272
   check_released_packages
   run_boot_chain_check
@@ -790,6 +818,7 @@ cmd_prepare() {
   echo "  Packages:   linux-aurora $KERNEL_PKG_VER ($KVER), aura $AURA_PKG_VER, uboot-aurora $UBOOT_VER, omarchy-mac-boot $MAC_BOOT_PKG_VER"
   echo "  Boot files: $STAGE2_REL, $UKI_NAME (dwc3-apple ok), limine.conf, vendorfw all verified (untouched)"
   echo "  Deep sleep: $SLEEP_TRANSITION (no regression)"
+  echo "  Touch ID:   off (do not turn Touch ID on before finishing the 27.2 upgrade)"
   if [ -n "$KBD_NOTE" ]; then
     echo "  Note:       $KBD_NOTE"
   fi

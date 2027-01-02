@@ -120,6 +120,7 @@
       uboot: String = "2026.07.aurora13-1",
       dwc3InUKI: Bool = true,
       deepSleepRegressed: Bool = false,
+      touchIDOff: Bool? = true,
       includeCTXRMarker: Bool = true,
       overrideLimineHash: String? = nil,
       overrideStage1Bytes: Data? = nil,
@@ -150,6 +151,7 @@
         ubootVersion: uboot,
         dwc3InUKI: dwc3InUKI,
         deepSleepRegressed: deepSleepRegressed,
+        touchIDOff: touchIDOff,
         stage1Path: "omarchy/upgrade-272/aura-boot.macho",
         stage1SHA256: SHA256Digest(hashing: stage1).hexadecimal,
         stage2Path: chip.expectedStage2Path,
@@ -728,6 +730,33 @@
       XCTAssertThrowsError(try OmarchyFirmwareUpgradePlan(disks: badPreflight))
       XCTAssertTrue(badPreflight.preflightChecked)
       XCTAssertFalse(badPreflight.operations.contains { $0.hasPrefix("shrink:") })
+    }
+
+    func testRefusesReadinessMissingOrFalseTouchIDOffBeforeAnyWrite() throws {
+      // Missing "touchIDOff" key (e.g. readiness file from before this guard).
+      let missingField = FakeUpgradeDisk(chip: "t8122", boardTarget: "J613")
+      missingField.esp1ReadinessFiles = Self.makeReadinessFiles(chip: .t8122, touchIDOff: nil)
+      let missingJSON = String(
+        decoding: missingField.esp1ReadinessFiles!.readinessJSON, as: UTF8.self)
+      XCTAssertFalse(missingJSON.contains("touchIDOff"))
+      XCTAssertThrowsError(try OmarchyFirmwareUpgradePlan(disks: missingField)) { error in
+        XCTAssertTrue(error.localizedDescription.contains("Touch ID is off"))
+      }
+      XCTAssertTrue(missingField.operations.isEmpty)
+
+      // Explicit "touchIDOff": false must also be refused before any disk write.
+      let falseField = FakeUpgradeDisk(chip: "t8122", boardTarget: "J613")
+      falseField.esp1ReadinessFiles = Self.makeReadinessFiles(chip: .t8122, touchIDOff: false)
+      XCTAssertThrowsError(try OmarchyFirmwareUpgradePlan(disks: falseField)) { error in
+        XCTAssertTrue(error.localizedDescription.contains("Touch ID is off"))
+      }
+      XCTAssertTrue(falseField.operations.isEmpty)
+
+      // Explicit "touchIDOff": true passes verification.
+      let okDisk = FakeUpgradeDisk(chip: "t8122", boardTarget: "J613")
+      okDisk.esp1ReadinessFiles = Self.makeReadinessFiles(chip: .t8122, touchIDOff: true)
+      let plan = try OmarchyFirmwareUpgradePlan(disks: okDisk)
+      XCTAssertEqual(plan.readiness?.touchIDOff, true)
     }
 
     // MARK: 4. Unified Single-ESP `Installer → Recovery → Done!` Flow (T6034, M3, M4)

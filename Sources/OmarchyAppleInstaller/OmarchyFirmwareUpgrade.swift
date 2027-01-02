@@ -296,6 +296,7 @@
     public let ubootVersion: String
     public let dwc3InUKI: Bool
     public let deepSleepRegressed: Bool
+    public let touchIDOff: Bool?
     public let stage1Path: String
     public let stage1SHA256: String
     public let stage2Path: String
@@ -320,6 +321,7 @@
       ubootVersion: String,
       dwc3InUKI: Bool = true,
       deepSleepRegressed: Bool = false,
+      touchIDOff: Bool? = true,
       stage1Path: String = "omarchy/upgrade-272/aura-boot.macho",
       stage1SHA256: String,
       stage2Path: String,
@@ -343,6 +345,7 @@
       self.ubootVersion = ubootVersion
       self.dwc3InUKI = dwc3InUKI
       self.deepSleepRegressed = deepSleepRegressed
+      self.touchIDOff = touchIDOff
       self.stage1Path = stage1Path
       self.stage1SHA256 = stage1SHA256
       self.stage2Path = stage2Path
@@ -669,6 +672,12 @@
         throw OmarchyFirmwareUpgradeFailure(
           message:
             "Moving to 27.2 would drop default deep sleep on this Mac until Omarchy’s sleep table is updated. \(updateHint)"
+        )
+      }
+      guard readiness.touchIDOff == true else {
+        throw OmarchyFirmwareUpgradeFailure(
+          message:
+            "Omarchy’s 27.2 readiness record does not confirm Touch ID is off. \(updateHint)"
         )
       }
       guard readiness.stage2Path == chip.expectedStage2Path else {

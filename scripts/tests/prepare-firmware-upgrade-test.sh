@@ -64,7 +64,7 @@ setup_fixture() {
   rm -rf "$fx"
   mkdir -p "$fx/dt/chosen" "$fx/dt/cpus" "$fx/modules/$KVER/dtbs" "$fx/asahi-boot" \
     "$fx/stage1" "$fx/esp1/EFI/BOOT" "$fx/esp1/EFI/Linux" "$fx/esp1/m1n1" \
-    "$fx/esp1/vendorfw" "$fx/etc/mkinitcpio.conf.d" "$fx/bin"
+    "$fx/esp1/vendorfw" "$fx/etc/mkinitcpio.conf.d" "$fx/etc/omarchy-mac" "$fx/var/lib" "$fx/bin"
 
   printf 'apple,%s\0apple,%s\0' "$board" "$soc" >"$fx/dt/compatible"
   printf '%s\0' "$ESP1_UUID" >"$fx/dt/chosen/asahi,efi-system-partition"
@@ -160,6 +160,8 @@ run_prep() {
     OMARCHY_272_HID_CONF="$fx/etc/mkinitcpio.conf.d/92-omarchy-mac-hid.conf" \
     OMARCHY_272_SEP_READONLY="$fx/sep-readonly" \
     OMARCHY_272_BOOT_CHECK_BIN="${BOOT_CHECK_OVR:-$fx/bin/mock-boot-check}" \
+    OMARCHY_272_TOUCHID_ETC_DIR="${TOUCHID_ETC_OVR:-$fx/etc/omarchy-mac}" \
+    OMARCHY_272_TOUCHID_VAR_LIB_DIR="${TOUCHID_VAR_LIB_OVR:-$fx/var/lib}" \
     OMARCHY_272_KVER="${KVER_OVR:-$KVER}" \
     OMARCHY_272_KERNEL_PKG_VER="${KPKG_OVR:-7.3.0.aurora24-1}" \
     OMARCHY_272_AURA_PKG_VER="${AURA_OVR:-1.0.0b21.3-1}" \
@@ -200,6 +202,7 @@ for spec in \
   want="$(printf '%s\n%s\n' "$FX/esp1/omarchy/upgrade-272-ready.json" "$FX/esp1/omarchy/upgrade-272/aura-boot.macho" | LC_ALL=C sort)"
   [[ "$extra" == "$want" ]] || fail "$b wrote unexpected files" "$extra"
   grep -qF "\"stage2Path\": \"$s2\"" "$FX/esp1/omarchy/upgrade-272-ready.json" || fail "$b wrong stage2Path"
+  grep -qF '"touchIDOff": true' "$FX/esp1/omarchy/upgrade-272-ready.json" || fail "$b missing touchIDOff: true"
   run_prep "$FX" undo >/dev/null
   [[ -f "$FX/esp1/omarchy/upgrade-272-ready.json" ]] || fail "$b undo dry run removed files"
   run_prep "$FX" undo --commit >/dev/null
@@ -335,3 +338,47 @@ mkdir -p "$FX_U/esp1/omarchy/upgrade-272"
 if out="$(run_prep "$FX_U" undo --commit)"; then fail "undo must refuse T6034 boot.bin" "$out"; fi
 grep -q "needs its own startup files, not handled here yet" <<<"$out" || fail "undo should explain T6034 boot.bin refusal" "$out"
 pass "all package, boot-origin, boot-checker, and undo guards fail closed"
+
+# 6. Touch ID guard: refuses touchid-on, keybag, or catacomb files (including symlinks)
+# with one plain sentence, never prints or copies their contents, and changes nothing.
+TOUCHID_SECRET="SECRET-SEP-PAYLOAD-DO-NOT-PRINT-OR-COPY"
+for kind in touchid-on keybag catacomb-master catacomb-bag symlink-touchid-on symlink-keybag symlink-catacomb; do
+  FX_T="$TMP/fx-touchid-$kind"
+  setup_fixture "$FX_T" "j613" "t8122" "14.8.3"
+  case "$kind" in
+    touchid-on) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/etc/omarchy-mac/touchid-on" ;;
+    keybag) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/aurora-sep-keybag.bin" ;;
+    catacomb-master) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/apple-sep-catacomb-master.bin" ;;
+    catacomb-bag) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/apple-sep-catacomb-bag-0123456789abcdef.bin" ;;
+    symlink-touchid-on) ln -s /nonexistent/touchid-on "$FX_T/etc/omarchy-mac/touchid-on" ;;
+    symlink-keybag) ln -s /nonexistent/keybag "$FX_T/var/lib/aurora-sep-keybag.bin" ;;
+    symlink-catacomb) ln -s /nonexistent/catacomb "$FX_T/var/lib/apple-sep-catacomb-owner.bin" ;;
+  esac
+  # Dry run and --commit both refuse with one plain sentence, zero content leak, zero writes.
+  for mode_arg in "" "--commit"; do
+    if out="$(run_prep "$FX_T" ${mode_arg:+$mode_arg})"; then
+      fail "touchid guard ($kind ${mode_arg:-dry-run}) unexpectedly passed" "$out"
+    fi
+    [[ "$(printf '%s\n' "$out" | wc -l)" -eq 1 ]] \
+      || fail "touchid guard ($kind) should output one plain sentence" "$out"
+    grep -qF "Touch ID is set up in Omarchy, which is not supported by the 27.2 upgrade yet; nothing was changed." <<<"$out" \
+      || fail "touchid guard ($kind) wrong error" "$out"
+    if grep -qF "$TOUCHID_SECRET" <<<"$out"; then
+      fail "touchid guard ($kind) leaked file contents" "$out"
+    fi
+    [[ ! -e "$FX_T/esp1/omarchy" ]] || fail "touchid guard ($kind) wrote files to ESP1"
+  done
+done
+
+# Missing /etc/omarchy-mac directory is fine (Touch ID never configured); missing /var/lib fails closed.
+FX_T_NOETC="$TMP/fx-touchid-noetc"
+setup_fixture "$FX_T_NOETC" "j613" "t8122" "14.8.3"
+rmdir "$FX_T_NOETC/etc/omarchy-mac"
+out="$(run_prep "$FX_T_NOETC" --commit)" || fail "missing /etc/omarchy-mac should succeed when Touch ID is off" "$out"
+grep -qF '"touchIDOff": true' "$FX_T_NOETC/esp1/omarchy/upgrade-272-ready.json" \
+  || fail "missing touchIDOff: true in readiness JSON"
+
+FX_T_NOVAR="$TMP/fx-touchid-novar"
+setup_fixture "$FX_T_NOVAR" "j613" "t8122" "14.8.3"
+TOUCHID_VAR_LIB_OVR="$FX_T_NOVAR/no-such-var-lib" expect_refuse "missing-var-lib" "$FX_T_NOVAR" "confirm Touch ID is off"
+pass "Touch ID guard refuses touchid-on, keybag, and catacomb files with one plain sentence, zero content leaks, and zero writes"
