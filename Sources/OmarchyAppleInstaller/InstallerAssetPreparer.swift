@@ -1,4 +1,5 @@
 #if os(macOS)
+  import Darwin
   import Foundation
 
   public struct InstallerAssetPreparationRequest: Sendable {
@@ -234,6 +235,17 @@
         for: installer,
         in: request.stagingDirectory
       )
+      let retainedRevisions: Set<String> =
+        if let previousRevision = previouslyPrepared?.installer.evidenceRevision {
+          [previousRevision]
+        } else {
+          []
+        }
+      _ = Self.pruneSupersededReleaseDirectories(
+        in: request.stagingDirectory,
+        keeping: installer.evidenceRevision,
+        additionalProtectedRevisions: retainedRevisions
+      )
 
       if let previous = previouslyPrepared, previous.installer == installer {
         var artifacts = [previous.engine, previous.metadata]
@@ -336,6 +348,129 @@
         throw InstallerAssetPreparationError.deliveryMetadataUnavailable
       }
       return stagingDirectory.appendingPathComponent(revision, isDirectory: true)
+    }
+
+    /// Best-effort cleanup of superseded `omarchy-mac-*` release directories
+    /// under `stagingDirectory` so hourly Edge catalog rolls do not accumulate
+    /// multi-gigabyte stale payloads on smaller internal SSDs ahead of the
+    /// `NativeStubStagingRequirement` free-space preflight.
+    @discardableResult
+    public static func pruneSupersededReleaseDirectories(
+      in stagingDirectory: URL,
+      keeping activeRevision: String,
+      additionalProtectedRevisions: Set<String> = [],
+      channel: String? = nil
+    ) -> [URL] {
+      guard activeRevision.range(of: "^[0-9a-z][0-9a-z.-]*$", options: .regularExpression) != nil,
+        activeRevision != ".", activeRevision != ".."
+      else {
+        return []
+      }
+      var rootStat = stat()
+      guard Darwin.lstat(stagingDirectory.path, &rootStat) == 0,
+        (rootStat.st_mode & S_IFMT) == S_IFDIR,
+        rootStat.st_uid == geteuid()
+      else {
+        return []
+      }
+      let requiredPrefix: String
+      if let channel {
+        guard channel.range(of: "^[0-9a-z][0-9a-z.-]*$", options: .regularExpression) != nil else {
+          return []
+        }
+        requiredPrefix = "omarchy-mac-\(channel)-"
+      } else {
+        requiredPrefix = "omarchy-mac-"
+      }
+      var protected = additionalProtectedRevisions
+      protected.insert(activeRevision)
+
+      guard
+        let entries = try? FileManager.default.contentsOfDirectory(
+          atPath: stagingDirectory.path
+        )
+      else {
+        return []
+      }
+      var pruned: [URL] = []
+      for entry in entries.sorted() {
+        guard !protected.contains(entry),
+          entry.hasPrefix(requiredPrefix),
+          entry.range(
+            of: "^omarchy-mac-[0-9a-z][0-9a-z.-]*$",
+            options: .regularExpression
+          ) != nil
+        else {
+          continue
+        }
+        let candidateURL = stagingDirectory.appendingPathComponent(entry, isDirectory: true)
+        var entryStat = stat()
+        guard Darwin.lstat(candidateURL.path, &entryStat) == 0,
+          (entryStat.st_mode & S_IFMT) == S_IFDIR,
+          entryStat.st_dev == rootStat.st_dev,
+          entryStat.st_uid == rootStat.st_uid,
+          directoryTreeStaysOnDevice(
+            at: candidateURL.path,
+            expectedDevice: rootStat.st_dev,
+            expectedOwner: rootStat.st_uid
+          )
+        else {
+          continue
+        }
+        if (try? FileManager.default.removeItem(at: candidateURL)) != nil {
+          pruned.append(candidateURL)
+        }
+      }
+      return pruned
+    }
+
+    private static func directoryTreeStaysOnDevice(
+      at path: String,
+      expectedDevice: dev_t,
+      expectedOwner: uid_t
+    ) -> Bool {
+      let fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard fd >= 0 else { return false }
+      var dirStat = stat()
+      guard fstat(fd, &dirStat) == 0,
+        (dirStat.st_mode & S_IFMT) == S_IFDIR,
+        dirStat.st_dev == expectedDevice,
+        dirStat.st_uid == expectedOwner
+      else {
+        Darwin.close(fd)
+        return false
+      }
+      guard let dir = fdopendir(fd) else {
+        Darwin.close(fd)
+        return false
+      }
+      defer { closedir(dir) }
+      while let ent = readdir(dir) {
+        let name = withUnsafePointer(to: ent.pointee.d_name) {
+          $0.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) {
+            String(cString: $0)
+          }
+        }
+        if name == "." || name == ".." { continue }
+        var childStat = stat()
+        guard fstatat(dirfd(dir), name, &childStat, AT_SYMLINK_NOFOLLOW) == 0,
+          childStat.st_dev == expectedDevice,
+          childStat.st_uid == expectedOwner
+        else {
+          return false
+        }
+        if (childStat.st_mode & S_IFMT) == S_IFDIR {
+          let childPath = (path as NSString).appendingPathComponent(name)
+          if !directoryTreeStaysOnDevice(
+            at: childPath,
+            expectedDevice: expectedDevice,
+            expectedOwner: expectedOwner
+          ) {
+            return false
+          }
+        }
+      }
+      return true
     }
 
     private func stageRepairManifest(

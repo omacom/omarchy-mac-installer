@@ -436,8 +436,14 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     // The payload is pinned by the verified catalog and does not depend on the
     // plan, so it downloads while the engine checks the Mac and the owner picks
-    // a size. The session cancels it if this preparation fails.
+    // a size. The session cancels it if this preparation fails. During slider
+    // replanning, `beginPayloadPrefetch` reuses an unchanged download and
+    // cancels any superseded revision before pruning older release directories.
     beginPayloadPrefetch(release.assets.payload)
+    _ = InstallerAssetPreparer.pruneSupersededReleaseDirectories(
+      in: workspace.staging,
+      keeping: release.assets.installer.evidenceRevision
+    )
 
     progress(
       AssetProgressUpdate(stage: .inspectingEngine, rows: collector.rows())
@@ -859,7 +865,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       guard currentHost.identity.deviceIdentifier == host.identity.deviceIdentifier else {
         throw InstallerAppError.hostChanged
       }
-      handoffDirectory = try installerWorkspace().handoff
+      let workspace = try installerWorkspace()
+      _ = InstallerAssetPreparer.pruneSupersededReleaseDirectories(
+        in: workspace.staging,
+        keeping: prepared.review.assets.installer.evidenceRevision
+      )
+      handoffDirectory = workspace.handoff
     } catch {
       throw InstallerPreSubmissionFailure(error)
     }
