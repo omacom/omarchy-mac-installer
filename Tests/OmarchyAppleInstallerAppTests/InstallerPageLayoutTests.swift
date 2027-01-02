@@ -416,7 +416,8 @@
             Panel {
               VStack(alignment: .leading, spacing: Space.s) {
                 TimelineView(.periodic(from: startDate, by: 1)) { context in
-                  ProgressTrack(fraction: nil, reduceMotionOverride: false)
+                  // Exercise the same track as InstallPanel, including when Reduce Motion is on.
+                  ProgressTrack(fraction: nil)
                     .onGeometryChange(for: CGRect.self) {
                       $0.frame(in: .named("harness"))
                     } action: {

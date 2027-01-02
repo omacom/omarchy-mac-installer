@@ -242,14 +242,8 @@ struct DiskBar: View {
 }
 
 struct ProgressTrack: View {
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let fraction: Double?
   var controlSize: ControlSize = .regular
-  var reduceMotionOverride: Bool? = nil
-
-  private var effectiveReduceMotion: Bool {
-    reduceMotionOverride ?? reduceMotion
-  }
 
   static let indeterminateHalfCycleDuration: TimeInterval = 1.15
 
@@ -312,19 +306,7 @@ struct ProgressTrack: View {
           Capsule()
             .fill(OmarchyTheme.accent)
             .frame(width: clamped > 0 ? min(width, max(barHeight, width * clamped)) : 0)
-            .animation(effectiveReduceMotion ? nil : .easeOut(duration: 0.22), value: clamped)
-        }
-      } else if effectiveReduceMotion {
-        GeometryReader { geometry in
-          let rect = Self.indeterminatePillRect(
-            in: geometry.size,
-            barHeight: barHeight,
-            normalizedOffset: 0.5
-          )
-          Capsule()
-            .fill(OmarchyTheme.accent)
-            .frame(width: rect.width)
-            .offset(x: rect.minX)
+            .animation(.easeOut(duration: 0.22), value: clamped)
         }
       } else {
         TimelineView(.animation) { context in
