@@ -18,6 +18,12 @@
     case bareStub(
       RemovalBareStub, macOS: RemovalPartition, target: UInt64,
       trappedCeiling: UInt64? = nil)
+    /// An installation alongside (or after) an in-progress 27.2 firmware upgrade.
+    /// Must be proven by upgrade records, Stage 1 bindings, and/or shared Linux
+    /// target evidence before removal.
+    case upgradeInstallation(
+      RemovalUpgradeInstallation, macOS: RemovalPartition, target: UInt64,
+      trappedCeiling: UInt64? = nil)
 
     static let minimumFreeSpace: UInt64 = 1 << 30
     /// Minimum Step 1 GPT notch delta (2x macOS APFS's empirical 16 MiB
@@ -115,6 +121,7 @@
 
     static func recognize(
       _ snapshot: RemovalSnapshot,
+      upgradeJournal: FirmwareUpgradeJournal? = nil,
       allowsVerifiedTightNotchGap: (RemovalPartition, UInt64) -> Bool = { _, _ in false }
     ) throws -> RemovalLayout {
       let parts = snapshot.partitions.sorted { $0.offset < $1.offset }
@@ -185,7 +192,7 @@
       func refuse(_ finding: String) -> RemovalFailure {
         RemovalFailure(message: RemovalText.refusal(finding, stranded: stranded, snapshot))
       }
-      let kinds = middle.map { classify($0, snapshot) }
+      let kinds = middle.map { classify($0, snapshot, upgradeJournal: upgradeJournal) }
       let others = zip(middle, kinds).filter { $0.1 == .otherSystem }.map(\.0)
       if !others.isEmpty { throw refuse(RemovalText.otherSystem(others, snapshot)) }
       let odd = zip(middle, kinds).filter { $0.1 == .stubWithUnknownVolumes }.map(\.0)
@@ -204,39 +211,75 @@
       let bareStubs = zip(middle, kinds).filter { $0.1 == .bareStub }.map(\.0)
       if !bareStubs.isEmpty { throw refuse(RemovalText.foreign(bareStubs, snapshot)) }
       let stubs = zip(middle, kinds).filter { $0.1 == .stub }.map(\.0)
-      if stubs.count > 1 { throw refuse(RemovalText.several(stubs, snapshot)) }
-      if stubs.isEmpty { throw refuse(RemovalText.partial(middle, snapshot)) }
-      guard middle.count >= 2, middle.count <= 4, kinds[0] == .stub, kinds[1] == .esp,
-        kinds.dropFirst(2).allSatisfy({ $0 == .linux }),
+      let journaledUpgradeStubs = zip(middle, kinds).filter { $0.1 == .journaledUpgradeStub }.map(
+        \.0)
+      if journaledUpgradeStubs.isEmpty, stubs.count == 1, middle.count >= 2, middle.count <= 4,
+        kinds[0] == .stub,
+        kinds[1] == .esp, kinds.dropFirst(2).allSatisfy({ $0 == .linux }),
         middle[1].size <= maximumESP,
         zip(middle, middle.dropFirst()).allSatisfy({ $1.offset - $0.end < memberGap })
-      else { throw refuse(RemovalText.shape(middle, snapshot)) }
-      let stub = middle[0]
-      let container = snapshot.containers.first { $0.storeUUID == stub.uuid }!
-      let system = container.volumes.first { $0.roles == ["System"] }!
-      let trappedCeiling = snapshot.macOSContainerCeiling.flatMap { $0 < macOS.size ? $0 : nil }
-      return .installation(
-        RemovalInstallation(
-          name: system.name, stub: stub, system: system, esp: middle[1],
-          linux: Array(middle.dropFirst(2))),
-        macOS: macOS, target: target, trappedCeiling: trappedCeiling)
+      {
+        let stub = middle[0]
+        let container = snapshot.containers.first { $0.storeUUID == stub.uuid }!
+        let system = container.volumes.first { $0.roles == ["System"] }!
+        let trappedCeiling = snapshot.macOSContainerCeiling.flatMap { $0 < macOS.size ? $0 : nil }
+        return .installation(
+          RemovalInstallation(
+            name: system.name, stub: stub, system: system, esp: middle[1],
+            linux: Array(middle.dropFirst(2))),
+          macOS: macOS, target: target, trappedCeiling: trappedCeiling)
+      }
+      if let upgrade = recognizeUpgrade(
+        middle: middle, kinds: kinds, snapshot: snapshot, upgradeJournal: upgradeJournal)
+      {
+        let trappedCeiling = snapshot.macOSContainerCeiling.flatMap { $0 < macOS.size ? $0 : nil }
+        return .upgradeInstallation(
+          upgrade, macOS: macOS, target: target, trappedCeiling: trappedCeiling)
+      }
+      if !journaledUpgradeStubs.isEmpty {
+        throw refuse(RemovalText.foreign(journaledUpgradeStubs, snapshot))
+      }
+      if stubs.count > 1 { throw refuse(RemovalText.several(stubs, snapshot)) }
+      if stubs.isEmpty { throw refuse(RemovalText.partial(middle, snapshot)) }
+      throw refuse(RemovalText.shape(middle, snapshot))
     }
 
     enum Kind: Equatable {
-      case stub, bareStub, stubWithUnknownVolumes, esp, linux, otherSystem, foreign
+      case stub, bareStub, journaledUpgradeStub, stubWithUnknownVolumes, esp, linux, otherSystem,
+        foreign
     }
 
-    static func classify(_ part: RemovalPartition, _ snapshot: RemovalSnapshot) -> Kind {
+    static func classify(
+      _ part: RemovalPartition,
+      _ snapshot: RemovalSnapshot,
+      upgradeJournal: FirmwareUpgradeJournal? = nil
+    ) -> Kind {
       switch part.type {
       case "EFI": return .esp
       case "Linux Filesystem": return .linux
       case "Apple_APFS":
         let containers = snapshot.containers.filter { $0.storeUUID == part.uuid }
         guard containers.count == 1 else { return .foreign }
-        let volumes = containers[0].volumes
+        let container = containers[0]
+        let volumes = container.volumes
         let systems = volumes.filter { $0.roles == ["System"] }
         let data = volumes.filter { $0.roles == ["Data"] }
+        // Exact UUID match against the app's own root-owned firmware-upgrade-272.json
+        // journal recognizes bare OR partly built "Omarchy 27.2" containers without
+        // relaxing un-journaled bare/foreign APFS checks.
+        let matchesUpgradeJournal: Bool = {
+          guard let journal = upgradeJournal,
+            journal.schema == 1,
+            journal.macOSStoreUUID == snapshot.macOSStoreUUID,
+            journal.macOSContainerUUID == snapshot.macOSContainerUUID,
+            journal.stubPartUUID == part.uuid,
+            journal.stubContainerUUID == container.uuid,
+            upgradeStubSize.contains(part.size)
+          else { return false }
+          return true
+        }()
         if systems.isEmpty, data.isEmpty {
+          if matchesUpgradeJournal { return .journaledUpgradeStub }
           guard stubSizes.contains(where: { $0.contains(part.size) }),
             volumes.count == 1,
             volumes[0].roles.isEmpty,
@@ -244,6 +287,18 @@
             volumes[0].name == "Omarchy"
           else { return .foreign }
           return .bareStub
+        }
+        // Partly built upgrade stub (e.g. AppleStubBuilder interrupted after creating
+        // Data/System before all 4 roles finished): recognized ONLY by exact journal UUIDs.
+        if matchesUpgradeJournal {
+          let preboot = volumes.filter { $0.roles == ["Preboot"] }
+          let recovery = volumes.filter { $0.roles == ["Recovery"] }
+          let isCompleteFourRoleStub =
+            systems.count == 1 && data.count == 1 && preboot.count == 1 && recovery.count == 1
+            && volumes.count == 4 && systems[0].group != nil && systems[0].group == data[0].group
+          if !isCompleteFourRoleStub {
+            return .journaledUpgradeStub
+          }
         }
         guard !systems.isEmpty, !data.isEmpty else { return .foreign }
         guard stubSizes.contains(where: { $0.contains(part.size) }), systems.count == 1,

@@ -1,0 +1,857 @@
+#!/usr/bin/env bash
+# Prepare an eligible Apple Silicon Mac for the macOS 27.2 firmware upgrade.
+# Dry run by default; pass --commit to write, or undo --commit to remove.
+# Writes only ESP1/omarchy/upgrade-272/aura-boot.macho and upgrade-272-ready.json.
+set -euo pipefail
+
+CMD="prepare"
+COMMIT=0
+ESP1_MOUNT="${OMARCHY_272_ESP1_MOUNT:-/boot/efi}"
+UKI_NAME="${OMARCHY_272_UKI_NAME:-omarchy_linux-aurora.efi}"
+MODULES_ROOT="${OMARCHY_272_MODULES_ROOT:-/lib/modules}"
+ASAHI_BOOT_DIR="${OMARCHY_272_ASAHI_BOOT_DIR:-/usr/lib/asahi-boot}"
+STAGE1_SRC="${OMARCHY_272_STAGE1_SRC:-/usr/share/aura/stage1/aura-boot.macho}"
+HID_CONF="${OMARCHY_272_HID_CONF:-/etc/mkinitcpio.conf.d/92-omarchy-mac-hid.conf}"
+DT_ROOT="${OMARCHY_272_DT_ROOT:-/proc/device-tree}"
+SEP_READONLY_BIN="${OMARCHY_272_SEP_READONLY:-/usr/lib/omarchy-mac/sep-readonly}"
+BOOT_CHECK_BIN="${OMARCHY_272_BOOT_CHECK_BIN:-/usr/bin/omarchy-apple-silicon-boot-check}"
+KVER="${OMARCHY_272_KVER:-$(uname -r)}"
+
+MIN_SYSFW_VER="27.2"
+MIN_SYSFW_IBOOT="20457.41.3"
+MIN_KERNEL_VER="7.3.0-24"
+MIN_KERNEL_PKG="7.3.0.aurora24-1"
+MIN_AURA_PKG="1.0.0b21.3-1"
+MIN_UBOOT_PKG="2026.07.aurora13-1"
+MIN_UBOOT_AURORA="13"
+MIN_MAC_BOOT_PKG="20261231-1"
+CTXR_MAX_BYTES=$((16 * 1024 * 1024))
+MIN_FREE_MARGIN_BYTES=$((16 * 1024 * 1024))
+MAX_ESP1_PCT=85
+
+usage() {
+  cat <<EOF
+Usage: sudo bash $0 [prepare|undo] [--esp1 <path>] [--commit]
+
+  prepare (default)  Check installed released packages and live ESP1 boot files for 27.2,
+                     then write ONLY omarchy/upgrade-272/aura-boot.macho and
+                     omarchy/upgrade-272-ready.json on ESP1.
+  undo               Remove omarchy/upgrade-272-ready.json and aura-boot.macho added by prepare.
+  --commit           Apply changes (default is dry run: read-only).
+EOF
+}
+
+if [ $# -gt 0 ]; then
+  case "$1" in
+    prepare|undo) CMD="$1"; shift ;;
+    -h|--help) usage; exit 0 ;;
+  esac
+fi
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --commit) COMMIT=1 ;;
+    --esp1) shift; [ $# -gt 0 ] || { echo "prepare-firmware-upgrade: FAIL: --esp1 needs a path" >&2; exit 2; }; ESP1_MOUNT="$1" ;;
+    --stage1) shift; [ $# -gt 0 ] || { echo "prepare-firmware-upgrade: FAIL: --stage1 needs a path" >&2; exit 2; }; STAGE1_SRC="$1" ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "prepare-firmware-upgrade: FAIL: unknown argument '$1'" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+fail() { echo "prepare-firmware-upgrade: FAIL: $*" >&2; exit 1; }
+need_update() { fail "$* Run 'omarchy update', restart once, and re-run this script."; }
+
+require_root() {
+  if [ "${OMARCHY_272_ALLOW_NONROOT:-0}" != "1" ] && [ "$(id -u)" -ne 0 ]; then
+    fail "run as root with sudo"
+  fi
+}
+
+sha256_file() { sha256sum "$1" | awk '{print $1}'; }
+
+atomic_commit_file() {
+  local tmp="$1" dst="$2"
+  sync "$tmp" 2>/dev/null || sync
+  mv -f "$tmp" "$dst"
+  sync "$(dirname "$dst")" 2>/dev/null || sync
+}
+
+dotted_version_at_least() {
+  local -a left right
+  local i count a b
+  [[ "$1" =~ ^[0-9]{1,9}(\.[0-9]{1,9})*$ && "$2" =~ ^[0-9]{1,9}(\.[0-9]{1,9})*$ ]] || return 1
+  IFS=. read -ra left <<<"$1"
+  IFS=. read -ra right <<<"$2"
+  count=${#left[@]}
+  [ "${#right[@]}" -gt "$count" ] && count=${#right[@]}
+  for ((i = 0; i < count; i++)); do
+    a=$((10#${left[i]:-0}))
+    b=$((10#${right[i]:-0}))
+    if [ "$a" -gt "$b" ]; then return 0; fi
+    if [ "$a" -lt "$b" ]; then return 1; fi
+  done
+  return 0
+}
+
+pkg_version_at_least() {
+  local got="$1" want="$2"
+  [ -n "$got" ] || return 1
+  if command -v vercmp >/dev/null 2>&1; then
+    [ "$(vercmp "$got" "$want")" -ge 0 ]
+    return $?
+  fi
+  [ "$(printf '%s\n%s\n' "$want" "$got" | sort -V | head -n 1)" = "$want" ]
+}
+
+kernel_release_number() {
+  if [[ "$1" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)(-|$) ]]; then
+    printf '%d' $((((10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]}) * 1000 + 10#${BASH_REMATCH[3]}) * 100000 + 10#${BASH_REMATCH[4]}))
+    return 0
+  fi
+  return 1
+}
+
+pkg_ver() {
+  local pkg="$1" override_var="$2"
+  if [ -n "${!override_var:-}" ]; then
+    printf '%s' "${!override_var}"
+    return 0
+  fi
+  if command -v pacman >/dev/null 2>&1; then
+    pacman -Q "$pkg" 2>/dev/null | awk '{print $2}' || true
+  fi
+}
+
+detect_mac_identity() {
+  [ -r "$DT_ROOT/compatible" ] || fail "cannot read $DT_ROOT/compatible"
+  local compat_lines
+  compat_lines="$(tr '\0' '\n' <"$DT_ROOT/compatible")"
+  BOARD_COMPAT="$(printf '%s\n' "$compat_lines" | head -n 1 | tr '[:upper:]' '[:lower:]')"
+  SOC_COMPAT="$(printf '%s\n' "$compat_lines" | tr '[:upper:]' '[:lower:]' | grep -E '^apple,t[0-9a-f]{4}$' | head -n 1 || true)"
+  [ -n "$BOARD_COMPAT" ] && [ -n "$SOC_COMPAT" ] || fail "could not parse board/SoC from $DT_ROOT/compatible"
+  BOARD_SHORT="${BOARD_COMPAT#apple,}"
+  SOC_SHORT="${SOC_COMPAT#apple,}"
+
+  case "$SOC_SHORT" in
+    t6034)
+      fail "T6034 (14-core M3 Max) needs its own startup files, not handled here yet."
+      ;;
+    t6032)
+      fail "M3 Ultra (t6032) is not supported on 27.2 yet (released kernel 7.3.0-24 has no GPU/display support for t6032)."
+      ;;
+    t8103|t6000|t6001|t6002)
+      fail "M1 ($SOC_SHORT) stays on 13.5 and is not eligible for 27.2."
+      ;;
+    t8112|t6020|t6021|t6022)
+      fail "M2 ($SOC_SHORT) stays on 13.5 and is not eligible for 27.2."
+      ;;
+    t8140)
+      fail "MacBook Neo ($SOC_SHORT) is not eligible for this 27.2 upgrade flow."
+      ;;
+    t8142|t6050|t8152)
+      fail "M5/M6 ($SOC_SHORT) already ships on 27.2; no firmware upgrade needed."
+      ;;
+    t8122|t6030|t6031|t8132|t6040|t6041) ;;
+    *)
+      fail "unsupported or unknown chip '$SOC_SHORT'."
+      ;;
+  esac
+
+  # Enabled models: J613, J604, J616c, J514s, J504.
+  # Refuse every other M3/M4 model by name with a plain reason.
+  KBD_NOTE=""
+  case "$SOC_SHORT:$BOARD_SHORT" in
+    t8122:j613|t8132:j604|t6041:j616c) ;;
+    t6030:j514s|t8122:j504)
+      KBD_NOTE="untested on 27.2: keep a wired USB-C keyboard handy on first boot"
+      ;;
+    t6040:j773s)
+      fail "Mac mini M4 Pro (j773s) is refused: aura 1.0.0b21.3-1 has no display output on 27.2 (needs aura#1083)."
+      ;;
+    t6040:j614s)
+      fail "14-inch M4 Pro (j614s) is refused: aura 1.0.0b21.3-1 breaks the built-in camera on 27.2 (needs aura#967) and omarchy-mac 0.2.14-8 drops default deep sleep."
+      ;;
+    t6040:j616s)
+      fail "16-inch M4 Pro (j616s) is refused: omarchy-mac 0.2.14-8 drops default deep sleep on 27.2 (wait for #473)."
+      ;;
+    t8132:j713)
+      fail "13-inch M4 Air (j713) is refused: omarchy-mac 0.2.14-8 drops default deep sleep on 27.2."
+      ;;
+    t8132:j715)
+      fail "15-inch M4 Air (j715) is refused: omarchy-mac 0.2.14-8 drops default deep sleep on 27.2 and has no 27.2 runs yet."
+      ;;
+    t6031:j516c)
+      fail "16-inch M3 Max 16-core (j516c) is refused: aura 1.0.0b21.3-1 lacks aura#819 (apcie,t6031), so deep sleep is vetoed on 27.2."
+      ;;
+    t6031:j514c)
+      fail "14-inch M3 Max 16-core (j514c) is refused: lacks aura#819 and kernel 24 sleep wiring, and has no 27.2 runs yet."
+      ;;
+    t8122:j615)
+      fail "15-inch M3 Air (j615) is not enabled yet."
+      ;;
+    t6030:j516s)
+      fail "16-inch M3 Pro (j516s) is not enabled yet."
+      ;;
+    t6041:j614c)
+      fail "14-inch M4 Max (j614c) is not enabled yet."
+      ;;
+    t8122:j433|t8122:j434)
+      fail "M3 iMac ($BOARD_SHORT) is refused: aura 1.0.0b21.3-1 lacks the iMac PCIe lane-cfg=2 fix and has no 27.2 runs (desktop, no deep-sleep gain)."
+      ;;
+    t8132:j623|t8132:j624)
+      fail "M4 iMac ($BOARD_SHORT) is refused: aura 1.0.0b21.3-1 lacks the iMac PCIe lane-cfg=2 fix and has no 27.2 runs (desktop, no deep-sleep gain)."
+      ;;
+    t8132:j773g)
+      fail "M4 Mac mini (j773g) is refused: desktop Mac with no Omarchy 27.2 runs and no deep-sleep gain."
+      ;;
+    t6041:j575c)
+      fail "M4 Max Mac Studio (j575c) is refused: desktop Mac with no Omarchy 27.2 runs and no deep-sleep gain."
+      ;;
+    *)
+      fail "board '$BOARD_SHORT' ($SOC_SHORT) is not enabled yet."
+      ;;
+  esac
+
+  IS_EXECUTE_WINDOW=0
+  STAGE2_REL="m1n1/boot.bin"
+  case "$SOC_SHORT" in
+    t8132|t6040|t6041)
+      IS_EXECUTE_WINDOW=1
+      STAGE2_REL="m1n1/boot-ctxr.bin"
+      ;;
+  esac
+
+  read_boot_esp_partuuid
+  OS_FW=""
+  local prop raw
+  for prop in aurora,os-fw-version asahi,os-fw-version; do
+    if [ -r "$DT_ROOT/chosen/$prop" ]; then
+      raw="$(tr -d '\0\r\n' <"$DT_ROOT/chosen/$prop" 2>/dev/null || true)"
+      if [ -n "$raw" ] && [ "${raw,,}" != "unknown" ]; then
+        OS_FW="$raw"
+        break
+      fi
+    fi
+  done
+  if [[ ! "$OS_FW" =~ ^[0-9]{1,9}(\.[0-9]{1,9})*$ ]]; then
+    fail "cannot read a valid startup firmware version (os-fw-version='${OS_FW:-missing}'); refusing to proceed."
+  fi
+  if dotted_version_at_least "$OS_FW" "$MIN_SYSFW_VER"; then
+    fail "this Mac is already on startup firmware $OS_FW; nothing to upgrade."
+  fi
+}
+
+read_boot_esp_partuuid() {
+  BOOT_ESP_PARTUUID="$(tr -d '\0\r\n' <"$DT_ROOT/chosen/asahi,efi-system-partition" 2>/dev/null || true)"
+  [ -n "$BOOT_ESP_PARTUUID" ] || fail "cannot read $DT_ROOT/chosen/asahi,efi-system-partition"
+}
+
+detect_esp1_and_require_booted() {
+  [ -d "$ESP1_MOUNT" ] || fail "ESP1 mount missing: $ESP1_MOUNT"
+  if [ -n "${OMARCHY_272_ESP1_PARTUUID:-}" ]; then
+    ESP1_PARTUUID="$OMARCHY_272_ESP1_PARTUUID"
+    ESP1_DEV="${OMARCHY_272_ESP1_DEV:-/dev/mock-esp1}"
+  else
+    ESP1_DEV="$(findmnt -no SOURCE "$ESP1_MOUNT" 2>/dev/null || true)"
+    [ -n "$ESP1_DEV" ] || fail "$ESP1_MOUNT is not mounted"
+    ESP1_PARTUUID="$(blkid -s PARTUUID -o value "$ESP1_DEV" 2>/dev/null || true)"
+    if [ -z "$ESP1_PARTUUID" ] && command -v lsblk >/dev/null 2>&1; then
+      ESP1_PARTUUID="$(lsblk -no PARTUUID "$ESP1_DEV" 2>/dev/null | head -n 1 || true)"
+    fi
+    [ -n "$ESP1_PARTUUID" ] || fail "cannot read PARTUUID for $ESP1_DEV"
+  fi
+  if [ "${ESP1_PARTUUID,,}" != "${BOOT_ESP_PARTUUID,,}" ]; then
+    fail "not booted from ESP1 ($ESP1_MOUNT PARTUUID=$ESP1_PARTUUID != booted $BOOT_ESP_PARTUUID)"
+  fi
+}
+
+check_system_firmware_272() {
+  local iboot_raw="" sysfw_raw="" sysfw_ok=0 prop
+  SYSFW_IBOOT_VER=""
+  for prop in aurora,iboot1-version asahi,iboot1-version; do
+    if [ -r "$DT_ROOT/chosen/$prop" ]; then
+      iboot_raw="$(tr -d '\0' <"$DT_ROOT/chosen/$prop" 2>/dev/null || true)"
+      [ -n "$iboot_raw" ] && break
+    fi
+  done
+  for prop in aurora,system-fw-version asahi,system-fw-version; do
+    if [ -r "$DT_ROOT/chosen/$prop" ]; then
+      sysfw_raw="$(tr -d '\0' <"$DT_ROOT/chosen/$prop" 2>/dev/null || true)"
+      [ -n "$sysfw_raw" ] && break
+    fi
+  done
+  if [[ "$iboot_raw" =~ ^(iBoot|mBoot)-([0-9]{1,9}(\.[0-9]{1,9})*)$ ]]; then
+    local iboot_prefix="${BASH_REMATCH[1]}" iboot_ver="${BASH_REMATCH[2]}"
+    SYSFW_IBOOT_VER="$iboot_ver"
+    if dotted_version_at_least "$iboot_ver" "$MIN_SYSFW_IBOOT"; then
+      sysfw_ok=1
+    elif [ "$iboot_prefix" = "mBoot" ]; then
+      fail "macOS system firmware '$iboot_raw' is older than $MIN_SYSFW_VER (need >= mBoot-$MIN_SYSFW_IBOOT). Update macOS first."
+    fi
+  fi
+  if [[ "$sysfw_raw" =~ ^[0-9]{1,9}(\.[0-9]{1,9})*$ ]]; then
+    dotted_version_at_least "$sysfw_raw" "$MIN_SYSFW_VER" \
+      || fail "macOS system firmware '$sysfw_raw' is older than $MIN_SYSFW_VER. Update macOS first."
+    sysfw_ok=1
+  fi
+  [ "$sysfw_ok" -eq 1 ] || fail "cannot confirm macOS system firmware >= $MIN_SYSFW_VER (system-fw='${sysfw_raw:-missing}', iboot1='${iboot_raw:-missing}'). Update macOS first."
+  SYSFW_SUMMARY="${sysfw_raw:-unknown} (iboot1=${iboot_raw:-missing})"
+}
+
+check_released_packages() {
+  # 1. linux-aurora >= 7.3.0.aurora24-1 and running kernel matches installed kernel.
+  KERNEL_PKG_VER="$(pkg_ver linux-aurora OMARCHY_272_KERNEL_PKG_VER)"
+  [ -n "$KERNEL_PKG_VER" ] || need_update "linux-aurora is not installed."
+  pkg_version_at_least "$KERNEL_PKG_VER" "$MIN_KERNEL_PKG" \
+    || need_update "linux-aurora is $KERNEL_PKG_VER (need >= $MIN_KERNEL_PKG)."
+
+  if [[ "$KVER" =~ ^[0-9.]+-0*1- ]]; then
+    need_update "running kernel '$KVER' is a release-1 Aurora build (need Omarchy linux-aurora >= $MIN_KERNEL_VER)."
+  fi
+  local knum min_knum
+  knum="$(kernel_release_number "$KVER")" || need_update "cannot parse running kernel '$KVER'."
+  min_knum="$(kernel_release_number "$MIN_KERNEL_VER")" || fail "invalid MIN_KERNEL_VER"
+  [ "$knum" -ge "$min_knum" ] || need_update "running kernel is $KVER (need >= $MIN_KERNEL_VER)."
+  [ -r "$MODULES_ROOT/$KVER/pkgbase" ] || need_update "running kernel $KVER is missing $MODULES_ROOT/$KVER/pkgbase (did you reboot after updating?)."
+  local pkgbase
+  pkgbase="$(tr -d '\r\n' <"$MODULES_ROOT/$KVER/pkgbase" 2>/dev/null || true)"
+  [ "$pkgbase" = "linux-aurora" ] || need_update "running kernel $KVER pkgbase is '$pkgbase' (expected linux-aurora)."
+  KERNEL_VMLINUZ="$MODULES_ROOT/$KVER/vmlinuz"
+  [ -f "$KERNEL_VMLINUZ" ] && [ ! -L "$KERNEL_VMLINUZ" ] && [ -s "$KERNEL_VMLINUZ" ] \
+    || need_update "missing installed kernel image $KERNEL_VMLINUZ."
+
+  # 2. aura >= 1.0.0b21.3-1 (Stage 1 Mach-O + Stage 2 m1n1.bin).
+  AURA_PKG_VER="$(pkg_ver aura OMARCHY_272_AURA_PKG_VER)"
+  [ -n "$AURA_PKG_VER" ] || need_update "aura is not installed."
+  pkg_version_at_least "$AURA_PKG_VER" "$MIN_AURA_PKG" \
+    || need_update "aura is $AURA_PKG_VER (need >= $MIN_AURA_PKG)."
+  M1N1_BIN="$ASAHI_BOOT_DIR/m1n1.bin"
+  [ -f "$M1N1_BIN" ] && [ ! -L "$M1N1_BIN" ] && [ -s "$M1N1_BIN" ] \
+    || need_update "missing installed Aura Stage 2 ($M1N1_BIN)."
+  grep -aFq '##aura_ver##' "$M1N1_BIN" 2>/dev/null \
+    || need_update "$M1N1_BIN does not look like an Aura Stage 2 binary."
+  if [ "$IS_EXECUTE_WINDOW" -eq 1 ]; then
+    grep -aFq 'aurora,ctxr-exec-window' "$M1N1_BIN" 2>/dev/null \
+      || need_update "$M1N1_BIN lacks aurora,ctxr-exec-window."
+  fi
+  [ -f "$STAGE1_SRC" ] && [ ! -L "$STAGE1_SRC" ] && [ -s "$STAGE1_SRC" ] \
+    || need_update "missing installed Aura Stage 1 ($STAGE1_SRC)."
+
+  # 3. uboot-aurora >= 2026.07.aurora13-1.
+  UBOOT_VER="$(pkg_ver uboot-aurora OMARCHY_272_UBOOT_PKG_VER)"
+  [ -n "$UBOOT_VER" ] || need_update "uboot-aurora is not installed."
+  local uboot_ok=0 u_ym u_rev
+  if [[ "$UBOOT_VER" =~ ^([0-9]+)\.([0-9]+)[.-]aurora([0-9]+) ]]; then
+    u_ym="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+    u_rev=$((10#${BASH_REMATCH[3]}))
+    if dotted_version_at_least "$u_ym" "2026.08"; then
+      uboot_ok=1
+    elif [ "$u_ym" = "2026.07" ] && [ "$u_rev" -ge "$MIN_UBOOT_AURORA" ]; then
+      uboot_ok=1
+    fi
+  elif [[ "$UBOOT_VER" =~ aurora([0-9]+) ]] && [ "$((10#${BASH_REMATCH[1]}))" -ge "$MIN_UBOOT_AURORA" ]; then
+    uboot_ok=1
+  fi
+  [ "$uboot_ok" -eq 1 ] || need_update "uboot-aurora is $UBOOT_VER (need >= $MIN_UBOOT_PKG)."
+  UBOOT_BIN="$ASAHI_BOOT_DIR/u-boot-nodtb.bin"
+  [ -f "$UBOOT_BIN" ] && [ ! -L "$UBOOT_BIN" ] && [ -s "$UBOOT_BIN" ] \
+    || need_update "missing installed U-Boot ($UBOOT_BIN)."
+  if [ "$IS_EXECUTE_WINDOW" -eq 1 ]; then
+    grep -aFq 'aurora,ctxr-exec-window' "$UBOOT_BIN" 2>/dev/null \
+      || need_update "$UBOOT_BIN lacks aurora,ctxr-exec-window."
+  fi
+
+  # 4. omarchy-mac-boot >= 20261231-1 (dwc3-apple HID hook, single-DTB selector, boot-ctxr hook).
+  MAC_BOOT_PKG_VER="$(pkg_ver omarchy-mac-boot OMARCHY_272_MAC_BOOT_PKG_VER)"
+  [ -n "$MAC_BOOT_PKG_VER" ] || need_update "omarchy-mac-boot is not installed."
+  pkg_version_at_least "$MAC_BOOT_PKG_VER" "$MIN_MAC_BOOT_PKG" \
+    || need_update "omarchy-mac-boot is $MAC_BOOT_PKG_VER (need >= $MIN_MAC_BOOT_PKG)."
+  [ -r "$HID_CONF" ] && grep -Fq 'dwc3-apple' "$HID_CONF" 2>/dev/null \
+    || need_update "$HID_CONF does not list dwc3-apple."
+}
+
+run_boot_chain_check() {
+  [ -x "$BOOT_CHECK_BIN" ] || need_update "required boot checker is missing or not executable ($BOOT_CHECK_BIN)."
+  "$BOOT_CHECK_BIN" --boot-chain >/dev/null 2>&1 \
+    || need_update "installed boot files failed $(basename "$BOOT_CHECK_BIN") --boot-chain."
+}
+
+verify_live_stage2_from_packages() {
+  STAGE2_PATH="$ESP1_MOUNT/$STAGE2_REL"
+  [ -f "$STAGE2_PATH" ] && [ ! -L "$STAGE2_PATH" ] && [ -s "$STAGE2_PATH" ] \
+    || need_update "missing Stage 2 on ESP1 ($STAGE2_PATH)."
+
+  local dtb_dir="$MODULES_ROOT/$KVER/dtbs"
+  [ -d "$dtb_dir" ] || need_update "missing kernel DTB directory ($dtb_dir)."
+
+  python3 -I - "$STAGE2_PATH" "$M1N1_BIN" "$UBOOT_BIN" "$dtb_dir" "$BOARD_COMPAT" "$SOC_COMPAT" "$IS_EXECUTE_WINDOW" "$CTXR_MAX_BYTES" <<'PY' \
+    || need_update "ESP1 $STAGE2_REL does not match installed aura/kernel/uboot packages or failed M4/T8132 checks."
+import glob, hashlib, os, struct, sys, zlib
+
+stage2_p, m1n1_p, uboot_p, dtb_dir, want_board_s, want_soc_s, exec_win_s, max_bytes_s = sys.argv[1:9]
+want_board = want_board_s.encode("ascii")
+want_soc = want_soc_s.encode("ascii")
+exec_win = int(exec_win_s)
+max_bytes = int(max_bytes_s)
+is_t8132 = (want_soc == b"apple,t8132")
+
+boot = open(stage2_p, "rb").read()
+m1n1 = open(m1n1_p, "rb").read()
+uboot = open(uboot_p, "rb").read()
+
+if exec_win:
+    if len(boot) > max_bytes:
+        raise SystemExit(f"{stage2_p} is {len(boot)} B (> 16 MiB CTXR limit)")
+    if b"aurora,ctxr-exec-window" not in boot:
+        raise SystemExit(f"{stage2_p} missing aurora,ctxr-exec-window")
+
+if not boot.startswith(m1n1):
+    raise SystemExit(f"{stage2_p} prefix does not match installed {m1n1_p}")
+
+# Hash all installed DTBs for the running kernel.
+installed_dtbs = {}
+for p in glob.glob(os.path.join(dtb_dir, "*.dtb")):
+    try:
+        raw = open(p, "rb").read()
+    except OSError:
+        continue
+    installed_dtbs[hashlib.sha256(raw).digest()] = p
+
+def parse_fdt_compat(blob):
+    if len(blob) < 40:
+        return []
+    magic, totalsize, off_s, off_str, _, ver, _, _, sz_str, sz_s = struct.unpack_from(">10I", blob, 0)
+    if magic != 0xD00DFEED or totalsize != len(blob) or off_s >= len(blob) or off_str >= len(blob):
+        return []
+    end = min(len(blob), off_s + sz_s) if ver >= 17 else len(blob)
+    send = min(len(blob), off_str + sz_str) if ver >= 17 else len(blob)
+    pos = off_s
+    while pos + 4 <= end:
+        tok = struct.unpack_from(">I", blob, pos)[0]
+        pos += 4
+        if tok == 4:
+            continue
+        if tok != 1:
+            return []
+        nul = blob.find(b"\0", pos, end)
+        if nul < 0:
+            return []
+        pos = (nul + 4) & ~3
+        break
+    while pos + 4 <= end:
+        tok = struct.unpack_from(">I", blob, pos)[0]
+        pos += 4
+        if tok == 4:
+            continue
+        if tok != 3 or pos + 8 > end:
+            break
+        plen, noff = struct.unpack_from(">2I", blob, pos)
+        pos += 8
+        if pos + plen > end:
+            break
+        val = blob[pos:pos + plen]
+        pos = (pos + plen + 3) & ~3
+        npos = off_str + noff
+        nnul = blob.find(b"\0", npos, send)
+        if nnul >= npos and blob[npos:nnul] == b"compatible":
+            return [x for x in val.split(b"\0") if x]
+    return []
+
+pos = len(m1n1)
+dtb_count = 0
+matched_board = 0
+while pos + 40 <= len(boot) and boot[pos:pos + 4] == b"\xd0\x0d\xfe\xed":
+    totalsize = struct.unpack_from(">I", boot, pos + 4)[0]
+    if totalsize < 40 or pos + totalsize > len(boot):
+        raise SystemExit(f"corrupt FDT header at offset {pos}")
+    blob = boot[pos:pos + totalsize]
+    if hashlib.sha256(blob).digest() not in installed_dtbs:
+        raise SystemExit(f"embedded DTB at offset {pos} is not from installed {dtb_dir}")
+    compat = parse_fdt_compat(blob)
+    if compat and compat[0] == want_board and want_soc in compat:
+        matched_board += 1
+    dtb_count += 1
+    pos += totalsize
+
+if dtb_count == 0 or matched_board == 0:
+    raise SystemExit(f"no embedded DTB matches {want_board_s}/{want_soc_s}")
+
+if is_t8132 and (dtb_count != 1 or matched_board != 1):
+    raise SystemExit(f"T8132 boot-ctxr.bin carries {dtb_count} DTBs (must carry ONLY {want_board_s} per #519)")
+
+if boot[pos:pos + 2] != b"\x1f\x8b":
+    raise SystemExit("missing gzipped U-Boot after DTBs")
+
+dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+uboot_out = dec.decompress(boot[pos:]) + dec.flush()
+if hashlib.sha256(uboot_out).digest() != hashlib.sha256(uboot).digest():
+    raise SystemExit(f"embedded U-Boot in {stage2_p} does not match installed {uboot_p}")
+if exec_win and b"aurora,ctxr-exec-window" not in uboot_out:
+    raise SystemExit(f"embedded U-Boot in {stage2_p} lacks aurora,ctxr-exec-window")
+PY
+}
+
+verify_esp1_uki_limine_vendorfw_and_stage1() {
+  BOOTAA64_PATH="$ESP1_MOUNT/EFI/BOOT/BOOTAA64.EFI"
+  UKI_PATH="$ESP1_MOUNT/EFI/Linux/$UKI_NAME"
+  VENDORFW_TAR_PATH="$ESP1_MOUNT/vendorfw/firmware.tar"
+  VENDORFW_CPIO_PATH="$ESP1_MOUNT/vendorfw/firmware.cpio"
+  VENDORFW_MANIFEST_PATH="$ESP1_MOUNT/vendorfw/manifest.txt"
+  VENDORFW_ASM_PATH="$ESP1_MOUNT/vendorfw/u-boot/asmedia/asm2214a-apple.bin"
+  ESP1_LIMINE_PATH="$ESP1_MOUNT/limine.conf"
+
+  for f in "$BOOTAA64_PATH" "$UKI_PATH" "$VENDORFW_TAR_PATH" "$VENDORFW_CPIO_PATH" \
+           "$VENDORFW_MANIFEST_PATH" "$ESP1_LIMINE_PATH" "$STAGE1_SRC"; do
+    [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] || need_update "required file missing or empty: $f."
+  done
+
+  python3 -I - "$STAGE1_SRC" <<'PY' || need_update "invalid Aura Stage 1 Mach-O ($STAGE1_SRC)."
+import sys
+data = open(sys.argv[1], "rb").read()
+if len(data) < 4096 or data[:4] != b"\xcf\xfa\xed\xfe":
+    raise SystemExit("missing 64-bit Mach-O magic")
+if b"AURORA-S1-CFG01\x00" not in data:
+    raise SystemExit("missing AURORA-S1-CFG01 config block")
+PY
+
+  python3 -I - "$UKI_PATH" "$KVER" "$KERNEL_VMLINUZ" <<'PY' || need_update "UKI $UKI_PATH does not match installed kernel $KVER."
+import hashlib, struct, sys
+uki_p, expect_kver, vmlinuz_p = sys.argv[1:4]
+data = open(uki_p, "rb").read()
+if len(data) < 64 or data[:2] != b"MZ":
+    raise SystemExit("not a PE image")
+pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\0\0":
+    raise SystemExit("missing PE header")
+nsec = struct.unpack_from("<H", data, pe_off + 6)[0]
+optsz = struct.unpack_from("<H", data, pe_off + 20)[0]
+sec_off = pe_off + 24 + optsz
+uname_val = None
+linux_bytes = None
+for i in range(nsec):
+    off = sec_off + i * 40
+    if off + 40 > len(data):
+        break
+    name = data[off:off + 8].rstrip(b"\0")
+    vsz, _, rsz, rptr = struct.unpack_from("<IIII", data, off + 8)
+    n = min(vsz, rsz) if vsz > 0 else rsz
+    if rptr + n > len(data):
+        continue
+    if name == b".uname":
+        uname_val = data[rptr:rptr + n].split(b"\0", 1)[0].strip().decode("ascii", "ignore")
+    elif name == b".linux":
+        linux_bytes = data[rptr:rptr + n]
+if uname_val != expect_kver:
+    raise SystemExit(f"PE .uname '{uname_val}' != running kernel '{expect_kver}'")
+if linux_bytes is not None:
+    want = hashlib.sha256(open(vmlinuz_p, "rb").read()).digest()
+    if hashlib.sha256(linux_bytes).digest() != want:
+        raise SystemExit("UKI PE .linux bytes do not match installed vmlinuz")
+PY
+
+  if [ -n "${OMARCHY_272_DWC3_IN_UKI:-}" ]; then
+    [ "$OMARCHY_272_DWC3_IN_UKI" = "1" ] || need_update "dwc3-apple is not in UKI $UKI_PATH."
+  else
+    command -v lsinitcpio >/dev/null 2>&1 || fail "lsinitcpio is required to verify dwc3-apple in $UKI_PATH"
+    lsinitcpio "$UKI_PATH" 2>/dev/null | grep -Eq 'dwc3[-_]apple\.ko' \
+      || need_update "dwc3-apple module is missing from UKI $UKI_PATH."
+  fi
+
+  local live_b2
+  live_b2="$(b2sum "$UKI_PATH" | awk '{print $1}')"
+  grep -qiF "boot():/EFI/Linux/${UKI_NAME}#${live_b2}" "$ESP1_LIMINE_PATH" \
+    || need_update "$ESP1_LIMINE_PATH does not match the BLAKE2b-512 hash of $UKI_NAME."
+}
+
+query_sep_sleep_state() {
+  local table_file="$1" want_fw="$2" cores="$3"
+  local knum
+  knum="$(kernel_release_number "$KVER" 2>/dev/null || echo 0)"
+  local -A vars=()
+  local line
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^([a-zA-Z_][a-zA-Z0-9_]*)=([^[:space:]#;]+)$ ]]; then
+      vars["${BASH_REMATCH[1]}"]="${BASH_REMATCH[2]}"
+    fi
+  done < <(awk '/^sleep_models\(\)/ { exit } { print }' "$table_file")
+
+  local table_rows
+  table_rows="$(awk '
+    /^sleep_models\(\)/ { in_fn = 1; next }
+    in_fn && /cat <<\x27?TABLE\x27?/ { in_tbl = 1; next }
+    in_tbl && /^TABLE$/ { exit }
+    in_tbl { print }
+  ' "$table_file")"
+  [ -n "$table_rows" ] || return 1
+
+  local boards chip row_cores fw sys_fw row_k state _reason
+  while read -r boards chip row_cores fw sys_fw row_k state _reason; do
+    [ -n "${boards:-}" ] || continue
+    case "$boards" in \#*) continue ;; esac
+    if [[ "$row_k" == \$* ]]; then
+      local vn="${row_k#\$}"
+      row_k="${vars[$vn]:-$row_k}"
+    fi
+    local b matched_b=0
+    local -a blist
+    IFS=, read -ra blist <<<"$boards"
+    for b in "${blist[@]}"; do
+      if [ "${b,,}" = "$BOARD_SHORT" ]; then matched_b=1; break; fi
+    done
+    [ "$matched_b" -eq 1 ] || continue
+    [ "$chip" = "-" ] || [ "${chip,,}" = "$SOC_SHORT" ] || continue
+    [ "$row_cores" = "-" ] || [ "$row_cores" = "$cores" ] || continue
+    [ "$fw" = "-" ] || [ "$fw" = "$want_fw" ] || continue
+    if { [ "$state" = "opt-in" ] || [ "$state" = "default" ]; } && [ "$row_k" != "-" ]; then
+      local rknum
+      rknum="$(kernel_release_number "$row_k" 2>/dev/null || echo 0)"
+      if [ "$rknum" -eq 0 ] || [ "$rknum" -gt "$knum" ]; then continue; fi
+    fi
+    if { [ "$state" = "opt-in" ] || [ "$state" = "default" ]; } && [ "$sys_fw" != "-" ]; then
+      if ! dotted_version_at_least "${SYSFW_IBOOT_VER:-0}" "$sys_fw"; then continue; fi
+    fi
+    printf '%s\n' "$state"
+    return 0
+  done <<<"$table_rows"
+  printf 'none\n'
+}
+
+check_deep_sleep_not_regressed() {
+  local cores=0
+  if [ -n "${OMARCHY_272_ONLINE_CPUS:-}" ]; then
+    cores="$OMARCHY_272_ONLINE_CPUS"
+  elif [ -d "$DT_ROOT/cpus" ]; then
+    local c
+    for c in "$DT_ROOT/cpus"/cpu@*; do [ -d "$c" ] && cores=$((cores + 1)); done
+  fi
+  if [ "$cores" -le 0 ] && command -v nproc >/dev/null 2>&1; then
+    cores="$(nproc)"
+  fi
+
+  if [ ! -r "$SEP_READONLY_BIN" ]; then
+    need_update "omarchy-mac sleep table missing at $SEP_READONLY_BIN."
+  fi
+  local cur_state new_state
+  cur_state="$(query_sep_sleep_state "$SEP_READONLY_BIN" "$OS_FW" "$cores")" \
+    || fail "could not parse sleep table in $SEP_READONLY_BIN"
+  new_state="$(query_sep_sleep_state "$SEP_READONLY_BIN" "27.2" "$cores")" \
+    || fail "could not parse sleep table in $SEP_READONLY_BIN"
+  SLEEP_TRANSITION="${cur_state} -> ${new_state}"
+  if [ "$cur_state" = "default" ] && [ "$new_state" != "default" ]; then
+    need_update "moving $BOARD_SHORT to 27.2 drops deep sleep from $cur_state to $new_state in installed omarchy-mac."
+  fi
+}
+
+check_esp1_free_space() {
+  local s1_sz needed avail_bytes used_pct
+  s1_sz="$(stat -c %s "$STAGE1_SRC")"
+  needed=$((s1_sz + 1048576 + MIN_FREE_MARGIN_BYTES))
+  avail_bytes="$(df -B1 --output=avail "$ESP1_MOUNT" | tail -n 1 | tr -dc '0-9')"
+  used_pct="$(df --output=pcent "$ESP1_MOUNT" | tail -n 1 | tr -dc '0-9')"
+  [ -n "$avail_bytes" ] && [ -n "$used_pct" ] || fail "could not read free space on $ESP1_MOUNT"
+  [ "$used_pct" -lt "$MAX_ESP1_PCT" ] || fail "$ESP1_MOUNT is ${used_pct}% full (cap ${MAX_ESP1_PCT}%)"
+  [ "$avail_bytes" -ge "$needed" ] || fail "insufficient free space on $ESP1_MOUNT (${avail_bytes} B free, need >= ${needed} B)"
+}
+
+write_manifest() {
+  local tmp_manifest="$1" stage1_file="$2"
+  local s1_sha s2_sha uki_sha lim_sha aa64_sha tar_sha cpio_sha man_sha asm_sha=""
+  s1_sha="$(sha256_file "$stage1_file")"
+  s2_sha="$(sha256_file "$STAGE2_PATH")"
+  uki_sha="$(sha256_file "$UKI_PATH")"
+  lim_sha="$(sha256_file "$ESP1_LIMINE_PATH")"
+  aa64_sha="$(sha256_file "$BOOTAA64_PATH")"
+  tar_sha="$(sha256_file "$VENDORFW_TAR_PATH")"
+  cpio_sha="$(sha256_file "$VENDORFW_CPIO_PATH")"
+  man_sha="$(sha256_file "$VENDORFW_MANIFEST_PATH")"
+  if [ -f "$VENDORFW_ASM_PATH" ] && [ ! -L "$VENDORFW_ASM_PATH" ] && [ -s "$VENDORFW_ASM_PATH" ]; then
+    asm_sha="$(sha256_file "$VENDORFW_ASM_PATH")"
+  fi
+
+  python3 -I - "$tmp_manifest" "$SOC_SHORT" "$KVER" "$UBOOT_VER" "$STAGE2_REL" "$UKI_NAME" \
+    "$s1_sha" "$s2_sha" "$uki_sha" "$lim_sha" "$aa64_sha" "$tar_sha" "$cpio_sha" "$man_sha" "$asm_sha" <<'PY'
+import datetime, json, sys
+(out_p, chip, kver, uboot_ver, stage2_rel, uki_name,
+ s1_sha, s2_sha, uki_sha, lim_sha, aa64_sha, tar_sha, cpio_sha, man_sha, asm_sha) = sys.argv[1:16]
+manifest = {
+    "schema": 1,
+    "targetFirmware": "27.2",
+    "chip": chip,
+    "generatedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "kernelVersion": kver,
+    "ubootVersion": uboot_ver,
+    "dwc3InUKI": True,
+    "deepSleepRegressed": False,
+    "stage1Path": "omarchy/upgrade-272/aura-boot.macho",
+    "stage1SHA256": s1_sha,
+    "stage2Path": stage2_rel,
+    "stage2SHA256": s2_sha,
+    "ukiPath": f"EFI/Linux/{uki_name}",
+    "ukiSHA256": uki_sha,
+    "limineConfPath": "limine.conf",
+    "limineConfSHA256": lim_sha,
+    "bootAA64Path": "EFI/BOOT/BOOTAA64.EFI",
+    "bootAA64SHA256": aa64_sha,
+    "vendorfwTarSHA256": tar_sha,
+    "vendorfwCpioSHA256": cpio_sha,
+    "vendorfwManifestSHA256": man_sha,
+}
+if asm_sha:
+    manifest["vendorfwOptionalAsm2214SHA256"] = asm_sha
+with open(out_p, "w", encoding="utf-8") as fh:
+    json.dump(manifest, fh, indent=2)
+    fh.write("\n")
+PY
+}
+
+verify_contract_on_esp1() {
+  local manifest_path="$ESP1_MOUNT/omarchy/upgrade-272-ready.json"
+  python3 -I - "$ESP1_MOUNT" "$manifest_path" "$KVER" "$SOC_SHORT" "$STAGE2_REL" <<'PY' \
+    || fail "staged ESP1 manifest failed verification"
+import hashlib, json, os, sys
+esp1, manifest_p, expect_kver, expect_chip, expect_stage2 = sys.argv[1:6]
+data = json.load(open(manifest_p, "r", encoding="utf-8"))
+required = {
+    "schema", "targetFirmware", "chip", "generatedAt", "kernelVersion", "ubootVersion",
+    "dwc3InUKI", "deepSleepRegressed", "stage1Path", "stage1SHA256", "stage2Path", "stage2SHA256",
+    "ukiPath", "ukiSHA256", "limineConfPath", "limineConfSHA256", "bootAA64Path", "bootAA64SHA256",
+    "vendorfwTarSHA256", "vendorfwCpioSHA256", "vendorfwManifestSHA256",
+}
+optional = {"vendorfwOptionalAsm2214SHA256"}
+keys = set(data.keys())
+if not required.issubset(keys) or not keys.issubset(required | optional):
+    raise SystemExit(f"manifest keys mismatch: {sorted(keys)}")
+if data["schema"] != 1 or data["targetFirmware"] != "27.2" or data["chip"] != expect_chip:
+    raise SystemExit("invalid schema/targetFirmware/chip")
+if data["dwc3InUKI"] is not True or data["deepSleepRegressed"] is not False:
+    raise SystemExit("invalid boolean flags")
+if data["stage1Path"] != "omarchy/upgrade-272/aura-boot.macho" or data["stage2Path"] != expect_stage2:
+    raise SystemExit("unexpected stage1Path or stage2Path")
+if data["kernelVersion"] != expect_kver or data["limineConfPath"] != "limine.conf":
+    raise SystemExit("unexpected kernelVersion or limineConfPath")
+
+def safe_rel(p):
+    if not p or p.startswith("/") or "\\" in p or ".." in p.split("/"):
+        raise SystemExit(f"unsafe relative path: {p}")
+    return os.path.join(esp1, p)
+
+pairs = [
+    (data["stage1Path"], data["stage1SHA256"]),
+    (data["stage2Path"], data["stage2SHA256"]),
+    (data["ukiPath"], data["ukiSHA256"]),
+    (data["limineConfPath"], data["limineConfSHA256"]),
+    (data["bootAA64Path"], data["bootAA64SHA256"]),
+    ("vendorfw/firmware.tar", data["vendorfwTarSHA256"]),
+    ("vendorfw/firmware.cpio", data["vendorfwCpioSHA256"]),
+    ("vendorfw/manifest.txt", data["vendorfwManifestSHA256"]),
+]
+if "vendorfwOptionalAsm2214SHA256" in data:
+    pairs.append(("vendorfw/u-boot/asmedia/asm2214a-apple.bin", data["vendorfwOptionalAsm2214SHA256"]))
+for rel, want_sha in pairs:
+    got = hashlib.sha256(open(safe_rel(rel), "rb").read()).hexdigest()
+    if got != want_sha:
+        raise SystemExit(f"SHA-256 mismatch for {rel}")
+
+uki_b2 = hashlib.blake2b(open(safe_rel(data["ukiPath"]), "rb").read(), digest_size=64).hexdigest()
+lim = open(safe_rel(data["limineConfPath"]), "r", encoding="utf-8").read().lower()
+if f"boot():/{data['ukiPath'].lower()}#{uki_b2}" not in lim:
+    raise SystemExit("limine.conf missing exact BLAKE2b-512 hash")
+PY
+}
+
+cmd_prepare() {
+  require_root
+  detect_mac_identity
+  detect_esp1_and_require_booted
+  check_system_firmware_272
+  check_released_packages
+  run_boot_chain_check
+  verify_live_stage2_from_packages
+  verify_esp1_uki_limine_vendorfw_and_stage1
+  check_deep_sleep_not_regressed
+  check_esp1_free_space
+
+  SCRATCH="$(mktemp -d)"
+  ESP_TMP_STAGE1=""
+  ESP_TMP_MANIFEST=""
+  cleanup_prepare() {
+    rm -rf "${SCRATCH:-}"
+    if [ -n "${ESP_TMP_STAGE1:-}" ]; then rm -f "$ESP_TMP_STAGE1"; fi
+    if [ -n "${ESP_TMP_MANIFEST:-}" ]; then rm -f "$ESP_TMP_MANIFEST"; fi
+  }
+  trap cleanup_prepare EXIT
+
+  cp -f "$STAGE1_SRC" "$SCRATCH/aura-boot.macho"
+  write_manifest "$SCRATCH/upgrade-272-ready.json" "$SCRATCH/aura-boot.macho"
+
+  echo "Ready to prepare this Mac ($BOARD_SHORT / $SOC_SHORT) for macOS 27.2:"
+  echo "  Firmware:   $OS_FW -> 27.2 (macOS system fw: $SYSFW_SUMMARY)"
+  echo "  Packages:   linux-aurora $KERNEL_PKG_VER ($KVER), aura $AURA_PKG_VER, uboot-aurora $UBOOT_VER, omarchy-mac-boot $MAC_BOOT_PKG_VER"
+  echo "  Boot files: $STAGE2_REL, $UKI_NAME (dwc3-apple ok), limine.conf, vendorfw all verified (untouched)"
+  echo "  Deep sleep: $SLEEP_TRANSITION (no regression)"
+  if [ -n "$KBD_NOTE" ]; then
+    echo "  Note:       $KBD_NOTE"
+  fi
+  echo "  Will write: $ESP1_MOUNT/omarchy/upgrade-272/aura-boot.macho"
+  echo "              $ESP1_MOUNT/omarchy/upgrade-272-ready.json"
+
+  if [ "$COMMIT" -ne 1 ]; then
+    echo "Dry run: nothing written. Re-run with --commit to apply."
+    exit 0
+  fi
+
+  local pre_stage2_sha pre_lim_sha
+  pre_stage2_sha="$(sha256_file "$STAGE2_PATH")"
+  pre_lim_sha="$(sha256_file "$ESP1_LIMINE_PATH")"
+
+  local sidecar_dir="$ESP1_MOUNT/omarchy/upgrade-272"
+  mkdir -p "$sidecar_dir"
+  ESP_TMP_STAGE1="$sidecar_dir/.aura-boot.macho.tmp.$$"
+  ESP_TMP_MANIFEST="$ESP1_MOUNT/omarchy/.upgrade-272-ready.json.tmp.$$"
+
+  cp -f "$SCRATCH/aura-boot.macho" "$ESP_TMP_STAGE1"
+  atomic_commit_file "$ESP_TMP_STAGE1" "$sidecar_dir/aura-boot.macho"
+  ESP_TMP_STAGE1=""
+
+  cp -f "$SCRATCH/upgrade-272-ready.json" "$ESP_TMP_MANIFEST"
+  atomic_commit_file "$ESP_TMP_MANIFEST" "$ESP1_MOUNT/omarchy/upgrade-272-ready.json"
+  ESP_TMP_MANIFEST=""
+
+  verify_contract_on_esp1
+  [ "$(sha256_file "$STAGE2_PATH")" = "$pre_stage2_sha" ] || fail "$STAGE2_REL changed unexpectedly"
+  [ "$(sha256_file "$ESP1_LIMINE_PATH")" = "$pre_lim_sha" ] || fail "limine.conf changed unexpectedly"
+
+  echo "Done. Restart into macOS, open Omarchy Installer, and choose Upgrade."
+}
+
+cmd_undo() {
+  require_root
+  read_boot_esp_partuuid
+  detect_esp1_and_require_booted
+  local sidecar_dir="$ESP1_MOUNT/omarchy/upgrade-272"
+  if [ -e "$sidecar_dir/boot.bin" ]; then
+    fail "$sidecar_dir/boot.bin belongs to T6034 (needs its own startup files, not handled here yet); refusing to remove it."
+  fi
+  echo "Will remove:"
+  echo "  - $ESP1_MOUNT/omarchy/upgrade-272-ready.json (and any temp leftovers)"
+  echo "  - $sidecar_dir/aura-boot.macho (and empty dirs)"
+  if [ "$COMMIT" -ne 1 ]; then
+    echo "Dry run: nothing removed. Re-run with 'undo --commit' to apply."
+    exit 0
+  fi
+  rm -f "$ESP1_MOUNT/omarchy/upgrade-272-ready.json" \
+        "$ESP1_MOUNT/omarchy/upgrade-272-ready.json.tmp" \
+        "$ESP1_MOUNT/omarchy"/.upgrade-272-ready.json.tmp.* \
+        "$sidecar_dir/aura-boot.macho" \
+        "$sidecar_dir"/.aura-boot.macho.tmp.*
+  rmdir "$sidecar_dir" 2>/dev/null || true
+  rmdir "$ESP1_MOUNT/omarchy" 2>/dev/null || true
+  sync "$ESP1_MOUNT" 2>/dev/null || sync
+  echo "Done. Removed 27.2 preparation files from $ESP1_MOUNT."
+}
+
+case "$CMD" in
+  prepare) cmd_prepare ;;
+  undo) cmd_undo ;;
+esac

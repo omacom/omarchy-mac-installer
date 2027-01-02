@@ -38,6 +38,9 @@
         any RemovalFileReading = { try RemovalFATVolume.rawDevice($0, blockSize: $1, size: $2) }
     /// The helper's root-owned `execution-journals`; nil reads no install journal.
     var installJournals: URL?
+    /// Optional explicit path to `firmware-upgrade-272.json`; defaults to the
+    /// parent working directory of `installJournals` when set.
+    var firmwareUpgradeJournalPath: URL?
     var readInterruptedInstalls: @Sendable (URL) -> [RemovalInterruptedInstall] =
       Self.interruptedInstalls(in:)
     var readCompletedInstallReceipts: @Sendable (URL) -> [RemovalCompletedInstallReceipt] =
@@ -548,7 +551,7 @@
       return result
     }
 
-    private static func installDataStage1Path(installConfig: Data?) -> [String]? {
+    static func installDataStage1Path(installConfig: Data?) -> [String]? {
       guard let installConfig,
         let object = try? JSONSerialization.jsonObject(with: installConfig) as? [String: Any]
       else {
@@ -648,6 +651,186 @@
           completedInstallReceipts: installJournals.map(readCompletedInstallReceipts) ?? [],
           espOmarchyInstallConf: esp.3, stubInstallConfig: stub.2,
           stubRecoveryAppInfoPlist: stub.3))
+    }
+
+    func firmwareUpgradeJournal() throws -> FirmwareUpgradeJournal? {
+      guard
+        let url =
+          firmwareUpgradeJournalPath
+          ?? installJournals?.deletingLastPathComponent().appendingPathComponent(
+            "firmware-upgrade-272.json")
+      else { return nil }
+      var st = stat()
+      guard lstat(url.path, &st) == 0 else {
+        if errno == ENOENT { return nil }
+        return nil
+      }
+      guard (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0, st.st_size <= 1 << 20 else {
+        return nil
+      }
+      let data = try Data(contentsOf: url)
+      return try JSONDecoder().decode(FirmwareUpgradeJournal.self, from: data)
+    }
+
+    func upgradeEvidence(for upgrade: RemovalUpgradeInstallation, disk: String) throws
+      -> RemovalUpgradeEvidence
+    {
+      var files = RemovalUpgradeFiles()
+      files.completedInstallReceipts = installJournals.map(readCompletedInstallReceipts) ?? []
+      files.upgradeJournal = try? firmwareUpgradeJournal()
+
+      switch upgrade.tail {
+      case .bothAreas(let original):
+        files.originalEvidence = try evidence(for: original, disk: disk)
+        let esp1Extra = try withEFIPartition(original.esp.identifier, uuid: original.esp.uuid) {
+          info in
+          try string(info, "ParentWholeDisk") == disk && info["Content"] as? String == "EFI"
+        } read: { tree in
+          (
+            try tree.read(["omarchy-272-handoff", "handoff.env"], limit: 64 << 10),
+            try tree.read(["limine.conf"], limit: 1 << 20),
+            try tree.read(["omarchy", "upgrade-272.json"], limit: 64 << 10)
+          )
+        }
+        files.esp1HandoffEnv = esp1Extra.0
+        files.esp1LimineConf = esp1Extra.1
+        files.esp1UpgradeRecord = esp1Extra.2
+      case .oldStubRemoved(let esp1, _):
+        let esp1Data = try withEFIPartition(esp1.identifier, uuid: esp1.uuid) { info in
+          try string(info, "ParentWholeDisk") == disk && info["Content"] as? String == "EFI"
+        } read: { tree in
+          let bootObject: Data?
+          if let sidecar = try tree.read(["omarchy", "upgrade-272", "boot.bin"], limit: 64 << 20) {
+            bootObject = sidecar
+          } else if let standard = try tree.read(["m1n1", "boot.bin"], limit: 64 << 20) {
+            bootObject = standard
+          } else {
+            bootObject = try tree.read(["m1n1", "boot-ctxr.bin"], limit: 64 << 20)
+          }
+          return (
+            bootObject,
+            try tree.read(["asahi", "stub_info.json"], limit: 1 << 20),
+            try tree.read(["asahi", "installer.log"], limit: 32 << 20),
+            try tree.read(["limine.conf"], limit: 1 << 20),
+            try tree.read(["omarchy", "upgrade-272.json"], limit: 64 << 10)
+          )
+        }
+        files.esp1BootObject = esp1Data.0
+        files.esp1StubInfo = esp1Data.1
+        files.esp1InstallerLog = esp1Data.2
+        files.esp1LimineConf = esp1Data.3
+        files.esp1UpgradeRecord = esp1Data.4
+      case .oldAreaRemoved:
+        break
+      }
+
+      if let upgradeStub = upgrade.upgrade.stub, let upgradeSystem = upgrade.upgrade.system {
+        let stubData = try withVolume(upgradeSystem.identifier, uuid: upgradeSystem.uuid) { info in
+          let stores = (info["APFSPhysicalStores"] as? [[String: Any]])?.compactMap {
+            $0["APFSPhysicalStore"] as? String
+          }
+          return stores == [upgradeStub.identifier]
+        } read: { tree -> (Bool, Data?, Data?, Data?, Bool, [String], SHA256Digest?) in
+          let hasLibrary = try tree.exists("Library")
+          let externalDataExists: Bool
+          do {
+            externalDataExists = try tree.exists(["Aurora", "Recovery", "InstallData"])
+          } catch {
+            externalDataExists = true
+          }
+          let installConfig: Data? =
+            externalDataExists
+            ? ((try? tree.read(
+              ["Aurora", "Recovery", "InstallData", "install-config.json"], limit: 64 << 10)) ?? nil)
+            : nil
+          let upgradeConfig: Data? =
+            externalDataExists
+            ? ((try? tree.read(
+              ["Aurora", "Recovery", "InstallData", "upgrade-config.json"], limit: 64 << 10)) ?? nil)
+            : nil
+          let bootObject: Data?
+          if let legacyBoot = try tree.read(
+            ["Finish Installation.app", "Contents", "Resources", "boot.bin"],
+            limit: RecoveryBootMode.maxStage1PayloadBytes)
+          {
+            bootObject = legacyBoot
+          } else if externalDataExists,
+            let stage1Path = Self.installDataStage1Path(installConfig: installConfig)
+          {
+            bootObject = try tree.read(
+              stage1Path, limit: RecoveryBootMode.maxStage1PayloadBytes)
+          } else {
+            bootObject = nil
+          }
+          let step2Script = try tree.read(
+            ["Finish Installation.app", "Contents", "Resources", "step2.sh"], limit: 64 << 10)
+          let hasVisit1 = try tree.exists(
+            ["Finish Installation.app", "Contents", "Resources", "visit1-policy.sh"])
+          if bootObject == nil {
+            let rootInspection = try tree.inspectBareStubRoot(limit: 64)
+            return (
+              hasLibrary, bootObject, upgradeConfig, step2Script, hasVisit1,
+              rootInspection.unexpectedEntries, rootInspection.contentDigest
+            )
+          }
+          return (hasLibrary, bootObject, upgradeConfig, step2Script, hasVisit1, [], nil)
+        }
+        files.upgradeStubHasLibrary = stubData.0
+        files.upgradeStubBootObject = stubData.1
+        files.upgradeStubUpgradeConfig = stubData.2
+        files.upgradeStubStep2Script = stubData.3
+        files.upgradeStubHasVisit1Script = stubData.4
+        files.upgradeStubUnexpectedEntries = stubData.5
+        files.upgradeStubUnpopulatedDigest = stubData.6
+      } else if let upgradeStub = upgrade.upgrade.stub,
+        let containerUUID = upgrade.upgrade.containerUUID
+      {
+        // Bare or partly built journaled upgrade container without a System volume:
+        // inspect its volume(s) read-only to verify it is not a full macOS system.
+        let snap = try snapshot()
+        if let container = snap.containers.first(where: {
+          $0.storeUUID == upgradeStub.uuid && $0.uuid == containerUUID
+        }), let firstVol = container.volumes.first {
+          let hasLibrary = try withVolume(firstVol.identifier, uuid: firstVol.uuid) { info in
+            let stores = (info["APFSPhysicalStores"] as? [[String: Any]])?.compactMap {
+              $0["APFSPhysicalStore"] as? String
+            }
+            return stores == [upgradeStub.identifier]
+          } read: { tree in
+            try tree.exists("Library")
+          }
+          files.upgradeStubHasLibrary = hasLibrary
+        }
+      }
+
+      if let upgradeESP = upgrade.upgrade.esp {
+        let esp2Data = try withEFIPartition(upgradeESP.identifier, uuid: upgradeESP.uuid) { info in
+          try string(info, "ParentWholeDisk") == disk && info["Content"] as? String == "EFI"
+        } read: { tree in
+          let bootObject: Data?
+          if let standard = try tree.read(["m1n1", "boot.bin"], limit: 64 << 20) {
+            bootObject = standard
+          } else {
+            bootObject = try tree.read(["m1n1", "boot-ctxr.bin"], limit: 64 << 20)
+          }
+          return (
+            bootObject,
+            try tree.read(["handoff.env"], limit: 64 << 10),
+            try tree.read(["limine.conf"], limit: 1 << 20),
+            try tree.read(["omarchy", "upgrade-272.json"], limit: 64 << 10),
+            (try tree.read(["asahi", "stub_info.json"], limit: 1 << 20)) != nil,
+            (try tree.read(["asahi", "installer.log"], limit: 32 << 20)) != nil
+          )
+        }
+        files.upgradeESPBootObject = esp2Data.0
+        files.upgradeESPHandoffEnv = esp2Data.1
+        files.upgradeESPLimineConf = esp2Data.2
+        files.upgradeESPUpgradeRecord = esp2Data.3
+        files.upgradeESPHasAsahiStubInfo = esp2Data.4
+        files.upgradeESPHasAsahiInstallerLog = esp2Data.5
+      }
+
+      return RemovalUpgradeEvidence(files: files)
     }
 
     private static func singleRawPhysicalStore(

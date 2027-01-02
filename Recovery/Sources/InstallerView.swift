@@ -31,6 +31,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   private var authorizationMessage: NSTextField?
   private var authorizationField: NSSecureTextField?
   private var cancelRepairButton: NSButton?
+  private var completeMessageLabel: NSTextField?
   private var detailsSheet: RecoverySheet?
   private var detailsViewer: LogTextView?
   private var copyButton: NSButton?
@@ -215,15 +216,30 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       authorizationField?.isEnabled = model.canAuthorize
       if wasEnabled == false && model.canAuthorize { focusAuthorizationField() }
       primaryButton?.title = prompt.action
-      cancelRepairButton?.isHidden = prompt.purpose != .repair
-      cancelRepairButton?.isEnabled = prompt.purpose == .repair && model.canAuthorize
+      let showCancel = prompt.purpose == .repair || prompt.purpose == .selectStartupDisk
+      cancelRepairButton?.isHidden = !showCancel
+      cancelRepairButton?.title =
+        prompt.purpose == .selectStartupDisk ? "Choose Manually" : "Cancel"
+      cancelRepairButton?.isEnabled = showCancel && model.canAuthorize
     }
-    if model.stage == .complete, let restart = primaryButton {
-      let action = completionAction
-      let title = action.title
-      if restart.title != title { restart.title = title }
-      restart.action =
-        action == .restart ? #selector(restartPressed) : #selector(showRecoveryAccountForm(_:))
+    if model.stage == .complete {
+      if let upgrade = model.upgradeContext, !model.accountNeedsAuthorization {
+        completeMessageLabel?.stringValue = UpgradeRuntime.completionMessage(
+          upgrade: upgrade, outcome: model.upgradeSelectionOutcome,
+          alreadyComplete: model.upgradeAlreadyComplete)
+      }
+      if let restart = primaryButton {
+        let action = completionAction
+        let title: String
+        if model.upgradeContext != nil, case .selectionFailed = model.upgradeSelectionOutcome {
+          title = "Open Startup Disk"
+        } else {
+          title = action.title
+        }
+        if restart.title != title { restart.title = title }
+        restart.action =
+          action == .restart ? #selector(restartPressed) : #selector(showRecoveryAccountForm(_:))
+      }
     }
     debugButton?.title = model.debugEnabled ? "Disable Debug" : "Enable Debug"
     proxyButton?.title = model.proxyEnabled ? "Disable Proxy" : "Enable Proxy"
@@ -270,6 +286,12 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
           title: notice.title, message: notice.message,
           width: 430, body: NSView(), bodyHeight: 0, buttons: [done]))
     }
+    // Never show the Upgrade password form behind a wrong-Recovery / environment issue sheet.
+    let hideFormBehindIssue =
+      model.upgradeContext != nil && model.stage == .welcome
+      && (model.environmentIssue != nil || issueShowing)
+    content.isHidden = hideFormBehindIssue
+    footer.isHidden = hideFormBehindIssue
   }
 
   private var stageTitle: String {
@@ -277,12 +299,28 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     case .welcome:
       return model.asksForAuthorization ? model.authorizationPrompt.title : "Repair startup"
     case .installing:
-      return model.recoveryInterface ? "Restoring startup software" : "Setting up Omarchy"
+      if model.recoveryInterface { return "Restoring startup software" }
+      if model.upgradeContext != nil { return "Finishing the upgrade" }
+      return "Setting up Omarchy"
     case .account:
       return model.accountAlreadyStarted ? "Resume recovery setup" : "Create a recovery account"
     case .complete:
       if model.accountNeedsAuthorization { return "Authorize recovery account" }
-      return model.recoveryInterface ? "Recovery complete" : "Installation complete!"
+      if model.recoveryInterface { return "Recovery complete" }
+      if model.upgradeContext != nil {
+        if model.upgradeAlreadyComplete {
+          switch model.upgradeSelectionOutcome {
+          case .selected: return "Upgrade complete"
+          case .selectionFailed: return "Select startup disk"
+          case nil: return "Checking upgrade status"
+          }
+        }
+        if case .selectionFailed = model.upgradeSelectionOutcome {
+          return "Select startup disk"
+        }
+        return "Upgrade complete"
+      }
+      return "Installation complete!"
     }
   }
 
@@ -302,6 +340,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     authorizationMessage = nil
     authorizationField = nil
     cancelRepairButton = nil
+    completeMessageLabel = nil
     heldModifiers = view.window?.isKeyWindow == true ? NSEvent.modifierFlags : []
 
     switch model.stage {
@@ -424,6 +463,13 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
         label(
           "Enter the credentials for your macOS account and the recovery account you just created.",
           size: 12))
+    } else if let upgrade = model.upgradeContext {
+      let body = UpgradeRuntime.completionMessage(
+        upgrade: upgrade, outcome: model.upgradeSelectionOutcome,
+        alreadyComplete: model.upgradeAlreadyComplete)
+      let msg = label(body, size: 14)
+      completeMessageLabel = msg
+      stack.addArrangedSubview(msg)
     } else {
       stack.addArrangedSubview(label("Restart to start using Omarchy.", size: 14))
     }
@@ -753,7 +799,8 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
 
   private func presentIssue() {
     let issue = model.environmentIssue
-    issueRepair = issue?.canRepairStartupSelection == true
+    let isUpgrade = model.upgradeContext != nil
+    issueRepair = issue?.canRepairStartupSelection(upgradeMode: isUpgrade) == true
     let buttons: [NSButton]
     if issueRepair {
       let cancel = RecoverySecondaryButton(
@@ -771,12 +818,14 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       buttons = [done]
     }
     let panel = RecoverySheet(
-      title: issue?.title ?? "Setup could not finish",
+      title: issue?.title(volumeName: RecoveryActions.volumeName, upgradeMode: isUpgrade)
+        ?? "Setup could not finish",
       message: issue?.message(
         volumePath: RecoveryActions.volume.path,
         volumeName: RecoveryActions.volumeName,
         systemUUID: RecoveryActions.systemUUID,
-        hasSetupLauncher: RecoveryActions.hasVerifiedSetupLauncher) ?? model.failure ?? "",
+        hasSetupLauncher: RecoveryActions.hasVerifiedSetupLauncher,
+        upgradeMode: isUpgrade) ?? model.failure ?? "",
       width: 460, body: NSView(), bodyHeight: 0, buttons: buttons)
     issueShowing = present(panel)
     if !issueShowing { issueRepair = false }

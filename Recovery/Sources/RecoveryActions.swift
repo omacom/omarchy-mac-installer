@@ -16,6 +16,29 @@ enum RecoveryActions {
         RecoveryInstallData.directory(system: volume).appendingPathComponent("install-config.json"),
         limit: 65536))
   }
+  static let operationMode: Result<RecoveryOperationMode, Error> = Result {
+    let config = try configuration.get()
+    let upgradeURL = try RecoveryInstallData.directory(system: volume).appendingPathComponent(
+      UpgradeConfiguration.fileName)
+    var info = stat()
+    let upgradeData: Data?
+    if lstat(upgradeURL.path, &info) == 0 {
+      upgradeData = try RecoveryAccountInstaller.protectedRead(upgradeURL, limit: 65536)
+    } else if errno == ENOENT {
+      upgradeData = nil
+    } else {
+      throw UpgradeConfigurationError.missingOrInvalid
+    }
+    return try RecoveryOperationMode.resolve(config: config, upgradeData: upgradeData)
+  }
+  static var upgradeConfiguration: UpgradeConfiguration? {
+    #if OMARCHY_STEP2_PREVIEW
+      if CommandLine.arguments.contains("--upgrade-preview") {
+        return UpgradeConfiguration.samplePreview
+      }
+    #endif
+    return try? operationMode.get().upgrade
+  }
   static var volume: URL {
     #if OMARCHY_STEP2_PREVIEW
       return URL(fileURLWithPath: "/Volumes/Omarchy")
@@ -44,6 +67,7 @@ enum RecoveryActions {
     #if OMARCHY_STEP2_PREVIEW
       return CommandLine.arguments.contains("--preview")
         || CommandLine.arguments.contains("--recovery-preview")
+        || CommandLine.arguments.contains("--upgrade-preview")
     #else
       return false
     #endif
@@ -61,9 +85,10 @@ enum RecoveryActions {
       throw EnrollmentGateIssue.cannotVerify
     }
     let policy = String(decoding: report, as: UTF8.self)
+    let isUpgrade = upgradeConfiguration != nil
     if var issue = EnrollmentGate.issue(isRecovery: true, isRoot: true, policy: policy) {
       let targetIsDefault: Bool?
-      if issue.canRepairStartupSelection {
+      if issue.canRepairStartupSelection(upgradeMode: isUpgrade) {
         targetIsDefault = try? targetIsDefaultBoot()
         issue =
           EnrollmentGate.issue(
@@ -176,12 +201,31 @@ enum RecoveryActions {
   }
   static func verifyVolume() throws {
     _ = try configuration.get()
+    let opMode = try operationMode.get()
     let info = try disk(volume.path)
     try check(
       (info["VolumeUUID"] as? String)?.uppercased() == systemUUID
         && (info["APFSVolumeGroupID"] as? String)?.uppercased() == groupUUID
         && (info["MountPoint"] as? String) == volume.path,
       "The selected volume does not match this installation.")
+    if case .upgrade(let upgrade) = opMode {
+      guard let containerRef = info["APFSContainerReference"] as? String, !containerRef.isEmpty
+      else {
+        throw RecoveryFailure(message: "Cannot identify the upgrade target APFS container.")
+      }
+      let apfsData = try run("/usr/sbin/diskutil", ["apfs", "list", "-plist", containerRef])
+      guard
+        let tree = try PropertyListSerialization.propertyList(from: apfsData, format: nil)
+          as? [String: Any],
+        let containers = tree["Containers"] as? [[String: Any]],
+        containers.count == 1,
+        let first = containers.first,
+        (first["APFSContainerUUID"] as? String)?.uppercased() == upgrade.targetContainerUUID
+      else {
+        throw RecoveryFailure(
+          message: "The selected APFS container does not match the recorded upgrade target.")
+      }
+    }
   }
   static func resolveOwner() throws -> RecoveryOwner {
     try verifyVolume()
@@ -287,14 +331,15 @@ enum RecoveryActions {
     try check(inRecovery && geteuid() == 0, "Open Omarchy Installer in its paired Recovery.")
     try verifyVolume()
   }
-  static func esp() throws -> URL {
+  static func esp(readOnly: Bool = false) throws -> URL {
     var info = try disk(espUUID)
     try check(
       (info["DiskUUID"] as? String)?.uppercased() == espUUID
         && (info["Content"] as? String) == "EFI",
       "The startup partition does not match this installation.")
     if (info["MountPoint"] as? String)?.isEmpty != false {
-      try run("/usr/sbin/diskutil", ["mount", espUUID])
+      let mountArgs = readOnly ? ["mount", "readOnly", espUUID] : ["mount", espUUID]
+      try run("/usr/sbin/diskutil", mountArgs)
       info = try disk(espUUID)
     }
     guard let path = info["MountPoint"] as? String, path.hasPrefix("/"), !path.isEmpty else {
@@ -378,10 +423,11 @@ enum RecoveryActions {
       result == 0,
       "\(name) failed: \(reason). Choose Utilities → Show Details for the command output.")
   }
+  @discardableResult
   static func install(
     selection: BootSelection, owner: RecoveryOwner, password: String,
     progress: @escaping (Double, String) -> Void
-  ) throws {
+  ) throws -> UpgradeStartupSelectionOutcome? {
     // Repeat the check here so bypassing the GUI cannot reach any write.
     try requireEnrollmentEnvironment()
     InstallerLog.shared.append(
@@ -409,12 +455,20 @@ enum RecoveryActions {
       }
     }
     let config = try configuration.get()
+    let opMode = try operationMode.get()
+    let upgrade = opMode.upgrade
+    let isUpgrade = upgrade != nil
     // The engine chose the boot mode by chip and recorded it; the selection
     // can only confirm it.
     let mode = config.mode
     try check(
       selection.mode == mode && !selection.nestedVirtualization,
       "This installation's boot mode is \(mode.rawValue) only.")
+    if let upgrade {
+      InstallerLog.shared.append(
+        "Upgrade mode: enrolling “\(upgrade.targetVolumeName)” (macOS \(upgrade.targetFirmware), group \(upgrade.targetGroupUUID)). Old area “\(upgrade.oldVolumeName)” (\(upgrade.oldGroupUUID)) and ESP boot files will not be modified."
+      )
+    }
     try RecoveryOwnerResolver.verify(owner, current: resolveOwner())
     progress(0.05, "Verifying the installation files")
     let m = try manifest()
@@ -430,7 +484,6 @@ enum RecoveryActions {
           && filled.stage2Path == config.stage2Path,
         "The startup software does not name this installation's startup partition.")
     }
-    // A successful setup must retain a usable per-device repair baseline.
     _ = try RecoveryBaseline.firmware(
       manifest: m, root: payloadRoot())
     let modes = m["modes"] as? [String: [String: Any]]
@@ -446,13 +499,16 @@ enum RecoveryActions {
     try fm.createDirectory(
       at: state, withIntermediateDirectories: true,
       attributes: [.posixPermissions: 0o700])
-    let target = try esp().appendingPathComponent(destination)
+    let target = try esp(readOnly: isUpgrade).appendingPathComponent(destination)
     let marker = volume.appendingPathComponent(".IAPhysicalMedia")
     let disabledMarker = volume.appendingPathComponent("IAPhysicalMedia-disabled.plist")
     let core = volume.appendingPathComponent("System/Library/CoreServices")
     let visibleVersion = core.appendingPathComponent("SystemVersion.plist")
     let hiddenVersion = core.appendingPathComponent("SystemVersion-disabled.plist")
-    let files = [target, marker, disabledMarker, visibleVersion, hiddenVersion, receipt]
+    let files =
+      isUpgrade
+      ? [marker, disabledMarker, visibleVersion, hiddenVersion, receipt]
+      : [target, marker, disabledMarker, visibleVersion, hiddenVersion, receipt]
     let isc = URL(fileURLWithPath: "/System/Volumes/iSCPreboot/" + groupUUID)
     let iscVar = isc.appendingPathComponent("var")
     var journal: RecoveryInstallationJournal
@@ -481,7 +537,8 @@ enum RecoveryActions {
         at: operation, withIntermediateDirectories: false,
         attributes: [.posixPermissions: 0o700])
       transaction = try RecoveryFileTransaction(
-        directory: operation.appendingPathComponent("files"), files: files, dataOnly: [target])
+        directory: operation.appendingPathComponent("files"), files: files,
+        dataOnly: isUpgrade ? [] : [target])
       journal = RecoveryInstallationJournal(
         operation: operation.lastPathComponent, systemUUID: systemUUID, groupUUID: groupUUID,
         espUUID: espUUID, stage1SHA256: hash(stage1), stage2SHA256: hash(stage2),
@@ -529,7 +586,15 @@ enum RecoveryActions {
               source: URL(fileURLWithPath: mount)
                 .appendingPathComponent(groupUUID + "/var"), at: iscVar)
           }
-          try atomic(stage2, to: target)
+          if isUpgrade {
+            // Upgrade mode never writes or replaces ESP boot files; verify the
+            // already-staged Stage 2 on the target ESP read-only instead.
+            try check(
+              try Data(contentsOf: target) == stage2,
+              "The staged startup software on the target ESP is missing or does not match. Nothing on the ESP was changed.")
+          } else {
+            try atomic(stage2, to: target)
+          }
         },
         verifyBundle: {
           try check(
@@ -549,14 +614,20 @@ enum RecoveryActions {
           // and the installation receipt are durable and `.IAPhysicalMedia` is gone.
           try RecoveryVersionMetadata.showForStartupDisk(system: volume, updateBootable: false)
           try RecoveryFileTransaction.flushDirectory(core)
+          var receiptObject: [String: Any] = [
+            "schema": 1, "mode": mode.rawValue, "stage2Path": destination,
+            "stage1SHA256": hash(stage1), "stage2SHA256": hash(stage2),
+            "nestedVirtualization": selection.nestedVirtualization, "status": "installed",
+            "recoveryAccountRequired": !isUpgrade, "operation": operation.path,
+          ]
+          if let upgrade {
+            receiptObject["operationMode"] = "upgrade"
+            receiptObject["targetFirmware"] = upgrade.targetFirmware
+            receiptObject["oldGroupUUID"] = upgrade.oldGroupUUID
+          }
           try RecoveryFileTransaction.write(
             try JSONSerialization.data(
-              withJSONObject: [
-                "schema": 1, "mode": mode.rawValue, "stage2Path": destination,
-                "stage1SHA256": hash(stage1), "stage2SHA256": hash(stage2),
-                "nestedVirtualization": selection.nestedVirtualization, "status": "installed",
-                "recoveryAccountRequired": true, "operation": operation.path,
-              ], options: [.prettyPrinted, .sortedKeys]), to: receipt)
+              withJSONObject: receiptObject, options: [.prettyPrinted, .sortedKeys]), to: receipt)
           if try RecoveryVersionMetadata.regularFilePresence(at: marker) {
             try RecoveryFileTransaction.write(Data(contentsOf: marker), to: disabledMarker)
             try fm.removeItem(at: marker)
@@ -599,7 +670,23 @@ enum RecoveryActions {
       }
       throw original
     }
+    var selectionOutcome: UpgradeStartupSelectionOutcome? = nil
+    if let upgrade {
+      progress(0.92, "Selecting \(upgrade.targetVolumeName) as your startup disk")
+      selectionOutcome = UpgradeRuntime.selectTargetStartupDisk(
+        targetVolumeName: upgrade.targetVolumeName,
+        oldVolumeName: upgrade.oldVolumeName,
+        isTargetDefault: { try targetIsDefaultBoot() },
+        selectTarget: {
+          try authorized(
+            "/usr/sbin/bless",
+            ["--mount", volume.path, "--setBoot", "--user", owner.username],
+            owner: owner, password: password)
+        },
+        log: { InstallerLog.shared.append($0) })
+    }
     progress(1, "Installation complete")
+    return selectionOutcome
   }
   private static func replaceISC(
     _ journal: RecoveryInstallationJournal, source: URL, at target: URL
@@ -620,6 +707,11 @@ enum RecoveryActions {
   }
 
   static func targetIsDefaultBoot() throws -> Bool {
+    guard let expectedGroup = UUID(uuidString: groupUUID)?.uuidString else {
+      throw RecoveryFailure(
+        message: "Couldn’t verify the default startup volume group. The Mac has not been shut down."
+      )
+    }
     let bytes = try run("/usr/sbin/bless", ["--getBoot", "--plist"])
     guard
       let info = try PropertyListSerialization.propertyList(from: bytes, format: nil)
@@ -630,7 +722,6 @@ enum RecoveryActions {
         message: "Couldn’t read the default startup volume. The Mac has not been shut down.")
     }
     guard
-      let expectedGroup = UUID(uuidString: groupUUID)?.uuidString,
       let rawGroup = try disk(boot)["APFSVolumeGroupID"] as? String,
       let parsedGroup = UUID(uuidString: rawGroup)
     else {
@@ -641,8 +732,12 @@ enum RecoveryActions {
     return parsedGroup.uuidString == expectedGroup
   }
 
-  // Returns false when owner authorization is needed. This repair deliberately
-  // does not require paired 1TR: its purpose is to get the user into that mode.
+  static func expectedDefaultIsBoot() throws -> Bool {
+    try targetIsDefaultBoot()
+  }
+
+  // Returns false when owner authorization is needed. This repair does not
+  // require paired 1TR because its purpose is to enter that mode.
   static func repairRecoveryBoot(password: String? = nil, owner: RecoveryOwner? = nil) throws
     -> Bool
   {
@@ -662,6 +757,23 @@ enum RecoveryActions {
           try authorized(
             "/usr/sbin/bless", ["--mount", volume.path, "--setBoot", "--user", owner.username],
             owner: owner, password: password)
+        },
+        isPasswordError: { $0 is RecoveryPasswordRejected },
+        isHiddenVolume: {
+          let fm = FileManager.default
+          let marker = volume.appendingPathComponent(".IAPhysicalMedia")
+          let disabled = volume.appendingPathComponent(
+            "System/Library/CoreServices/SystemVersion-disabled.plist")
+          return fm.fileExists(atPath: marker.path) && fm.fileExists(atPath: disabled.path)
+        },
+        remountWritable: {
+          try run("/sbin/mount", ["-u", "-w", volume.path])
+        },
+        showForStartupDisk: {
+          try RecoveryVersionMetadata.showForStartupDisk(system: volume)
+        },
+        hideForInitialRecovery: {
+          try RecoveryVersionMetadata.hideForInitialRecovery(system: volume)
         },
         shutDown: {
           try RecoveryShutdownGuard.prepareInitialRecoveryBeforeShutdown(
@@ -688,10 +800,36 @@ enum RecoveryActions {
     return true
   }
 
+  static func selectUpgradeStartupDisk(owner: RecoveryOwner, password: String) throws
+    -> UpgradeStartupSelectionOutcome
+  {
+    try recoveryOnly()
+    guard let upgrade = try operationMode.get().upgrade else {
+      throw RecoveryFailure(message: "Startup disk selection requires upgrade mode.")
+    }
+    _ = try installed()
+    try verifyVolume()
+    try RecoveryOwnerResolver.verify(owner, current: resolveOwner())
+    return try UpgradeRuntime.selectTargetStartupDisk(
+      targetVolumeName: upgrade.targetVolumeName,
+      oldVolumeName: upgrade.oldVolumeName,
+      isTargetDefault: { try targetIsDefaultBoot() },
+      selectTarget: {
+        try authorized(
+          "/usr/sbin/bless",
+          ["--mount", volume.path, "--setBoot", "--user", owner.username],
+          owner: owner, password: password)
+      },
+      isPasswordError: { $0 is RecoveryPasswordRejected },
+      log: { InstallerLog.shared.append($0) })
+  }
+
   static func prepareStartupDiskHandoff() throws -> URL {
     try recoveryOnly()
     _ = try installed()
-    try RecoveryVersionMetadata.showForStartupDisk(system: volume)
+    try UpgradeRuntime.prepareStartupDiskHandoff(
+      remountWritable: { try run("/sbin/mount", ["-u", "-w", volume.path]) },
+      showForStartupDisk: { try RecoveryVersionMetadata.showForStartupDisk(system: volume) })
     let application = URL(fileURLWithPath: "/System/Applications/Utilities/Startup Disk.app")
     try check(
       FileManager.default.fileExists(atPath: application.path),
@@ -761,18 +899,33 @@ enum RecoveryActions {
   static func restartCompletedSetup() throws {
     try recoveryOnly()
     let record = try installed()
+    let opMode = try operationMode.get()
+    let upgrade = opMode.upgrade
+    let isUpgrade = upgrade != nil
+    let mismatchMessage =
+      upgrade.map {
+        "Select “\($0.targetVolumeName)” in Apple menu → Startup Disk before restarting (or “\($0.oldVolumeName)” as fallback). Your Mac has not been restarted."
+      }
+      ?? "Select this installation in Apple menu → Startup Disk before restarting. Your Mac has not been restarted."
+    let changedMessage =
+      upgrade.map {
+        "The startup disk changed. Select “\($0.targetVolumeName)” before restarting (or “\($0.oldVolumeName)” as fallback)."
+      }
+      ?? "The startup disk changed. Select this installation before restarting."
     try RecoveryDirectRestart.perform(
       receipt: record,
       hasPendingInstallation: FileManager.default.fileExists(atPath: pendingInstallation.path),
       verifyBundle: {
         let config = try configuration.get()
         let expected = try asset("raw/boot.bin", manifest: manifest())
-        let target = try esp().appendingPathComponent(config.stage2Path)
+        let target = try esp(readOnly: isUpgrade).appendingPathComponent(config.stage2Path)
         try check(
           try Data(contentsOf: target) == expected,
-          "The installed startup bundle changed. Restore it before restarting.")
+          UpgradeRuntime.bundleChangedMessage(isUpgrade: isUpgrade))
       },
       isTargetDefault: targetIsDefaultBoot,
+      defaultMismatchMessage: mismatchMessage,
+      defaultChangedMessage: changedMessage,
       restart: {
         InstallerLog.shared.append("Setup complete. Restarting now.")
         _ = try run("/sbin/shutdown", ["-r", "now"])
@@ -857,6 +1010,12 @@ extension RecoveryActions {
   }
   static func cli(_ arguments: [String]) throws {
     try recoveryOnly()
+    if case .upgrade = try operationMode.get() {
+      throw RecoveryFailure(
+        message:
+          "Recovery repair and boot-argument commands are disabled in upgrade mode so existing startup settings are not changed."
+      )
+    }
     try run("/sbin/mount", ["-u", "-w", volume.path])
     switch arguments {
     case ["recover"]:

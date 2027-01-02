@@ -18,6 +18,12 @@ struct InstallConfiguration: Decodable {
   let stage2Path: String
   let bootstrap: BootstrapAuthorization?
   let allowCustomBootArguments: Bool?
+  let operation: String?
+
+  /// Sidecar Stage 2 path on the shared ESP for firmware upgrades (e.g. T6034)
+  /// so the existing startup area's `m1n1/boot.bin` stays untouched.
+  /// Allowed ONLY when `operation == "upgrade"` and `bootMode == "macho-standard"`.
+  static let upgradeSidecarStage2Path = "omarchy/upgrade-272/boot.bin"
 
   /// The boot mode the engine chose for this Mac's chip; decode() admits only these.
   var mode: AuraBootMode { AuraBootMode(rawValue: bootMode)! }
@@ -28,14 +34,21 @@ struct InstallConfiguration: Decodable {
       "bootMode", "stage2Path", "bootstrap",
     ]
     guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-      Set(object.keys).subtracting(["allowCustomBootArguments"]) == keys
+      Set(object.keys).subtracting(["allowCustomBootArguments", "operation"]) == keys
         && (object["allowCustomBootArguments"] == nil || object["allowCustomBootArguments"] is Bool)
+        && (object["operation"] == nil || (object["operation"] as? String) == "upgrade")
     else { throw InstallConfigurationError.invalid }
     let config = try JSONDecoder().decode(Self.self, from: data)
-    // raw and macho-standard load m1n1/boot.bin; macho (an execute-window chip)
-    // loads the confined Stage 2, m1n1/boot-ctxr.bin. Nothing else is accepted.
-    guard config.schema == 2, let mode = AuraBootMode(rawValue: config.bootMode),
-      config.stage2Path == mode.espStage2Path,
+    // Fresh installs accept only mode.espStage2Path (m1n1/boot.bin or m1n1/boot-ctxr.bin).
+    // Upgrades with macho-standard may also load omarchy/upgrade-272/boot.bin on the shared ESP.
+    guard config.schema == 2, let mode = AuraBootMode(rawValue: config.bootMode) else {
+      throw InstallConfigurationError.invalid
+    }
+    let allowedStage2 =
+      config.stage2Path == mode.espStage2Path
+      || (config.operation == "upgrade" && mode == .standard
+        && config.stage2Path == upgradeSidecarStage2Path)
+    guard allowedStage2,
       !config.volumeName.isEmpty, config.volumeName.count <= 80,
       !config.volumeName.contains("/"),
       config.volumeName.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })

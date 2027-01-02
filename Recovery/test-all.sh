@@ -28,6 +28,7 @@ compile_run log-view Sources/InstallerTheme.swift Sources/LogTextView.swift Test
 compile_run sheet-presenter Sources/EnrollmentGate.swift Sources/InstallerTheme.swift Sources/RecoverySheet.swift Sources/SheetPresenter.swift Tests/SheetPresenterCheck.swift
 compile_run password-rejected Sources/RecoveryPasswordRejected.swift Tests/RecoveryPasswordRejectedCheck.swift
 compile_run configuration Sources/RecoveryOwner.swift Sources/Account/AuraStage1.swift Sources/BootSelection.swift Sources/InstallConfiguration.swift Tests/InstallConfigurationCheck.swift
+compile_run upgrade-configuration Sources/Account/RecoveryDigest.swift Sources/RecoveryBaseline.swift Sources/EnrollmentGate.swift Sources/RecoveryShutdownGuard.swift Sources/RecoveryOwner.swift Sources/Account/AuraStage1.swift Sources/BootSelection.swift Sources/AuthorizationPrompt.swift Sources/InstallConfiguration.swift Sources/UpgradeConfiguration.swift Tests/UpgradeConfigurationCheck.swift
 compile_run file-transaction Sources/Account/RecoveryDigest.swift Sources/Account/RecoveryFileTransaction.swift Tests/RecoveryFileTransactionCheck.swift
 compile_run installation-journal Sources/RecoveryInstallationJournal.swift Tests/RecoveryInstallationJournalCheck.swift
 compile_run account-restart Sources/RecoveryAccountRestart.swift Tests/RecoveryAccountRestartCheck.swift

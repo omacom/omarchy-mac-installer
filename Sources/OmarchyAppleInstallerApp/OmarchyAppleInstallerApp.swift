@@ -73,6 +73,10 @@ struct OmarchyAppleInstallerApp: App {
   @State private var showsRemoval = false
   @State private var removalInProgress = false
   @State private var removalNeedsReview = false
+  @State private var showsFirmwareUpgrade = false
+  @State private var firmwareUpgradeInitialAction: OmarchyFirmwareUpgradeAction = .prepare
+  @State private var firmwareUpgradeInProgress = false
+  @State private var upgradeWaitingForRecovery = false
   #if DEBUG
     @State private var simulation = SimulationControls()
   #endif
@@ -107,7 +111,23 @@ struct OmarchyAppleInstallerApp: App {
   private var liveContent: some View {
     OnePageInstallerView(
       environment: InstallerEnvironmentFactory.make(), channel: channel,
-      onSessionAvailable: rememberSession)
+      upgradeWaitingForRecovery: upgradeWaitingForRecovery,
+      onSessionAvailable: rememberSession,
+      onOpenFirmwareUpgrade: {
+        firmwareUpgradeInitialAction = .prepare
+        showsFirmwareUpgrade = true
+      },
+      onOpenFirmwareUndo: {
+        firmwareUpgradeInitialAction = .undo
+        showsFirmwareUpgrade = true
+      },
+      onOpenFirmwareRestoreDefault: {
+        firmwareUpgradeInitialAction = .restoreDefault
+        showsFirmwareUpgrade = true
+      },
+      onUpgradeWaitingChanged: { waiting in
+        upgradeWaitingForRecovery = waiting
+      })
   }
 
   private func rememberSession(_ session: InstallerSession) {
@@ -138,9 +158,10 @@ struct OmarchyAppleInstallerApp: App {
       ) { _ in
         liveSession?.cancelPrefetchOnQuit()
       }
-      .disabled(showsRemoval)
+      .disabled(showsRemoval || showsFirmwareUpgrade)
       .windowDismissBehavior(
-        removalInProgress || liveSession?.isExecutionInProgress == true ? .disabled : .enabled
+        removalInProgress || firmwareUpgradeInProgress || liveSession?.isExecutionInProgress == true
+          ? .disabled : .enabled
       )
       .sheet(isPresented: $showsRemoval, onDismiss: { generation = UUID() }) {
         OmarchyRemovalSheet(
@@ -153,6 +174,37 @@ struct OmarchyAppleInstallerApp: App {
             }
           }, onClose: { showsRemoval = false }, onRequiresReview: { removalNeedsReview = true },
           simulationScenario: previewRemovalScenario)
+      }
+      .sheet(
+        isPresented: $showsFirmwareUpgrade,
+        onDismiss: {
+          if !upgradeWaitingForRecovery {
+            generation = UUID()
+          }
+        }
+      ) {
+        OmarchyFirmwareUpgradeSheet(
+          isSimulation: isSimulation,
+          initialAction: firmwareUpgradeInitialAction,
+          onBusyChanged: { busy in
+            firmwareUpgradeInProgress = busy
+            InstallerApplicationDelegate.removalInProgress = busy
+            for window in NSApp.windows where window.sheetParent == nil {
+              window.standardWindowButton(.closeButton)?.isEnabled = !busy
+            }
+          },
+          onClose: { showsFirmwareUpgrade = false },
+          onReadyForRecovery: {
+            upgradeWaitingForRecovery = true
+            showsFirmwareUpgrade = false
+          },
+          onUpgradeUndone: {
+            upgradeWaitingForRecovery = false
+          },
+          onDefaultRestored: {
+            upgradeWaitingForRecovery = false
+          }
+        )
       }
       #if DEBUG
         .task {
@@ -211,8 +263,14 @@ struct OmarchyAppleInstallerApp: App {
         }
       #endif
       CommandMenu("Installation") {
+        Button("Upgrade Firmware to 27.2…") { showsFirmwareUpgrade = true }
+          .disabled(
+            removalNeedsReview || showsRemoval || showsFirmwareUpgrade
+              || liveSession?.canOpenRemoval != true)
         Button("Remove Omarchy…") { showsRemoval = true }
-          .disabled(removalNeedsReview || showsRemoval || liveSession?.canOpenRemoval != true)
+          .disabled(
+            removalNeedsReview || showsRemoval || showsFirmwareUpgrade
+              || liveSession?.canOpenRemoval != true)
         if liveSession?.recoveryAccountDeferred == true {
           Button(
             liveSession?.recoveryAccountStarted == true

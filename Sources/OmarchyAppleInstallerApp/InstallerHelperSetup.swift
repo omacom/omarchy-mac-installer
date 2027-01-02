@@ -33,9 +33,29 @@ enum InstallerHelperSetup {
     HelperDisplay(status: provisioner.registrationStatus, canInstall: canInstall)
   }
 
-  /// Asks the helper itself, so a switched-off helper shows as `.disabled`.
+  /// Checks passive launchd/binary state first so a stopped mismatched helper
+  /// reports `.outdated` without waking it over XPC.
   static func probeDisplay() async -> HelperDisplay {
-    HelperDisplay(status: await provisioner.probeStatus(), canInstall: canInstall)
+    await probeDisplay(
+      passiveStatus: {
+        let observation = await StartupHelperWorkProbe(submitter: submitter).observeDetailed()
+        return StartupHelperWorkProbe.passiveHelperStatus(
+          observation: observation, canInstall: canInstall)
+      },
+      liveProbe: { await provisioner.probeStatus() },
+      canInstall: canInstall
+    )
+  }
+
+  static func probeDisplay(
+    passiveStatus: @Sendable () async -> InstallerHelperStatus?,
+    liveProbe: @Sendable () async -> InstallerHelperStatus,
+    canInstall: Bool
+  ) async -> HelperDisplay {
+    if let passive = await passiveStatus() {
+      return HelperDisplay(status: passive, canInstall: canInstall)
+    }
+    return HelperDisplay(status: await liveProbe(), canInstall: canInstall)
   }
 
   /// A connection to the helper from the bundled release configuration.

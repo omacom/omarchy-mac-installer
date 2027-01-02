@@ -5,7 +5,13 @@ import Foundation
 /// before shutting down.
 struct AuthorizationPrompt: Equatable {
   enum Purpose: Equatable {
-    case install, repair
+    case install, repair, selectStartupDisk
+  }
+
+  struct UpgradeContext: Equatable {
+    var targetVolumeName: String
+    var targetFirmware: String
+    var oldVolumeName: String
   }
 
   var purpose: Purpose
@@ -16,10 +22,32 @@ struct AuthorizationPrompt: Equatable {
   var macOSOwner: Bool
   /// Why the last password was refused; shown in place of the request.
   var rejection: String?
+  /// Non-nil only in firmware upgrade mode; nil keeps fresh-install copy unchanged.
+  var upgrade: UpgradeContext? = nil
 
-  var title: String { purpose == .repair ? "Authorize startup disk" : "Finish setup" }
+  var title: String {
+    if purpose == .repair { return "Authorize startup disk" }
+    if purpose == .selectStartupDisk { return "Set startup disk" }
+    if upgrade != nil { return "Finish the upgrade" }
+    return "Finish setup"
+  }
 
   var message: String {
+    if let upgrade {
+      if let rejection {
+        return rejection
+          + "\nEnter it again, or choose Utilities → Show Details.\n\nmacOS password for \(owner)"
+      }
+      if purpose == .repair {
+        return "macOS password for \(owner)"
+      }
+      if purpose == .selectStartupDisk {
+        return
+          "\(upgrade.targetVolumeName) isn’t selected as your startup disk yet.\n\nmacOS password for \(owner)"
+      }
+      return
+        "Your current \(upgrade.oldVolumeName) stays as a backup.\n\nmacOS password for \(owner)"
+    }
     if let rejection {
       var text = rejection + "\nEnter it again, or choose Utilities → Show Details."
       if purpose == .install && macOSOwner {
@@ -34,5 +62,9 @@ struct AuthorizationPrompt: Equatable {
     return "Enter password for \(owner)."
   }
 
-  var action: String { purpose == .repair ? "Shut Down" : "Install" }
+  var action: String {
+    if purpose == .repair { return "Shut Down" }
+    if purpose == .selectStartupDisk { return "Set Startup Disk" }
+    return upgrade != nil ? "Upgrade" : "Install"
+  }
 }

@@ -26,14 +26,24 @@ struct OnePageInstallerView: View {
   /// names the channel the next preparation will actually fetch; `nil` when
   /// the bundle has no release descriptor to fetch from.
   let channel: ReleaseChannel?
+  let upgradeWaitingForRecovery: Bool
   let onChannelAvailability: (Bool) -> Void
   let onSessionAvailable: (InstallerSession) -> Void
+  let onOpenFirmwareUpgrade: (() -> Void)?
+  let onOpenFirmwareUndo: (() -> Void)?
+  let onOpenFirmwareRestoreDefault: (() -> Void)?
+  let onUpgradeWaitingChanged: (Bool) -> Void
 
   init(
     environment: any InstallerEnvironment,
     channel: ReleaseChannel?,
+    upgradeWaitingForRecovery: Bool = false,
     onChannelAvailability: @escaping (Bool) -> Void = { _ in },
-    onSessionAvailable: @escaping (InstallerSession) -> Void = { _ in }
+    onSessionAvailable: @escaping (InstallerSession) -> Void = { _ in },
+    onOpenFirmwareUpgrade: (() -> Void)? = nil,
+    onOpenFirmwareUndo: (() -> Void)? = nil,
+    onOpenFirmwareRestoreDefault: (() -> Void)? = nil,
+    onUpgradeWaitingChanged: @escaping (Bool) -> Void = { _ in }
   ) {
     _session = State(
       initialValue: InstallerSession(
@@ -41,8 +51,13 @@ struct OnePageInstallerView: View {
         allowsEncryption: InstallerBuildProfile.current.allowsEncryption
       ))
     self.channel = channel
+    self.upgradeWaitingForRecovery = upgradeWaitingForRecovery
     self.onChannelAvailability = onChannelAvailability
     self.onSessionAvailable = onSessionAvailable
+    self.onOpenFirmwareUpgrade = onOpenFirmwareUpgrade
+    self.onOpenFirmwareUndo = onOpenFirmwareUndo
+    self.onOpenFirmwareRestoreDefault = onOpenFirmwareRestoreDefault
+    self.onUpgradeWaitingChanged = onUpgradeWaitingChanged
   }
 
   var body: some View {
@@ -121,7 +136,7 @@ struct OnePageInstallerView: View {
     case .inspecting: "inspecting"
     case .unsupported: "unsupported"
     case .welcome: "welcome"
-    case .existingInstallRefused: "existing:\(pendingRecoveryHandoff != nil)"
+    case .existingInstallRefused: "existing:\(pendingRecoveryHandoff != nil):\(upgradeWaitingForRecovery)"
     case .preparingPlan: "preparing"
     case .planPrepared: "planPrepared"
     case .planReview: "planReview"
@@ -170,6 +185,8 @@ struct OnePageInstallerView: View {
     if case .welcome(let seen) = session.phase {
       host = seen
       await session.continueToPlan()
+    } else if case .existingInstallRefused = session.phase {
+      await refreshPendingFirmwareUpgradeState()
     }
     await channelRefresh.value
   }
@@ -272,7 +289,9 @@ struct OnePageInstallerView: View {
         .fixedSize(horizontal: false, vertical: true)
 
     case .existingInstallRefused(let refusedHost):
-      if let handoff = pendingRecoveryHandoff {
+      if upgradeWaitingForRecovery {
+        upgradeFinishPanel
+      } else if let handoff = pendingRecoveryHandoff {
         recoveryPanel(handoff)
       } else {
         existingInstallRefusedPanel(for: refusedHost)
@@ -376,7 +395,22 @@ struct OnePageInstallerView: View {
       .keyboardShortcut(.defaultAction)
 
     case .existingInstallRefused:
-      if pendingRecoveryHandoff != nil {
+      if upgradeWaitingForRecovery {
+        if let onOpenFirmwareUndo {
+          Button {
+            onOpenFirmwareUndo()
+          } label: {
+            footerLabel("Undo Upgrade")
+          }
+          .omarchySecondaryButton()
+        }
+        Button {
+          shutDownForFirmwareUpgrade()
+        } label: {
+          footerLabel(PlainLanguage.recoveryShutDown)
+        }
+        .omarchyPrimaryButton()
+      } else if pendingRecoveryHandoff != nil {
         if session.recoveryAccountDeferred {
           Button {
             shutdownFailure = nil
@@ -390,6 +424,14 @@ struct OnePageInstallerView: View {
         }
         shutDownButton
       } else {
+        if let onOpenFirmwareUpgrade {
+          Button {
+            onOpenFirmwareUpgrade()
+          } label: {
+            footerLabel("Upgrade Firmware to 27.2…")
+          }
+          .omarchySecondaryButton()
+        }
         Button {
           NSApplication.shared.terminate(nil)
         } label: {
@@ -581,6 +623,69 @@ struct OnePageInstallerView: View {
       }
       .padding(.vertical, Space.xxs)
     }
+  }
+
+  private var upgradeFinishPanel: some View {
+    VStack(alignment: .leading, spacing: Space.s) {
+      Text(PlainLanguage.recoveryHeadline)
+        .font(OmarchyTheme.heading)
+        .padding(.bottom, Space.xs)
+      ForEach(UpgradeSheetCopy.readySteps) { step in
+        RecoveryStepRow(step: step)
+      }
+      VStack(alignment: .leading, spacing: Space.xxs) {
+        Text(UpgradeSheetCopy.readyChangedMindNote)
+          .font(OmarchyTheme.caption)
+          .foregroundStyle(OmarchyTheme.secondaryText)
+          .fixedSize(horizontal: false, vertical: true)
+        if let onOpenFirmwareRestoreDefault {
+          Button("Restore previous startup disk without deleting Omarchy 27.2") {
+            onOpenFirmwareRestoreDefault()
+          }
+          .buttonStyle(.link)
+          .font(OmarchyTheme.caption)
+        }
+      }
+      .padding(.top, Space.xxs)
+      if let message = shutdownFailure {
+        CautionCallout(text: message)
+      }
+    }
+  }
+
+  private func shutDownForFirmwareUpgrade() {
+    shutdownFailure = nil
+    guard !session.isSimulation else {
+      shutdownFailure = "Simulation mode: Shut down was not sent."
+      return
+    }
+    if !FirmwareUpgradeSystemShutdown.requestGracefulShutdown() {
+      shutdownFailure =
+        "Your Mac couldn’t shut down. Save your work, then choose Apple menu → Shut Down. Keep the setup steps handy."
+    }
+  }
+
+  /// Checks passively (never waking a stopped incompatible helper) whether a
+  /// firmware 27.2 upgrade is currently waiting for Recovery on reopen.
+  private func refreshPendingFirmwareUpgradeState() async {
+    guard !session.isSimulation else { return }
+    guard InstallerHelperSetup.display.isReady else {
+      onUpgradeWaitingChanged(false)
+      return
+    }
+    let observation = await StartupHelperWorkProbe(
+      submitter: InstallerHelperSetup.submitter
+    ).observeDetailed()
+    guard !StartupHelperWorkProbe.shouldSkipOptionalRecoveryLookup(observation: observation) else {
+      return
+    }
+    guard await InstallerHelperSetup.probeDisplay().isCurrent else {
+      return
+    }
+    guard let submitter = try? InstallerHelperSetup.removalSubmitter(),
+      let reply = try? await submitter.firmwareUpgrade(action: .prepare)
+    else { return }
+    onUpgradeWaitingChanged(reply.ticket?.waitingForRecovery == true)
   }
 
   private func existingInstallRefusedPanel(for refusedHost: HostDisplay) -> some View {

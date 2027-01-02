@@ -41,7 +41,7 @@ import Foundation
       ("espUUID", "00000000-0000-0000-0000-000000000000"),
       ("volumeName", "../macOS"), ("volumeName", "bad\nname"), ("volumeName", ""),
       ("unknown", "unused"), ("allowCustomBootArguments", 1),
-      ("allowCustomBootArguments", "true"),
+      ("allowCustomBootArguments", "true"), ("operation", "fresh"), ("operation", 1),
     ] as [(String, Any)] {
       var changed = value
       changed[key] = bad
@@ -51,6 +51,35 @@ import Foundation
       } catch {}
     }
     precondition(config.allowCustomBootArguments == nil)
+    precondition(config.operation == nil)
+    var upgradeScoped = standard
+    upgradeScoped["operation"] = "upgrade"
+    let decodedUpgrade = try InstallConfiguration.decode(
+      JSONSerialization.data(withJSONObject: upgradeScoped))
+    precondition(decodedUpgrade.operation == "upgrade")
+
+    // One-ESP sidecar Stage 2 path is accepted ONLY for macho-standard upgrades,
+    // never for fresh installs, raw, macho, or arbitrary paths.
+    var sidecarUpgrade = upgradeScoped
+    sidecarUpgrade["stage2Path"] = "omarchy/upgrade-272/boot.bin"
+    let decodedSidecar = try InstallConfiguration.decode(
+      JSONSerialization.data(withJSONObject: sidecarUpgrade))
+    precondition(decodedSidecar.stage2Path == "omarchy/upgrade-272/boot.bin")
+    for (op, mode, path) in [
+      (nil as String?, "macho-standard", "omarchy/upgrade-272/boot.bin"),
+      ("upgrade", "raw", "omarchy/upgrade-272/boot.bin"),
+      ("upgrade", "macho", "omarchy/upgrade-272/boot.bin"),
+      ("upgrade", "macho-standard", "omarchy/other/boot.bin"),
+    ] {
+      var badSidecar = value
+      badSidecar["bootMode"] = mode
+      badSidecar["stage2Path"] = path
+      if let op { badSidecar["operation"] = op }
+      do {
+        _ = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: badSidecar))
+        preconditionFailure("accepted disallowed sidecar \(String(describing: op))/\(mode)/\(path)")
+      } catch {}
+    }
     for allowed in [false, true] {
       var scoped = value
       scoped["allowCustomBootArguments"] = allowed
