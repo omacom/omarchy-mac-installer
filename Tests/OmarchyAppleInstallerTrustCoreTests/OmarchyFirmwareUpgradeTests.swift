@@ -732,23 +732,25 @@
       XCTAssertFalse(badPreflight.operations.contains { $0.hasPrefix("shrink:") })
     }
 
-    func testRefusesReadinessMissingOrFalseTouchIDOffBeforeAnyWrite() throws {
-      // Missing "touchIDOff" key (e.g. readiness file from before this guard).
+    func testRefusesReadinessMissingOrFalseTouchIDOffBeforeAnyWrite() async throws {
+      // Missing "touchIDOff" key (readiness file from an older preparation).
       let missingField = FakeUpgradeDisk(chip: "t8122", boardTarget: "J613")
       missingField.esp1ReadinessFiles = Self.makeReadinessFiles(chip: .t8122, touchIDOff: nil)
       let missingJSON = String(
         decoding: missingField.esp1ReadinessFiles!.readinessJSON, as: UTF8.self)
       XCTAssertFalse(missingJSON.contains("touchIDOff"))
       XCTAssertThrowsError(try OmarchyFirmwareUpgradePlan(disks: missingField)) { error in
+        XCTAssertTrue(error.localizedDescription.contains("older preparation"))
         XCTAssertTrue(error.localizedDescription.contains("Touch ID is off"))
       }
       XCTAssertTrue(missingField.operations.isEmpty)
 
-      // Explicit "touchIDOff": false must also be refused before any disk write.
+      // Explicit "touchIDOff": false gives a Touch ID unsupported message, not "Update Omarchy".
       let falseField = FakeUpgradeDisk(chip: "t8122", boardTarget: "J613")
       falseField.esp1ReadinessFiles = Self.makeReadinessFiles(chip: .t8122, touchIDOff: false)
       XCTAssertThrowsError(try OmarchyFirmwareUpgradePlan(disks: falseField)) { error in
-        XCTAssertTrue(error.localizedDescription.contains("Touch ID is off"))
+        XCTAssertTrue(error.localizedDescription.contains("Touch ID is set up"))
+        XCTAssertFalse(error.localizedDescription.contains("Update Omarchy"))
       }
       XCTAssertTrue(falseField.operations.isEmpty)
 
@@ -757,6 +759,44 @@
       okDisk.esp1ReadinessFiles = Self.makeReadinessFiles(chip: .t8122, touchIDOff: true)
       let plan = try OmarchyFirmwareUpgradePlan(disks: okDisk)
       XCTAssertEqual(plan.readiness?.touchIDOff, true)
+
+      // Resuming at .recoveryArmed must ALSO re-verify readiness (and touchIDOff), offering Undo.
+      let armedDisk = FakeUpgradeDisk(chip: "t8122", boardTarget: "J613")
+      armedDisk.esp1ReadinessFiles = Self.makeReadinessFiles(chip: .t8122, touchIDOff: true)
+      let initialPlan = try OmarchyFirmwareUpgradePlan(disks: armedDisk)
+      _ = try await OmarchyFirmwareUpgradeExecutor(disks: armedDisk).execute(initialPlan)
+      XCTAssertEqual(armedDisk.journal?.phase, .recoveryArmed)
+      armedDisk.operations.removeAll()
+
+      for badReadiness in [
+        Self.makeReadinessFiles(chip: .t8122, touchIDOff: nil),
+        Self.makeReadinessFiles(chip: .t8122, touchIDOff: false),
+      ] {
+        armedDisk.esp1ReadinessFiles = badReadiness
+        XCTAssertThrowsError(try OmarchyFirmwareUpgradePlan(disks: armedDisk, action: .prepare)) {
+          error in
+          let failure = error as? OmarchyFirmwareUpgradeFailure
+          XCTAssertEqual(failure?.canUndo, true)
+        }
+        XCTAssertFalse(armedDisk.operations.contains { $0.hasPrefix("armUpgradeForRecovery") })
+      }
+      // Missing readiness file (e.g. removed after enabling Touch ID) also refuses .recoveryArmed resume.
+      armedDisk.esp1ReadinessFiles = nil
+      XCTAssertThrowsError(try OmarchyFirmwareUpgradePlan(disks: armedDisk, action: .prepare)) {
+        error in
+        XCTAssertEqual((error as? OmarchyFirmwareUpgradeFailure)?.canUndo, true)
+      }
+
+      // Undo succeeds even when readiness has touchIDOff: nil, touchIDOff: false, or is missing.
+      for undoReadiness: FirmwareUpgradeReadinessFiles? in [
+        Self.makeReadinessFiles(chip: .t8122, touchIDOff: nil),
+        Self.makeReadinessFiles(chip: .t8122, touchIDOff: false),
+        nil,
+      ] {
+        armedDisk.esp1ReadinessFiles = undoReadiness
+        let undoPlan = try OmarchyFirmwareUpgradePlan(disks: armedDisk, action: .undo)
+        XCTAssertEqual(undoPlan.action, .undo)
+      }
     }
 
     // MARK: 4. Unified Single-ESP `Installer → Recovery → Done!` Flow (T6034, M3, M4)

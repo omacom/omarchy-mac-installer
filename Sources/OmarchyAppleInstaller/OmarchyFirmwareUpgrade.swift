@@ -674,10 +674,18 @@
             "Moving to 27.2 would drop default deep sleep on this Mac until Omarchy’s sleep table is updated. \(updateHint)"
         )
       }
-      guard readiness.touchIDOff == true else {
+      switch readiness.touchIDOff {
+      case true:
+        break
+      case false:
         throw OmarchyFirmwareUpgradeFailure(
           message:
-            "Omarchy’s 27.2 readiness record does not confirm Touch ID is off. \(updateHint)"
+            "Touch ID is set up in Omarchy, which is not supported by the 27.2 upgrade yet. Nothing was changed."
+        )
+      case nil:
+        throw OmarchyFirmwareUpgradeFailure(
+          message:
+            "Omarchy’s 27.2 readiness record is from an older preparation that does not confirm Touch ID is off. \(updateHint)"
         )
       }
       guard readiness.stage2Path == chip.expectedStage2Path else {
@@ -1914,8 +1922,8 @@
           || effectivePhase == .stubCreated
 
         // Verify ESP1 readiness manifest + Stage 1 Mach-O + Stage 2 + UKI + real BLAKE2b-512
-        // + all 3 required vendorfw files BEFORE touching any partition.
-        if effectivePhase != .postRecoveryComplete && effectivePhase != .recoveryArmed {
+        // + all 3 required vendorfw files BEFORE touching any partition or re-arming Recovery.
+        if effectivePhase != .postRecoveryComplete {
           guard
             let espFiles = try disks.readESP1Readiness(
               for: foundOriginal, disk: liveSnapshot.disk)

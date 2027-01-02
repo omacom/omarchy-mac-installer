@@ -64,7 +64,9 @@ setup_fixture() {
   rm -rf "$fx"
   mkdir -p "$fx/dt/chosen" "$fx/dt/cpus" "$fx/modules/$KVER/dtbs" "$fx/asahi-boot" \
     "$fx/stage1" "$fx/esp1/EFI/BOOT" "$fx/esp1/EFI/Linux" "$fx/esp1/m1n1" \
-    "$fx/esp1/vendorfw" "$fx/etc/mkinitcpio.conf.d" "$fx/etc/omarchy-mac" "$fx/var/lib" "$fx/bin"
+    "$fx/esp1/vendorfw" "$fx/etc/mkinitcpio.conf.d" "$fx/etc/omarchy-mac" \
+    "$fx/etc/modprobe.d" "$fx/var/lib" "$fx/dev" "$fx/sys/module" \
+    "$fx/sys/bus/platform/drivers" "$fx/bin"
 
   printf 'apple,%s\0apple,%s\0' "$board" "$soc" >"$fx/dt/compatible"
   printf '%s\0' "$ESP1_UUID" >"$fx/dt/chosen/asahi,efi-system-partition"
@@ -162,6 +164,10 @@ run_prep() {
     OMARCHY_272_BOOT_CHECK_BIN="${BOOT_CHECK_OVR:-$fx/bin/mock-boot-check}" \
     OMARCHY_272_TOUCHID_ETC_DIR="${TOUCHID_ETC_OVR:-$fx/etc/omarchy-mac}" \
     OMARCHY_272_TOUCHID_VAR_LIB_DIR="${TOUCHID_VAR_LIB_OVR:-$fx/var/lib}" \
+    OMARCHY_272_TOUCHID_MODPROBE_CONF="${TOUCHID_MODPROBE_OVR:-$fx/etc/modprobe.d/omarchy-mac-touchid.conf}" \
+    OMARCHY_272_TOUCHID_DEV_SEP_BIO="${TOUCHID_DEV_OVR:-$fx/dev/sep-bio}" \
+    OMARCHY_272_TOUCHID_SYS_MODULE="${TOUCHID_SYS_MOD_OVR:-$fx/sys/module/apple_sep}" \
+    OMARCHY_272_TOUCHID_SYS_DRIVER="${TOUCHID_SYS_DRV_OVR:-$fx/sys/bus/platform/drivers/apple_sep}" \
     OMARCHY_272_KVER="${KVER_OVR:-$KVER}" \
     OMARCHY_272_KERNEL_PKG_VER="${KPKG_OVR:-7.3.0.aurora24-1}" \
     OMARCHY_272_AURA_PKG_VER="${AURA_OVR:-1.0.0b21.3-1}" \
@@ -339,10 +345,14 @@ if out="$(run_prep "$FX_U" undo --commit)"; then fail "undo must refuse T6034 bo
 grep -q "needs its own startup files, not handled here yet" <<<"$out" || fail "undo should explain T6034 boot.bin refusal" "$out"
 pass "all package, boot-origin, boot-checker, and undo guards fail closed"
 
-# 6. Touch ID guard: refuses touchid-on, keybag, or catacomb files (including symlinks)
-# with one plain sentence, never prints or copies their contents, and changes nothing.
+# 6. Touch ID guard: refuses touchid-on, any aurora-sep-*/apple-sep-* state file,
+# enrolled Apple finger under /var/lib/fprint, modprobe config, and live writable driver
+# with one plain sentence, never prints or copies contents, and invalidates stale readiness.
 TOUCHID_SECRET="SECRET-SEP-PAYLOAD-DO-NOT-PRINT-OR-COPY"
-for kind in touchid-on keybag catacomb-master catacomb-bag symlink-touchid-on symlink-keybag symlink-catacomb; do
+for kind in touchid-on keybag catacomb-master catacomb-bag \
+  host-state lockout xart-owned xart-allow-once xart-policy-previous refkey refkey-v2 \
+  fprint-apple-sep modprobe-conf dev-sep-bio sys-ks0 sys-ks2 sys-xart-enabled \
+  symlink-touchid-on symlink-keybag symlink-catacomb; do
   FX_T="$TMP/fx-touchid-$kind"
   setup_fixture "$FX_T" "j613" "t8122" "14.8.3"
   case "$kind" in
@@ -350,11 +360,36 @@ for kind in touchid-on keybag catacomb-master catacomb-bag symlink-touchid-on sy
     keybag) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/aurora-sep-keybag.bin" ;;
     catacomb-master) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/apple-sep-catacomb-master.bin" ;;
     catacomb-bag) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/apple-sep-catacomb-bag-0123456789abcdef.bin" ;;
+    host-state) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/aurora-sep-host-state.bin" ;;
+    lockout) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/aurora-sep-touchid-lockout.bin" ;;
+    xart-owned) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/aurora-sep-xart-owned.bin" ;;
+    xart-allow-once) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/aurora-sep-xart-allow-once.bin" ;;
+    xart-policy-previous) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/aurora-sep-xart-policy-previous.bin" ;;
+    refkey) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/aurora-sep-refkey.bin" ;;
+    refkey-v2) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/aurora-sep-refkey-v2.bin" ;;
+    fprint-apple-sep)
+      mkdir -p "$FX_T/var/lib/fprint/scott/apple-sep/0"
+      printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/var/lib/fprint/scott/apple-sep/0/right-index-finger"
+      ;;
+    modprobe-conf) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/etc/modprobe.d/omarchy-mac-touchid.conf" ;;
+    dev-sep-bio) printf '%s\n' "$TOUCHID_SECRET" >"$FX_T/dev/sep-bio" ;;
+    sys-ks0)
+      mkdir -p "$FX_T/sys/module/apple_sep/parameters"
+      printf '0\n' >"$FX_T/sys/module/apple_sep/parameters/keystore_only"
+      ;;
+    sys-ks2)
+      mkdir -p "$FX_T/sys/module/apple_sep/parameters"
+      printf '2\n' >"$FX_T/sys/module/apple_sep/parameters/keystore_only"
+      ;;
+    sys-xart-enabled)
+      mkdir -p "$FX_T/sys/module/apple_sep/parameters" "$FX_T/sys/bus/platform/drivers/apple_sep/240000000.sep/diag"
+      printf '1\n' >"$FX_T/sys/module/apple_sep/parameters/keystore_only"
+      printf 'enabled\n' >"$FX_T/sys/bus/platform/drivers/apple_sep/240000000.sep/diag/xart"
+      ;;
     symlink-touchid-on) ln -s /nonexistent/touchid-on "$FX_T/etc/omarchy-mac/touchid-on" ;;
     symlink-keybag) ln -s /nonexistent/keybag "$FX_T/var/lib/aurora-sep-keybag.bin" ;;
     symlink-catacomb) ln -s /nonexistent/catacomb "$FX_T/var/lib/apple-sep-catacomb-owner.bin" ;;
   esac
-  # Dry run and --commit both refuse with one plain sentence, zero content leak, zero writes.
   for mode_arg in "" "--commit"; do
     if out="$(run_prep "$FX_T" ${mode_arg:+$mode_arg})"; then
       fail "touchid guard ($kind ${mode_arg:-dry-run}) unexpectedly passed" "$out"
@@ -370,15 +405,63 @@ for kind in touchid-on keybag catacomb-master catacomb-bag symlink-touchid-on sy
   done
 done
 
-# Missing /etc/omarchy-mac directory is fine (Touch ID never configured); missing /var/lib fails closed.
-FX_T_NOETC="$TMP/fx-touchid-noetc"
-setup_fixture "$FX_T_NOETC" "j613" "t8122" "14.8.3"
-rmdir "$FX_T_NOETC/etc/omarchy-mac"
-out="$(run_prep "$FX_T_NOETC" --commit)" || fail "missing /etc/omarchy-mac should succeed when Touch ID is off" "$out"
-grep -qF '"touchIDOff": true' "$FX_T_NOETC/esp1/omarchy/upgrade-272-ready.json" \
+# Non-refusal checks: missing /etc/omarchy-mac, empty /var/lib/fprint, USB fingerprint reader alone,
+# /dev/null modprobe mask, read-only deep sleep (keystore_only=1 + diag/xart=disabled), and leftover PAM rules.
+FX_T_OK="$TMP/fx-touchid-allowed"
+setup_fixture "$FX_T_OK" "j613" "t8122" "14.8.3"
+rmdir "$FX_T_OK/etc/omarchy-mac"
+mkdir -p "$FX_T_OK/var/lib/fprint/scott/goodixmoc/0" "$FX_T_OK/etc/pam.d" \
+  "$FX_T_OK/sys/module/apple_sep/parameters" \
+  "$FX_T_OK/sys/bus/platform/drivers/apple_sep/240000000.sep/diag"
+printf 'usb-reader-print\n' >"$FX_T_OK/var/lib/fprint/scott/goodixmoc/0/right-index-finger"
+printf -- '-auth optional pam_aurora_touchid.so\n' >"$FX_T_OK/etc/pam.d/sudo"
+ln -s /dev/null "$FX_T_OK/etc/modprobe.d/omarchy-mac-touchid.conf"
+printf '1\n' >"$FX_T_OK/sys/module/apple_sep/parameters/keystore_only"
+printf 'disabled\n' >"$FX_T_OK/sys/bus/platform/drivers/apple_sep/240000000.sep/diag/xart"
+out="$(run_prep "$FX_T_OK" --commit)" || fail "USB reader + read-only deep sleep + /dev/null mask + PAM should pass" "$out"
+grep -qF '"touchIDOff": true' "$FX_T_OK/esp1/omarchy/upgrade-272-ready.json" \
   || fail "missing touchIDOff: true in readiness JSON"
+
+# Empty /var/lib/fprint alone passes; non-dir /var/lib/fprint and missing /var/lib fail closed.
+FX_T_EMPTY_FP="$TMP/fx-touchid-empty-fprint"
+setup_fixture "$FX_T_EMPTY_FP" "j613" "t8122" "14.8.3"
+mkdir -p "$FX_T_EMPTY_FP/var/lib/fprint"
+out="$(run_prep "$FX_T_EMPTY_FP" --commit)" || fail "empty /var/lib/fprint should pass" "$out"
+
+FX_T_BAD_FP="$TMP/fx-touchid-bad-fprint"
+setup_fixture "$FX_T_BAD_FP" "j613" "t8122" "14.8.3"
+printf 'not-a-dir\n' >"$FX_T_BAD_FP/var/lib/fprint"
+expect_refuse "non-dir-fprint" "$FX_T_BAD_FP" "confirm Touch ID is off"
 
 FX_T_NOVAR="$TMP/fx-touchid-novar"
 setup_fixture "$FX_T_NOVAR" "j613" "t8122" "14.8.3"
 TOUCHID_VAR_LIB_OVR="$FX_T_NOVAR/no-such-var-lib" expect_refuse "missing-var-lib" "$FX_T_NOVAR" "confirm Touch ID is off"
-pass "Touch ID guard refuses touchid-on, keybag, and catacomb files with one plain sentence, zero content leaks, and zero writes"
+
+# Stale readiness invalidation: dry run warns and keeps file; --commit removes readiness file,
+# does NOT claim "nothing was changed", and preserves any T6034 staged boot.bin.
+FX_T_STALE="$TMP/fx-touchid-stale"
+setup_fixture "$FX_T_STALE" "j613" "t8122" "14.8.3"
+run_prep "$FX_T_STALE" --commit >/dev/null
+printf 'T6034-STAGED-BOOT\n' >"$FX_T_STALE/esp1/omarchy/upgrade-272/boot.bin"
+: >"$FX_T_STALE/etc/omarchy-mac/touchid-on"
+if out="$(run_prep "$FX_T_STALE")"; then fail "stale dry-run with touchid-on unexpectedly passed" "$out"; fi
+grep -qF "older readiness file" <<<"$out" || fail "stale dry-run missing readiness notice" "$out"
+grep -qF "undo --commit" <<<"$out" || fail "stale dry-run missing remediation" "$out"
+grep -qF "nothing was changed" <<<"$out" || fail "stale dry-run should confirm nothing changed" "$out"
+[[ -f "$FX_T_STALE/esp1/omarchy/upgrade-272-ready.json" ]] || fail "stale dry-run removed readiness file"
+
+if out="$(run_prep "$FX_T_STALE" --commit)"; then fail "stale --commit with touchid-on unexpectedly passed" "$out"; fi
+grep -qF "removed the older readiness file" <<<"$out" || fail "stale --commit did not report removal" "$out"
+if grep -qiF "nothing was changed" <<<"$out"; then fail "stale --commit wrongly said nothing was changed" "$out"; fi
+[[ ! -e "$FX_T_STALE/esp1/omarchy/upgrade-272-ready.json" ]] || fail "stale --commit left readiness file behind"
+[[ -f "$FX_T_STALE/esp1/omarchy/upgrade-272/boot.bin" ]] || fail "stale --commit removed T6034 boot.bin"
+
+# Undo still succeeds while Touch ID and SEP files are present.
+FX_T_UNDO="$TMP/fx-touchid-undo"
+setup_fixture "$FX_T_UNDO" "j613" "t8122" "14.8.3"
+run_prep "$FX_T_UNDO" --commit >/dev/null
+: >"$FX_T_UNDO/etc/omarchy-mac/touchid-on"
+: >"$FX_T_UNDO/var/lib/aurora-sep-keybag.bin"
+out="$(run_prep "$FX_T_UNDO" undo --commit)" || fail "undo --commit should succeed with Touch ID on" "$out"
+[[ ! -e "$FX_T_UNDO/esp1/omarchy" ]] || fail "undo --commit with Touch ID on left files"
+pass "Touch ID guard covers all SEP state/live checks, allows USB+read-only deep sleep, invalidates stale readiness, and preserves undo"

@@ -17,6 +17,10 @@ SEP_READONLY_BIN="${OMARCHY_272_SEP_READONLY:-/usr/lib/omarchy-mac/sep-readonly}
 BOOT_CHECK_BIN="${OMARCHY_272_BOOT_CHECK_BIN:-/usr/bin/omarchy-apple-silicon-boot-check}"
 TOUCHID_ETC_DIR="${OMARCHY_272_TOUCHID_ETC_DIR:-/etc/omarchy-mac}"
 TOUCHID_VAR_LIB_DIR="${OMARCHY_272_TOUCHID_VAR_LIB_DIR:-/var/lib}"
+TOUCHID_MODPROBE_CONF="${OMARCHY_272_TOUCHID_MODPROBE_CONF:-/etc/modprobe.d/omarchy-mac-touchid.conf}"
+TOUCHID_DEV_SEP_BIO="${OMARCHY_272_TOUCHID_DEV_SEP_BIO:-/dev/sep-bio}"
+TOUCHID_SYS_MODULE="${OMARCHY_272_TOUCHID_SYS_MODULE:-/sys/module/apple_sep}"
+TOUCHID_SYS_DRIVER="${OMARCHY_272_TOUCHID_SYS_DRIVER:-/sys/bus/platform/drivers/apple_sep}"
 KVER="${OMARCHY_272_KVER:-$(uname -r)}"
 
 MIN_SYSFW_VER="27.2"
@@ -645,28 +649,111 @@ check_deep_sleep_not_regressed() {
   fi
 }
 
+refuse_touchid() {
+  local ready_file="$ESP1_MOUNT/omarchy/upgrade-272-ready.json"
+  if [ -e "$ready_file" ] || [ -L "$ready_file" ]; then
+    if [ "$COMMIT" -eq 1 ]; then
+      # Remove only the stale readiness file so macOS cannot upgrade with Touch ID active.
+      # Keep any staged T6034 boot files under omarchy/upgrade-272/ untouched.
+      rm -f "$ready_file" \
+            "$ESP1_MOUNT/omarchy/upgrade-272-ready.json.tmp" \
+            "$ESP1_MOUNT/omarchy"/.upgrade-272-ready.json.tmp.*
+      sync "$ESP1_MOUNT" 2>/dev/null || sync
+      if [ -e "$ready_file" ] || [ -L "$ready_file" ]; then
+        fail "Touch ID is set up in Omarchy, which is not supported by the 27.2 upgrade yet; failed to remove the older readiness file ($ready_file)."
+      fi
+      fail "Touch ID is set up in Omarchy, which is not supported by the 27.2 upgrade yet; removed the older readiness file ($ready_file) so macOS cannot upgrade with Touch ID active."
+    fi
+    fail "Touch ID is set up in Omarchy, which is not supported by the 27.2 upgrade yet; an older readiness file ($ready_file) is still on $ESP1_MOUNT — re-run with --commit or run 'undo --commit' to remove it (nothing was changed)."
+  fi
+  fail "Touch ID is set up in Omarchy, which is not supported by the 27.2 upgrade yet; nothing was changed."
+}
+
 check_touchid_not_configured() {
-  local msg="Touch ID is set up in Omarchy, which is not supported by the 27.2 upgrade yet; nothing was changed."
   [ -d "$TOUCHID_VAR_LIB_DIR" ] && [ -r "$TOUCHID_VAR_LIB_DIR" ] && [ -x "$TOUCHID_VAR_LIB_DIR" ] \
     || fail "cannot check $TOUCHID_VAR_LIB_DIR to confirm Touch ID is off; nothing was changed."
   if [ -e "$TOUCHID_ETC_DIR" ] || [ -L "$TOUCHID_ETC_DIR" ]; then
     [ -d "$TOUCHID_ETC_DIR" ] && [ -r "$TOUCHID_ETC_DIR" ] && [ -x "$TOUCHID_ETC_DIR" ] \
       || fail "cannot check $TOUCHID_ETC_DIR to confirm Touch ID is off; nothing was changed."
   fi
-
-  # Check existence/symlink metadata only; never read, print, or copy file contents.
-  if [ -e "$TOUCHID_ETC_DIR/touchid-on" ] || [ -L "$TOUCHID_ETC_DIR/touchid-on" ]; then
-    fail "$msg"
+  local modprobe_dir="${TOUCHID_MODPROBE_CONF%/*}"
+  if [ -e "$modprobe_dir" ] || [ -L "$modprobe_dir" ]; then
+    [ -d "$modprobe_dir" ] && [ -r "$modprobe_dir" ] && [ -x "$modprobe_dir" ] \
+      || fail "cannot check $modprobe_dir to confirm Touch ID is off; nothing was changed."
   fi
-  if [ -e "$TOUCHID_VAR_LIB_DIR/aurora-sep-keybag.bin" ] || [ -L "$TOUCHID_VAR_LIB_DIR/aurora-sep-keybag.bin" ]; then
-    fail "$msg"
+
+  # Check names and presence/symlink metadata only; never read, print, or copy SEP file contents.
+  if [ -e "$TOUCHID_ETC_DIR/touchid-on" ] || [ -L "$TOUCHID_ETC_DIR/touchid-on" ]; then
+    refuse_touchid
+  fi
+  if [ -e "$TOUCHID_MODPROBE_CONF" ] || [ -L "$TOUCHID_MODPROBE_CONF" ]; then
+    if [ ! "$TOUCHID_MODPROBE_CONF" -ef /dev/null ]; then
+      refuse_touchid
+    fi
   fi
   local p
-  for p in "$TOUCHID_VAR_LIB_DIR"/apple-sep-catacomb-*; do
+  for p in "$TOUCHID_VAR_LIB_DIR"/aurora-sep-* "$TOUCHID_VAR_LIB_DIR"/apple-sep-*; do
     if [ -e "$p" ] || [ -L "$p" ]; then
-      fail "$msg"
+      refuse_touchid
     fi
   done
+
+  # Enrolled Apple Touch ID fingerprints under /var/lib/fprint (ignore empty dir and USB readers).
+  local fprint_dir="$TOUCHID_VAR_LIB_DIR/fprint"
+  if [ -e "$fprint_dir" ] || [ -L "$fprint_dir" ]; then
+    [ -d "$fprint_dir" ] && [ ! -L "$fprint_dir" ] && [ -r "$fprint_dir" ] && [ -x "$fprint_dir" ] \
+      || fail "cannot check $fprint_dir to confirm Touch ID is off; nothing was changed."
+    local user_dir drv_dir drv_name enrolled=""
+    for user_dir in "$fprint_dir"/*; do
+      [ -e "$user_dir" ] || [ -L "$user_dir" ] || continue
+      [ -d "$user_dir" ] && [ ! -L "$user_dir" ] && [ -r "$user_dir" ] && [ -x "$user_dir" ] \
+        || fail "cannot check $user_dir to confirm Touch ID is off; nothing was changed."
+      for drv_dir in "$user_dir"/*; do
+        [ -e "$drv_dir" ] || [ -L "$drv_dir" ] || continue
+        drv_name="$(basename "$drv_dir")"
+        case "$drv_name" in
+          apple-sep|apple_sep|aurora|aurora-sep|aurora_sep)
+            if [ -L "$drv_dir" ] || [ ! -d "$drv_dir" ] || [ ! -r "$drv_dir" ] || [ ! -x "$drv_dir" ]; then
+              refuse_touchid
+            fi
+            enrolled="$(find "$drv_dir" -mindepth 1 \( -type f -o -type l \) -print -quit 2>/dev/null)" \
+              || fail "cannot check $drv_dir to confirm Touch ID is off; nothing was changed."
+            if [ -n "$enrolled" ]; then
+              refuse_touchid
+            fi
+            ;;
+        esac
+      done
+    done
+  fi
+
+  # Live writable apple_sep driver (read-only deep sleep uses keystore_only=1, diag/xart=disabled, no /dev/sep-bio).
+  if [ -e "$TOUCHID_DEV_SEP_BIO" ] || [ -L "$TOUCHID_DEV_SEP_BIO" ]; then
+    refuse_touchid
+  fi
+  if [ -d "$TOUCHID_SYS_MODULE" ]; then
+    local ks_param="$TOUCHID_SYS_MODULE/parameters/keystore_only" ks_val=""
+    if [ ! -r "$ks_param" ]; then
+      refuse_touchid
+    fi
+    ks_val="$(tr -d '\r\n' <"$ks_param" 2>/dev/null || true)"
+    if [ "$ks_val" != "1" ]; then
+      refuse_touchid
+    fi
+  fi
+  if [ -d "$TOUCHID_SYS_DRIVER" ]; then
+    local xart_file xart_val=""
+    for xart_file in "$TOUCHID_SYS_DRIVER"/*.sep/diag/xart; do
+      [ -e "$xart_file" ] || [ -L "$xart_file" ] || continue
+      if [ ! -r "$xart_file" ]; then
+        refuse_touchid
+      fi
+      xart_val="$(tr -d '\r\n' <"$xart_file" 2>/dev/null || true)"
+      if [ "$xart_val" != "disabled" ]; then
+        refuse_touchid
+      fi
+    done
+  fi
 }
 
 check_esp1_free_space() {
