@@ -32,3 +32,23 @@ The local candidate is under dist/m1-speed-20260907. Its isolated catalog points
 M1 cleanup was also blocked by automatic approval review: Thunderbolt resolves through en0 instead of bridge0, and Wi-Fi SSH was rejected despite prior owner authorization. No reboot, partition deletion or deployment occurred in this implementation turn. The M1 remains on its installed Linux system.
 
 After access is approved: boot macOS, identify partitions freshly, remove only the Omarchy stub/EFI/boot/root partitions, preserve macOS and Apple Recovery, verify free space, copy the admitted package into the M1 Downloads folder and verify its hash. Measure cold-download and warm-cache runs separately. Record preparation, private import, partition setup, image write/flush, boot read-back and Recovery handoff; exclude user interaction when comparing machine execution time.
+
+## Compare two recorded Stage 1 runs
+
+Use a copy of the `.performance.jsonl` sidecar from each run on the same Mac with the same payload and plan. Keep the cold download and warm cache separate. The labels come from your test notes. The sidecar does not record cache state or download duration.
+
+```bash
+python3 scripts/installer-timings.py --cold cold.performance.jsonl --warm warm.performance.jsonl
+```
+
+To include app handoff, credential validation and private import, add `--cold-log cold.log --warm-log warm.log`. Use a compact macOS log export limited to each run's time window and the installer subsystem's `performance` category. For example, with `start` and `end` set to the cold run's local timestamps, run this from the checkout on macOS.
+
+```bash
+source Packaging/identity.conf
+/usr/bin/log show --style compact --start "$start" --end "$end" \
+  --predicate "subsystem == '$INSTALLER_APP_IDENTIFIER' AND category == 'performance'" > cold.log
+```
+
+The report shows seconds. A negative difference means the warm run took less time for that phase. A trailing `!` marks a failed sample. Commas separate repeated samples in recorded order. Missing values and differences without a single successful sample on each side are shown as `-`. Compare readbacks by byte count, since partition names can change between installs. An unpaired write has no comparable duration.
+
+The stub and ESP phase includes image work. The write row includes the flush exactly once, whether the native writer times it separately or the Python engine times it inside the write. The flush also has its own row for diagnosis. Adding the rows would double-count work. Record downloads and other preparation separately and exclude time waiting for user input. The report reads only the supplied files and cannot confirm installation success. Keep the original logs private.
