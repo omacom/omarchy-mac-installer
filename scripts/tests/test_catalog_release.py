@@ -1360,6 +1360,156 @@ class WithdrawalTests(unittest.TestCase):
 
 
 @unittest.skipIf(OPENSSL is None, "OpenSSL 3 is required")
+class ChannelReportTests(ReleaseTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.catalog = json.loads(self.built_catalog().read_text())
+        models = {model["deviceIdentifier"]: model for model in self.catalog["models"]}
+        self.mac = models["apple,j316c"]
+        self.other = models["apple,j274"]
+        self.envelope("edge", [self.mac, self.other], schema=5)
+        self.envelope("rc", [self.other])
+        self.envelope("stable", [dict(self.mac, engineVersion="v0.9.2-omarchy.27")])
+
+    def envelope(self, channel: str, models: list[dict], schema: int = 4) -> Path:
+        document = dict(self.catalog, channel=channel, schemaVersion=schema, models=models)
+        return self.write_envelope(channel, document)
+
+    def write_envelope(self, channel: str, document: dict) -> Path:
+        path = self.write("catalog.json", document)
+        signature = release.openssl_sign(OPENSSL, base64.b64decode(self.key), path)
+        return self.write(f"catalog-{channel}.signed.json", {
+            "schema_version": 1,
+            "catalog": base64.b64encode(path.read_bytes()).decode(),
+            "signature": base64.b64encode(signature).decode(),
+        })
+
+    def show(self, *args: str) -> subprocess.CompletedProcess:
+        return self.run_tool("show-channels", "--host", f"scratch:{self.directory}",
+                             "--trust-root", str(self.trust_root), *args)
+
+    def test_reports_the_signed_versions_and_the_image_offered_to_one_mac(self) -> None:
+        result = self.show()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            "edge app 2.5.0 engine v0.9.2-omarchy.28",
+            "rc app 2.5.0 engine v0.9.2-omarchy.28",
+            "stable app 2.5.0 engine v0.9.2-omarchy.27",
+        ])
+        board = self.show("--board", "apple,j316c")
+        self.assertEqual(board.returncode, 0, board.stderr)
+        payload = f"image {IMAGE} payload sha256:{sha(PAYLOAD)}"
+        self.assertEqual(board.stdout.splitlines(), [
+            f"edge apple,j316c app 2.5.0 engine v0.9.2-omarchy.28 {payload}",
+            "rc apple,j316c not listed",
+            f"stable apple,j316c app 2.5.0 engine v0.9.2-omarchy.27 {payload}",
+        ])
+        self.assertEqual(self.calls.read_text(), "")
+        self.assert_refused(self.show("--board", "M1 Max"), "apple,<board>")
+
+    def test_an_empty_signed_channel_is_distinct_from_a_missing_catalog(self) -> None:
+        self.envelope("stable", [])
+        result = self.show()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1], "stable no Mac release")
+
+    def test_the_empty_catalog_writer_omits_the_channel_name(self) -> None:
+        path = self.directory / "empty.json"
+        subprocess.run([str(release.PUBLISH_CHANNELS), "empty-catalog", "--output", str(path)],
+                       check=True, capture_output=True)
+        empty = json.loads(path.read_text())
+        self.assertNotIn("channel", empty)
+        self.write_envelope("stable", empty)
+        for args, expected in (
+            ([], "stable [no signed channel] no Mac release"),
+            (["--board", "apple,j316c"], "stable [no signed channel] apple,j316c not listed"),
+        ):
+            result = self.show(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines()[-1], expected)
+
+    def test_a_populated_schema_four_catalog_can_also_omit_its_channel(self) -> None:
+        legacy = dict(self.catalog, models=[self.mac])
+        del legacy["channel"]
+        self.write_envelope("stable", legacy)
+        for args, prefix in (
+            ([], "stable [no signed channel] app 2.5.0 engine"),
+            (["--board", "apple,j316c"], "stable [no signed channel] apple,j316c app 2.5.0 engine"),
+        ):
+            result = self.show(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(result.stdout.splitlines()[-1].startswith(prefix), result.stdout)
+
+    def test_a_wrong_or_null_channel_and_a_missing_schema_five_channel_are_refused(self) -> None:
+        for models in ([], [self.mac]):
+            catalog = dict(self.catalog, models=models)
+            del catalog["channel"]
+            for change in ({"channel": "rc"}, {"channel": None}, {"schemaVersion": 5},
+                           {"schemaVersion": 5, "channel": "edge"}):
+                with self.subTest(empty=not models, change=change):
+                    self.write_envelope("stable", dict(catalog, **change))
+                    result = self.show()
+                    self.assert_refused(result, "catalog-stable")
+                    self.assertEqual(result.stdout, "")
+
+    def test_a_malformed_empty_catalog_never_looks_like_an_unreleased_channel(self) -> None:
+        empty = dict(self.catalog, channel="stable", models=[], issuedAt=NOW, expiresAt=LATER)
+        self.write_envelope("stable", empty)
+        self.assertEqual(self.show().returncode, 0)
+        for field, value in (("issuedAt", None), ("issuedAt", "2026-02-30T00:00:00Z"),
+                             ("expiresAt", "bad"), ("expiresAt", NOW), ("expiresAt", "2026-01-01T00:00:00Z")):
+            with self.subTest(field=field, value=value):
+                changed = dict(empty)
+                if value is None:
+                    del changed[field]
+                else:
+                    changed[field] = value
+                self.write_envelope("stable", changed)
+                result = self.show()
+                self.assert_refused(result, field)
+                self.assertEqual(result.stdout, "")
+
+    def test_r2_compares_the_public_urls_without_publishing_credentials(self) -> None:
+        base = release.identity()["INSTALLER_CATALOG_BASE"]
+        urls = [f"{base}/catalog-{channel}.signed.json" for channel in release.CHANNELS]
+        opened = []
+
+        def read(url, timeout, headers):
+            opened.append((url, headers))
+            return io.BytesIO((self.directory / url.rsplit("/", 1)[-1]).read_bytes())
+
+        output = io.StringIO()
+        public = {key: value for key, value in self.environment.items() if not key.startswith("R2_")}
+        with unittest.mock.patch.dict(os.environ, public, clear=True), \
+                unittest.mock.patch.object(release, "open_url", read), contextlib.redirect_stdout(output):
+            self.assertEqual(release.main(["show-channels", "--host", "r2", "--trust-root", str(self.trust_root)]), 0)
+        self.assertEqual(opened, [(url, release.NO_CACHE) for url in urls])
+        self.assertEqual(output.getvalue(), self.show().stdout)
+
+    def test_never_prints_a_partial_comparison(self) -> None:
+        stable = self.directory / "catalog-stable.signed.json"
+        stable.unlink()
+        self.assert_refused(self.show(), "no stable catalog")
+        stable.write_bytes((self.directory / "catalog-rc.signed.json").read_bytes())
+        self.assert_refused(self.show(), "signed for 'rc'")
+        broken = dict(json.loads(stable.read_text()), signature=base64.b64encode(bytes(64)).decode())
+        self.write(stable.name, broken)
+        result = self.show()
+        self.assert_refused(result, "signature does not verify")
+        self.assertEqual(result.stdout, "")
+        for models, reason in (
+            ([self.mac, self.mac], "listed twice"),
+            ([dict(self.mac, payloadDigest="bad")], "payloadDigest"),
+            ([self.mac, dict(self.other, payloadDigest="sha256:" + "a" * 64)], "one payload digest"),
+            ([dict(self.mac, engineVersion=None)], "engineVersion"),
+        ):
+            self.envelope("stable", models)
+            result = self.show("--board", "apple,j316c")
+            self.assert_refused(result, reason)
+            self.assertEqual(result.stdout, "")
+
+
+@unittest.skipIf(OPENSSL is None, "OpenSSL 3 is required")
 class PromotionTests(ReleaseTestCase):
     """Promotion re-signs a published catalog's pins for rc or stable."""
 
