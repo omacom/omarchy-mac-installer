@@ -105,7 +105,7 @@
       )
       XCTAssertEqual(
         catalog.stubSizeBytes(host: m1Pro, supportedFirmware: edgeFW),
-        FirmwareCatalog.defaultStubSizeBytes
+        FirmwareCatalog.macOS26StubSizeBytes
       )
 
       let m2Air = Self.firmware(deviceClass: "j413ap", chipID: 0x8112)
@@ -122,7 +122,7 @@
       )
       XCTAssertEqual(
         catalog.stubSizeBytes(host: m3Air, supportedFirmware: edgeFW),
-        FirmwareCatalog.defaultStubSizeBytes
+        FirmwareCatalog.macOS26StubSizeBytes
       )
       XCTAssertEqual(
         try catalog.defaultIPSW(host: m3Air, supportedFirmware: ["26.6.2"])?.version,
@@ -141,7 +141,7 @@
       )
       XCTAssertEqual(
         catalog.stubSizeBytes(host: m3AirUnreadableSFR, supportedFirmware: ["26.6.2"]),
-        FirmwareCatalog.defaultStubSizeBytes
+        FirmwareCatalog.macOS26StubSizeBytes
       )
 
       let m4Pro = Self.firmware(deviceClass: "j616sap", chipID: 0x6040)
@@ -617,8 +617,10 @@
           firmware: Self.firmware(deviceClass: "j314sap", chipID: 0x6000),
           metadata: edgeMeta,
           bundle: realAfterMakeSpace,
-          expectedStubSize: FirmwareCatalog.defaultStubSizeBytes,
-          expectedKind: "free",
+          expectedStubSize: FirmwareCatalog.macOS26StubSizeBytes,
+          // Fixture has 40.66 GB free (sized for the old 2.5 GB stub); with a
+          // universal 6 GB stub the 43.03 GB floor selects macOS resize instead.
+          expectedKind: "resize",
           reservedBytes: 8 * Self.gib
         ),
         Scenario(
@@ -628,7 +630,7 @@
           bundle: try RawDiskutilBundle.cleanDisk(
             diskGB: 512, macOSFreeGB: 250, macOSVersion: "26.6.2"
           ),
-          expectedStubSize: FirmwareCatalog.defaultStubSizeBytes,
+          expectedStubSize: FirmwareCatalog.macOS26StubSizeBytes,
           expectedKind: "resize",
           reservedBytes: 10 * Self.gib
         ),
@@ -639,18 +641,18 @@
           bundle: try RawDiskutilBundle.freeSpaceDisk(
             diskGB: 512, freeGB: 120, macOSVersion: "26.6.2"
           ),
-          expectedStubSize: FirmwareCatalog.defaultStubSizeBytes,
+          expectedStubSize: FirmwareCatalog.macOS26StubSizeBytes,
           expectedKind: "free",
           reservedBytes: 8 * Self.gib
         ),
         Scenario(
-          label: "M3 Air 14.8.3 (2.5 GB stub)",
+          label: "M3 Air 14.8.3 (6 GB universal stub)",
           firmware: Self.firmware(deviceClass: "j613ap", chipID: 0x8122),
           metadata: edgeMeta,
           bundle: try RawDiskutilBundle.cleanDisk(
             diskGB: 512, macOSFreeGB: 200, macOSVersion: "26.6.2"
           ),
-          expectedStubSize: FirmwareCatalog.defaultStubSizeBytes,
+          expectedStubSize: FirmwareCatalog.macOS26StubSizeBytes,
           expectedKind: "resize",
           reservedBytes: 8 * Self.gib
         ),
@@ -1918,9 +1920,9 @@
       XCTAssertEqual(afterTighten.chipMinimumVersions[0x8140], "26.6.2")
 
       // 3. J613 counterexample: raising signed board floor to `26.6.2` while
-      //    `supported_fw` still includes `"14.8.3"` would make Swift pick `6 GB`
-      //    while Python execution picks `2.5 GB`. `NativeInstallPlanner.inspect`
-      //    MUST fail closed with `signedProfileStubSizeDivergence`.
+      //    `supported_fw` still includes `"14.8.3"` would make Swift pick `26.6.2`
+      //    while Python execution picks `14.8.3`. `NativeInstallPlanner.inspect`
+      //    MUST fail closed with `signedProfileFirmwareSelectionDivergence`.
       let j613Host = HostFirmwareProfile(
         deviceClass: "j613ap",
         chipID: 0x8122,
@@ -1960,9 +1962,9 @@
       ) { error in
         XCTAssertEqual(
           error as? NativePlanningError,
-          .signedProfileStubSizeDivergence(
-            compiledBytes: FirmwareCatalog.defaultStubSizeBytes,
-            profileBytes: FirmwareCatalog.macOS26StubSizeBytes
+          .signedProfileFirmwareSelectionDivergence(
+            compiledVersion: "14.8.3",
+            profileVersion: "26.6.2"
           )
         )
         XCTAssertNotNil(NativeInstallPlanner.engineFailureNotice(for: error))

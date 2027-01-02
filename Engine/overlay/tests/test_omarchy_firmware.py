@@ -230,27 +230,27 @@ class DefaultFirmwareTests(unittest.TestCase):
             self.assertEqual(choose(sysinfo, device, ["26.6.2"]),
                              ("26.6.2", STUB_SIZE_MACOS26))
 
-    def test_an_air_with_todays_metadata_keeps_14_8_3_and_the_small_stub(self):
+    def test_an_air_with_todays_metadata_keeps_14_8_3_and_gets_the_6gb_stub(self):
         for device_class in ("j613ap", "j615ap"):
             sysinfo, device = mac(device_class, 0x8122)
-            self.assertEqual(choose(sysinfo, device, TODAY), ("14.8.3", STUB_SIZE))
+            self.assertEqual(choose(sysinfo, device, TODAY), ("14.8.3", STUB_SIZE_MACOS26))
 
     def test_listing_26_6_2_beside_14_8_3_does_not_make_it_the_default(self):
         sysinfo, device = mac("j613ap", 0x8122)
         self.assertEqual(choose(sysinfo, device, ["14.8.3", "26.6.2"]),
-                         ("14.8.3", STUB_SIZE))
+                         ("14.8.3", STUB_SIZE_MACOS26))
 
     def test_an_air_whose_firmware_predates_26_6_2_cannot_take_it(self):
         sysinfo, device = mac("j613ap", 0x8122, sys_firmware="iBoot-11881.140.96",
                               macos_ver="15.6", sfr_full_ver="24.6.69.0.0,0")
-        self.assertEqual(choose(sysinfo, device, ["26.6.2"]), (None, STUB_SIZE))
+        self.assertEqual(choose(sysinfo, device, ["26.6.2"]), (None, STUB_SIZE_MACOS26))
 
-    def test_m1_and_m2_are_unchanged(self):
+    def test_m1_and_m2_keep_13_5_and_get_the_6gb_stub(self):
         for device_class, chip_id in (("j313ap", 0x8103), ("j413ap", 0x8112)):
             sysinfo, device = mac(device_class, chip_id)
-            self.assertEqual(choose(sysinfo, device, TODAY), ("13.5", STUB_SIZE))
+            self.assertEqual(choose(sysinfo, device, TODAY), ("13.5", STUB_SIZE_MACOS26))
             # 26.6.2 is not theirs, so offering it alone changes nothing.
-            self.assertEqual(choose(sysinfo, device, ["26.6.2"]), (None, STUB_SIZE))
+            self.assertEqual(choose(sysinfo, device, ["26.6.2"]), (None, STUB_SIZE_MACOS26))
 
     def test_the_neo_is_unchanged(self):
         sysinfo, device = mac("j700ap", 0x8140)
@@ -271,12 +271,12 @@ class DefaultFirmwareTests(unittest.TestCase):
         self.assertEqual(choose(sysinfo, device, ["26.6"]),
                          ("26.6", STUB_SIZE_MACOS26))
 
-    def test_an_unreadable_sfr_version_keeps_the_size_the_mac_had(self):
+    def test_an_unreadable_sfr_version_still_allocates_the_6gb_stub(self):
         sysinfo, device = mac("j613ap", 0x8122, sfr_full_ver=None)
         size = stub_size(IPSW_VERSIONS, CHIP_MIN_VER, sysinfo, device,
                          metadata(["26.6.2"]), split_ver,
                          default_size=STUB_SIZE, macos26_size=STUB_SIZE_MACOS26)
-        self.assertEqual(size, STUB_SIZE)
+        self.assertEqual(size, STUB_SIZE_MACOS26)
 
     def test_metadata_without_one_omarchy_target_offers_every_version(self):
         sysinfo, device = mac("j613ap", 0x8122)

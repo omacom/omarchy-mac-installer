@@ -4383,5 +4383,120 @@
         )
       }
     }
+
+    func testCommittedResumeStubSizeAllowsLegacy25GBForPreMacOS26AndRefusesIncompatibleSize()
+      throws
+    {
+      let universal6GB = FirmwareCatalog.macOS26StubSizeBytes
+      let legacy25GB = FirmwareCatalog.defaultStubSizeBytes
+
+      // 6 GB checkpoints resume cleanly across both legacy and macOS 26/27.2 firmware.
+      XCTAssertEqual(
+        try NativeStage1InstallExecutor.resolveCommittedResumeStubSizeBytes(
+          checkpointStubSizeBytes: universal6GB,
+          preflightStubSizeBytes: universal6GB,
+          selectedIPSWVersion: "13.5"
+        ),
+        universal6GB
+      )
+      XCTAssertEqual(
+        try NativeStage1InstallExecutor.resolveCommittedResumeStubSizeBytes(
+          checkpointStubSizeBytes: universal6GB,
+          preflightStubSizeBytes: universal6GB,
+          selectedIPSWVersion: "27.2"
+        ),
+        universal6GB
+      )
+
+      // Legacy 2.5 GB checkpoints from older installer runs remain resumable for
+      // pre-macOS-26 firmware (< 26.0) without failing after stub_and_esp_started.
+      XCTAssertEqual(
+        try NativeStage1InstallExecutor.resolveCommittedResumeStubSizeBytes(
+          checkpointStubSizeBytes: legacy25GB,
+          preflightStubSizeBytes: universal6GB,
+          selectedIPSWVersion: "13.5"
+        ),
+        legacy25GB
+      )
+      XCTAssertEqual(
+        try NativeStage1InstallExecutor.resolveCommittedResumeStubSizeBytes(
+          checkpointStubSizeBytes: legacy25GB,
+          preflightStubSizeBytes: universal6GB,
+          selectedIPSWVersion: "14.8.3"
+        ),
+        legacy25GB
+      )
+
+      // Legacy 2.5 GB checkpoints MUST fail closed before mutation intent when
+      // selected firmware requires a 6 GB stub (>= 26.0).
+      for fw in ["26.6.2", "27.2"] {
+        XCTAssertThrowsError(
+          try NativeStage1InstallExecutor.resolveCommittedResumeStubSizeBytes(
+            checkpointStubSizeBytes: legacy25GB,
+            preflightStubSizeBytes: universal6GB,
+            selectedIPSWVersion: fw
+          )
+        ) { error in
+          guard case NativeStage1JournalError.preparedResumeMismatch = error else {
+            return XCTFail("Expected preparedResumeMismatch for \(fw), got \(error)")
+          }
+        }
+      }
+
+      // Arbitrary out-of-tolerance sizes always fail closed.
+      XCTAssertThrowsError(
+        try NativeStage1InstallExecutor.resolveCommittedResumeStubSizeBytes(
+          checkpointStubSizeBytes: 1_000_000_000,
+          preflightStubSizeBytes: universal6GB,
+          selectedIPSWVersion: "13.5"
+        )
+      ) { error in
+        guard case NativeStage1JournalError.preparedResumeMismatch = error else {
+          return XCTFail("Expected preparedResumeMismatch, got \(error)")
+        }
+      }
+
+      // A +1 MiB legacy stub passes the ±5% size tolerance, but on an extent
+      // sized exactly to the legacy floor it leaves insufficient space for the
+      // OS partitions and MUST fail closed before Stage 2 records mutation intent.
+      let exactLegacyFloor: UInt64 = legacy25GB + 37_031_510_016
+      let floorPlan = TargetPartitionPlan(
+        planDigest: String(repeating: "a", count: 64),
+        storeIdentifier: "disk0",
+        candidateKind: .free(afterIdentifier: "disk0s2"),
+        offsetBytes: 100 * 1_073_741_824,
+        lengthBytes: exactLegacyFloor,
+        stubSizeBytes: legacy25GB,
+        osName: "Omarchy",
+        osPartitions: OSPartitionSpec.omarchyDefaultLayout()
+      )
+      XCTAssertNoThrow(
+        try NativeStage1InstallExecutor.validateCommittedResumePartitionFit(
+          targetPlan: floorPlan,
+          actualStubSizeBytes: legacy25GB
+        )
+      )
+      let oversizedLegacyStub = legacy25GB + 1_048_576
+      XCTAssertEqual(
+        try NativeStage1InstallExecutor.resolveCommittedResumeStubSizeBytes(
+          checkpointStubSizeBytes: oversizedLegacyStub,
+          preflightStubSizeBytes: universal6GB,
+          selectedIPSWVersion: "13.5"
+        ),
+        legacy25GB
+      )
+      XCTAssertThrowsError(
+        try NativeStage1InstallExecutor.validateCommittedResumePartitionFit(
+          targetPlan: floorPlan,
+          actualStubSizeBytes: oversizedLegacyStub
+        )
+      ) { error in
+        guard case NativeStage1JournalError.preparedResumeMismatch = error else {
+          return XCTFail(
+            "Expected preparedResumeMismatch for oversized stub at floor, got \(error)"
+          )
+        }
+      }
+    }
   }
 #endif
