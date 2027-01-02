@@ -106,12 +106,15 @@ The `override-approval` job waits for the owner's approval in `catalog-override`
 
 ## Rolling edge back
 
+For [M3 laptops that default to 27.2](../README.md#supported-macs), the minimum `edge` package versions are `linux-aurora` 7.3.0.aurora24, `aura` 1.0.0b21.3-1 and `uboot-aurora` 2026.07.aurora13. Check the image against [`edge_minimum_versions`](../image-builder/builder/candidate-trust/policy.json) before rolling back. Older images can list 27.2 in `supported_fw` even though they lack the M3 Pro graphics fixes. The installer does not check package versions.
+
 A signed catalog enables exactly the Macs its channel offers today. To re-sign edge on an image that cannot boot some of them, such as one without the M4 boot files, first merge a pull request that qualifies those Macs for `developer` in `scripts/supported-models.json` and updates what follows the rungs: the device-tree policy (`image-builder/builder/candidate-trust/policy.json`) and the tests that name those Macs. `test/all` and `image-builder/test/all` fail until they agree. Otherwise the catalog offers them. The engine then refuses an image without the M4 boot files before it changes the disk, but it does not check the image for a Mac's device tree.
 
 ## Release checklist
 
 Each catalog pins its own engine, so an engine in `Engine/source-lock.json` or in an app release reaches users only once their channel's catalog pins it. Installer 2.3.16 shipped with the AppleDouble fix for "native Recovery app differs from its engine manifest" (engine `v0.9.2-omarchy.20261106.0f73bea79639`), while catalog-stable kept pinning `v0.9.2-omarchy.20261022.31425f17fb9b` until it was re-signed on 2026-11-20 ([#213](https://github.com/omacom/omarchy-mac-installer/issues/213)).
 
+- [ ] Before releasing the installer that makes 27.2 the default on these five M3 laptops, check that `catalog-edge` already points to an image meeting the [edge package minimums](#rolling-edge-back). From then on, sign `edge` only for images that meet those minimums, including rollbacks.
 - [ ] Every engine pin bump in `Engine/source-lock.json` ([Engine versions](engine-versions.md)) re-signs every channel, edge, rc and stable, each with `mac-catalog.yml` and that channel's own image.
 - [ ] A lane that stays on the older engine is recorded in the pull request that bumps the pin: which lane, which engine it keeps, and why.
 - [ ] App release notes claim an engine fix only for the channels whose catalogs already serve that engine. Check what each channel serves:
