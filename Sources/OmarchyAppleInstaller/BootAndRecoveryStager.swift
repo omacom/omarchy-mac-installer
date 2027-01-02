@@ -317,9 +317,8 @@
         if !memberSet.contains(standardStage2Member) {
           missing.append(standardStage2Member)
         }
-        let detail = missing.isEmpty ? "" : " (missing \(missing.joined(separator: ", ")))"
         throw BootAndRecoveryStagingError.unsupportedBootStrategy(
-          "an M3 Mac on macOS 27.2 or later requires Mach-O Stage 1\(detail)"
+          "an M3 Mac on macOS 27.2 or later requires Mach-O Stage 1 (missing \(missing.joined(separator: ", ")))"
         )
       }
 
@@ -2655,8 +2654,9 @@
 
   /// Refuses signed edge images whose kernel is known to be too old for macOS
   /// 27.2 firmware on the five M3 boards (`j613ap`, `j615ap`, `j504ap`,
-  /// `j514sap`, `j516sap`) before any disk mutation. Unreadable or unrecognized
-  /// future kernel naming forms pass so newer signed builds are never blocked.
+  /// `j514sap`, `j516sap`) before any disk mutation. A missing UKI and
+  /// unknown layouts or kernel names pass, so newer signed builds are never
+  /// blocked; a UKI that can't be read stops the install.
   public enum M3Firmware272PayloadRequirements {
     public static func requiresCheck(deviceClass: String, osFirmware: String) -> Bool {
       guard FirmwareCatalog.m3Default272DeviceClasses.contains(deviceClass.lowercased()),
@@ -2678,7 +2678,7 @@
         return
       }
       // Signed images whose UKI is missing or uses a newer layout/name pass.
-      guard let kernelRelease = try? payloadZIP.readUKIUname() else {
+      guard let kernelRelease = try payloadZIP.readUKIUname() else {
         return
       }
       if isKnownTooOldKernelRelease(kernelRelease) {

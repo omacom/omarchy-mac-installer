@@ -610,12 +610,15 @@
     }
 
     /// Streams an ARM64 PE32+ UKI member and extracts its `.uname` section
-    /// without buffering the entire UKI in memory.
-    public func readUKIUname(at path: String = PayloadZIPArchive.auroraUKIMember) throws -> String {
+    /// without buffering the entire UKI in memory. Returns `nil` when the member
+    /// is missing or its layout is unknown; read, decompression and CRC errors throw.
+    public func readUKIUname(at path: String = PayloadZIPArchive.auroraUKIMember) throws -> String?
+    {
       try verifyCurrentDescriptor()
       guard let record = recordsByPath[path], !record.info.isDirectory else {
-        throw PayloadZIPArchiveError.missingRequiredMember(path)
+        return nil
       }
+      var hasUnknownLayout = false
       var headerBuffer = Data()
       var parsedSection: (offset: UInt64, length: Int)?
       var unameBytes = Data()
@@ -625,14 +628,23 @@
         let chunkStart = streamOffset
         let chunkEnd = chunkStart + UInt64(chunk.count)
         defer { streamOffset = chunkEnd }
+        // Keep reading to the end, so the CRC is still checked.
+        if hasUnknownLayout { return }
 
         if parsedSection == nil, headerBuffer.count < Self.maximumPEHeaderBytes {
           let take = min(chunk.count, Self.maximumPEHeaderBytes - headerBuffer.count)
           headerBuffer.append(chunk.prefix(take))
-          if let section = try Self.parsePEUnameSectionLocation(
-            from: headerBuffer,
-            totalSize: record.info.uncompressedSize
-          ) {
+          let location: (offset: UInt64, length: Int)?
+          do {
+            location = try Self.parsePEUnameSectionLocation(
+              from: headerBuffer,
+              totalSize: record.info.uncompressedSize
+            )
+          } catch {
+            hasUnknownLayout = true
+            return
+          }
+          if let section = location {
             parsedSection = section
             if section.offset < UInt64(headerBuffer.count) {
               let start = Int(section.offset)
@@ -668,19 +680,12 @@
       }
 
       guard let section = parsedSection, unameBytes.count == section.length else {
-        throw PayloadZIPArchiveError.invalidArchive(
-          "UKI \(path) is missing a readable ARM64 PE32+ .uname section"
-        )
+        return nil
       }
       let trimmedBytes = unameBytes.prefix { $0 != 0 }
-      guard let raw = String(data: Data(trimmedBytes), encoding: .utf8) else {
-        throw PayloadZIPArchiveError.invalidArchive("UKI \(path) .uname section is not UTF-8")
-      }
+      guard let raw = String(data: Data(trimmedBytes), encoding: .utf8) else { return nil }
       let release = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !release.isEmpty else {
-        throw PayloadZIPArchiveError.invalidArchive("UKI \(path) .uname section is empty")
-      }
-      return release
+      return release.isEmpty ? nil : release
     }
 
     static func parsePEUnameSectionLocation(

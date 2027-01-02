@@ -1180,13 +1180,13 @@
         }
 
         let catalog = effectiveFirmwareCatalog(profile: package.resolvedHardwareProfile)
+        if requireDeviceAndFirmwareChecks {
+          try fullMetadata.toPlannerMetadata().validateDeviceQualification(
+            deviceClass: hostFirmware.deviceClass)
+        }
         let selectedIPSW: FirmwareIPSWEntry
         let stubSizeBytes: UInt64
         if let preparedStubSizeBytes {
-          if requireDeviceAndFirmwareChecks {
-            try fullMetadata.toPlannerMetadata().validateDeviceQualification(
-              deviceClass: hostFirmware.deviceClass)
-          }
           let resumed = try selectResumeIPSW(
             catalog: catalog,
             host: hostFirmware,
@@ -1222,8 +1222,6 @@
           }
         } else {
           if requireDeviceAndFirmwareChecks {
-            try fullMetadata.toPlannerMetadata().validateDeviceQualification(
-              deviceClass: hostFirmware.deviceClass)
             let (minver, available) = try catalog.availableIPSWs(
               host: hostFirmware,
               supportedFirmware: fullMetadata.supportedFirmware,

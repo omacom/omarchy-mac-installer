@@ -296,7 +296,7 @@
         "This Omarchy edge image is too old for macOS 27.2 firmware"
       )
       XCTAssertTrue(oldImageDisplay.plainDetail.contains("No disk changes were made."))
-      XCTAssertTrue(oldImageDisplay.remedy?.contains("newest Omarchy edge image") ?? false)
+      XCTAssertTrue(oldImageDisplay.remedy?.contains("another release channel") ?? false)
       XCTAssertFalse(oldImageDisplay.allowsRecheck)
       XCTAssertFalse(oldImageDisplay.replanAvailable)
     }

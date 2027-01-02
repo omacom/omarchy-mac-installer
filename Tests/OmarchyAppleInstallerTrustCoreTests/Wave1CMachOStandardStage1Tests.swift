@@ -342,7 +342,7 @@
         XCTAssertEqual(try archive.readUKIUname(), uname, "offset=\(offset)")
       }
 
-      // Corrupt or missing UKI passes validate() without blocking signed images.
+      // A UKI with an unknown layout passes validate() without blocking signed images.
       let corruptZIP = try PayloadZIPArchiveTests.buildZIP([
         .init(
           path: PayloadZIPArchive.auroraUKIMember,
@@ -364,6 +364,31 @@
         try M3Firmware272PayloadRequirements.validate(
           deviceClass: "j613ap", osFirmware: "27.2", payloadZIP: corruptArchive)
       )
+      XCTAssertNil(try corruptArchive.readUKIUname())
+
+      // A UKI whose bytes don't match their CRC throws, whether or not its layout is known.
+      for (name, data) in [
+        ("known", makePEUKI(uname: "7.3.0-24-1-ARCH", unameOffset: 0x200)),
+        ("unknown", Data("NOT_A_PE_BINARY".utf8)),
+      ] {
+        let zipData = try PayloadZIPArchiveTests.buildZIP([
+          .init(
+            path: PayloadZIPArchive.auroraUKIMember, data: data, method: 0, overrideCRC32: 1)
+        ])
+        let zipURL = tmpDir.appendingPathComponent("bad-crc-\(name).zip")
+        try zipData.write(to: zipURL)
+        let fh = try FileHandle(forReadingFrom: zipURL)
+        defer { try? fh.close() }
+        let archive = try PayloadZIPArchive(
+          fileHandle: fh,
+          fileName: zipURL.lastPathComponent,
+          totalSizeBytes: UInt64(zipData.count),
+          containerSHA256: SHA256Digest(hashing: zipData)
+        )
+        XCTAssertThrowsError(
+          try M3Firmware272PayloadRequirements.validate(
+            deviceClass: "j613ap", osFirmware: "27.2", payloadZIP: archive), name)
+      }
     }
 
     func testStandardMachOValidationAndFillTargetsStandardStage2Path() throws {

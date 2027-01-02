@@ -1179,6 +1179,7 @@
       repairManifestURL: URL? = nil,
       supportedFirmware: [String] = ["13.5", "26.6.2"],
       ukiData: Data? = nil,
+      ukiCRC32: UInt32? = nil,
       stubManifestAssets: [StubManifestAsset] = [],
       mockCentauriFiles: [LiveCapturedFileSource] = [],
       onFirmwareReaderInput: (@Sendable (NativeFirmwareReaderInput) -> Void)? = nil,
@@ -1223,7 +1224,9 @@
       ]
       if let ukiData {
         zipEntries.append(
-          .init(path: PayloadZIPArchive.auroraUKIMember, data: ukiData, method: 8)
+          .init(
+            path: PayloadZIPArchive.auroraUKIMember, data: ukiData, method: 8,
+            overrideCRC32: ukiCRC32)
         )
       }
       if includeNativeRecoveryInPayload {
@@ -4542,6 +4545,41 @@
         XCTAssertEqual(s.disk.addPartitionCalls, 0)
         XCTAssertNil(s.stubBuilder.lastRequest)
       }
+    }
+
+    func testM3On272StopsOnACorruptedUKIBeforeAnyDiskChange() async throws {
+      let host = HostFirmwareProfile(
+        deviceClass: "j613ap",
+        chipID: 0x8122,
+        systemFirmwareVersion: "mBoot-20457.41.3",
+        macOSVersion: "27.2",
+        sfrRestoreVersion: "26.2.123.0.0,0",
+        boardID: 0x08
+      )
+      let s = try buildScenario(
+        candidateKind: "free",
+        hostFirmware: host,
+        customPayloadRecoveryEntries: try Self.buildRecoveryBundleZIPEntries(
+          supportedBootModes: ["raw", "macho-standard", "macho"]),
+        extraESPEntries: [
+          .init(path: "esp/aurora/stage1.macho", data: makeValidMachOStage1(), method: 0)
+        ],
+        supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"],
+        ukiData: makeMinimalARM64PEUKI(uname: "7.3.0-24-1-ARCH"),
+        ukiCRC32: 1,
+        ipswPinVerifierOverride: { _, _, _, _, _ in }
+      )
+      defer { try? FileManager.default.removeItem(at: s.workDir) }
+
+      do {
+        _ = try await s.executor.execute(
+          s.package, authorization: s.authorization, operation: .install)
+        XCTFail("Expected a corrupted UKI to stop the install")
+      } catch PinnedAsahiEngineExecutionError.engineFailed(let report) {
+        XCTAssertTrue(report.notice.diskUnchanged)
+      }
+      XCTAssertEqual(s.disk.addPartitionCalls, 0)
+      XCTAssertNil(s.stubBuilder.lastRequest)
     }
 
     func testM3On272AcceptsKernel24AndNewerAndUnknownFormsAndLeavesRCAndStableUntouched()
