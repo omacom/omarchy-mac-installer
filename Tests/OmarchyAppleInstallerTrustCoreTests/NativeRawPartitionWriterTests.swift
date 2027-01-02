@@ -51,11 +51,64 @@
     }
 
     func testStreamingCRC32MatchesStandardIEEEVector() {
+      XCTAssertEqual(StreamingCRC32.checksum(Data()), 0x0000_0000)
       XCTAssertEqual(StreamingCRC32.checksum(Data("123456789".utf8)), 0xCBF4_3926)
       var streamed = StreamingCRC32()
+      streamed.update(Data())
       streamed.update(Data("1234".utf8))
       streamed.update(Data("56789".utf8))
       XCTAssertEqual(streamed.value, 0xCBF4_3926)
+    }
+
+    func testStreamingCRC32MatchesReferenceVectorsAndMultiChunkPayloads() {
+      func referenceCRC32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+          crc ^= UInt32(byte)
+          for _ in 0..<8 {
+            if (crc & 1) != 0 {
+              crc = (crc >> 1) ^ 0xEDB8_8320
+            } else {
+              crc >>= 1
+            }
+          }
+        }
+        return ~crc
+      }
+
+      let payloads: [Data] = [
+        Data(),
+        Data([0x00]),
+        Data([0xFF]),
+        Data("123456789".utf8),
+        Data(repeating: 0x00, count: 4_096),
+        Data(repeating: 0xFF, count: 4_096),
+        makePatternData(count: 65_537),
+      ]
+
+      for payload in payloads {
+        let expected = referenceCRC32(payload)
+        XCTAssertEqual(StreamingCRC32.checksum(payload), expected)
+
+        for chunkSize in [1, 137, 4_096, 16_384] {
+          var dataHasher = StreamingCRC32()
+          var bufferHasher = StreamingCRC32()
+          var offset = 0
+          while offset < payload.count {
+            let end = min(offset + chunkSize, payload.count)
+            let slice = payload[offset..<end]
+            dataHasher.update(slice)
+            slice.withUnsafeBytes { raw in
+              bufferHasher.update(raw)
+            }
+            offset = end
+          }
+          XCTAssertEqual(dataHasher.value, expected, "chunkSize=\(chunkSize) len=\(payload.count)")
+          XCTAssertEqual(
+            bufferHasher.value, expected, "chunkSize=\(chunkSize) len=\(payload.count)")
+          XCTAssertEqual(dataHasher, bufferHasher)
+        }
+      }
     }
 
     func testWriteBuffersUnalignedSourceChunksHandlesShortWritesSynchronizesAndVerifiesReadback()

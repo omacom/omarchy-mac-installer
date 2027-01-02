@@ -3,6 +3,7 @@
   import Darwin
   import Foundation
   import OmarchyInstallerSystem
+  import zlib
 
   /// Errors raised by `NativeRawPartitionWriter` and receipt I/O.
   public enum NativeRawPartitionWriterError: Error, Equatable, Sendable {
@@ -37,48 +38,36 @@
 
   /// IEEE 802.3 CRC-32 accumulator matching Python's `zlib.crc32` and ZIP CRC-32.
   public struct StreamingCRC32: Sendable, Equatable {
-    private static let table: [UInt32] = {
-      (0..<256).map { index -> UInt32 in
-        var value = UInt32(index)
-        for _ in 0..<8 {
-          if (value & 1) != 0 {
-            value = (value >> 1) ^ 0xEDB8_8320
-          } else {
-            value >>= 1
-          }
-        }
-        return value
-      }
-    }()
+    private static let maxZlibChunkBytes = Int(uInt.max)
 
-    private var state: UInt32 = 0xFFFF_FFFF
+    private var state: UInt32 = 0
 
     public init() {}
 
     public mutating func update(_ data: Data) {
-      data.withUnsafeBytes { raw in
-        guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-        var crc = state
-        for index in 0..<raw.count {
-          let lookup = Int((crc ^ UInt32(base[index])) & 0xFF)
-          crc = (crc >> 8) ^ Self.table[lookup]
+      for region in data.regions {
+        region.withUnsafeBytes { raw in
+          update(raw)
         }
-        state = crc
       }
     }
 
     public mutating func update(_ buffer: UnsafeRawBufferPointer) {
-      guard let base = buffer.bindMemory(to: UInt8.self).baseAddress else { return }
-      var crc = state
-      for index in 0..<buffer.count {
-        let lookup = Int((crc ^ UInt32(base[index])) & 0xFF)
-        crc = (crc >> 8) ^ Self.table[lookup]
+      guard let base = buffer.bindMemory(to: Bytef.self).baseAddress, !buffer.isEmpty else {
+        return
       }
-      state = crc
+      var crc = uLong(state)
+      var offset = 0
+      while offset < buffer.count {
+        let chunkLength = min(buffer.count - offset, Self.maxZlibChunkBytes)
+        crc = zlib.crc32(crc, base.advanced(by: offset), uInt(chunkLength))
+        offset += chunkLength
+      }
+      state = UInt32(truncatingIfNeeded: crc)
     }
 
     public var value: UInt32 {
-      ~state
+      state
     }
 
     public static func checksum(_ data: Data) -> UInt32 {
