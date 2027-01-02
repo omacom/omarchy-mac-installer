@@ -983,6 +983,11 @@ class InspectionTest(unittest.TestCase):
              "contract"),
             ("var/lib/omarchy/mac-first-boot/pending", lambda p: p.unlink(), "first boot"),
             ("var/lib/omarchy/limine.enabled", lambda p: p.unlink(), "Limine gate"),
+            ("etc/systemd/system/multi-user.target.wants/omarchy-provision-owner.service",
+             lambda p: (p.unlink(), p.symlink_to("/dev/null")), "enable link"),
+            ("etc/systemd/system/omarchy-provision-owner.service", lambda p: p.unlink(), "omarchy-provision-owner"),
+            ("etc/systemd/system/omarchy-provision-owner.service",
+             lambda p: p.write_text("[Service]\nExecStart=/usr/bin/old-owner-setup\n"), "omarchy-provision-owner"),
             ("var/lib/omarchy/image/deferred-steps", lambda p: p.write_text("install/hardware/apple/audio.sh\n"),
              "never runs"),
         ):

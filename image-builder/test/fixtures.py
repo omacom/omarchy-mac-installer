@@ -121,6 +121,8 @@ def default_contents(layout: str | None = None) -> dict[str, dict[str, bytes]]:
             "usr/share/doc/omarchy/source-revision": (SOURCE + "\n").encode(),
             "usr/share/omarchy/install/omarchy-apple-silicon.packages": b"# Apple\nomarchy-mac\nomarchy-mac-boot\n",
             "usr/share/omarchy/install/omarchy-base.packages": b"hyprland\n",
+            "usr/share/omarchy/install/provisioning/omarchy-provision-owner.service":
+                b"[Service]\nExecStart=/usr/bin/omarchy-provision-owner\n",
         },
         "omarchy-settings": {
             "usr/share/doc/omarchy-settings/source-revision": (SOURCE + "\n").encode(),
@@ -667,8 +669,10 @@ def make_root(root: Path, candidates: Path, layout: str | None = None, lane: str
           member("omarchy-mac-boot", "usr/lib/omarchy/mac-first-boot/omarchy-mac-first-boot"), 0o755)
     wants = root / "etc/systemd/system/multi-user.target.wants"
     wants.mkdir(parents=True, exist_ok=True)
-    for unit in ("omarchy-mac-first-boot.service", "omarchy-provision-owner.service"):
-        (wants / unit).symlink_to(f"/usr/lib/systemd/system/{unit}")
+    (wants / "omarchy-mac-first-boot.service").symlink_to("/usr/lib/systemd/system/omarchy-mac-first-boot.service")
+    owner = "omarchy-provision-owner.service"
+    shutil.copyfile(root / "usr/share/omarchy/install/provisioning" / owner, wants.parent / owner)
+    (wants / owner).symlink_to(f"/etc/systemd/system/{owner}")
     template = "[options]\nArchitecture = auto\n"
     template += "".join(f"\n[{r}]\nInclude = /etc/pacman.d/mirrorlist\n" for r in ("core", "extra", "alarm", "aur"))
     template += f"\n[omarchy]\nServer = https://pkgs.omarchy.org/{lane}/$arch\n"
