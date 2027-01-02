@@ -423,6 +423,13 @@
     private var recoveryAccountTargets: [String: (CompletedRecoveryInstallation, Date)] = [:]
     private var removalPlan:
       (ticket: OmarchyRemovalTicket, plan: OmarchyRemovalPlan, expires: Date)?
+    private var firmwareUpgradePlan:
+      (ticket: OmarchyFirmwareUpgradeTicket, plan: OmarchyFirmwareUpgradePlan, expires: Date)?
+    private let firmwareUpgradeProgressBox = FirmwareUpgradeProgressBox()
+
+    public nonisolated func currentFirmwareUpgradeProgress() -> String {
+      firmwareUpgradeProgressBox.get()
+    }
 
     /// Shared production executor composition used by `OmarchyAppleInstallerHelper`
     /// and composition tests: routes live `free`/`resize` installs and Recovery
@@ -600,6 +607,101 @@
         accountDeferred: observed.accountDeferred)
     }
 
+    public func firmwareUpgrade(
+      ticketID: UUID?, action: OmarchyFirmwareUpgradeAction,
+      authorization: MachineOwnerAuthorization?
+    ) async throws -> OmarchyFirmwareUpgradeReply {
+      guard !isRetiring else { throw ClosedEngineHelperError.retiring }
+      try work.beginJob()
+      defer { work.endJob() }
+      let operatorDisks = MacFirmwareUpgradeOperator(workingDirectory: workingDirectory)
+      if ticketID == nil {
+        firmwareUpgradePlan = nil
+        do {
+          let plan = try await Task.detached {
+            try OmarchyFirmwareUpgradePlan(disks: operatorDisks, action: action)
+          }.value
+          let ticket = plan.ticket(id: UUID())
+          firmwareUpgradePlan = (ticket, plan, Date().addingTimeInterval(300))
+          return OmarchyFirmwareUpgradeReply(
+            ticket: ticket, completed: false, diskChanged: false, safeToRetry: true,
+            canUndo: ticket.canUndo,
+            message: ticket.summary, handoffInstructions: ticket.handoffInstructions)
+        } catch let failure as OmarchyFirmwareUpgradeFailure {
+          return OmarchyFirmwareUpgradeReply(
+            completed: false, diskChanged: failure.diskChanged, safeToRetry: failure.safeToRetry,
+            canUndo: failure.canUndo,
+            message: failure.message, guidance: failure.guidance)
+        }
+      }
+      guard let authorization, let approved = firmwareUpgradePlan,
+        approved.ticket.id == ticketID, approved.ticket.action == action,
+        approved.expires > Date()
+      else {
+        return OmarchyFirmwareUpgradeReply(
+          completed: false, diskChanged: false, safeToRetry: true,
+          message:
+            "The upgrade confirmation expired or does not match. Close this window and review again. Nothing was changed."
+        )
+      }
+      let validator = credentialValidator
+      let validateAdministrator = removalAdminValidator
+      let makeKeepAwake = keepAwakeFactory
+      let progressBox = firmwareUpgradeProgressBox
+      // Validate credentials BEFORE consuming the ticket so a typo keeps the
+      // ticket alive and lets the owner re-enter their password immediately.
+      let authError: String? = await Task.detached {
+        do { try validator.validate(authorization) } catch {
+          return "The macOS account or password was not accepted. Nothing was changed."
+        }
+        do { try validateAdministrator(authorization) } catch {
+          return (error as? LocalizedError)?.errorDescription
+            ?? "A macOS administrator account is required. Nothing was changed."
+        }
+        return nil
+      }.value
+      if let authError {
+        return OmarchyFirmwareUpgradeReply(
+          ticket: approved.ticket, completed: false, diskChanged: false, safeToRetry: true,
+          canUndo: approved.ticket.canUndo,
+          message: authError)
+      }
+      firmwareUpgradePlan = nil
+      progressBox.set(
+        FirmwareUpgradeProgressSnapshot(
+          isUndo: action == .undo || action == .restoreDefault,
+          stepIndex: 0,
+          totalSteps: action == .undo ? 3 : (action == .restoreDefault ? 1 : 4),
+          phase: action == .restoreDefault
+            ? "restoring" : (action == .undo ? "removing" : "resizing")
+        ).encodedJSONString())
+      return await Task.detached { () -> OmarchyFirmwareUpgradeReply in
+        defer { progressBox.set("") }
+        do {
+          let keepAwake = makeKeepAwake(
+            action == .undo
+              ? "Omarchy installer undoing 27.2 firmware upgrade"
+              : "Omarchy installer preparing 27.2 firmware upgrade")
+          keepAwake.acquire()
+          defer { keepAwake.release() }
+          return try await OmarchyFirmwareUpgradeExecutor(disks: operatorDisks).execute(
+            approved.plan, authorization: authorization
+          ) { status in
+            progressBox.set(status)
+          }
+        } catch let failure as OmarchyFirmwareUpgradeFailure {
+          return OmarchyFirmwareUpgradeReply(
+            completed: false, diskChanged: failure.diskChanged, safeToRetry: failure.safeToRetry,
+            canUndo: failure.canUndo,
+            message: failure.message, guidance: failure.guidance)
+        } catch {
+          return OmarchyFirmwareUpgradeReply(
+            completed: false, diskChanged: false, safeToRetry: false,
+            message: error.localizedDescription)
+        }
+      }.value
+    }
+
     public func removal(
       ticketID: UUID?, confirmation: String, authorization: MachineOwnerAuthorization?
     ) async throws -> OmarchyRemovalReply {
@@ -615,8 +717,10 @@
             "An interrupted installation journal retirement couldn’t be verified before removal. Check the saved installation record before changing any disks."
         )
       }
+      let resumedUpgradeRemovalPlans: [OmarchyRemovalPlan]
       do {
-        try settleEarlierRemovals(in: workingDirectory)
+        resumedUpgradeRemovalPlans = try settleEarlierRemovals(
+          in: workingDirectory, allowInterruptedUpgradeResume: true)
       } catch EarlierRemovalProblem.installRecordUncleared {
         throw RemovalFailure(
           message:
@@ -635,6 +739,20 @@
         let plan = try await Task.detached {
           try OmarchyRemovalPlan(disks: disks)
         }.value
+        if !resumedUpgradeRemovalPlans.isEmpty {
+          let allowedMembers = Set(resumedUpgradeRemovalPlans.flatMap { $0.members.map(\.uuid) })
+          let planMembers = Set(plan.members.map(\.uuid))
+          let sameDisk = resumedUpgradeRemovalPlans.allSatisfy {
+            $0.snapshot.macOSStoreUUID == plan.snapshot.macOSStoreUUID
+              && $0.snapshot.macOSContainerUUID == plan.snapshot.macOSContainerUUID
+          }
+          guard sameDisk, planMembers.isSubset(of: allowedMembers) else {
+            throw RemovalFailure(
+              message:
+                "An earlier removal didn’t finish and the current disk layout no longer matches its approved partitions. Check the saved removal record and disk layout before changing any disks."
+            )
+          }
+        }
         let ticket = plan.ticket(id: UUID())
         removalPlan = (ticket, plan, Date().addingTimeInterval(300))
         return OmarchyRemovalReply(ticket: ticket, message: plan.summary)
@@ -680,14 +798,21 @@
               JSONEncoder().encode(journal), to: journalURL, in: workingDirectory)
             phase = next
           }
-          let name = approved.plan.installation?.name
-          var message =
-            name.map {
-              "“\($0)” and its data have been removed. The freed space is now part of macOS."
-            }
-            ?? (approved.plan.isTrappedSpaceRecovery
-              ? "The trapped space has been returned to macOS."
-              : "The free space is now part of macOS.")
+          var message: String
+          if let name = approved.plan.installation?.name {
+            message =
+              "“\(name)” and its data have been removed. The freed space is now part of macOS."
+          } else if let upgrade = approved.plan.upgradeInstallation {
+            message =
+              "“\(upgrade.displayName)” and its firmware-upgrade area have been removed. The freed space is now part of macOS."
+          } else if let bare = approved.plan.bareStub {
+            message =
+              "The unfinished “\(bare.name)” startup partition has been removed. The freed space is now part of macOS."
+          } else if approved.plan.isTrappedSpaceRecovery {
+            message = "The trapped space has been returned to macOS."
+          } else {
+            message = "The free space is now part of macOS."
+          }
           var settled = false
           do {
             try settleCompletedRemoval(journalURL, in: workingDirectory)
@@ -1285,6 +1410,36 @@
       reply(server.isRetiring ? nil : directEndpoint)
     }
 
+    public func firmwareUpgrade(
+      ticket: String, action: String, machineOwner: String, password: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      let server = server
+      Task {
+        do {
+          guard ticket.isEmpty || UUID(uuidString: ticket) != nil,
+            let parsedAction = OmarchyFirmwareUpgradeAction(rawValue: action)
+          else { throw ClosedEngineHelperError.invalidOperation }
+          let authorization =
+            ticket.isEmpty
+            ? nil : try MachineOwnerAuthorization(username: machineOwner, password: password)
+          let result = try await server.firmwareUpgrade(
+            ticketID: UUID(uuidString: ticket), action: parsedAction, authorization: authorization)
+          reply(try JSONEncoder().encode(result), nil)
+        } catch {
+          let message =
+            (error as? OmarchyFirmwareUpgradeFailure)?.message
+            ?? "The helper could not prepare the firmware upgrade. Make sure this version of the app and its helper are installed and no other job is running."
+          reply(
+            try? JSONEncoder().encode(OmarchyFirmwareUpgradeReply(message: message)), nil)
+        }
+      }
+    }
+
+    public func firmwareUpgradeProgress(reply: @escaping @Sendable (String) -> Void) {
+      reply(server.currentFirmwareUpgradeProgress())
+    }
+
     public func removal(
       ticket: String, confirmation: String, machineOwner: String, password: Data,
       reply: @escaping @Sendable (Data?, NSError?) -> Void
@@ -1518,7 +1673,11 @@
   /// yet, because the helper stopped in between or moving them failed, gets
   /// them set aside now. No install can have run since that removal, as this
   /// gate refused it, so the journals found are that installation's.
-  func settleEarlierRemovals(in workingDirectory: URL) throws {
+  @discardableResult
+  func settleEarlierRemovals(
+    in workingDirectory: URL,
+    allowInterruptedUpgradeResume: Bool = false
+  ) throws -> [OmarchyRemovalPlan] {
     do {
       _ = try UncommittedAPFSJournalReconciler.finalizePendingRetirementIfPresent(
         in: workingDirectory)
@@ -1532,10 +1691,26 @@
     } catch {
       throw EarlierRemovalProblem.unfinished
     }
+    var resumedUpgradePlans = [OmarchyRemovalPlan]()
     for entry in entries
     where entry.lastPathComponent.hasPrefix("removal-") && entry.pathExtension == "json" {
-      try settleCompletedRemoval(entry, in: workingDirectory)
+      do {
+        try settleCompletedRemoval(entry, in: workingDirectory)
+      } catch EarlierRemovalProblem.unfinished where allowInterruptedUpgradeResume {
+        let props = try? entry.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard props?.isRegularFile == true, props?.isSymbolicLink != true,
+          let data = try? Data(contentsOf: entry),
+          let decoded = try? JSONDecoder().decode(RemovalJournal.self, from: data),
+          decoded.phase != "complete",
+          decoded.plan.upgradeInstallation != nil,
+          !decoded.plan.isTrappedSpaceRecovery
+        else {
+          throw EarlierRemovalProblem.unfinished
+        }
+        resumedUpgradePlans.append(decoded.plan)
+      }
     }
+    return resumedUpgradePlans
   }
 
   /// Sets aside the install journals once a removal's record says
@@ -1601,10 +1776,17 @@
       }
     }
     do {
-      let name = record.deletingPathExtension().lastPathComponent.dropFirst("removal-".count)
+      let name = String(
+        record.deletingPathExtension().lastPathComponent.dropFirst("removal-".count))
       try retireExecutionJournals(
-        in: workingDirectory, removal: String(name), only: only, synchronize: synchronize)
+        in: workingDirectory, removal: name, only: only, synchronize: synchronize)
       if unconditionalClearRecoveryMarkers {
+        try retireFirmwareUpgradeJournalAndSupersededUpgradeRemovals(
+          completedRecord: record,
+          removal: name,
+          in: workingDirectory,
+          synchronize: synchronize
+        )
         try InstallBootSessionMarker.clearTrappedObservation(in: workingDirectory)
         try InstallBootSessionMarker.clearInterruptedTightNotch(in: workingDirectory)
       } else {
@@ -1621,6 +1803,86 @@
         in: workingDirectory)
     } catch {
       throw EarlierRemovalProblem.installRecordUncleared
+    }
+  }
+
+  /// Retires `firmware-upgrade-272.json` and earlier upgrade `removal-*.json`
+  /// records superseded by `completedRecord` into `retired-upgrade-journals/`.
+  private func retireFirmwareUpgradeJournalAndSupersededUpgradeRemovals(
+    completedRecord: URL,
+    removal: String,
+    in workingDirectory: URL,
+    synchronize: (URL) throws -> Void
+  ) throws {
+    let fm = FileManager.default
+    var toRetire = [URL]()
+    let upgradeJournalURL = workingDirectory.appendingPathComponent("firmware-upgrade-272.json")
+    var st = stat()
+    if lstat(upgradeJournalURL.path, &st) == 0 {
+      guard (st.st_mode & S_IFMT) == S_IFREG else {
+        throw EarlierRemovalProblem.installRecordUncleared
+      }
+      toRetire.append(upgradeJournalURL)
+    } else if errno != ENOENT {
+      throw EarlierRemovalProblem.installRecordUncleared
+    }
+
+    let entries = try fm.contentsOfDirectory(
+      at: workingDirectory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+    for entry in entries
+    where entry.lastPathComponent.hasPrefix("removal-")
+      && entry.pathExtension == "json"
+      && entry.standardizedFileURL != completedRecord.standardizedFileURL
+    {
+      let props = try? entry.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+      guard props?.isRegularFile == true, props?.isSymbolicLink != true,
+        let data = try? Data(contentsOf: entry),
+        let decoded = try? JSONDecoder().decode(RemovalJournal.self, from: data),
+        decoded.phase != "complete",
+        decoded.plan.upgradeInstallation != nil,
+        !decoded.plan.isTrappedSpaceRecovery
+      else { continue }
+      toRetire.append(entry)
+    }
+
+    guard !toRetire.isEmpty else { return }
+    let retiredRoot = workingDirectory.appendingPathComponent(
+      "retired-upgrade-journals", isDirectory: true)
+    if !fm.fileExists(atPath: retiredRoot.path) {
+      try fm.createDirectory(
+        at: retiredRoot, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+    }
+    var destination = retiredRoot.appendingPathComponent(removal, isDirectory: true)
+    var attempt = 1
+    while fm.fileExists(atPath: destination.path) {
+      attempt += 1
+      destination = retiredRoot.appendingPathComponent("\(removal)-\(attempt)", isDirectory: true)
+    }
+    try fm.createDirectory(
+      at: destination, withIntermediateDirectories: false,
+      attributes: [.posixPermissions: 0o700])
+    for source in toRetire {
+      try fm.moveItem(at: source, to: destination.appendingPathComponent(source.lastPathComponent))
+    }
+    try synchronize(destination)
+    try synchronize(workingDirectory)
+  }
+
+  private final class FirmwareUpgradeProgressBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var message = ""
+
+    func get() -> String {
+      lock.lock()
+      defer { lock.unlock() }
+      return message
+    }
+
+    func set(_ value: String) {
+      lock.lock()
+      message = value
+      lock.unlock()
     }
   }
 

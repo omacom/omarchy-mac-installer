@@ -43,6 +43,13 @@
       reply: @escaping @Sendable (Data?, NSError?) -> Void
     )
 
+    @objc optional func firmwareUpgrade(
+      ticket: String, action: String, machineOwner: String, password: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    )
+
+    @objc optional func firmwareUpgradeProgress(reply: @escaping @Sendable (String) -> Void)
+
     /// A `RemovalFinalization` raw value for the removal with this ticket,
     /// for an app whose removal reply was lost. Helpers older than this call
     /// never answer it.
@@ -441,6 +448,104 @@
         }
       }
       return version.isEmpty ? nil : version
+    }
+
+    public func firmwareUpgrade(
+      ticket: OmarchyFirmwareUpgradeTicket? = nil,
+      action: OmarchyFirmwareUpgradeAction = .prepare,
+      authorization: MachineOwnerAuthorization? = nil
+    ) async throws -> OmarchyFirmwareUpgradeReply {
+      guard !Task.isCancelled else {
+        throw EngineXPCSubmissionError.notSubmitted
+      }
+      let connection: NSXPCConnection
+      if requireDirectRemovalEndpoint {
+        let directEndpoint = try await requestRemovalEndpoint()
+        guard !Task.isCancelled else {
+          throw EngineXPCSubmissionError.notSubmitted
+        }
+        connection = makeEndpointConnection(directEndpoint)
+      } else {
+        connection = makeConnection()
+      }
+      let handle = SendableXPCConnection(connection)
+      defer { handle.invalidate() }
+      let data: Data = try await withCheckedThrowingContinuation { continuation in
+        let gate = EngineXPCReplyGate(continuation: continuation)
+        connection.interruptionHandler = {
+          gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+          handle.invalidate()
+        }
+        connection.invalidationHandler = {
+          gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+        }
+        connection.activate()
+        guard
+          let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
+            if Self.isCodeSigningFailure(error) {
+              gate.resume(throwing: EngineXPCSubmissionError.peerCodeSigningMismatch)
+            } else {
+              gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+            }
+            handle.invalidate()
+          }) as? ClosedEngineXPCService,
+          let method = proxy.firmwareUpgrade
+        else {
+          gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+          handle.invalidate()
+          return
+        }
+        method(
+          ticket?.id.uuidString ?? "",
+          action.rawValue,
+          authorization?.username ?? "",
+          authorization?.password ?? Data()
+        ) { payload, error in
+          if let error {
+            gate.resume(
+              throwing: EngineXPCSubmissionError.helperRejected(
+                domain: error.domain, code: error.code))
+          } else if let payload {
+            gate.resume(returning: payload)
+          } else {
+            gate.resume(throwing: EngineXPCSubmissionError.emptyResponse)
+          }
+          handle.invalidate()
+        }
+      }
+      return try JSONDecoder().decode(OmarchyFirmwareUpgradeReply.self, from: data)
+    }
+
+    public func firmwareUpgradeProgress(timeout: Duration = .seconds(2)) async -> String? {
+      guard !Task.isCancelled else { return nil }
+      let connection = makeConnection()
+      let handle = SendableXPCConnection(connection)
+      let timer = Task {
+        try await Task.sleep(for: timeout)
+        handle.invalidate()
+      }
+      defer { timer.cancel() }
+      let text: String = await withCheckedContinuation { continuation in
+        let gate = EngineXPCStringGate(continuation: continuation)
+        connection.interruptionHandler = { gate.resume(returning: "") }
+        connection.invalidationHandler = { gate.resume(returning: "") }
+        connection.activate()
+        guard
+          let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+            gate.resume(returning: "")
+          }) as? ClosedEngineXPCService,
+          let method = proxy.firmwareUpgradeProgress
+        else {
+          gate.resume(returning: "")
+          handle.invalidate()
+          return
+        }
+        method { status in
+          gate.resume(returning: status)
+          handle.invalidate()
+        }
+      }
+      return text.isEmpty ? nil : text
     }
 
     public func removal(

@@ -10,10 +10,32 @@ enum Stage: Int, CaseIterable {
 final class InstallerModel {
   var onChange: (() -> Void)?
   private func changed() { onChange?() }
-  let recoveryInterface =
-    CommandLine.arguments.contains("--recovery-preview")
-    || (!RecoveryActions.isPreview && RecoveryActions.recovering)
+  let launchSurface: UpgradeLaunchSurface
+  let recoveryInterface: Bool
+  let upgradeAlreadyComplete: Bool
   var stage: Stage = .welcome { didSet { changed() } }
+  var upgradeSelectionOutcome: UpgradeStartupSelectionOutcome? { didSet { changed() } }
+
+  init() {
+    let isUpgrade = RecoveryActions.upgradeConfiguration != nil
+    let surface: UpgradeLaunchSurface
+    if RecoveryActions.isPreview {
+      if isUpgrade {
+        surface = .install
+      } else {
+        surface = CommandLine.arguments.contains("--recovery-preview") ? .repairStartup : .install
+      }
+    } else {
+      surface = UpgradeRuntime.launchSurface(
+        isUpgrade: isUpgrade, hasInstallationReceipt: RecoveryActions.recovering)
+    }
+    self.launchSurface = surface
+    self.recoveryInterface = (surface == .repairStartup)
+    self.upgradeAlreadyComplete = (surface == .upgradeAlreadyComplete)
+    if surface == .upgradeAlreadyComplete {
+      self.stage = .complete
+    }
+  }
   var password = "" { didSet { changed() } }
   var authorizationOwner: RecoveryOwner? { didSet { changed() } }
   var authorizationUsesSourceOwner = false { didSet { changed() } }
@@ -52,7 +74,8 @@ final class InstallerModel {
         volumePath: RecoveryActions.volume.path,
         volumeName: RecoveryActions.volumeName,
         systemUUID: RecoveryActions.systemUUID,
-        hasSetupLauncher: RecoveryActions.hasVerifiedSetupLauncher)
+        hasSetupLauncher: RecoveryActions.hasVerifiedSetupLauncher,
+        upgradeMode: upgradeContext != nil)
     }
     return error.localizedDescription
   }
@@ -122,7 +145,91 @@ final class InstallerModel {
   func returnedFromStartupDisk() {
     guard awaitingStartupDiskReturn else { return }
     awaitingStartupDiskReturn = false
-    resumeAccountSetup()
+    if upgradeContext != nil {
+      refreshUpgradeStartupSelection()
+    } else {
+      resumeAccountSetup()
+    }
+  }
+
+  func refreshUpgradeStartupSelection() {
+    guard let upgrade = upgradeContext, RecoveryActions.inRecovery, !checkingEnvironment else {
+      return
+    }
+    checkingEnvironment = true
+    DispatchQueue.global(qos: .userInitiated).async {
+      let outcome = UpgradeRuntime.refreshedStartupSelection(
+        targetVolumeName: upgrade.targetVolumeName,
+        oldVolumeName: upgrade.oldVolumeName,
+        isTargetDefault: { try RecoveryActions.targetIsDefaultBoot() })
+      DispatchQueue.main.async {
+        self.checkingEnvironment = false
+        self.upgradeSelectionOutcome = outcome
+      }
+    }
+  }
+
+  /// Second run of an already-enrolled upgrade: checks Recovery environment,
+  /// target volume identity, and live default startup disk. Never claims
+  /// "Restart to start Omarchy on <fw>." unless `targetIsDefaultBoot()` is true.
+  func checkUpgradeCompleteEnvironment() {
+    guard !RecoveryActions.isPreview, let upgrade = upgradeContext else { return }
+    guard RecoveryActions.inRecovery else {
+      environmentIssue = .notRecovery
+      return
+    }
+    guard !checkingEnvironment else { return }
+    checkingEnvironment = true
+    upgradeSelectionOutcome = nil
+    InstallerLog.shared.beginAttempt()
+    DispatchQueue.global(qos: .userInitiated).async {
+      do {
+        try RecoveryActions.verifyVolume()
+        let owner = try? RecoveryActions.resolveOwner()
+        let sourceOwner =
+          owner.map { resolved in
+            (try? RecoveryActions.configuration.get())?.bootstrap?.ownerUUIDs.contains(
+              resolved.uuid.uuidString) == true
+          } ?? false
+        let action = UpgradeRuntime.secondRunAction(
+          inRecovery: true,
+          targetVolumeName: upgrade.targetVolumeName,
+          oldVolumeName: upgrade.oldVolumeName,
+          isTargetDefault: { try RecoveryActions.targetIsDefaultBoot() },
+          hasOwner: owner != nil)
+        DispatchQueue.main.async {
+          self.checkingEnvironment = false
+          self.authorizationOwner = owner
+          self.authorizationUsesSourceOwner = sourceOwner
+          switch action {
+          case .requireRecovery:
+            self.environmentIssue = .notRecovery
+          case .completeSelected:
+            self.upgradeSelectionOutcome = .selected
+            self.stage = .complete
+          case .promptStartupDiskSelection(let outcome):
+            self.upgradeSelectionOutcome = outcome
+            self.authorizationPurpose = .selectStartupDisk
+            self.authorizationRejection = nil
+            self.stage = .welcome
+          case .completeNotSelected(let outcome):
+            self.upgradeSelectionOutcome = outcome
+            self.stage = .complete
+          }
+        }
+      } catch {
+        InstallerLog.shared.append(
+          "Upgrade status check failed: " + self.errorMessage(for: error))
+        DispatchQueue.main.async {
+          self.checkingEnvironment = false
+          if let issue = error as? EnrollmentGateIssue {
+            self.environmentIssue = issue
+          } else {
+            self.failure = error.localizedDescription
+          }
+        }
+      }
+    }
   }
 
   func createRecoveryAccount() {
@@ -199,6 +306,7 @@ final class InstallerModel {
   }
 
   func toggleBootFlag(_ name: String) {
+    guard UpgradeRuntime.allowsRepairOrTuning(isUpgrade: upgradeContext != nil) else { return }
     let enabled = !(name == "debug" ? debugEnabled : proxyEnabled)
     if !RecoveryActions.isPreview {
       do { try RecoveryActions.cli([name, enabled ? "on" : "off"]) } catch {
@@ -257,6 +365,10 @@ final class InstallerModel {
     }
   }
 
+  var upgradeContext: AuthorizationPrompt.UpgradeContext? {
+    RecoveryActions.upgradeConfiguration?.promptContext
+  }
+
   var authorizationPrompt: AuthorizationPrompt {
     AuthorizationPrompt(
       purpose: authorizationPurpose,
@@ -265,7 +377,8 @@ final class InstallerModel {
       // Outside Recovery the preview asks for the current macOS user, like the
       // original-owner bootstrap does.
       macOSOwner: !RecoveryActions.inRecovery || authorizationUsesSourceOwner,
-      rejection: authorizationRejection)
+      rejection: authorizationRejection,
+      upgrade: upgradeContext)
   }
 
   /// The first screen asks for a password, except Repair startup's Restore screen.
@@ -284,6 +397,10 @@ final class InstallerModel {
       }
       return
     }
+    if authorizationPurpose == .selectStartupDisk {
+      selectUpgradeStartupDisk(password: credential)
+      return
+    }
     checkEnrollmentEnvironment { [weak self] in
       guard let self else { return }
       self.password = credential
@@ -291,8 +408,41 @@ final class InstallerModel {
     }
   }
 
-  /// Set Startup Disk and Shut Down; the first screen asks for the owner's
-  /// password only if selecting the startup disk needs it.
+  private func selectUpgradeStartupDisk(password credential: String) {
+    guard !checkingEnvironment, let owner = authorizationOwner else {
+      if authorizationOwner == nil {
+        failure = RecoveryOwnerError.noOwner.localizedDescription
+      }
+      return
+    }
+    checkingEnvironment = true
+    DispatchQueue.global(qos: .userInitiated).async {
+      do {
+        let outcome = try RecoveryActions.selectUpgradeStartupDisk(
+          owner: owner, password: credential)
+        DispatchQueue.main.async {
+          self.checkingEnvironment = false
+          self.authorizationRejection = nil
+          self.upgradeSelectionOutcome = outcome
+          self.stage = .complete
+        }
+      } catch {
+        DispatchQueue.main.async {
+          self.checkingEnvironment = false
+          if error is RecoveryPasswordRejected {
+            self.authorizationRejection = error.localizedDescription
+          } else if let issue = error as? EnrollmentGateIssue {
+            self.environmentIssue = issue
+          } else {
+            self.failure = error.localizedDescription
+          }
+        }
+      }
+    }
+  }
+
+  /// Set Startup Disk and Shut Down; asks for the owner's password only when
+  /// selecting the startup disk needs it. Allowed in fresh-install and upgrade modes.
   func repairStartupDisk() {
     repairRecoveryBoot { [weak self] rejection in self?.requestRepairPassword(rejection) }
   }
@@ -307,7 +457,13 @@ final class InstallerModel {
   }
 
   func cancelStartupDiskRepair() {
-    guard authorizationPurpose == .repair, !checkingEnvironment else { return }
+    guard !checkingEnvironment else { return }
+    if authorizationPurpose == .selectStartupDisk {
+      authorizationRejection = nil
+      stage = .complete
+      return
+    }
+    guard authorizationPurpose == .repair else { return }
     authorizationPurpose = .install
     authorizationRejection = nil
     stage = returnStageAfterRepair
@@ -352,19 +508,24 @@ final class InstallerModel {
   }
 
   var steps: [String] {
-    recoveryInterface
-      ? [
+    if recoveryInterface {
+      return [
         "Verifying the recovery files", "Checking the startup partition",
         "Restoring the startup software", "Verifying the restored files",
       ]
-      : [
-        "Verifying the installation files", "Checking the selected startup volume",
-        "Authorizing the boot environment", "Installing the startup software",
-        "Selecting the startup volume", "Finishing installation",
-      ]
+    }
+    if let upgrade = upgradeContext {
+      return UpgradeRuntime.progressSteps(targetVolumeName: upgrade.targetVolumeName)
+    }
+    return [
+      "Verifying the installation files", "Checking the selected startup volume",
+      "Authorizing the boot environment", "Installing the startup software",
+      "Selecting the startup volume", "Finishing installation",
+    ]
   }
 
   func restore() {
+    guard UpgradeRuntime.allowsRepairOrTuning(isUpgrade: upgradeContext != nil) else { return }
     if RecoveryActions.isPreview {
       startDemo()
       return
@@ -416,7 +577,9 @@ final class InstallerModel {
       operations = []
       DispatchQueue.global(qos: .userInitiated).async {
         do {
-          try RecoveryActions.install(selection: selection, owner: owner, password: credential) {
+          let outcome = try RecoveryActions.install(
+            selection: selection, owner: owner, password: credential
+          ) {
             amount, operation in
             DispatchQueue.main.async {
               self.progress = amount
@@ -424,8 +587,12 @@ final class InstallerModel {
               self.operations.append(operation)
             }
           }
-          let account = try RecoveryActions.recoveryAccount()
-          DispatchQueue.main.async { self.showAccountStep(account) }
+          let required = try RecoveryActions.accountCreationRequired()
+          let account = required ? try RecoveryActions.recoveryAccount() : nil
+          DispatchQueue.main.async {
+            self.upgradeSelectionOutcome = outcome
+            self.showAccountStep(account, required: required)
+          }
         } catch {
           InstallerLog.shared.append("Setup failed: " + self.errorMessage(for: error))
           DispatchQueue.main.async {
@@ -442,9 +609,15 @@ final class InstallerModel {
       return
     }
     password.removeAll(keepingCapacity: false)
-    operations = [
-      "Selected Aura \(bootSelection.mode == .raw ? "raw" : "Mach-O") boot mode — simulated"
-    ]
+    if let upgrade = upgradeContext {
+      operations = [
+        "Upgrading “\(upgrade.targetVolumeName)” (macOS \(upgrade.targetFirmware)) while keeping “\(upgrade.oldVolumeName)” unchanged — simulated"
+      ]
+    } else {
+      operations = [
+        "Selected Aura \(bootSelection.mode == .raw ? "raw" : "Mach-O") boot mode — simulated"
+      ]
+    }
     stage = .installing
     installationTask = Task { @MainActor [weak self] in
       guard let self else { return }
@@ -458,7 +631,10 @@ final class InstallerModel {
         }
         self.operations.append("\(step) — simulated")
       }
-      self.accountOffered = !self.recoveryInterface
+      if self.upgradeContext != nil {
+        self.upgradeSelectionOutcome = .selected
+      }
+      self.accountOffered = !self.recoveryInterface && self.upgradeContext == nil
       self.stage = .complete
     }
   }
@@ -467,16 +643,23 @@ final class InstallerModel {
     guard !checkingEnvironment else { return }
     if !accountNeedsAuthorization {
       if RecoveryActions.isPreview {
-        previewNotice = ("Restart simulated", "This preview does not restart your Mac.")
+        if let upgrade = upgradeContext {
+          previewNotice = (
+            "Restart simulated",
+            "In Recovery, this checks that “\(upgrade.targetVolumeName)” is selected as the startup disk and restarts into Omarchy on \(upgrade.targetFirmware). This preview does not restart your Mac."
+          )
+        } else {
+          previewNotice = ("Restart simulated", "This preview does not restart your Mac.")
+        }
         return
       }
       guard !restartingCompletedSetup else { return }
       restartingCompletedSetup = true
       DispatchQueue.global(qos: .userInitiated).async {
         do {
-          guard try RecoveryActions.targetIsDefaultBoot() else {
+          guard try RecoveryActions.expectedDefaultIsBoot() else {
             InstallerLog.shared.append(
-              "This installation is not the startup disk. Opening Startup Disk.")
+              "The expected startup disk is not selected. Opening Startup Disk.")
             DispatchQueue.main.async {
               self.restartingCompletedSetup = false
               self.openStartupDisk()
@@ -585,7 +768,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     NSApp.activate(ignoringOtherApps: true)
     installMenus()
     LaunchTrace.mark("menus.installed")
-    if model.recoveryInterface && RecoveryActions.inRecovery {
+    if model.upgradeAlreadyComplete {
+      // Second launch after enrollment: verify Recovery + volume + live default
+      // startup disk without exposing Repair startup, Restore, Debug, or Proxy.
+      model.checkUpgradeCompleteEnvironment()
+    } else if model.recoveryInterface && RecoveryActions.inRecovery {
       // Restoring an already enrolled stage 2 does not change boot policy.
       model.refreshBootFlags()
       model.resumeAccountSetup()
@@ -594,9 +781,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       }
     } else {
       model.checkEnrollmentEnvironment {
-        self.model.refreshBootFlags()
-        do { try RecoveryActions.installCommand() } catch {
-          self.model.failure = error.localizedDescription
+        if self.model.upgradeContext == nil {
+          self.model.refreshBootFlags()
+          do { try RecoveryActions.installCommand() } catch {
+            self.model.failure = error.localizedDescription
+          }
         }
       }
     }

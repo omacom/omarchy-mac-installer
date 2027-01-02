@@ -668,7 +668,7 @@
         return false
       }
       switch layout {
-      case .installation, .bareStub:
+      case .installation, .bareStub, .upgradeInstallation:
         return true
       case .freeSpace, .trappedSpace:
         return false

@@ -18,6 +18,18 @@ enum EnrollmentGateIssue: String, Error, Identifiable, LocalizedError {
     case .cannotVerify: return "Couldn’t verify the recovery environment"
     }
   }
+  func title(volumeName: String, upgradeMode: Bool) -> String {
+    guard upgradeMode else { return title }
+    let target = volumeName.isEmpty ? "Omarchy" : volumeName
+    switch self {
+    case .notRecovery: return "Open \(target)’s Recovery"
+    case .rootRequired: return "Open the installer from Recovery"
+    case .wrongPair: return "Open \(target)’s paired Recovery"
+    case .powerButtonRequired: return "Start \(target)’s Recovery with the power button"
+    case .optionsRecoveryRequired: return "Open \(target)’s paired Recovery via Options"
+    case .cannotVerify: return "Couldn’t verify \(target)’s recovery environment"
+    }
+  }
   var message: String {
     message(
       volumePath: "/Volumes/Omarchy", volumeName: "Omarchy", systemUUID: "",
@@ -26,8 +38,33 @@ enum EnrollmentGateIssue: String, Error, Identifiable, LocalizedError {
 
   func message(
     volumePath: String, volumeName: String = "", systemUUID: String = "",
-    hasSetupLauncher: Bool = false
+    hasSetupLauncher: Bool = false, upgradeMode: Bool = false
   ) -> String {
+    if upgradeMode {
+      let target = volumeName.isEmpty ? "Omarchy" : volumeName
+      let primaryCommand = EnrollmentGate.manualSetupCommand(
+        volumePath: volumePath, hasSetupLauncher: hasSetupLauncher)
+      switch self {
+      case .notRecovery:
+        return
+          "Nothing was changed. Shut down, wait about 20 seconds until your Mac is completely off, then hold the power button until Startup Options appears. Choose \(target) and click Continue."
+      case .rootRequired:
+        return
+          "Open Omarchy Installer from \(target)’s Recovery. Nothing was changed."
+      case .wrongPair:
+        return
+          "This Recovery belongs to a different installation. Omarchy Installer will select \(target) as the startup disk and shut down. Wait about 20 seconds until your Mac is completely off, hold the power button until Startup Options appears, then choose \(target)."
+      case .powerButtonRequired:
+        return
+          "This is ordinary Recovery. Omarchy Installer will select \(target) as the startup disk and shut down. Wait about 20 seconds until your Mac is completely off, hold the power button until Startup Options appears, then choose \(target)."
+      case .optionsRecoveryRequired:
+        return
+          "\(target) is selected as the startup disk, but this isn’t its paired Recovery. Shut down, wait about 20 seconds, hold the power button until Startup Options appears, choose Options, open Terminal, and run:\n\n\(primaryCommand)"
+      case .cannotVerify:
+        return
+          "Couldn’t confirm that this is \(target)’s paired Recovery. Nothing was changed. Shut down, hold the power button until Startup Options appears, choose \(target), and click Continue."
+      }
+    }
     switch self {
     case .notRecovery:
       return
@@ -71,6 +108,9 @@ enum EnrollmentGateIssue: String, Error, Identifiable, LocalizedError {
   }
   var canRepairStartupSelection: Bool {
     self == .wrongPair || self == .powerButtonRequired || self == .optionsRecoveryRequired
+  }
+  func canRepairStartupSelection(upgradeMode: Bool) -> Bool {
+    canRepairStartupSelection
   }
   var repairButtonTitle: String {
     self == .optionsRecoveryRequired ? "Shut Down" : "Set Startup Disk and Shut Down"
@@ -281,12 +321,66 @@ enum EnrollmentGate {
 // Do not shut down after a failed selection or an unverified readback.
 enum RecoveryBootRepair {
   enum Failure: Error { case selectionNotVerified }
+
   static func perform(
     isTargetDefault: () throws -> Bool,
     selectTarget: () throws -> Void,
     shutDown: () throws -> Void
   ) throws {
-    if try !isTargetDefault() { try selectTarget() }
+    try perform(
+      isTargetDefault: isTargetDefault,
+      selectTarget: selectTarget,
+      isPasswordError: { _ in false },
+      isHiddenVolume: { false },
+      remountWritable: {},
+      showForStartupDisk: {},
+      hideForInitialRecovery: {},
+      shutDown: shutDown)
+  }
+
+  static func perform(
+    isTargetDefault: () throws -> Bool,
+    selectTarget: () throws -> Void,
+    isPasswordError: (Error) -> Bool,
+    isHiddenVolume: () throws -> Bool,
+    remountWritable: () throws -> Void,
+    showForStartupDisk: () throws -> Void,
+    hideForInitialRecovery: () throws -> Void,
+    shutDown: () throws -> Void
+  ) throws {
+    if try !isTargetDefault() {
+      var plainError: Error?
+      do {
+        try selectTarget()
+      } catch {
+        if isPasswordError(error) { throw error }
+        plainError = error
+      }
+      if plainError == nil, try isTargetDefault() {
+        try shutDown()
+        return
+      }
+      if try isHiddenVolume() {
+        try remountWritable()
+        var fallbackError: Error?
+        do {
+          try showForStartupDisk()
+          try selectTarget()
+        } catch {
+          fallbackError = error
+        }
+        var hideError: Error?
+        do {
+          try hideForInitialRecovery()
+        } catch {
+          hideError = error
+        }
+        if let fallbackError { throw fallbackError }
+        if let hideError { throw hideError }
+      } else if let plainError {
+        throw plainError
+      }
+    }
     guard try isTargetDefault() else { throw Failure.selectionNotVerified }
     try shutDown()
   }

@@ -99,6 +99,20 @@ struct RecoveryFailure: Error { let message: String }
         restart: { preconditionFailure("Changed startup target restarted") })
       preconditionFailure("Changed direct startup target accepted")
     } catch is RecoveryFailure {}
-    print("PASS restart ordering, deferred account resume and no restart before committed setup")
+    // Upgrade mode restart verifies the preserved old default area and refuses with custom message.
+    do {
+      try RecoveryDirectRestart.perform(
+        receipt: original, hasPendingInstallation: false,
+        verifyBundle: {},
+        isTargetDefault: { false },
+        defaultMismatchMessage: "Select “Omarchy” before restarting.",
+        restart: { preconditionFailure("Restarted without preserved old default") })
+      preconditionFailure("Accepted wrong default in upgrade mode")
+    } catch let error as RecoveryFailure {
+      precondition(error.message == "Select “Omarchy” before restarting.")
+    }
+    print(
+      "PASS restart ordering, deferred account resume, upgrade default guard and no restart before committed setup"
+    )
   }
 }
