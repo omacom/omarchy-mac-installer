@@ -108,6 +108,78 @@
       }
     }
 
+    func testM3On272RequiresStandardMachOAndNeverFallsBackToRaw() throws {
+      let members = [
+        "esp/EFI/BOOT/BOOTAA64.EFI",
+        "esp/aurora/stage1.bin",
+        "esp/aurora/stage1-j613.bin",
+        "esp/aurora/stage1.macho",
+        "esp/m1n1/boot.bin",
+      ]
+      let m3Models: [(String, UInt64)] = [
+        ("j613ap", 0x8122),
+        ("j615ap", 0x8122),
+        ("j504ap", 0x8122),
+        ("j514sap", 0x6030),
+        ("j516sap", 0x6030),
+      ]
+      for (deviceClass, chipID) in m3Models {
+        let strategy = try Stage1BootObjectBuilder.resolveStrategy(
+          deviceClass: deviceClass,
+          chipID: chipID,
+          osFirmware: "27.2",
+          espMembers: members,
+          commonStage1Policy: CommonStage1Policy(qualifiedMachines: [deviceClass: ["27.2"]]),
+          nativeRecoveryGUI: true,
+          allowStandardMachO: true
+        )
+        XCTAssertEqual(
+          strategy.bootMode, .standard, "\(deviceClass) on 27.2 must use macho-standard")
+
+        // Missing stage1.macho must fail closed instead of falling back to raw.
+        XCTAssertThrowsError(
+          try Stage1BootObjectBuilder.resolveStrategy(
+            deviceClass: deviceClass,
+            chipID: chipID,
+            osFirmware: "27.2",
+            espMembers: members.filter { $0 != "esp/aurora/stage1.macho" },
+            commonStage1Policy: CommonStage1Policy(qualifiedMachines: [deviceClass: ["27.2"]]),
+            nativeRecoveryGUI: true,
+            allowStandardMachO: true
+          ),
+          "missing stage1.macho on \(deviceClass) 27.2 must refuse raw fallback"
+        )
+
+        // Older Recovery bundle without macho-standard must fail closed.
+        XCTAssertThrowsError(
+          try Stage1BootObjectBuilder.resolveStrategy(
+            deviceClass: deviceClass,
+            chipID: chipID,
+            osFirmware: "27.2",
+            espMembers: members,
+            commonStage1Policy: CommonStage1Policy(qualifiedMachines: [deviceClass: ["27.2"]]),
+            nativeRecoveryGUI: true,
+            allowStandardMachO: false
+          ),
+          "allowStandardMachO=false on \(deviceClass) 27.2 must refuse raw fallback"
+        )
+
+        // Non-native Recovery GUI must fail closed.
+        XCTAssertThrowsError(
+          try Stage1BootObjectBuilder.resolveStrategy(
+            deviceClass: deviceClass,
+            chipID: chipID,
+            osFirmware: "27.2",
+            espMembers: members,
+            commonStage1Policy: CommonStage1Policy(qualifiedMachines: [deviceClass: ["27.2"]]),
+            nativeRecoveryGUI: false,
+            allowStandardMachO: true
+          ),
+          "nativeRecoveryGUI=false on \(deviceClass) 27.2 must refuse raw fallback"
+        )
+      }
+    }
+
     func testStandardMachOValidationAndFillTargetsStandardStage2Path() throws {
       let macho = makeMinimalMachOStage1()
       try Stage1BootObjectBuilder.validateMachOStage1(

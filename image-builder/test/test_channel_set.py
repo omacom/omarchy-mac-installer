@@ -138,12 +138,15 @@ class ChannelSetTest(unittest.TestCase):
     def test_an_edge_database_with_the_old_aura_is_refused(self):
         # Before #3025 publishes, edge serves aura 0.1.0, which m1n1-aurora replaces on update.
         database, sha256 = self.snapshot(versions={"aura": "0.1.0.r20261023-2"})
-        self.refused(r"aura 0\.1\.0\.r20261023-2 is below the minimum 1\.0\.0b18\.r20261203-2", database, sha256)
+        self.refused(r"aura 0\.1\.0\.r20261023-2 is below the minimum 1\.0\.0b21\.3-1", database, sha256)
 
     def test_an_edge_database_with_aura_below_the_b18_floor_is_refused(self):
-        # Refuse the release immediately below the b18 Stage 1 floor too.
-        database, sha256 = self.snapshot(versions={"aura": "1.0.0b18.r20261203-1"})
-        self.refused(r"aura 1\.0\.0b18\.r20261203-1 is below the minimum 1\.0\.0b18\.r20261203-2", database, sha256)
+        # Refuse the release immediately below the b18 Stage 1 floor on rc too.
+        database, sha256 = self.rc_snapshot(versions={"aura": "1.0.0b18.r20261203-1"})
+        with self.assertRaisesRegex(
+            ValueError, r"aura 1\.0\.0b18\.r20261203-1 is below the minimum 1\.0\.0b18\.r20261203-2"
+        ):
+            self.freeze_rc(database, sha256)
 
     def test_an_edge_database_without_m1n1_aurora_is_refused(self):
         # The Neo's Stage 1 comes from m1n1-aurora's archive: an edge without it builds no image.
@@ -438,19 +441,32 @@ class ChannelSetTest(unittest.TestCase):
         database, sha256 = self.snapshot()
         self.refused("unknown lane beta", database, sha256, "beta")
 
-    def test_edge_requires_linux_aurora_7_3_0_aurora24_while_rc_does_not(self):
-        # The M4 and M4 Max MacBook Pros install on 27.2 on edge, where deep sleep is on by default from this kernel.
-        old = {"linux-aurora": "7.3.0.aurora23-1", "linux-aurora-headers": "7.3.0.aurora23-1"}
-        db, sha = fixtures.make_channel(self.work / "edge-23", self.channel, versions=old)
+    def test_edge_requires_aura_b21_3_and_linux_aurora_24_while_rc_and_stable_do_not(self):
+        # Edge installs M3 and M4 Macs on 27.2, which need aura >= 1.0.0b21.3-1 and linux-aurora >= 7.3.0.aurora24.
+        old_aura = {"aura": "1.0.0b18.r20261203-2"}
+        db_a, sha_a = fixtures.make_channel(self.work / "edge-b18", self.channel, versions=old_aura)
         with self.assertRaisesRegex(
-            ValueError, "linux-aurora 7.3.0.aurora23-1 is below the minimum 7.3.0.aurora24"
+            ValueError, r"aura 1\.0\.0b18\.r20261203-2 is below the minimum 1\.0\.0b21\.3-1"
         ):
-            channel_set.snapshot(db, sha, "edge", self.work / "edge-23/packages",
+            channel_set.snapshot(db_a, sha_a, "edge", self.work / "edge-b18/packages",
+                                 self.work / "set-edge-b18", self.trust)
+        old_k = {"linux-aurora": "7.3.0.aurora23-1", "linux-aurora-headers": "7.3.0.aurora23-1"}
+        db_k, sha_k = fixtures.make_channel(self.work / "edge-23", self.channel, versions=old_k)
+        with self.assertRaisesRegex(
+            ValueError, r"linux-aurora 7\.3\.0\.aurora23-1 is below the minimum 7\.3\.0\.aurora24"
+        ):
+            channel_set.snapshot(db_k, sha_k, "edge", self.work / "edge-23/packages",
                                  self.work / "set-edge-23", self.trust)
-        rc_db, rc_sha = self.rc_snapshot(versions=old)
+        old_both = dict(old_aura, **old_k)
+        rc_db, rc_sha = self.rc_snapshot(versions=old_both)
         self.assertEqual(channel_set.snapshot(rc_db, rc_sha, "rc", self.work / "rc/packages",
-                                              self.work / "set-rc-23", self.trust,
+                                              self.work / "set-rc-old", self.trust,
                                               release_tag=fixtures.RC_RELEASE)["channel"], "rc")
+        st_db, st_sha = fixtures.make_channel(self.work / "stable-old", self.channel, lane="stable",
+                                              versions=old_both)
+        self.assertEqual(channel_set.snapshot(st_db, st_sha, "stable", self.work / "stable-old/packages",
+                                              self.work / "set-stable-old", self.trust,
+                                              release_tag=fixtures.STABLE_RELEASE)["channel"], "stable")
 
     def test_edge_requires_uboot_aurora_2026_07_aurora13_while_rc_and_stable_do_not(self):
         # Edge images advertise macOS 27.2 in supported_fw, which needs uboot-aurora >= 2026.07.aurora13.

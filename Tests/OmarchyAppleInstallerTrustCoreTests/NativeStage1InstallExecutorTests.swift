@@ -4321,8 +4321,8 @@
 
     func testM3On1483OTAPassesPreflightAndSetsIsOTA() async throws {
       let m3Host = HostFirmwareProfile(
-        deviceClass: "j514sap",
-        chipID: 0x6030,
+        deviceClass: "j514cap",
+        chipID: 0x6031,
         systemFirmwareVersion: "mBoot-20457.41.3",
         macOSVersion: "27.2",
         sfrRestoreVersion: "26.2.123.0.0,0",

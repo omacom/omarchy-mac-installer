@@ -245,6 +245,8 @@
       )
     ]
 
+    private static let m3ChipIDs: Set<UInt64> = [0x8122, 0x6030, 0x6031, 0x6032, 0x6034]
+
     public static let preMachOStage2Table: [String: String] = [
       "j700ap": "esp/m1n1/boot-j700.bin"
     ]
@@ -295,6 +297,16 @@
             stage1Member: machoStage1Member,
             stage2Member: standardStage2Member
           )
+        )
+      }
+
+      if let chipID, Self.m3ChipIDs.contains(chipID),
+        let fwKey = try? FirmwareVersionKey(osFirmware),
+        let minMachO = try? FirmwareVersionKey("27.2"),
+        (try? FirmwareVersionKey.compare(fwKey, minMachO)) != .orderedAscending
+      {
+        throw BootAndRecoveryStagingError.unsupportedBootStrategy(
+          "an M3 Mac on macOS 27.2 or later requires Mach-O Stage 1"
         )
       }
 
