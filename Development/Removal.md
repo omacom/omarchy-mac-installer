@@ -23,7 +23,9 @@ is refused by name: removal recognises an installation by its own records. This 
 The group is confirmed as one installation by the ESP's `m1n1/boot.bin`,
 `asahi/stub_info.json` (naming the startup container's volume group) and
 `asahi/installer.log` (listing every partition it created), and by the startup
-container's m1n1 boot object chainloading that ESP. The engine writes the two
+container's boot object naming that ESP. That object is m1n1's, or aura's as a
+Mach-O fileset or a raw image. An aura object must carry aura's version marker
+and exactly one valid Stage 1 config block. The engine writes the two
 `asahi/` records, each replaced whole, as soon as the ESP is laid out and before
 Recovery staging, and deletes macOS's AppleDouble (`._*`) files from the ESP. When `m1n1/boot.bin` is absent on an execute-window ESP, removal falls back to `m1n1/boot-ctxr.bin`, and when `Finish Installation.app/Contents/Resources/boot.bin` is absent on the startup container, it reads the Stage 1 payload selected by `Aurora/Recovery/InstallData/install-config.json`'s `bootMode` under `Aurora/Recovery/InstallData/AuraPayloads`.
 

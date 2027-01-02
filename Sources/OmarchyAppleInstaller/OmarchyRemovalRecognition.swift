@@ -1330,16 +1330,16 @@
       guard !stubHasLibrary else { return Self.fullSystem }
       guard stubBootObject != nil else {
         return
-          "its startup container has no m1n1 boot object (Finish Installation.app or Aurora/Recovery/InstallData)"
+          "its startup container has no boot object (Finish Installation.app or Aurora/Recovery/InstallData)"
       }
       guard stubHasM1n1 else {
-        return "the boot object in its startup container isn’t m1n1 or aura’s Mach-O boot object"
+        return "the boot object in its startup container isn’t m1n1 or aura’s boot object"
       }
       guard let links = stubEFIPartitions, links.count == 1,
         let link = UUID(uuidString: links[0]), link.uuidString == installation.esp.uuid
       else {
         return
-          "the m1n1 boot object in its startup container doesn’t point to this EFI partition"
+          "the boot object in its startup container doesn’t point to this EFI partition"
       }
       return nil
     }
@@ -1419,20 +1419,37 @@
     }
 
     /// Whether a startup container's boot object is one an Omarchy install
-    /// enrolls: m1n1 (its "##m1n1_ver##" marker, every Mac up to M3 and a Neo
-    /// installed raw), or, on an execute-window Mac (M4, A18 Pro and later),
-    /// aura's Mach-O fileset boot object (aura build/aura-boot.macho, filled by
-    /// the engine's install_macho_stage1): a 64-bit Arm MH_FILESET carrying aura's
-    /// "##aura_ver##" marker and exactly one valid Aurora Stage 1 config block.
-    /// Which ESP either one names is checked after this, the same for both.
+    /// enrolls:
+    /// - m1n1 (its "##m1n1_ver##" marker, every Mac up to M3 and a Neo
+    ///   installed with legacy m1n1);
+    /// - aura's Mach-O fileset boot object (aura build/aura-boot.macho, filled
+    ///   by the engine's install_macho_stage1): a 64-bit Arm MH_FILESET
+    ///   carrying aura's "##aura_ver##" marker and exactly one valid Aurora
+    ///   Stage 1 config block; or
+    /// - aura's raw Stage 1 boot object (aura build/aura-raw.bin, enrolled by
+    ///   in-place upgrades and raw aura installs): a non-Mach-O binary carrying
+    ///   aura's "##aura_ver##" marker and exactly one valid Aurora Stage 1
+    ///   config block.
+    /// After the m1n1 check, any Mach-O image that is not a
+    /// 64-bit Arm MH_FILESET is refused even if it carries aura's marker and
+    /// config block. Which ESP the boot object names is checked after this,
+    /// the same for all three.
     static func isOmarchyStage1(bootObject: Data) -> Bool {
       if bootObject.range(of: Data("##m1n1_ver##".utf8)) != nil { return true }
       let bytes = [UInt8](bootObject.prefix(16))
       func word(_ offset: Int) -> UInt32 {
         (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[offset + $1]) << (8 * $1) }
       }
-      guard bytes.count == 16, word(0) == 0xFEED_FACF, word(4) == 0x0100_000C, word(12) == 12
-      else { return false }
+      let machOMagics: Set<UInt32> = [
+        0xFEED_FACF, 0xCFFA_EDFE,  // MH_MAGIC_64 / MH_CIGAM_64
+        0xFEED_FACE, 0xCEFA_EDFE,  // MH_MAGIC / MH_CIGAM
+        0xCAFE_BABE, 0xBEBA_FECA,  // FAT_MAGIC / FAT_CIGAM
+        0xCAFE_BABF, 0xBFBA_FECA,  // FAT_MAGIC_64 / FAT_CIGAM_64
+      ]
+      if bytes.count >= 4, machOMagics.contains(word(0)) {
+        guard bytes.count == 16, word(0) == 0xFEED_FACF, word(4) == 0x0100_000C, word(12) == 12
+        else { return false }
+      }
       return bootObject.range(of: Data("##aura_ver##".utf8)) != nil
         && auroraStage1Partition(bootObject: bootObject) != nil
     }

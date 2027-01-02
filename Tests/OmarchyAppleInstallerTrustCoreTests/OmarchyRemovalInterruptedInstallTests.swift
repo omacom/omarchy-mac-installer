@@ -306,7 +306,7 @@
         "##m1n1_ver##1\0STACKBOTchosen.asahi,efi-system-partition=\(F.id(77).lowercased())\n\0"
           .utf8)
       assertRefusal(
-        disk, "the m1n1 boot object in its startup container doesn’t point to this EFI partition")
+        disk, "the boot object in its startup container doesn’t point to this EFI partition")
     }
 
     func testRemovalRecordsSavedBeforeThisFieldStillDecode() throws {

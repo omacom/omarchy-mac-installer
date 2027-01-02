@@ -42,17 +42,64 @@
     /// install_macho_stage1 fills it for an execute-window Mac: the Mach-O header,
     /// aura's version marker and the same config block as the J700 Stage 1.
     static func auraBootObject(
-      esp: String, filetype: UInt32 = 12, marker: String = "##aura_ver##1.0.0b13-g703a0a92"
+      esp: String,
+      magic: UInt32 = 0xFEED_FACF,
+      cputype: UInt32 = 0x0100_000C,
+      filetype: UInt32 = 12,
+      marker: String = "##aura_ver##1.0.0b13-g703a0a92"
     ) -> Data {
       func le(_ value: UInt32) -> [UInt8] {
         (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
       }
-      var image = Data(le(0xFEED_FACF) + le(0x0100_000C) + le(0xC000_0002) + le(filetype))
+      var image = Data(le(magic) + le(cputype) + le(0xC000_0002) + le(filetype))
       image.append(Data(count: 16))
       image.append(Data(" aura \(marker)\0 ".utf8))
       let neo = auroraStage1(esp: esp)
       let start = neo.range(of: Data("AURORA-S1-CFG01\0".utf8))!.lowerBound
       image.append(neo[start...])
+      return image
+    }
+
+    /// Synthetic raw aura Stage 1 boot object (build/aura-raw.bin) as enrolled
+    /// by in-place upgrades (aurora-stub) and raw aura installs: flat ARM64
+    /// vector prefix (non-Mach-O), aura's version marker, and one AURORA-S1-CFG01
+    /// config block.
+    static func auraRawBootObject(
+      esp: String?,
+      marker: String = "##aura_ver##1.0.0b21",
+      version: UInt32 = 1,
+      corruptCRC: Bool = false,
+      unfilledZeroCRC: Bool = false,
+      duplicateBlock: Bool = false
+    ) -> Data {
+      func le(_ value: UInt32) -> [UInt8] {
+        (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
+      }
+      // Synthetic non-Mach-O ARM64 NOP sled prefix (not a real image).
+      var image = Data()
+      for _ in 0..<8 {
+        image.append(contentsOf: le(0xD503_201F))
+      }
+      if !marker.isEmpty {
+        image.append(Data(" \(marker)\0 ".utf8))
+      }
+      var body = le(version) + le(0)
+      if let esp {
+        body += Array(esp.utf8) + [UInt8](repeating: 0, count: 40 - esp.utf8.count)
+        let path = Array(";m1n1/boot.bin".utf8)
+        body += path + [UInt8](repeating: 0, count: 192 - path.count)
+      } else {
+        body += [UInt8](repeating: 0, count: 40 + 192)
+      }
+      let crc: UInt32 =
+        unfilledZeroCRC ? 0 : (RemovalEvidence.crc32(body) ^ (corruptCRC ? 1 : 0))
+      var block = Data("AURORA-S1-CFG01\0".utf8)
+      block.append(contentsOf: body + le(crc))
+      image.append(block)
+      if duplicateBlock {
+        image.append(block)
+      }
+      image.append(Data(" STACKBOT".utf8))
       return image
     }
 
@@ -67,28 +114,80 @@
         [F.convergedInstall.stub, F.convergedInstall.esp] + F.convergedInstall.linux)
     }
 
+    func testAnUpgradedStubBootingAurasRawBootObjectIsRecognised() throws {
+      // An in-place 27.2 upgrade (aurora-stub) enrolls filled aura-raw.bin.
+      let disk = FakeRemovalDisk(F.neoMacos26(), install: F.convergedInstall)
+      disk.files!.stubBootObject = Self.auraRawBootObject(
+        esp: F.convergedInstall.esp.lowercased())
+      let plan = try OmarchyRemovalPlan(disks: disk)
+      XCTAssertEqual(plan.kind, .installation)
+      XCTAssertEqual(
+        plan.members.map(\.uuid),
+        [F.convergedInstall.stub, F.convergedInstall.esp] + F.convergedInstall.linux)
+    }
+
+    func testAnAuraRawBootObjectMustNameThisESP() {
+      assertRejectedAuroraStage1(Self.auraRawBootObject(esp: F.id(77).lowercased()))
+    }
+
     func testAnAuraBootObjectMustNameThisESP() {
       assertRejectedAuroraStage1(Self.auraBootObject(esp: F.id(77).lowercased()))
     }
 
     func testAForeignObjectIsStillRefused() {
       let esp = F.convergedInstall.esp.lowercased()
+      let validRaw = Self.auraRawBootObject(esp: esp)
+      let rawCfgStart = validRaw.range(of: Data("AURORA-S1-CFG01\0".utf8))!.lowerBound
       for (name, object) in [
-        // A Mach-O that is not a fileset, or carries no aura marker.
+        // Mach-O images that are not 64-bit Arm MH_FILESET, or carry no aura marker.
         ("a Mach-O executable", Self.auraBootObject(esp: esp, filetype: 2)),
+        ("a Mach-O with wrong CPU type", Self.auraBootObject(esp: esp, cputype: 0x0100_0007)),
+        ("a 32-bit Mach-O", Self.auraBootObject(esp: esp, magic: 0xFEED_FACE)),
+        ("a fat Mach-O", Self.auraBootObject(esp: esp, magic: 0xCAFE_BABE)),
+        ("a 64-bit fat Mach-O", Self.auraBootObject(esp: esp, magic: 0xCAFE_BABF)),
+        ("a byte-swapped Mach-O", Self.auraBootObject(esp: esp, magic: 0xCFFA_EDFE)),
+        ("a byte-swapped 32-bit Mach-O", Self.auraBootObject(esp: esp, magic: 0xCEFA_EDFE)),
+        ("a byte-swapped fat Mach-O", Self.auraBootObject(esp: esp, magic: 0xBEBA_FECA)),
+        ("a byte-swapped 64-bit fat Mach-O", Self.auraBootObject(esp: esp, magic: 0xBFBA_FECA)),
+        ("a truncated Mach-O header", Data(Self.auraBootObject(esp: esp).prefix(8))),
         (
           "a fileset without aura's marker",
           Self.auraBootObject(esp: esp, marker: "##other_ver##1")
         ),
-        // aura's marker and config block, but not a Mach-O.
-        ("a raw image with aura's marker", Self.auraBootObject(esp: esp).dropFirst(32)),
+        // Raw aura images failing marker, config-block, or integrity checks.
+        (
+          "a raw image without aura's marker",
+          Self.auraRawBootObject(esp: esp, marker: "##other_ver##1")
+        ),
+        ("a raw aura image with bad CRC", Self.auraRawBootObject(esp: esp, corruptCRC: true)),
+        (
+          "a raw aura image with two config blocks",
+          Self.auraRawBootObject(esp: esp, duplicateBlock: true)
+        ),
+        (
+          "a raw aura image with unfilled zero-CRC config block",
+          Self.auraRawBootObject(esp: nil, unfilledZeroCRC: true)
+        ),
+        (
+          "a raw aura image with unfilled valid-CRC config block",
+          Self.auraRawBootObject(esp: nil, unfilledZeroCRC: false)
+        ),
+        (
+          "a raw aura image with unsupported config version",
+          Self.auraRawBootObject(esp: esp, version: 2)
+        ),
+        (
+          "a raw aura image truncated inside its config block",
+          Data(validRaw.prefix(rawCfgStart + 64))
+        ),
+        ("an empty boot object", Data()),
       ] {
         let disk = FakeRemovalDisk(F.neoMacos26(), install: F.convergedInstall)
         disk.files!.stubBootObject = Data(object)
         XCTAssertThrowsError(try OmarchyRemovalPlan(disks: disk), name) { error in
           XCTAssertTrue(
             (error as? RemovalFailure)?.message.contains(
-              "the boot object in its startup container isn’t m1n1 or aura’s Mach-O boot object"
+              "the boot object in its startup container isn’t m1n1 or aura’s boot object"
             ) ?? false,
             "\(name): \(error)")
         }
@@ -125,7 +224,7 @@
       } catch {
         XCTAssertTrue(
           (error as? RemovalFailure)?.message.contains(
-            "the m1n1 boot object in its startup container doesn’t point to this EFI partition")
+            "the boot object in its startup container doesn’t point to this EFI partition")
             ?? false, "\(error)", file: file, line: line)
       }
     }
@@ -718,25 +817,25 @@
           { $0.stubHasLibrary = true }
         ),
         (
-          "its startup container has no m1n1 boot object (Finish Installation.app or Aurora/Recovery/InstallData)",
+          "its startup container has no boot object (Finish Installation.app or Aurora/Recovery/InstallData)",
           { $0.stubBootObject = nil }
         ),
         (
-          "the boot object in its startup container isn’t m1n1 or aura’s Mach-O boot object",
+          "the boot object in its startup container isn’t m1n1 or aura’s boot object",
           {
             $0.stubBootObject = Data(
               "kernel STACKBOT chosen.asahi,efi-system-partition=\(esp)\n\0".utf8)
           }
         ),
         (
-          "the m1n1 boot object in its startup container doesn’t point to this EFI partition",
+          "the boot object in its startup container doesn’t point to this EFI partition",
           {
             $0.stubBootObject = Data(
               "##m1n1_ver##1\0STACKBOTchosen.asahi,efi-system-partition=\(other)\n\0".utf8)
           }
         ),
         (
-          "the m1n1 boot object in its startup container doesn’t point to this EFI partition",
+          "the boot object in its startup container doesn’t point to this EFI partition",
           {
             $0.stubBootObject = Data(
               "##m1n1_ver##1\0STACKBOTchosen.asahi,efi-system-partition=\(esp)\nchosen.asahi,efi-system-partition=\(esp)\n\0"
@@ -744,7 +843,7 @@
           }
         ),
         (
-          "the m1n1 boot object in its startup container doesn’t point to this EFI partition",
+          "the boot object in its startup container doesn’t point to this EFI partition",
           {
             $0.stubBootObject = Data(
               "##m1n1_ver##1\0STACKBOTchosen.asahi,efi-system-partition=\(esp)".utf8)

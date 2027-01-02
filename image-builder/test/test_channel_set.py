@@ -185,7 +185,8 @@ class ChannelSetTest(unittest.TestCase):
     def test_every_lane_on_a_7_3_or_newer_kernel_boots_on_aura(self):
         # The #3025 pairing: the kernel guard never fires, since every lane installs aura, not m1n1-aurora.
         for lane, tag in (("edge", None), ("rc", fixtures.RC_RELEASE), ("stable", fixtures.STABLE_RELEASE)):
-            for kernel in ("7.3.0.aurora0testedgeC-1", "7.4.1.aurora2-1"):
+            oldest = "7.3.0.aurora24-1" if lane == "edge" else "7.3.0.aurora0testedgeC-1"
+            for kernel in (oldest, "7.4.1.aurora2-1"):
                 with self.subTest(lane=lane, kernel=kernel):
                     self.work = Path(tempfile.mkdtemp(dir=self.base))
                     database, sha256 = fixtures.make_channel(self.work / "edge", self.channel, lane=lane,
@@ -436,6 +437,20 @@ class ChannelSetTest(unittest.TestCase):
     def test_a_lane_outside_edge_rc_and_stable_is_refused(self):
         database, sha256 = self.snapshot()
         self.refused("unknown lane beta", database, sha256, "beta")
+
+    def test_edge_requires_linux_aurora_7_3_0_aurora24_while_rc_does_not(self):
+        # The M4 and M4 Max MacBook Pros install on 27.2 on edge, where deep sleep is on by default from this kernel.
+        old = {"linux-aurora": "7.3.0.aurora23-1", "linux-aurora-headers": "7.3.0.aurora23-1"}
+        db, sha = fixtures.make_channel(self.work / "edge-23", self.channel, versions=old)
+        with self.assertRaisesRegex(
+            ValueError, "linux-aurora 7.3.0.aurora23-1 is below the minimum 7.3.0.aurora24"
+        ):
+            channel_set.snapshot(db, sha, "edge", self.work / "edge-23/packages",
+                                 self.work / "set-edge-23", self.trust)
+        rc_db, rc_sha = self.rc_snapshot(versions=old)
+        self.assertEqual(channel_set.snapshot(rc_db, rc_sha, "rc", self.work / "rc/packages",
+                                              self.work / "set-rc-23", self.trust,
+                                              release_tag=fixtures.RC_RELEASE)["channel"], "rc")
 
     def test_edge_requires_uboot_aurora_2026_07_aurora13_while_rc_and_stable_do_not(self):
         # Edge images advertise macOS 27.2 in supported_fw, which needs uboot-aurora >= 2026.07.aurora13.
