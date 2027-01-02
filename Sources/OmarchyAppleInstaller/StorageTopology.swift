@@ -1410,6 +1410,22 @@
       )
     }
 
+    // Some macOS versions omit MountPoint from apfs list even for mounted volumes.
+    // Recheck identity in case the device identifier changed hands between queries.
+    private func secondaryMountPoint(for volume: StorageAPFSVolume) -> String? {
+      if let path = volume.mountPoint { return path }
+      guard let identifier = APFSVolumeIdentifier(volume.identifier),
+        let uuid = UUID(uuidString: volume.uuid),
+        let data = try? commands.run(.partitionInfo(identifier)),
+        let info = try? propertyList(data, command: "diskutil-info-partition"),
+        info["DeviceIdentifier"] as? String == volume.identifier,
+        let reportedUUID = info["VolumeUUID"] as? String,
+        UUID(uuidString: reportedUUID) == uuid,
+        let path = info["MountPoint"] as? String, path.hasPrefix("/"), path != "/"
+      else { return nil }
+      return path
+    }
+
     private func synthesizeOSInstallations(
       volumes: [StorageAPFSVolume],
       volumeGroups: [StorageAPFSVolumeGroup],
@@ -1449,7 +1465,7 @@
           isStub = false
           version = operatingSystemVersion()
           inspectionState = .verifiedMounted
-        } else if let mountPoint = system.mountPoint {
+        } else if let mountPoint = secondaryMountPoint(for: system) {
           let libraryState = mountedVolumes.libraryState(atMountPoint: mountPoint)
           let versionResult = mountedVolumes.productVersionResult(atMountPoint: mountPoint)
           if libraryState == .unreadablePermissionDenied
