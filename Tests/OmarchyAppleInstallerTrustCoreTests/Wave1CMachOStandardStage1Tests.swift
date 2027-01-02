@@ -226,8 +226,12 @@
           M3Firmware272PayloadRequirements.requiresCheck(
             deviceClass: deviceClass, osFirmware: "14.8.3"))
       }
-      XCTAssertFalse(
-        M3Firmware272PayloadRequirements.requiresCheck(deviceClass: "j815ap", osFirmware: "27.2"))
+      // The M3 iMac stays on older firmware, and the M5 Air isn't an M3.
+      for deviceClass in ["j433ap", "j815ap"] {
+        XCTAssertFalse(
+          M3Firmware272PayloadRequirements.requiresCheck(
+            deviceClass: deviceClass, osFirmware: "27.2"), deviceClass)
+      }
 
       // The 14-core M3 Max needs release 26, the other M3 boards 24.
       for board in ["j514map", "J516MAP"] {
