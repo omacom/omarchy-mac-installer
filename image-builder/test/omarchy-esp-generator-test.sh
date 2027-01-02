@@ -204,6 +204,21 @@ else
   cat "$work/boot/log" >&2
 fi
 
+# Mixed-case PARTUUIDs in sysfs still produce lowercase paths. A device
+# with no PARTUUID, or one that disappeared during the scan, must not
+# inherit the previous partition's UUID and make the ESP look ambiguous.
+disk mixed boot
+for part in nvme0n1p4 nvme0n1p5; do
+  sed -i '/^PARTUUID=/s/c/C/g' "$work/mixed/sys/block/$part/uevent"
+done
+mkdir "$work/mixed/sys/block"/{nvme0n1p4a,nvme0n1p4b}
+printf 'DEVNAME=nvme0n1p4a\n' >"$work/mixed/sys/block/nvme0n1p4a/uevent"
+run mixed "$ESP\0"
+grep -qx "What=/dev/disk/by-partuuid/$ESP" "$work/mixed/early/boot-efi.mount" 2>/dev/null ||
+  fail "mixed: lost the ESP during the sysfs scan"
+grep -qx "What=/dev/disk/by-partuuid/$BOOT" "$work/mixed/early/boot.mount" 2>/dev/null ||
+  fail "mixed: didn't normalize the Boot PARTUUID"
+
 # Slot numbers needn't follow position: the partition that starts next wins.
 disk reused-slot reused-slot
 run reused-slot "$ESP\0"

@@ -79,9 +79,19 @@ EOF
   ln -sf "../$1" "$early/local-fs.target.requires/$1"
 }
 
-# uevent_value FILE KEY: KEY's value in a sysfs uevent file.
-uevent_value() {
-  sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1
+# Read both fields in the generator shell. This runs for every block device
+# at boot and on each daemon-reload. Linux normally prints lowercase UUIDs.
+read_uevent() {
+  name= partuuid=
+  while IFS= read -r field; do
+    case $field in
+      DEVNAME=*) name=${field#DEVNAME=} ;;
+      PARTUUID=*) partuuid=${field#PARTUUID=} ;;
+    esac
+  done 2>/dev/null <"$1" || return 1
+  case $partuuid in
+    *[ABCDEF]*) partuuid=$(printf '%s' "$partuuid" | tr 'ABCDEF' 'abcdef') ;;
+  esac
 }
 
 # superblock_hex DEVICE OFFSET LENGTH: LENGTH bytes at OFFSET, as hex.
@@ -92,7 +102,7 @@ superblock_hex() {
 # The Boot partition: the one after the ESP (sysfs dir $1) on the same disk.
 mount_boot() {
   esp_dir=$1
-  esp_start=$(cat "$esp_dir/start" 2>/dev/null) || esp_start=
+  IFS= read -r esp_start 2>/dev/null <"$esp_dir/start" || esp_start=
   case $esp_start in '' | *[!0-9]*)
     log "no start sector for the ESP; /boot is mounted as fstab says"
     return 0 ;;
@@ -104,7 +114,7 @@ mount_boot() {
   if [ -n "$disk" ]; then
     for d in "$disk"/*; do
       [ -f "$d/partition" ] || continue
-      start=$(cat "$d/start" 2>/dev/null) || start=
+      IFS= read -r start 2>/dev/null <"$d/start" || continue
       case $start in '' | *[!0-9]*) continue ;; esac
       if [ "$start" -gt "$esp_start" ] && { [ -z "$boot_dir" ] || [ "$start" -lt "$boot_start" ]; }; then
         boot_dir=$d boot_start=$start
@@ -115,8 +125,7 @@ mount_boot() {
     log "no partition after the ESP on its disk; /boot is mounted as fstab says"
     return 0
   fi
-  name=$(uevent_value "$boot_dir/uevent" DEVNAME)
-  partuuid=$(uevent_value "$boot_dir/uevent" PARTUUID | tr 'ABCDEF' 'abcdef')
+  read_uevent "$boot_dir/uevent" || partuuid=
   case $partuuid in
     [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
     *)
@@ -157,7 +166,8 @@ esac
 
 esp_dir= matches=0
 for d in "$sys"/*; do
-  [ "$(uevent_value "$d/uevent" PARTUUID | tr 'ABCDEF' 'abcdef')" = "$uuid" ] || continue
+  read_uevent "$d/uevent" || continue
+  [ "$partuuid" = "$uuid" ] || continue
   esp_dir=$d matches=$((matches + 1))
 done
 if [ "$matches" -ne 1 ]; then
