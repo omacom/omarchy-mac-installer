@@ -4607,6 +4607,79 @@
       XCTAssertEqual(rcStable.stubBuilder.lastRequest?.ipsw.version, "14.8.3")
     }
 
+    func testJ613On272Uses26B123SixGBStubAndMachOStandardAndRefusesMissingStage1BeforeDiskChange()
+      async throws
+    {
+      let host = HostFirmwareProfile(
+        deviceClass: "j613ap",
+        chipID: 0x8122,
+        systemFirmwareVersion: "mBoot-20457.41.3",
+        macOSVersion: "27.2",
+        sfrRestoreVersion: "26.2.123.0.0,0",
+        boardID: 0x08
+      )
+
+      // 1. Complete J613 27.2 install verifies build 26B123, 6 GB stub partition,
+      //    and macho-standard boot mode in staged Recovery config.
+      let ok = try buildScenario(
+        candidateKind: "free",
+        hostFirmware: host,
+        customPayloadRecoveryEntries: try Self.buildRecoveryBundleZIPEntries(
+          supportedBootModes: ["raw", "macho-standard", "macho"]),
+        extraESPEntries: [
+          .init(path: "esp/aurora/stage1.macho", data: makeValidMachOStage1(), method: 0)
+        ],
+        supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"],
+        ukiData: makeMinimalARM64PEUKI(uname: "7.3.0-24-1-ARCH"),
+        ipswPinVerifierOverride: { _, _, _, _, _ in }
+      )
+      defer { try? FileManager.default.removeItem(at: ok.workDir) }
+      let transcript = try await ok.executor.execute(
+        ok.package, authorization: ok.authorization, operation: .install)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(transcript).completion,
+        .awaitingRecovery)
+
+      let stubRequest = try XCTUnwrap(ok.stubBuilder.lastRequest)
+      XCTAssertEqual(stubRequest.ipsw.version, "27.2")
+      XCTAssertEqual(stubRequest.expectedPin?.build, "26B123")
+      let stubPartition = try XCTUnwrap(ok.disk.partitions.first { $0.uuid == stubPartUUID })
+      XCTAssertEqual(stubPartition.sizeBytes, FirmwareCatalog.macOS26StubSizeBytes)
+      let configURL = try RecoveryInstallData.configuration(
+        system: ok.disk.stubSystemMountURL,
+        appName: InstallerProductIdentity.recoveryAppBundleName
+      )
+      let configJSON =
+        try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as? [String: Any]
+      XCTAssertEqual(configJSON?["bootMode"] as? String, "macho-standard")
+
+      // 2. Without esp/aurora/stage1.macho, preflight refuses before any partition command runs.
+      let missingStage1 = try buildScenario(
+        candidateKind: "free",
+        hostFirmware: host,
+        customPayloadRecoveryEntries: try Self.buildRecoveryBundleZIPEntries(
+          supportedBootModes: ["raw", "macho-standard", "macho"]),
+        extraESPEntries: [],
+        supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"],
+        ukiData: makeMinimalARM64PEUKI(uname: "7.3.0-24-1-ARCH"),
+        ipswPinVerifierOverride: { _, _, _, _, _ in }
+      )
+      defer { try? FileManager.default.removeItem(at: missingStage1.workDir) }
+      do {
+        _ = try await missingStage1.executor.execute(
+          missingStage1.package, authorization: missingStage1.authorization, operation: .install)
+        XCTFail("Expected missing stage1.macho on J613 27.2 to be refused")
+      } catch PinnedAsahiEngineExecutionError.engineFailed(let report) {
+        XCTAssertTrue(report.notice.diskUnchanged)
+        XCTAssertTrue(
+          report.notice.summary.contains("esp/aurora/stage1.macho"),
+          "Unexpected summary: \(report.notice.summary)")
+      }
+      XCTAssertEqual(missingStage1.disk.readResizeLimitsCalls, 0)
+      XCTAssertEqual(missingStage1.disk.addPartitionCalls, 0)
+      XCTAssertNil(missingStage1.stubBuilder.lastRequest)
+    }
+
     func testSelectedRestoreURLAllowlistRejectsUntrustedOrQueryZIPs() throws {
       let compiledOTARaw = try XCTUnwrap(
         FirmwareCatalog.current.ipswVersions.first { $0.version == "14.8.3" }?.url

@@ -42,7 +42,7 @@ M4 boards require app 2.3.17 or newer, and the M3 Ultra, M5, and M6 boards insta
 
 On `edge`, installer 2.5.0 selects 26.6.2 firmware for the 14-inch MacBook Pro with M4 and the 14-inch and 16-inch MacBook Pro with M4 Max. Later versions select 27.2 (`26B123`) for new installs on those models, which needs system firmware from macOS 27.2 or later. The Mac can be running an older macOS volume.
 
-For new `edge` installs, the next installer release uses macOS 27.2 firmware (`26B123`) on the 13- and 15-inch MacBook Air with M3, the 14-inch MacBook Pro with M3 and the 14- and 16-inch MacBook Pro with M3 Pro. Update macOS to 27.2 or later first. The team has yet to test a 27.2 install on the 15-inch M3 Air or the 16-inch MacBook Pro with M3 Pro. To keep using 14.8.3 firmware on these five Macs, choose `stable` or `rc`.
+On `edge`, new installs on the 13- and 15-inch MacBook Air with M3, the 14-inch MacBook Pro with M3, and the 14- and 16-inch MacBook Pro with M3 Pro use macOS 27.2 firmware (`26B123`), which needs macOS 27.2 or later first. The 15-inch MacBook Air and 16-inch MacBook Pro haven't been installed on 27.2 yet. To stay on 14.8.3, use `stable` or `rc`.
 
 The per-model names are in [`MacModelNames.swift`](Sources/OmarchyInstallerUXCore/MacModelNames.swift). A Mac whose identifier is not in the signed catalog gets the "This Mac isn't supported yet" screen and cannot be installed. A Mac can be inspected without changing anything: the app checks before it asks for a password.
 

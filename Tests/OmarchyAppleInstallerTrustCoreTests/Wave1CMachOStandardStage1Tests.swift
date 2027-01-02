@@ -136,7 +136,7 @@
         XCTAssertEqual(
           strategy.bootMode, .standard, "\(deviceClass) on 27.2 must use macho-standard")
 
-        // Missing stage1.macho must fail closed instead of falling back to raw.
+        // Missing stage1.macho must fail closed and name the missing member.
         XCTAssertThrowsError(
           try Stage1BootObjectBuilder.resolveStrategy(
             deviceClass: deviceClass,
@@ -148,9 +148,31 @@
             allowStandardMachO: true
           ),
           "missing stage1.macho on \(deviceClass) 27.2 must refuse raw fallback"
-        )
+        ) { error in
+          XCTAssertTrue(
+            String(describing: error).contains("esp/aurora/stage1.macho"),
+            "Unexpected error: \(error)")
+        }
 
-        // Older Recovery bundle without macho-standard must fail closed.
+        // Missing m1n1/boot.bin must fail closed and name the missing member.
+        XCTAssertThrowsError(
+          try Stage1BootObjectBuilder.resolveStrategy(
+            deviceClass: deviceClass,
+            chipID: chipID,
+            osFirmware: "27.2",
+            espMembers: members.filter { $0 != "esp/m1n1/boot.bin" },
+            commonStage1Policy: CommonStage1Policy(qualifiedMachines: [deviceClass: ["27.2"]]),
+            nativeRecoveryGUI: true,
+            allowStandardMachO: true
+          ),
+          "missing m1n1/boot.bin on \(deviceClass) 27.2 must refuse raw fallback"
+        ) { error in
+          XCTAssertTrue(
+            String(describing: error).contains("esp/m1n1/boot.bin"),
+            "Unexpected error: \(error)")
+        }
+
+        // Older Recovery bundle without macho-standard must fail closed and name it.
         XCTAssertThrowsError(
           try Stage1BootObjectBuilder.resolveStrategy(
             deviceClass: deviceClass,
@@ -162,9 +184,13 @@
             allowStandardMachO: false
           ),
           "allowStandardMachO=false on \(deviceClass) 27.2 must refuse raw fallback"
-        )
+        ) { error in
+          XCTAssertTrue(
+            String(describing: error).contains("macho-standard"),
+            "Unexpected error: \(error)")
+        }
 
-        // Non-native Recovery GUI must fail closed.
+        // Non-native Recovery GUI must fail closed and name it.
         XCTAssertThrowsError(
           try Stage1BootObjectBuilder.resolveStrategy(
             deviceClass: deviceClass,
@@ -176,7 +202,11 @@
             allowStandardMachO: true
           ),
           "nativeRecoveryGUI=false on \(deviceClass) 27.2 must refuse raw fallback"
-        )
+        ) { error in
+          XCTAssertTrue(
+            String(describing: error).contains("native Recovery GUI"),
+            "Unexpected error: \(error)")
+        }
       }
     }
 

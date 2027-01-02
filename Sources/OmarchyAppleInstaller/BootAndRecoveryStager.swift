@@ -305,8 +305,21 @@
         let minMachO = try? FirmwareVersionKey("27.2"),
         (try? FirmwareVersionKey.compare(fwKey, minMachO)) != .orderedAscending
       {
+        var missing = [String]()
+        if !nativeRecoveryGUI {
+          missing.append("native Recovery GUI")
+        } else if !allowStandardMachO {
+          missing.append("Recovery support for macho-standard")
+        }
+        if !memberSet.contains(machoStage1Member) {
+          missing.append(machoStage1Member)
+        }
+        if !memberSet.contains(standardStage2Member) {
+          missing.append(standardStage2Member)
+        }
+        let detail = missing.isEmpty ? "" : " (missing \(missing.joined(separator: ", ")))"
         throw BootAndRecoveryStagingError.unsupportedBootStrategy(
-          "an M3 Mac on macOS 27.2 or later requires Mach-O Stage 1"
+          "an M3 Mac on macOS 27.2 or later requires Mach-O Stage 1\(detail)"
         )
       }
 
