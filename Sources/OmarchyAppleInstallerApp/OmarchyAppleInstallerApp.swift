@@ -16,7 +16,7 @@ private final class InstallerApplicationDelegate: NSObject, NSApplicationDelegat
     return .terminateNow
   }
 
-  private var instanceLease: InstallerAppInstanceLease?
+  private let instanceCoordinator = InstallerActiveInstanceCoordinator()
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     #if !DEBUG
@@ -26,15 +26,20 @@ private final class InstallerApplicationDelegate: NSObject, NSApplicationDelegat
         return
       }
     #endif
-    do {
-      let lockFile = try InstallerAppInstanceLease.defaultLockFileURL()
-      instanceLease = try InstallerAppInstanceLease.acquire(at: lockFile)
-    } catch {
-      fputs(
-        "\(InstallerProductIdentity.appName) refused a duplicate or unsafe launch: \(error)\n",
-        stderr)
-      NSApplication.shared.terminate(nil)
-    }
+    instanceCoordinator.start()
+  }
+
+  func applicationWillTerminate(_ notification: Notification) {
+    instanceCoordinator.release()
+  }
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
+  {
+    instanceCoordinator.handleReopen(hasVisibleWindows: flag)
+  }
+
+  func applicationDidBecomeActive(_ notification: Notification) {
+    instanceCoordinator.handleDidBecomeActive()
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
