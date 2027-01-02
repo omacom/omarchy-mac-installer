@@ -284,12 +284,13 @@
         withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o700]
       )
-      FileManager.default.createFile(
-        atPath: journal.path,
-        contents: nil,
-        attributes: [.posixPermissions: 0o600]
-      )
-      let handle = try FileHandle(forWritingTo: journal)
+      // createFile applies attributes after the file appears. A poll in that
+      // gap permanently stops the tailer from forwarding progress.
+      let descriptor = Darwin.open(journal.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+      guard descriptor >= 0 else {
+        throw CocoaError(.fileWriteUnknown)
+      }
+      let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
       defer { try? handle.close() }
 
       for line in Self.lines(in: transcript) {
