@@ -12,7 +12,8 @@ enum OmarchyTheme {
   // Secondary text is the accent, slightly muted and kept at 4.5:1 or better
   // for small sizes. Light palette: the Tokyo Night "Day" counterparts,
   // darkened where small text needs contrast.
-  static let window = dynamic(light: 0xE1_E2E7, dark: 0x1A_1B26)
+  static let windowNSColor = dynamicNSColor(light: 0xE1_E2E7, dark: 0x1A_1B26)
+  static let window = Color(nsColor: windowNSColor)
   static let card = dynamic(light: 0xFF_FFFF, dark: 0x24_283B)
   static let text = dynamic(light: 0x37_60BF, dark: 0xC0_CAF5)
   static let secondaryText = dynamic(light: 0x4A_5A9E, dark: 0x7A_A2F7, darkOpacity: 0.9)
@@ -59,14 +60,16 @@ enum OmarchyTheme {
     .system(size: size, weight: weight, design: .monospaced)
   }
 
+  private static func dynamicNSColor(light: Int, dark: Int, darkOpacity: CGFloat = 1) -> NSColor {
+    NSColor(name: nil) { appearance in
+      let isDark =
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+      return isDark ? NSColor(hex: dark, alpha: darkOpacity) : NSColor(hex: light)
+    }
+  }
+
   private static func dynamic(light: Int, dark: Int, darkOpacity: CGFloat = 1) -> Color {
-    Color(
-      nsColor: NSColor(name: nil) { appearance in
-        let isDark =
-          appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        return isDark ? NSColor(hex: dark, alpha: darkOpacity) : NSColor(hex: light)
-      }
-    )
+    Color(nsColor: dynamicNSColor(light: light, dark: dark, darkOpacity: darkOpacity))
   }
 }
 

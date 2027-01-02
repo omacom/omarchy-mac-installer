@@ -139,9 +139,6 @@ struct OmarchyAppleInstallerApp: App {
         liveSession?.cancelPrefetchOnQuit()
       }
       .disabled(showsRemoval)
-      .windowDismissBehavior(
-        removalInProgress || liveSession?.isExecutionInProgress == true ? .disabled : .enabled
-      )
       .sheet(isPresented: $showsRemoval, onDismiss: { generation = UUID() }) {
         OmarchyRemovalSheet(
           isSimulation: isSimulation,
@@ -168,12 +165,12 @@ struct OmarchyAppleInstallerApp: App {
       .ignoresSafeArea(.container, edges: .top)
       .omarchyTypography()
       .tint(OmarchyTheme.accent)
-      // The window itself takes the theme colour, title bar included, so the
-      // translucent system title bar never tints from the wallpaper behind.
-      .containerBackground(OmarchyTheme.window, for: .window)
+      .omarchyWindowChrome(
+        dismissDisabled: removalInProgress || liveSession?.isExecutionInProgress == true
+      )
     }
     .defaultSize(width: 760, height: 500)
-    .restorationBehavior(.disabled)
+    .omarchyDisableRestoration()
     .windowResizability(.contentMinSize)
     .windowStyle(.hiddenTitleBar)
     .commands {
@@ -281,5 +278,37 @@ struct OmarchyAppleInstallerApp: App {
         channel = option
       }
     )
+  }
+}
+
+extension View {
+  @ViewBuilder
+  fileprivate func omarchyWindowChrome(dismissDisabled: Bool) -> some View {
+    if #available(macOS 15.0, *) {
+      self
+        .windowDismissBehavior(dismissDisabled ? .disabled : .enabled)
+        // The window itself takes the theme colour, title bar included, so the
+        // translucent system title bar never tints from the wallpaper behind.
+        .containerBackground(OmarchyTheme.window, for: .window)
+    } else {
+      self
+        .background(OmarchyTheme.window)
+        .background(
+          InstallerWindowFallbackBridge(
+            dismissDisabled: dismissDisabled,
+            backgroundColor: OmarchyTheme.windowNSColor
+          )
+        )
+    }
+  }
+}
+
+extension Scene {
+  fileprivate func omarchyDisableRestoration() -> some Scene {
+    if #available(macOS 15.0, *) {
+      return self.restorationBehavior(.disabled)
+    } else {
+      return self
+    }
   }
 }

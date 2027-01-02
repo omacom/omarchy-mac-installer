@@ -7,7 +7,7 @@ let buildMode = ProcessInfo.processInfo.environment["OMARCHY_RECOVERY_BUILD"] ??
 precondition(["preview", "recovery"].contains(buildMode), "Unknown Recovery build mode")
 
 // Recovery may run an older macOS than the main installer. Keep this target
-// independent of the main application's macOS 15 requirement.
+// independent of the main application's macOS 14 requirement.
 let package = Package(
   name: "OmarchyRecovery",
   platforms: [.macOS(.v13)],

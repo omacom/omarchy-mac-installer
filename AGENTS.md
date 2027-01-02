@@ -30,7 +30,7 @@ Preserve the imported engine lock (`Engine/source-lock.json`), release trust con
 ## Verification
 
 - Portable suite (Git checkout, Bash 5+, Python 3.12+, `shasum`, GNU `sha256sum`): run `bash test/all` (on macOS, invoke Homebrew Bash 5 explicitly if system Bash is older). `./test/all` must remain unprivileged and must never run live disk, helper registration, signing, publication, or deployment operations.
-- Swift packages (macOS 15+, Swift 6.2+): run `xcrun swift-format lint --strict --recursive Package.swift Sources Plugins Tests` (and `Recovery/Package.swift Recovery/Sources Recovery/Tests Engine/RestoreImage` when touched), then run the [debug and release commands](CONTRIBUTING.md#build--test-from-source) used in CI. If XcodeBuildMCP is unavailable, run `swift test` and `swift test -c release`.
+- Swift packages (build host: macOS 15.6+ with Xcode 26 / Swift 6.2+; compiled installer runtime target: macOS 14+): run `xcrun swift-format lint --strict --recursive Package.swift Sources Plugins Tests` (and `Recovery/Package.swift Recovery/Sources Recovery/Tests Engine/RestoreImage` when touched), then run the [debug and release commands](CONTRIBUTING.md#build--test-from-source) used in CI. If XcodeBuildMCP is unavailable, run `swift test` and `swift test -c release`.
 - Image builder: run `bash image-builder/test/all` when touching `image-builder/`.
 - Verify focused Python tests, Swift debug and release tests, packaging structure, code-signing requirements, and unsupported-host rejection as applicable. Record validation against `git rev-parse HEAD` with toolchain and host details. Linux checks do not satisfy macOS requirements, and a source build is not physical installation proof.
 

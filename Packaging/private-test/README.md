@@ -14,7 +14,7 @@ Open Terminal, type `cd `, drag the extracted folder into the window, and press 
 bash Preflight.command
 ```
 
-This verifies the bundle checksums and checks the Mac model, macOS version and existing installer files. It does not install anything or change partitions. macOS 15 or later is required. If it reports existing installer/helper files or an unsupported model, stop and send the exact result to Scott. If another Linux installation is already present, tell Scott before proceeding; do not use an old removal script.
+This verifies the bundle checksums and checks the Mac model, macOS version and existing installer files. It does not install anything or change partitions. macOS 14 or later is required. If it reports existing installer/helper files or an unsupported model, stop and send the exact result to Scott. If another Linux installation is already present, tell Scott before proceeding; do not use an old removal script.
 
 Keep the extracted folder available until installation finishes. Allow space for the extracted image and another staging copy, in addition to the Linux size shown in the app. The preflight reports the current free space.
 

@@ -45,8 +45,9 @@ with tempfile.TemporaryDirectory() as work:
         check(board, False)
         check(board + 'AP', False)
     check('j516s', False, '/Volumes/Other')
-    check('j516s', False, macos='14.8.3')
+    check('j516s', False, macos='13.7.4')
     check('j516s', False, macos='invalid')
+    check('j516s', True, macos='14.0')
     check('j516s', True, macos='15.0')
     check('j516s', False, loaded='1')
     privileged = work / 'privileged'

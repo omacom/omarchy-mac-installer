@@ -7,7 +7,7 @@ cd "$root"
 /usr/bin/shasum -a 256 -c SHA256SUMS
 version=$(/usr/bin/sw_vers -productVersion)
 major=${version%%.*}
-[[ $major =~ ^[0-9]+$ ]] && (( major >= 15 )) || { echo 'macOS 15 or later is required.' >&2; exit 1; }
+[[ $major =~ ^[0-9]+$ ]] && (( major >= 14 )) || { echo 'macOS 14 or later is required.' >&2; exit 1; }
 target=$(/usr/sbin/sysctl -n hw.targettype | /usr/bin/tr '[:upper:]' '[:lower:]')
 target=${target%ap}
 case "$target" in

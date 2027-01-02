@@ -1255,7 +1255,7 @@ private func word(_ bytes: ArraySlice<UInt8>, _ offset: Int) -> UInt32 {
 private func string(_ bytes: [UInt8], _ offset: Int, end: Int) throws -> String {
   guard offset >= 0, offset < end, end <= bytes.count,
     let stop = bytes[offset..<end].firstIndex(of: 0),
-    let text = String(validating: bytes[offset..<stop], as: UTF8.self)
+    let text = String(bytes: bytes[offset..<stop], encoding: .utf8)
   else { throw ProResInitFirmware.Failure.malformed("invalid string") }
   return text
 }

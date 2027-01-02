@@ -53,7 +53,7 @@ The Python/shell suite was not repeated on macOS: its installed Python 3.9.6 and
 
 Scott has an M3 Air and an M4 Pro available with macOS. Either can be the primary build machine. Build once against the recorded revision and use the second machine for a separate UI or host-support check when useful; do not run duplicate qualification jobs for the same inputs.
 
-1. Copy or clone the standalone repository and check out the candidate revision. Record `git rev-parse HEAD`, `sw_vers`, `uname -m`, `xcodebuild -version` and `xcrun swift --version` with the results. The package requires macOS 15+ and Swift 6.2+; use an Xcode toolchain meeting those requirements and XcodeBuildMCP.
+1. Copy or clone the standalone repository and check out the candidate revision. Record `git rev-parse HEAD`, `sw_vers`, `uname -m`, `xcodebuild -version` and `xcrun swift --version` with the results. The build host requires macOS 15.6+ with Xcode 26 / Swift 6.2+ (the compiled installer targets macOS 14+ at runtime); use an Xcode toolchain meeting those build-host requirements and XcodeBuildMCP.
 2. Run the portable suite with Bash 5 and its listed dependencies.
 3. Lint with Xcode's bundled formatter, then run both Swift configurations:
 

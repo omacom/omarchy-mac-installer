@@ -36,7 +36,7 @@ omacom/omarchy-pkgs ──► image-builder/ ──► signed catalog-<channel>.
 | `OmarchyInstallerSystem` | C/ObjC target | Low-level macOS system interop headers under `Sources/OmarchyInstallerSystem/`. |
 | `RecoveryAuthorization` / `RecoveryAccountCore` | C + Swift libs | Native authorization and recovery-account primitives shared between the main installer and `Recovery/`. |
 | `RestoreImageCore` | Library | Swift Apple restore-image range extractor and AEA/FCS verifier (`Engine/RestoreImage/`), also compiled into the standalone `Contents/Helpers/omarchy-restore-image` binary. |
-| `OmarchyAppleInstallerApp` | Executable | Main macOS 15+ SwiftUI app (`org.omarchy.installer`). |
+| `OmarchyAppleInstallerApp` | Executable | Main macOS 14+ SwiftUI app (`org.omarchy.installer`). |
 | `OmarchyAppleInstallerHelper` | Executable | Privileged `SMJobBless` launchd daemon (`org.omarchy.installer.helper`). |
 | `OmarchyCanaryCandidateTool` / `OmarchyCanaryPhysicalTool` | Executables | Canary candidate and physical qualification helpers. |
 | `Development/` executables | Executables | `RecoveryAccountQualification` and `InstallerReadinessCheck`. |
