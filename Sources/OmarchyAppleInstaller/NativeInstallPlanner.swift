@@ -478,10 +478,10 @@
     public static let qualifiedDefaultCap = "27.2"
     public static let minimumHostMacOSVersion = "13.5"
 
-    /// M3 Air, 14-inch M3 MacBook Pro, and M3 Pro MacBook Pro boards that
+    /// M3 Air, and M3, M3 Pro and 16-core M3 Max MacBook Pro boards that
     /// default to macOS 27.2 stub firmware on edge images.
     public static let m3Default272DeviceClasses: Set<String> = [
-      "j613ap", "j615ap", "j504ap", "j514sap", "j516sap",
+      "j613ap", "j615ap", "j504ap", "j514sap", "j516sap", "j514cap", "j516cap",
     ]
 
     /// Multi-firmware boards explicitly opted into macOS 27.2 as their default
