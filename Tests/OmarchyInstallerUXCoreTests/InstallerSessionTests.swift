@@ -340,6 +340,29 @@
       XCTAssertTrue(session.canInspect)
       XCTAssertFalse(session.canOpenRemoval)
 
+      // Incompatible client-requirement helper shows exact cleanup guidance with
+      // ZERO post-update restart advice (restarting cannot remove a stale plist).
+      environment.host = HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        workStateUnknown: true,
+        workStateUnknownReason: .incompatibleHelperService
+      )
+      await session.inspect()
+      guard case .unsupported(let incompatibleFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for incompatible helper service")
+      }
+      XCTAssertEqual(
+        incompatibleFailure.headline,
+        PlainLanguage.incompatibleHelperService.headline
+      )
+      XCTAssertTrue(
+        incompatibleFailure.remedy?.contains(PlainLanguage.helperCleanupCommand) == true
+      )
+      XCTAssertFalse(incompatibleFailure.remedy?.lowercased().contains("restart") == true)
+      XCTAssertTrue(session.canInspect)
+      XCTAssertFalse(session.canOpenRemoval)
+
       // Failed resize probe shows dedicated copy with ZERO post-update restart advice.
       environment.host = HostDisplay(
         chipAndSpace: "",
@@ -1364,6 +1387,7 @@
         (.switchedOff, .helperSwitchedOff),
         (.busy, .helperBusy),
         (.notAdministrator, .notAdministrator),
+        (.incompatibleInstalledHelper, .incompatibleHelperService),
         (.failed("launchd"), .helperSetupFailed),
         (.unavailable, .helperSetupFailed),
       ]
@@ -1384,6 +1408,24 @@
         await session.submit(try authorization())
         XCTAssertEqual(environment.executeCount, 1, "\(setupError)")
       }
+    }
+
+    func testIncompatibleHelperClearsSwitchedOffSheetState() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.helper = HelperDisplay(status: .missing, canInstall: true)
+      environment.ensureHelperError = InstallerHelperSetupError.switchedOff
+      let session = try await approvedSession(environment)
+      session.presentInstallCredentials()
+
+      await session.submit(try authorization())
+      XCTAssertEqual(session.credentialSheet.context?.error, .helperSwitchedOff)
+      XCTAssertEqual(session.credentialSheet.context?.helperSwitchedOff, true)
+
+      environment.ensureHelperError = InstallerHelperSetupError.incompatibleInstalledHelper
+      await session.submit(try authorization())
+      XCTAssertEqual(session.credentialSheet.context?.error, .incompatibleHelperService)
+      XCTAssertEqual(session.credentialSheet.context?.helperSwitchedOff, false)
+      XCTAssertEqual(environment.executeCount, 0)
     }
 
     func testRecoveryRetrySetsUpTheHelperOnceForItsOwnPassword() async throws {

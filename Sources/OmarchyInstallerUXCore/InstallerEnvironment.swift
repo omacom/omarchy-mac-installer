@@ -378,6 +378,10 @@
     case notAdministrator
     /// This build cannot install the helper, and none is in place.
     case unavailable
+    /// A registered helper plist whose client code-signing requirement rejects
+    /// this app remained in place after `SMJobBless` (for example a higher-build
+    /// developer `.pkg` helper that `SMJobBless` cannot downgrade).
+    case incompatibleInstalledHelper
     /// The message is for diagnostics only.
     case failed(String)
   }
@@ -641,6 +645,7 @@
     case helperSetupCancelled
     case helperSwitchedOff
     case helperSetupFailed
+    case incompatibleHelperService
     case helperBusy
     case notAdministrator
   }
@@ -688,7 +693,8 @@
       CredentialSheetContext(
         kind: kind, bindingDigest: bindingDigest, error: error, isVerifying: false,
         mentionsBackgroundItem: mentionsBackgroundItem,
-        helperSwitchedOff: helperSwitchedOff || error == .helperSwitchedOff)
+        helperSwitchedOff: error != .incompatibleHelperService
+          && (helperSwitchedOff || error == .helperSwitchedOff))
     }
 
     /// The same sheet, now knowing the helper is switched off.

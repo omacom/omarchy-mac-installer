@@ -132,6 +132,7 @@
         InstallerHelperSetupError.switchedOff,
         InstallerHelperSetupError.unavailable,
         InstallerHelperSetupError.notAdministrator,
+        InstallerHelperSetupError.incompatibleInstalledHelper,
         InstallerHelperSetupError.failed("launchd"),
         CocoaError(.fileNoSuchFile),
       ]
@@ -140,6 +141,37 @@
           PlainLanguage.removalHelperSetupMessage(for: error).hasSuffix(
             "No disk changes were made."), "\(error)")
       }
+      XCTAssertTrue(
+        PlainLanguage.removalHelperSetupMessage(
+          for: InstallerHelperSetupError.incompatibleInstalledHelper
+        ).contains(PlainLanguage.helperCleanupCommand))
+      XCTAssertFalse(
+        PlainLanguage.helperCleanupCommand.contains("&&"),
+        "Cleanup command must still remove files when launchctl bootout sees an unloaded job"
+      )
+      XCTAssertTrue(
+        PlainLanguage.helperCleanupCommand.contains("launchctl print")
+          && PlainLanguage.helperCleanupCommand.contains("-eq 113"),
+        "Cleanup command must confirm launchd unloaded the job (exit 113) before deleting files"
+      )
+      let cleanupMessages = [
+        PlainLanguage.authorizeHelperIncompatible,
+        PlainLanguage.incompatibleHelperService.remedy ?? "",
+        PlainLanguage.removalIncompatibleHelperService,
+      ]
+      for message in cleanupMessages {
+        XCTAssertTrue(message.contains(PlainLanguage.helperCleanupCommand))
+        XCTAssertTrue(
+          message.contains("Confirm no installation or removal is running"),
+          "Cleanup guidance must warn to confirm no job is running: \(message)"
+        )
+      }
+      XCTAssertTrue(
+        PlainLanguage.removalIncompatibleHelperService.contains("close and reopen this window"))
+      XCTAssertFalse(
+        PlainLanguage.removalHelperSetupMessage(
+          for: InstallerHelperSetupError.incompatibleInstalledHelper
+        ).lowercased().contains("restart"))
       XCTAssertTrue(
         PlainLanguage.removalHelperSetupMessage(
           for: EngineXPCSubmissionError.machineOwnerCredentialsRejected
