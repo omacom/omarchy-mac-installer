@@ -806,6 +806,17 @@
             ? "Update macOS in System Settings → General → Software Update, then open this installer again."
             : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)"
         )
+      case .imageTooOldForFirmware:
+        return FailureDisplay(
+          headline: "This Omarchy edge image is too old for macOS 27.2 firmware",
+          plainDetail:
+            "This image cannot run on macOS 27.2 firmware on this Mac. \(diskState)",
+          technicalDetail: technicalDetail,
+          remedy: unchanged
+            ? "Check again later for a newer edge image, or choose another release channel from the menu bar."
+            : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)",
+          allowsRecheck: false
+        )
       case .unclassified:
         return FailureDisplay(
           headline: "The installer engine stopped with an error",

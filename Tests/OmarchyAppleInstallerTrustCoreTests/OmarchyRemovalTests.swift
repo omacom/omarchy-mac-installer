@@ -130,6 +130,42 @@
       assertRejectedAuroraStage1(Self.auraRawBootObject(esp: F.id(77).lowercased()))
     }
 
+    func testAnM3MacOS272StubWithStandardMachOIsRecognised() throws {
+      // An M3 27.2 install creates a 6 GB stub with bootMode=macho-standard,
+      // m1n1/boot.bin on the ESP, and macho/aura-boot.macho in InstallData.
+      let snapshot = F.neoMacos26()
+      let systemUUID = try XCTUnwrap(
+        snapshot.containers.first { $0.storeUUID == F.convergedInstall.stub }?.volumes
+          .first { $0.roles == ["System"] }?.uuid)
+      let disk = FakeRemovalDisk(snapshot, install: F.convergedInstall)
+      disk.files!.stubBootObject = Self.auraBootObject(esp: F.convergedInstall.esp.lowercased())
+      disk.files!.stubInstallConfig = try JSONSerialization.data(
+        withJSONObject: [
+          "schema": 2,
+          "volumeName": "Omarchy",
+          "systemUUID": systemUUID,
+          "groupUUID": F.convergedInstall.group,
+          "prebootUUID": F.id(99),
+          "espUUID": F.convergedInstall.esp,
+          "bootMode": "macho-standard",
+          "stage2Path": "m1n1/boot.bin",
+          "bootstrap": NSNull(),
+        ]
+      )
+      disk.files!.stubRecoveryAppInfoPlist = try PropertyListSerialization.data(
+        fromPropertyList: ["CFBundleIdentifier": RecoveryTemplateIdentity.identifier],
+        format: .xml,
+        options: 0
+      )
+      let plan = try OmarchyRemovalPlan(disks: disk)
+      XCTAssertEqual(plan.kind, .installation)
+      XCTAssertEqual(plan.installation?.name, "Omarchy")
+      XCTAssertEqual(
+        plan.members.map(\.uuid),
+        [F.convergedInstall.stub, F.convergedInstall.esp] + F.convergedInstall.linux)
+      XCTAssertEqual(plan.ticket(id: UUID()).verifiedOmarchy, true)
+    }
+
     func testAnAuraBootObjectMustNameThisESP() {
       assertRejectedAuroraStage1(Self.auraBootObject(esp: F.id(77).lowercased()))
     }

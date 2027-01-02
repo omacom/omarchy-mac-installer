@@ -33,6 +33,9 @@
     case insufficientMacOSFreeSpace = 8
     /// This Mac's firmware version is below the release's minimum supported firmware.
     case firmwareBelowRelease = 9
+    /// The selected Omarchy edge image ships a kernel known to be too old for
+    /// the target macOS firmware on this Mac.
+    case imageTooOldForFirmware = 10
 
     static let firmwareTooOldPrefix = "system firmware is older than macOS "
 

@@ -49,6 +49,7 @@
     "aura": "1.0.0b18.r20261203-2"
   },
   "edge_minimum_versions": {
+    "aura": "1.0.0b21.3-1",
     "linux-aurora": "7.3.0.aurora24",
     "uboot-aurora": "2026.07.aurora13"
   },

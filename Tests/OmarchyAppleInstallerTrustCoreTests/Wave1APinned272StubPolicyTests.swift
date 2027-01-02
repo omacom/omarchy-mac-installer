@@ -74,6 +74,7 @@
         FirmwareCatalog.default272DeviceClasses,
         [
           "j604ap", "j614cap", "j616cap",
+          "j613ap", "j615ap", "j504ap", "j514sap", "j516sap",
           "j815ap",
         ]
       )
@@ -85,7 +86,7 @@
         "k114cap", "k114sap", "k116cap", "k116sap",
       ]
       let expected272Boards = expected272OnlyBoards.union(FirmwareCatalog.default272DeviceClasses)
-      XCTAssertEqual(expected272Boards.count, 21)
+      XCTAssertEqual(expected272Boards.count, 26)
 
       let separate26B7124: Set<String> = ["j804ap", "j833ctap"]
       let separate26B8125: Set<String> = ["k114cap", "k114sap", "k116cap", "k116sap"]
@@ -149,6 +150,8 @@
         ("j413ap", "13.5", FirmwareCatalog.defaultStubSizeBytes),
         ("j433ap", "14.8.3", FirmwareCatalog.defaultStubSizeBytes),
         ("j514sap", "14.8.3", FirmwareCatalog.defaultStubSizeBytes),
+        ("j516sap", "14.8.3", FirmwareCatalog.defaultStubSizeBytes),
+        ("j504ap", "14.8.3", FirmwareCatalog.defaultStubSizeBytes),
         ("j613ap", "14.8.3", FirmwareCatalog.defaultStubSizeBytes),
         ("j615ap", "14.8.3", FirmwareCatalog.defaultStubSizeBytes),
         ("j700ap", "26.6.2", FirmwareCatalog.macOS26StubSizeBytes),
@@ -169,6 +172,35 @@
           expectedStub,
           "stable stub \(deviceClass)"
         )
+      }
+    }
+
+    func testRCAndStableFirmwareIsUnchangedForEveryModel() throws {
+      let expectedByChip: [UInt32: String] = [
+        0x8103: "13.5", 0x6000: "13.5", 0x6001: "13.5", 0x6002: "13.5",
+        0x8112: "13.5", 0x6020: "13.5", 0x6021: "13.5", 0x6022: "13.5",
+        0x8122: "14.8.3", 0x6030: "14.8.3", 0x6031: "14.8.3", 0x6034: "14.8.3",
+        0x8132: "26.6.2", 0x6040: "26.6.2", 0x6041: "26.6.2",
+        0x8140: "26.6.2", 0x8142: "26.6.2",
+      ]
+      // These need 27.2, which RC and Stable images don't list.
+      let chipsNeeding272: Set<UInt32> = [0x6032, 0x6050, 0x8152]
+      let modelsNeeding272: Set<String> = ["j704ap", "j813ap"]
+      let catalog = FirmwareCatalog.current
+      XCTAssertEqual(deviceChipIDs.count, 65)
+      for (deviceClass, chipID) in deviceChipIDs {
+        let needs272 = chipsNeeding272.contains(chipID) || modelsNeeding272.contains(deviceClass)
+        let expected = needs272 ? nil : expectedByChip[chipID]
+        XCTAssertEqual(expected == nil, needs272, "\(deviceClass)")
+        for (macOS, boot, sfr) in [
+          ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0"),
+          ("27.3.1", "mBoot-20457.61.4", "26.3.91.0.0,0"),
+        ] {
+          let host = hostProfile(deviceClass: deviceClass, macOS: macOS, boot: boot, sfr: sfr)
+          XCTAssertEqual(
+            try catalog.defaultIPSW(host: host, supportedFirmware: stableSupportedFW)?.version,
+            expected, "\(deviceClass) on \(macOS)")
+        }
       }
     }
 
@@ -423,12 +455,119 @@
       }
     }
 
+    func testM3EdgeModelsUse272OnEdgeAnd1483OnRCAndStableAndRefuseOlderSystemFirmware() throws {
+      let catalog = FirmwareCatalog.current
+      for deviceClass in ["j613ap", "j615ap", "j504ap", "j514sap", "j516sap"] {
+        for host in [
+          hostProfile(
+            deviceClass: deviceClass,
+            macOS: "27.2",
+            boot: "mBoot-20457.41.3",
+            sfr: "26.2.123.0.0,0",
+            mainFirmware: "27.2"
+          ),
+          hostProfile(
+            deviceClass: deviceClass,
+            macOS: "27.3.1",
+            boot: "mBoot-20457.61.4",
+            sfr: "26.3.91.0.0,0",
+            mainFirmware: "27.3.1"
+          ),
+        ] {
+          XCTAssertTrue(catalog.allowsDefault272(for: host), "\(deviceClass) \(host.macOSVersion)")
+          let edgePick = try catalog.defaultIPSW(host: host, supportedFirmware: edgeSupportedFW)
+          XCTAssertEqual(edgePick?.version, "27.2", "\(deviceClass) \(host.macOSVersion)")
+          XCTAssertEqual(edgePick?.pin?.build, "26B123", "\(deviceClass) \(host.macOSVersion)")
+          XCTAssertEqual(
+            catalog.stubSizeBytes(host: host, supportedFirmware: edgeSupportedFW),
+            FirmwareCatalog.macOS26StubSizeBytes,
+            "\(deviceClass) \(host.macOSVersion)"
+          )
+
+          let stablePick = try catalog.defaultIPSW(
+            host: host, supportedFirmware: stableSupportedFW)
+          XCTAssertEqual(stablePick?.version, "14.8.3", "\(deviceClass) \(host.macOSVersion)")
+          XCTAssertEqual(
+            catalog.stubSizeBytes(host: host, supportedFirmware: stableSupportedFW),
+            FirmwareCatalog.defaultStubSizeBytes,
+            "\(deviceClass) \(host.macOSVersion)"
+          )
+        }
+
+        for oldHost in [
+          hostProfile(
+            deviceClass: deviceClass,
+            macOS: "27.0",
+            boot: "mBoot-20457.1.29",
+            sfr: "26.0.0.0.0,0"
+          ),
+          hostProfile(
+            deviceClass: deviceClass,
+            macOS: "26.6.2",
+            boot: "mBoot-18000.161.10",
+            sfr: "25.7.83.0.0,0"
+          ),
+        ] {
+          let result = try catalog.availableIPSWs(host: oldHost, supportedFirmware: edgeSupportedFW)
+          XCTAssertTrue(result.available.isEmpty, "\(deviceClass) \(oldHost.macOSVersion)")
+          XCTAssertThrowsError(
+            try catalog.requireAvailable(
+              host: oldHost, minver: result.minver, available: result.available),
+            "\(deviceClass) \(oldHost.macOSVersion)"
+          ) { error in
+            XCTAssertEqual(
+              error as? FirmwareEligibilityError,
+              .systemFirmwareOlderThanMacOS("27.2")
+            )
+          }
+          XCTAssertEqual(
+            try catalog.defaultIPSW(host: oldHost, supportedFirmware: stableSupportedFW)?.version,
+            "14.8.3",
+            "\(deviceClass) \(oldHost.macOSVersion)"
+          )
+        }
+
+        let shortBootHost = hostProfile(
+          deviceClass: deviceClass,
+          macOS: "27.2",
+          boot: "mBoot-18000.161.10",
+          sfr: "26.2.123.0.0,0"
+        )
+        let shortBootResult = try catalog.availableIPSWs(
+          host: shortBootHost, supportedFirmware: edgeSupportedFW)
+        XCTAssertTrue(shortBootResult.available.isEmpty, "shortBoot \(deviceClass)")
+        XCTAssertThrowsError(
+          try catalog.requireAvailable(
+            host: shortBootHost,
+            minver: shortBootResult.minver,
+            available: shortBootResult.available
+          ),
+          "shortBoot \(deviceClass)"
+        ) { error in
+          XCTAssertEqual(
+            error as? FirmwareEligibilityError,
+            .firmwareBelowRelease(
+              FirmwareShortfall(
+                version: "27.2",
+                check: .boot,
+                detected: "mBoot-18000.161.10",
+                required: "mBoot-20457.41.3"
+              )
+            )
+          )
+        }
+      }
+    }
+
     func testUnlistedFamiliesStayOff272InNormalAndRelaxedModes() throws {
       let catalog = FirmwareCatalog.current
       let families: [(String, String)] = [
         ("j293ap", "13.5"),  // M1
         ("j415ap", "13.5"),  // M2
-        ("j514sap", "14.8.3"),  // M3
+        ("j433ap", "14.8.3"),  // M3 iMac
+        ("j434ap", "14.8.3"),  // M3 iMac
+        ("j514cap", "14.8.3"),  // M3 Max (16-core)
+        ("j516cap", "14.8.3"),  // M3 Max (16-core)
         ("j614sap", "26.6.2"),  // M4 Pro 14-inch
         ("j713ap", "26.6.2"),  // M4 Air
         ("j773gap", "26.6.2"),  // M4 desktop

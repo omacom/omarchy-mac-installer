@@ -281,6 +281,24 @@
       XCTAssertEqual(fwDisplay.headline, "Update macOS to install this release")
       XCTAssertTrue(fwDisplay.plainDetail.contains(fwError.engineErrorMessage))
       XCTAssertFalse(fwDisplay.remedy?.contains("to start over") ?? false)
+
+      let oldImageError = FirmwareEligibilityError.imageTooOldForFirmware(
+        kernelRelease: "7.3.0-23-1-ARCH",
+        osFirmware: "27.2"
+      )
+      let oldImageNotice = try XCTUnwrap(
+        NativeInstallPlanner.engineFailureNotice(for: oldImageError))
+      XCTAssertEqual(oldImageNotice.reason, .imageTooOldForFirmware)
+      XCTAssertTrue(oldImageNotice.diskUnchanged)
+      let oldImageDisplay = PlainLanguage.engineFailure(oldImageNotice, technicalDetail: "tech")
+      XCTAssertEqual(
+        oldImageDisplay.headline,
+        "This Omarchy edge image is too old for macOS 27.2 firmware"
+      )
+      XCTAssertTrue(oldImageDisplay.plainDetail.contains("No disk changes were made."))
+      XCTAssertTrue(oldImageDisplay.remedy?.contains("another release channel") ?? false)
+      XCTAssertFalse(oldImageDisplay.allowsRecheck)
+      XCTAssertFalse(oldImageDisplay.replanAvailable)
     }
 
     func testUnsupportedModelNamesTheMacAndTheCatalogFamilies() throws {

@@ -441,6 +441,7 @@
     case noFittingFirmware
     case systemFirmwareOlderThanMacOS(String)
     case firmwareBelowRelease(FirmwareShortfall)
+    case imageTooOldForFirmware(kernelRelease: String, osFirmware: String)
     case pinnedSourceMismatch(build: String)
 
     public var engineErrorMessage: String {
@@ -455,6 +456,9 @@
         return "system firmware is older than macOS \(version)"
       case .firmwareBelowRelease(let shortfall):
         return shortfall.summary
+      case .imageTooOldForFirmware(let kernelRelease, let osFirmware):
+        return
+          "This Omarchy edge image (kernel \(kernelRelease)) is too old for macOS \(osFirmware) firmware on this Mac."
       case .pinnedSourceMismatch(let build):
         return "restore image does not match pinned build \(build)"
       }
@@ -474,16 +478,23 @@
     public static let qualifiedDefaultCap = "27.2"
     public static let minimumHostMacOSVersion = "13.5"
 
+    /// M3 Air, 14-inch M3 MacBook Pro, and M3 Pro MacBook Pro boards that
+    /// default to macOS 27.2 stub firmware on edge images.
+    public static let m3Default272DeviceClasses: Set<String> = [
+      "j613ap", "j615ap", "j504ap", "j514sap", "j516sap",
+    ]
+
     /// Multi-firmware boards explicitly opted into macOS 27.2 as their default
     /// stub firmware when the image lists `"27.2"` in `supported_fw`.
     /// Boards with no non-27.2 IPSW at or above their hardware minimum always
     /// allow 27.2 without being listed here.
-    public static let default272DeviceClasses: Set<String> = [
-      // M4 MacBook Pro
-      "j604ap", "j614cap", "j616cap",
-      // M5 Air
-      "j815ap",
-    ]
+    public static let default272DeviceClasses: Set<String> =
+      m3Default272DeviceClasses.union([
+        // M4 MacBook Pro
+        "j604ap", "j614cap", "j616cap",
+        // M5 Air
+        "j815ap",
+      ])
 
     /// Boards blocked from selecting macOS 27.2 in every mode (normal,
     /// relaxed, and expert), including `26B123`: the kernel can't drive the
@@ -1114,12 +1125,9 @@
       return nil
     }
 
-    /// Exact port of `omarchy_firmware.stub_size`.
-    public func stubSizeBytes(
-      host: HostFirmwareProfile,
-      supportedFirmware: [String]?
-    ) -> UInt64 {
-      let chipMin = chipMinimumVersions[host.chipID] ?? "0"
+    /// Nominal stub partition size for a specific stub firmware version and chip.
+    public func stubSizeBytes(forVersion version: String?, chipID: UInt32) -> UInt64 {
+      let chipMin = chipMinimumVersions[chipID] ?? "0"
       if let chipMinKey = try? FirmwareVersionKey(chipMin),
         let threshold = try? FirmwareVersionKey(Self.macOS26Threshold),
         let comparison = try? FirmwareVersionKey.compare(chipMinKey, threshold),
@@ -1127,9 +1135,8 @@
       {
         return macOS26StubSizeBytes
       }
-      let ipsw = try? defaultIPSW(host: host, supportedFirmware: supportedFirmware)
-      if let ipsw,
-        let versionKey = try? FirmwareVersionKey(ipsw.version),
+      if let version,
+        let versionKey = try? FirmwareVersionKey(version),
         let threshold = try? FirmwareVersionKey(Self.macOS26Threshold),
         let comparison = try? FirmwareVersionKey.compare(versionKey, threshold),
         comparison != .orderedAscending
@@ -1137,6 +1144,15 @@
         return macOS26StubSizeBytes
       }
       return defaultStubSizeBytes
+    }
+
+    /// Exact port of `omarchy_firmware.stub_size`.
+    public func stubSizeBytes(
+      host: HostFirmwareProfile,
+      supportedFirmware: [String]?
+    ) -> UInt64 {
+      let ipsw = try? defaultIPSW(host: host, supportedFirmware: supportedFirmware)
+      return stubSizeBytes(forVersion: ipsw?.version, chipID: host.chipID)
     }
 
     /// Narrowly applies a signed Schema-5 `ResolvedBoardHardwareProfile` within
@@ -1628,6 +1644,13 @@
         case .firmwareBelowRelease:
           return EngineFailureNotice(
             reason: .firmwareBelowRelease,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary: firmwareError.engineErrorMessage
+          )
+        case .imageTooOldForFirmware:
+          return EngineFailureNotice(
+            reason: .imageTooOldForFirmware,
             exitStatus: 1,
             diskUnchanged: true,
             summary: firmwareError.engineErrorMessage

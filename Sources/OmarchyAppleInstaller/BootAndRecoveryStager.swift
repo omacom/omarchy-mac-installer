@@ -245,6 +245,8 @@
       )
     ]
 
+    private static let m3ChipIDs: Set<UInt64> = [0x8122, 0x6030, 0x6031, 0x6032, 0x6034]
+
     public static let preMachOStage2Table: [String: String] = [
       "j700ap": "esp/m1n1/boot-j700.bin"
     ]
@@ -295,6 +297,28 @@
             stage1Member: machoStage1Member,
             stage2Member: standardStage2Member
           )
+        )
+      }
+
+      if let chipID, Self.m3ChipIDs.contains(chipID),
+        let fwKey = try? FirmwareVersionKey(osFirmware),
+        let minMachO = try? FirmwareVersionKey("27.2"),
+        (try? FirmwareVersionKey.compare(fwKey, minMachO)) != .orderedAscending
+      {
+        var missing = [String]()
+        if !nativeRecoveryGUI {
+          missing.append("native Recovery GUI")
+        } else if !allowStandardMachO {
+          missing.append("Recovery support for macho-standard")
+        }
+        if !memberSet.contains(machoStage1Member) {
+          missing.append(machoStage1Member)
+        }
+        if !memberSet.contains(standardStage2Member) {
+          missing.append(standardStage2Member)
+        }
+        throw BootAndRecoveryStagingError.unsupportedBootStrategy(
+          "an M3 Mac on macOS 27.2 or later requires Mach-O Stage 1 (missing \(missing.joined(separator: ", ")))"
         )
       }
 
@@ -2625,6 +2649,80 @@
         throw BootAndRecoveryStagingError.recoveryStagingFailed("template file truncated")
       }
       return result
+    }
+  }
+
+  /// Refuses signed edge images whose kernel is known to be too old for macOS
+  /// 27.2 firmware on the five M3 boards (`j613ap`, `j615ap`, `j504ap`,
+  /// `j514sap`, `j516sap`) before any disk mutation. A missing UKI and
+  /// unknown layouts or kernel names pass, so newer signed builds are never
+  /// blocked; a UKI that can't be read stops the install.
+  public enum M3Firmware272PayloadRequirements {
+    public static func requiresCheck(deviceClass: String, osFirmware: String) -> Bool {
+      guard FirmwareCatalog.m3Default272DeviceClasses.contains(deviceClass.lowercased()),
+        let fwKey = try? FirmwareVersionKey(osFirmware),
+        let min272 = try? FirmwareVersionKey("27.2"),
+        (try? FirmwareVersionKey.compare(fwKey, min272)) != .orderedAscending
+      else {
+        return false
+      }
+      return true
+    }
+
+    public static func validate(
+      deviceClass: String,
+      osFirmware: String,
+      payloadZIP: PayloadZIPArchive
+    ) throws {
+      guard requiresCheck(deviceClass: deviceClass, osFirmware: osFirmware) else {
+        return
+      }
+      // Signed images whose UKI is missing or uses a newer layout/name pass.
+      guard let kernelRelease = try payloadZIP.readUKIUname() else {
+        return
+      }
+      if isKnownTooOldKernelRelease(kernelRelease) {
+        throw FirmwareEligibilityError.imageTooOldForFirmware(
+          kernelRelease: kernelRelease,
+          osFirmware: osFirmware
+        )
+      }
+    }
+
+    /// Returns `true` only when `release` is known to be older than
+    /// `linux-aurora` 7.3.0 release 24: any kernel version below `7.3.0`, or
+    /// `7.3.0` with a release number below `24` (`-23-1-ARCH`, `-23-aurora`,
+    /// `-aurora23`, `-23-0.1-ARCH`, etc.). Unknown or newer forms return `false`.
+    public static func isKnownTooOldKernelRelease(_ release: String) -> Bool {
+      let trimmed = release.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { return false }
+
+      let parts = trimmed.split(separator: "-", omittingEmptySubsequences: false)
+      guard let versionPart = parts.first else { return false }
+      let numeric = versionPart.split(separator: ".", omittingEmptySubsequences: false)
+      guard numeric.count == 3,
+        let major = Int(numeric[0]),
+        let minor = Int(numeric[1]),
+        let patch = Int(numeric[2]),
+        major >= 0, minor >= 0, patch >= 0
+      else {
+        return false
+      }
+
+      if (major, minor, patch) != (7, 3, 0) {
+        return (major, minor, patch) < (7, 3, 0)
+      }
+
+      guard parts.count >= 2 else { return false }
+      let relToken = String(parts[1])
+      if let rev = Int(relToken), rev >= 0 {
+        return rev < 24
+      }
+      let lower = relToken.lowercased()
+      if lower.hasPrefix("aurora"), let rev = Int(lower.dropFirst("aurora".count)), rev >= 0 {
+        return rev < 24
+      }
+      return false
     }
   }
 #endif

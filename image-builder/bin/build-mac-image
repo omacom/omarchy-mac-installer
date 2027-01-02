@@ -32,9 +32,9 @@ ESP_SIZE=524288000
 BOOT_SIZE=2147483648
 ROOT_SIZE=34359738368
 # Every Mac's OS firmware: the engine/installer per-device table picks each
-# Mac's. edge adds 27.2 (requiring uboot-aurora >= 2026.07.aurora13 via
-# edge_minimum_versions in builder/candidate-trust/policy.json for the
-# M2/M3/M4 27.2 MTP/DART fixes); rc and stable keep 13.5/14.8.3/26.5.1/26.6.2.
+# Mac's. edge adds 27.2, which needs the linux-aurora, aura and
+# uboot-aurora versions in edge_minimum_versions
+# (builder/candidate-trust/policy.json); rc and stable keep 13.5/14.8.3/26.5.1/26.6.2.
 SUPPORTED_FW=(13.5 14.8.3 26.5.1 26.6.2)
 supported_fw_for_lane() {
   case ${1:-} in
