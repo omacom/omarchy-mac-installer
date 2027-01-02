@@ -4423,10 +4423,13 @@
         ("j516sap", "apple,j516s", 0x6030),
         ("j514cap", "apple,j514c", 0x6031),
         ("j516cap", "apple,j516c", 0x6031),
+        ("j514map", "apple,j514m", 0x6034),
+        ("j516map", "apple,j516m", 0x6034),
       ]
-      let kernel23UKI = makeMinimalARM64PEUKI(uname: "7.3.0-23-1-ARCH")
 
       for model in m3Models {
+        // The 14-core M3 Max needs release 26, the others 24.
+        let oldKernel = model.chipID == 0x6034 ? "7.3.0-25-1-ARCH" : "7.3.0-23-1-ARCH"
         let host = HostFirmwareProfile(
           deviceClass: model.deviceClass,
           chipID: model.chipID,
@@ -4444,7 +4447,7 @@
             .init(path: "esp/aurora/stage1.macho", data: makeValidMachOStage1(), method: 0)
           ],
           supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"],
-          ukiData: kernel23UKI,
+          ukiData: makeMinimalARM64PEUKI(uname: oldKernel),
           ipswPinVerifierOverride: { _, _, _, _, _ in }
         )
         defer { try? FileManager.default.removeItem(at: s.workDir) }
@@ -4532,14 +4535,14 @@
           _ = try await s.executor.execute(
             s.package, authorization: s.authorization, operation: .install)
           XCTFail(
-            "Expected kernel 7.3.0-23-1-ARCH image on 27.2 to be refused for \(model.deviceClass)")
+            "Expected kernel \(oldKernel) image on 27.2 to be refused for \(model.deviceClass)")
         } catch PinnedAsahiEngineExecutionError.engineFailed(let report) {
           XCTAssertEqual(report.notice.reason, .imageTooOldForFirmware)
           XCTAssertTrue(
             report.notice.diskUnchanged,
             "Refusal for \(model.deviceClass) must happen before any disk change")
           XCTAssertTrue(
-            report.notice.summary.contains("7.3.0-23-1-ARCH")
+            report.notice.summary.contains(oldKernel)
               && report.notice.summary.contains("27.2"),
             "Unexpected summary: \(report.notice.summary)")
         }

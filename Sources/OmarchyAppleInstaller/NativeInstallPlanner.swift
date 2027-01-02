@@ -478,10 +478,11 @@
     public static let qualifiedDefaultCap = "27.2"
     public static let minimumHostMacOSVersion = "13.5"
 
-    /// M3 Air, and M3, M3 Pro and 16-core M3 Max MacBook Pro boards that
+    /// M3 Air, and M3, M3 Pro and M3 Max MacBook Pro boards that
     /// default to macOS 27.2 stub firmware on edge images.
     public static let m3Default272DeviceClasses: Set<String> = [
       "j613ap", "j615ap", "j504ap", "j514sap", "j516sap", "j514cap", "j516cap",
+      "j514map", "j516map",
     ]
 
     /// Multi-firmware boards explicitly opted into macOS 27.2 as their default
@@ -495,13 +496,6 @@
         // M5 Air
         "j815ap",
       ])
-
-    /// Boards blocked from selecting macOS 27.2 in every mode (normal,
-    /// relaxed, and expert), including `26B123`: the kernel can't drive the
-    /// 14-core M3 Max's display and graphics on 27.2 yet.
-    public static let forbidden272DeviceClasses: Set<String> = [
-      "j514map", "j516map",
-    ]
 
     public let chipMinimumVersions: [UInt32: String]
     public let devices: [String: FirmwareDeviceEntry]
@@ -676,12 +670,14 @@
           minimumVersion: "14.8.3", requiredDefaultBuild: "26B123"),
         "j514cap": FirmwareDeviceEntry(
           minimumVersion: "14.8.3", defaultMinimumVersion: "27.2"),
-        "j514map": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
+        "j514map": FirmwareDeviceEntry(
+          minimumVersion: "14.8.3", defaultMinimumVersion: "27.2"),
         "j516sap": FirmwareDeviceEntry(
           minimumVersion: "14.8.3", defaultMinimumVersion: "27.2"),
         "j516cap": FirmwareDeviceEntry(
           minimumVersion: "14.8.3", defaultMinimumVersion: "27.2"),
-        "j516map": FirmwareDeviceEntry(minimumVersion: "14.8.3"),
+        "j516map": FirmwareDeviceEntry(
+          minimumVersion: "14.8.3", defaultMinimumVersion: "27.2"),
       ],
       // Preserves exact patched table order so `available.last` picks the exact
       // same default IPSW as Python `omarchy_firmware.default_ipsw`.
@@ -801,7 +797,7 @@
             "j456ap", "j457ap",
             "j473ap", "j474sap", "j475cap", "j475dap",
             "j493ap", "j504ap",
-            "j514cap", "j514sap", "j516cap", "j516sap",
+            "j514cap", "j514map", "j514sap", "j516cap", "j516map", "j516sap",
             "j575cap", "j575dap",
             "j604ap", "j613ap", "j614cap", "j614sap", "j615ap", "j616cap", "j616sap",
             "j623ap", "j624ap",
@@ -858,9 +854,6 @@
       floorMin: FirmwareVersionKey
     ) -> Bool {
       let normalized = deviceClass.lowercased()
-      if Self.forbidden272DeviceClasses.contains(normalized) {
-        return false
-      }
       if Self.default272DeviceClasses.contains(normalized) {
         return true
       }
@@ -894,7 +887,7 @@
     /// includes `"27.2"`, boards with no older eligible IPSW and boards listed
     /// in `default272DeviceClasses` select `"27.2"`; other multi-firmware
     /// boards stay on `13.5`/`14.8.3`/`26.6.2` in both normal and relaxed
-    /// modes, and `forbidden272DeviceClasses` never select `"27.2"`.
+    /// modes.
     public func availableIPSWs(
       host: HostFirmwareProfile,
       supportedFirmware: [String]?,
@@ -922,7 +915,7 @@
         expert ? nil : try FirmwareVersionKey(Self.qualifiedDefaultCap)
       let payloadAllows272 = supportedFirmware?.contains(Self.qualifiedDefaultCap) == true
       let explicitlyAllows272 =
-        payloadAllows272 && !Self.forbidden272DeviceClasses.contains(deviceClass)
+        payloadAllows272
         && (expert || allowsDefault272(for: deviceClass, floorMin: floorMin))
       if enforceDefaultPolicy && !expert {
         if let defaultMin = device.defaultMinimumVersion,

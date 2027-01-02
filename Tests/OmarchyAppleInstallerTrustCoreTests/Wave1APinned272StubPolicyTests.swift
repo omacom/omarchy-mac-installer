@@ -75,10 +75,10 @@
         [
           "j604ap", "j614cap", "j616cap",
           "j613ap", "j615ap", "j504ap", "j514sap", "j516sap", "j514cap", "j516cap",
+          "j514map", "j516map",
           "j815ap",
         ]
       )
-      XCTAssertEqual(FirmwareCatalog.forbidden272DeviceClasses, ["j514map", "j516map"])
 
       let expected272OnlyBoards: Set<String> = [
         "j575dap", "j704ap", "j813ap", "j714sap", "j714cap", "j716sap", "j716cap",
@@ -86,7 +86,7 @@
         "k114cap", "k114sap", "k116cap", "k116sap",
       ]
       let expected272Boards = expected272OnlyBoards.union(FirmwareCatalog.default272DeviceClasses)
-      XCTAssertEqual(expected272Boards.count, 28)
+      XCTAssertEqual(expected272Boards.count, 30)
 
       let separate26B7124: Set<String> = ["j804ap", "j833ctap"]
       let separate26B8125: Set<String> = ["k114cap", "k114sap", "k116cap", "k116sap"]
@@ -459,6 +459,7 @@
       let catalog = FirmwareCatalog.current
       for deviceClass in [
         "j613ap", "j615ap", "j504ap", "j514sap", "j516sap", "j514cap", "j516cap",
+        "j514map", "j516map",
       ] {
         for host in [
           hostProfile(
@@ -602,45 +603,28 @@
       }
     }
 
-    func testForbiddenJ514mAndJ516mNeverSelect272InAnyMode() throws {
+    func testFourteenCoreM3MaxSelects272InEveryModeOnEdgeOnly() throws {
       let catalog = FirmwareCatalog.current
-      let entry26B123 = try XCTUnwrap(
-        catalog.ipswVersions.first { $0.pin?.build == "26B123" }
-      )
       for deviceClass in ["j514map", "j516map"] {
-        XCTAssertFalse(
-          entry26B123.devices?.contains(deviceClass) ?? false,
-          "\(deviceClass) must be excluded from 26B123.devices"
-        )
-        XCTAssertNil(
-          catalog.devices[deviceClass]?.requiredDefaultBuild,
-          "\(deviceClass) must not require 26B123"
-        )
-
         let host = hostProfile(
           deviceClass: deviceClass,
           macOS: "27.2",
           boot: "mBoot-20457.41.3",
           sfr: "26.2.123.0.0,0"
         )
-        XCTAssertFalse(catalog.allowsDefault272(for: host), deviceClass)
-
         for (expert, enforce) in [(false, true), (false, false), (true, true), (true, false)] {
-          let avail = try catalog.availableIPSWs(
-            host: host,
-            supportedFirmware: edgeSupportedFW,
-            expert: expert,
+          let mode = "\(deviceClass) expert=\(expert) enforce=\(enforce)"
+          let edge = try catalog.availableIPSWs(
+            host: host, supportedFirmware: edgeSupportedFW, expert: expert,
             enforceDefaultPolicy: enforce
           ).available
-          XCTAssertFalse(
-            avail.contains { $0.version == "27.2" },
-            "\(deviceClass) expert=\(expert) enforce=\(enforce)"
-          )
-          XCTAssertEqual(
-            avail.last?.version,
-            "14.8.3",
-            "\(deviceClass) expert=\(expert) enforce=\(enforce)"
-          )
+          XCTAssertEqual(edge.last?.version, "27.2", mode)
+          XCTAssertEqual(edge.last?.pin?.build, "26B123", mode)
+          let stable = try catalog.availableIPSWs(
+            host: host, supportedFirmware: stableSupportedFW, expert: expert,
+            enforceDefaultPolicy: enforce
+          ).available
+          XCTAssertEqual(stable.last?.version, "14.8.3", mode)
         }
       }
     }

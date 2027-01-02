@@ -2658,6 +2658,11 @@
   /// newer signed builds are never blocked; a UKI that can't be read stops the
   /// install.
   public enum M3Firmware272PayloadRequirements {
+    /// The first `linux-aurora` 7.3.0 release with 27.2 support for the board.
+    public static func minimumKernelRelease(deviceClass: String) -> Int {
+      ["j514map", "j516map"].contains(deviceClass.lowercased()) ? 26 : 24
+    }
+
     public static func requiresCheck(deviceClass: String, osFirmware: String) -> Bool {
       guard FirmwareCatalog.m3Default272DeviceClasses.contains(deviceClass.lowercased()),
         let fwKey = try? FirmwareVersionKey(osFirmware),
@@ -2681,7 +2686,9 @@
       guard let kernelRelease = try payloadZIP.readUKIUname() else {
         return
       }
-      if isKnownTooOldKernelRelease(kernelRelease) {
+      if isKnownTooOldKernelRelease(
+        kernelRelease, minimumRelease: minimumKernelRelease(deviceClass: deviceClass))
+      {
         throw FirmwareEligibilityError.imageTooOldForFirmware(
           kernelRelease: kernelRelease,
           osFirmware: osFirmware
@@ -2690,10 +2697,12 @@
     }
 
     /// Returns `true` only when `release` is known to be older than
-    /// `linux-aurora` 7.3.0 release 24: any kernel version below `7.3.0`, or
-    /// `7.3.0` with a release number below `24` (`-23-1-ARCH`, `-23-aurora`,
+    /// `linux-aurora` 7.3.0 release `minimumRelease`: any kernel version below
+    /// `7.3.0`, or `7.3.0` with a lower release number (`-23-1-ARCH`, `-23-aurora`,
     /// `-aurora23`, `-23-0.1-ARCH`, etc.). Unknown or newer forms return `false`.
-    public static func isKnownTooOldKernelRelease(_ release: String) -> Bool {
+    public static func isKnownTooOldKernelRelease(
+      _ release: String, minimumRelease: Int = 24
+    ) -> Bool {
       let trimmed = release.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmed.isEmpty else { return false }
 
@@ -2716,11 +2725,11 @@
       guard parts.count >= 2 else { return false }
       let relToken = String(parts[1])
       if let rev = Int(relToken), rev >= 0 {
-        return rev < 24
+        return rev < minimumRelease
       }
       let lower = relToken.lowercased()
       if lower.hasPrefix("aurora"), let rev = Int(lower.dropFirst("aurora".count)), rev >= 0 {
-        return rev < 24
+        return rev < minimumRelease
       }
       return false
     }

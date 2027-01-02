@@ -124,6 +124,8 @@
         ("j516sap", 0x6030),
         ("j514cap", 0x6031),
         ("j516cap", 0x6031),
+        ("j514map", 0x6034),
+        ("j516map", 0x6034),
       ]
       for (deviceClass, chipID) in m3Models {
         let strategy = try Stage1BootObjectBuilder.resolveStrategy(
@@ -215,6 +217,7 @@
     func testM3Firmware272KernelDenylistAndUKIUnameStreaming() throws {
       for deviceClass in [
         "j613ap", "j615ap", "j504ap", "j514sap", "j516sap", "j514cap", "j516cap",
+        "j514map", "j516map",
       ] {
         XCTAssertTrue(
           M3Firmware272PayloadRequirements.requiresCheck(
@@ -223,10 +226,27 @@
           M3Firmware272PayloadRequirements.requiresCheck(
             deviceClass: deviceClass, osFirmware: "14.8.3"))
       }
+      // The M3 iMac stays on older firmware, and the M5 Air isn't an M3.
+      for deviceClass in ["j433ap", "j815ap"] {
+        XCTAssertFalse(
+          M3Firmware272PayloadRequirements.requiresCheck(
+            deviceClass: deviceClass, osFirmware: "27.2"), deviceClass)
+      }
+
+      // The 14-core M3 Max needs release 26, the other M3 boards 24.
+      for board in ["j514map", "J516MAP"] {
+        XCTAssertEqual(
+          M3Firmware272PayloadRequirements.minimumKernelRelease(deviceClass: board), 26)
+      }
+      XCTAssertEqual(
+        M3Firmware272PayloadRequirements.minimumKernelRelease(deviceClass: "j514cap"), 24)
+      for release in ["7.3.0-25-1-ARCH", "7.3.0-aurora25-1-ARCH"] {
+        XCTAssertTrue(
+          M3Firmware272PayloadRequirements.isKnownTooOldKernelRelease(release, minimumRelease: 26))
+      }
       XCTAssertFalse(
-        M3Firmware272PayloadRequirements.requiresCheck(deviceClass: "j815ap", osFirmware: "27.2"))
-      XCTAssertFalse(
-        M3Firmware272PayloadRequirements.requiresCheck(deviceClass: "j514map", osFirmware: "27.2"))
+        M3Firmware272PayloadRequirements.isKnownTooOldKernelRelease(
+          "7.3.0-26-1-ARCH", minimumRelease: 26))
 
       // Known-too-old kernel releases (< 7.3.0 or 7.3.0 with release < 24) are refused.
       for tooOld in [
