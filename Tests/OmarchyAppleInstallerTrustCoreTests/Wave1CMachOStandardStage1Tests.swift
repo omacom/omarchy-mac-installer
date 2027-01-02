@@ -343,10 +343,12 @@
       }
 
       // A UKI with an unknown layout passes validate() without blocking signed images.
+      // It is longer than one 1 MiB chunk, so the read has to go on after the layout is refused.
+      let unknownLayout = Data("NOT_A_PE_BINARY".utf8) + Data(repeating: 0, count: 1_200_000)
       let corruptZIP = try PayloadZIPArchiveTests.buildZIP([
         .init(
           path: PayloadZIPArchive.auroraUKIMember,
-          data: Data("NOT_A_PE_BINARY".utf8),
+          data: unknownLayout,
           method: 0
         )
       ])
@@ -369,7 +371,7 @@
       // A UKI whose bytes don't match their CRC throws, whether or not its layout is known.
       for (name, data) in [
         ("known", makePEUKI(uname: "7.3.0-24-1-ARCH", unameOffset: 0x200)),
-        ("unknown", Data("NOT_A_PE_BINARY".utf8)),
+        ("unknown", unknownLayout),
       ] {
         let zipData = try PayloadZIPArchiveTests.buildZIP([
           .init(
