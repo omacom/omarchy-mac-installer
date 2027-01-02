@@ -634,13 +634,16 @@
     public static func trappedContainer(_ trapped: TrappedContainerDisplay) -> FailureDisplay {
       let container = bytes(trapped.containerBytes)
       let partition = bytes(trapped.partitionBytes)
+      // A small gap can leave both sizes looking identical in whole gigabytes.
+      let containerSuffix = container == partition ? "" : " (\(container))"
+      let partitionSuffix = container == partition ? "" : " (\(partition))"
       let trappedText = bytes(trapped.trappedBytes)
       switch trapped.topology {
       case .middlePartitionsPresent:
         return FailureDisplay(
           headline: "macOS storage has \(trappedText) of unreclaimed resize space",
           plainDetail:
-            "Your macOS APFS container (\(container)) is smaller than its partition (\(partition)), and another partition sits between macOS and Apple Recovery. No disk changes were made during this check, and this layout needs review before changing partitions.",
+            "Your macOS APFS container\(containerSuffix) is smaller than its partition\(partitionSuffix), and another partition sits between macOS and Apple Recovery. No disk changes were made during this check, and this layout needs review before changing partitions.",
           remedy:
             "If a disk resize just stopped responding, restart macOS first. Inspect the disk layout in Disk Utility or run `diskutil apfs list` before removing an existing installation or reclaiming space."
         )
@@ -648,7 +651,7 @@
         return FailureDisplay(
           headline: "macOS storage has \(trappedText) of unreclaimed resize space",
           plainDetail:
-            "Your macOS APFS container (\(container)) is smaller than its partition (\(partition)), and your disk has an unexpected partition layout that needs review before automatic recovery. No disk changes were made during this check.",
+            "Your macOS APFS container\(containerSuffix) is smaller than its partition\(partitionSuffix), and your disk has an unexpected partition layout that needs review before automatic recovery. No disk changes were made during this check.",
           remedy:
             "If a disk resize just stopped responding, restart macOS first. Inspect the disk layout in Disk Utility or run `diskutil list` and `diskutil apfs list` before changing partitions."
         )
@@ -656,7 +659,7 @@
         return FailureDisplay(
           headline: "macOS storage has \(trappedText) of unreclaimed resize space",
           plainDetail:
-            "Your macOS APFS container (\(container)) is smaller than its partition (\(partition)), and the installer couldn’t read the full partition map to confirm whether automatic recovery is available. No disk changes were made during this check.",
+            "Your macOS APFS container\(containerSuffix) is smaller than its partition\(partitionSuffix), and the installer couldn’t read the full partition map to confirm whether automatic recovery is available. No disk changes were made during this check.",
           remedy:
             "Choose Check again to retry, or run `diskutil list` and `diskutil apfs list` to inspect the disk layout before changing partitions."
         )
@@ -667,7 +670,7 @@
         return FailureDisplay(
           headline: "macOS storage has \(trappedText) of trapped space from an earlier resize",
           plainDetail:
-            "Your macOS APFS container (\(container)) is smaller than its disk partition (\(partition)), leaving \(trappedText) unusable by both macOS and Omarchy. No disk changes were made during this check.",
+            "Your macOS APFS container\(containerSuffix) is smaller than its disk partition\(partitionSuffix), leaving \(trappedText) unusable by both macOS and Omarchy. No disk changes were made during this check.",
           remedy:
             "Choose Installation → Remove Omarchy… from the menu bar to inspect and return the trapped space to macOS (if this layout hasn’t been recorded on an earlier boot yet, Remove Omarchy will record it and ask for one clean restart first; nothing in macOS will be deleted)."
         )
@@ -678,7 +681,7 @@
         return FailureDisplay(
           headline: "macOS needs a little free space before reclaiming \(trappedText)",
           plainDetail:
-            "Your macOS APFS container (\(container)) has \(trappedText) of trapped space inside its \(partition) partition, but only \(bytes(freeBytes)) is currently free inside macOS — too low for macOS to start automatic two-step recovery. No disk changes were made during this check.",
+            "Your macOS APFS container\(containerSuffix) has \(trappedText) of trapped space inside its partition\(partitionSuffix), but only \(bytes(freeBytes)) is currently free inside macOS — too low for macOS to start automatic two-step recovery. No disk changes were made during this check.",
           remedy:
             "Free at least 200 MB in macOS, restart macOS if a resize was recently interrupted, then reopen Remove Omarchy (or run `diskutil apfs resizeContainer \(trapped.physicalStoreIdentifier) limits`)."
         )
@@ -686,7 +689,7 @@
       return FailureDisplay(
         headline: "macOS storage size doesn’t match its partition",
         plainDetail:
-          "Your macOS APFS container (\(container)) is \(trappedText) smaller than its partition (\(partition)). That gap is too small for automatic notch recovery, and no disk changes were made during this check.",
+          "Your macOS APFS container\(containerSuffix) is \(trappedText) smaller than its partition\(partitionSuffix). That gap is too small for automatic notch recovery, and no disk changes were made during this check.",
         remedy:
           "Restart macOS if a resize was recently interrupted, then run `diskutil apfs resizeContainer \(trapped.physicalStoreIdentifier) limits` and share the output with support before retrying installation."
       )

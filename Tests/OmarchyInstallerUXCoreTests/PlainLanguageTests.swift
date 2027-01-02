@@ -730,6 +730,30 @@
       XCTAssertEqual(PlainLanguage.shortDigest("short"), "short")
     }
 
+    func testTrappedSpaceKeepsTheGapWhenBothSizesRoundToTheSameGB() {
+      let partition: UInt64 = 994_662_584_320
+      func message(gap: UInt64, recoverable: Bool) -> FailureDisplay {
+        PlainLanguage.trappedContainer(
+          TrappedContainerDisplay(
+            containerBytes: partition - gap, partitionBytes: partition, trappedBytes: gap,
+            canRecoverViaRemoval: recoverable, topology: .directToRecovery))
+      }
+
+      let block = message(gap: 4_096, recoverable: false)
+      XCTAssertTrue(block.plainDetail.contains("4 KB smaller"))
+      XCTAssertFalse(block.plainDetail.contains("995 GB"))
+
+      let small = message(gap: 64 << 20, recoverable: true)
+      XCTAssertTrue(small.plainDetail.contains("67 MB"))
+      XCTAssertFalse(small.plainDetail.contains("995 GB"))
+      XCTAssertTrue(small.remedy?.contains("Remove Omarchy") == true)
+
+      let large = message(gap: 151_999_479_808, recoverable: true)
+      XCTAssertTrue(large.plainDetail.contains("843 GB"))
+      XCTAssertTrue(large.plainDetail.contains("995 GB"))
+      XCTAssertTrue(large.plainDetail.contains("152 GB"))
+    }
+
     func testByteFormattingIsWholeNumbers() {
       XCTAssertEqual(PlainLanguage.bytes(137_438_953_472), "137 GB")
       XCTAssertEqual(PlainLanguage.bytes(18_400_000), "18 MB")
