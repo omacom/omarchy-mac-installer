@@ -365,6 +365,80 @@
       }
       try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dbDir.path)
 
+      // 4a. Unprotected `0777` on `var` and `db` (e.g. temp dir or SIP disabled) is rejected!
+      try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: varDir.path)
+      try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: dbDir.path)
+      XCTAssertThrowsError(
+        try testReader.readPrebootAdminRecoveryInfoPlist(
+          prebootMountPath: prebootDir.path,
+          sourceGroupUUID: groupUUID
+        )
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .prebootAdminMetadataUnavailable)
+      }
+
+      // 4b. Exact `0777` on `<VG>/var` and `<VG>/var/db` succeeds only when SIP Preboot
+      //     mount write-protection is verified, while `0775` on `db`, `0775` on `Preboot`,
+      //     and symlinked `db` are still rejected even under SIP Preboot protection.
+      var prebootStat = stat()
+      XCTAssertEqual(Darwin.lstat(prebootDir.path, &prebootStat), 0)
+      let expectedPrebootDev = prebootStat.st_dev
+      let sipProtectedReader = LiveSourceOwnerBootstrapReader(
+        querier: DiskutilSourceOwnerSystemQuerier(timeout: 5),
+        allowedOwnerUIDs: [0, geteuid()],
+        isPrebootSIPWriteProtected: { path, dev in
+          path == prebootDir.path && dev == expectedPrebootDev
+        }
+      )
+      let loaded2675 = try sipProtectedReader.readPrebootAdminRecoveryInfoPlist(
+        prebootMountPath: prebootDir.path,
+        sourceGroupUUID: groupUUID
+      )
+      let parsed2675 = try APFSVolumeOwnershipResolver.parsePrebootAdmins(
+        adminUserRecoveryInfoPlist: loaded2675
+      )
+      XCTAssertEqual(parsed2675["owner-user"]?.uuidString, Self.ownerUID)
+
+      try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: dbDir.path)
+      XCTAssertThrowsError(
+        try sipProtectedReader.readPrebootAdminRecoveryInfoPlist(
+          prebootMountPath: prebootDir.path,
+          sourceGroupUUID: groupUUID
+        )
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .prebootAdminMetadataUnavailable)
+      }
+      try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: dbDir.path)
+
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o775], ofItemAtPath: prebootDir.path)
+      XCTAssertThrowsError(
+        try sipProtectedReader.readPrebootAdminRecoveryInfoPlist(
+          prebootMountPath: prebootDir.path,
+          sourceGroupUUID: groupUUID
+        )
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .prebootAdminMetadataUnavailable)
+      }
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o755], ofItemAtPath: prebootDir.path)
+
+      let movedDB = tempRoot.appendingPathComponent("moved-db", isDirectory: true)
+      try FileManager.default.moveItem(at: dbDir, to: movedDB)
+      try FileManager.default.createSymbolicLink(at: dbDir, withDestinationURL: movedDB)
+      XCTAssertThrowsError(
+        try sipProtectedReader.readPrebootAdminRecoveryInfoPlist(
+          prebootMountPath: prebootDir.path,
+          sourceGroupUUID: groupUUID
+        )
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .prebootAdminMetadataUnavailable)
+      }
+      try FileManager.default.removeItem(at: dbDir)
+      try FileManager.default.moveItem(at: movedDB, to: dbDir)
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: varDir.path)
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dbDir.path)
+
       // 5. Group-writable `AdminUserRecoveryInfo.plist` is rejected!
       try FileManager.default.setAttributes([.posixPermissions: 0o664], ofItemAtPath: plistURL.path)
       XCTAssertThrowsError(

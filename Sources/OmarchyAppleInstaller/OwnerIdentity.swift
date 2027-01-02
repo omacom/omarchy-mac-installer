@@ -499,24 +499,77 @@
   /// traversal from `/`.
   public struct LiveSourceOwnerBootstrapReader: SourceOwnerBootstrapReading {
     public static let maximumAdminPlistBytes = 4 * 1024 * 1024
+    private static let csrAllowUnrestrictedFS: UInt32 = 1 << 1
     private let querier: any SourceOwnerSystemQuerying
     private let rootMountPath: String
     private let allowedOwnerUIDs: Set<uid_t>
+    private let isPrebootSIPWriteProtected: @Sendable (String, dev_t) -> Bool
 
     public init(timeout: TimeInterval = 30) {
       self.querier = DiskutilSourceOwnerSystemQuerier(timeout: timeout)
       self.rootMountPath = "/"
       self.allowedOwnerUIDs = [0]
+      self.isPrebootSIPWriteProtected = Self.livePrebootMountIsSIPWriteProtected
     }
 
     init(
       querier: any SourceOwnerSystemQuerying,
       rootMountPath: String = "/",
-      allowedOwnerUIDs: Set<uid_t> = [0]
+      allowedOwnerUIDs: Set<uid_t> = [0],
+      isPrebootSIPWriteProtected: @escaping @Sendable (String, dev_t) -> Bool =
+        LiveSourceOwnerBootstrapReader.livePrebootMountIsSIPWriteProtected
     ) {
       self.querier = querier
       self.rootMountPath = rootMountPath
       self.allowedOwnerUIDs = allowedOwnerUIDs
+      self.isPrebootSIPWriteProtected = isPrebootSIPWriteProtected
+    }
+
+    private static func livePrebootMountIsSIPWriteProtected(
+      prebootMountPath: String,
+      expectedDevice: dev_t
+    ) -> Bool {
+      guard prebootMountPath == "/System/Volumes/Preboot" else {
+        return false
+      }
+      typealias CSRCheckFn = @convention(c) (UInt32) -> Int32
+      guard let symbol = Darwin.dlsym(UnsafeMutableRawPointer(bitPattern: -2), "csr_check") else {
+        return false
+      }
+      let csrCheck = unsafeBitCast(symbol, to: CSRCheckFn.self)
+      // `csr_check(CSR_ALLOW_UNRESTRICTED_FS)` returns 0 when unrestricted FS
+      // access is allowed (SIP disabled) and non-zero when SIP is active.
+      guard csrCheck(csrAllowUnrestrictedFS) != 0 else {
+        return false
+      }
+      var mountStat = stat()
+      var fsStat = statfs()
+      guard Darwin.lstat(prebootMountPath, &mountStat) == 0,
+        (mountStat.st_mode & S_IFMT) == S_IFDIR,
+        mountStat.st_dev == expectedDevice,
+        mountStat.st_uid == 0,
+        statfs(prebootMountPath, &fsStat) == 0,
+        fsStat.f_owner == 0
+      else {
+        return false
+      }
+      let fsType = withUnsafePointer(to: fsStat.f_fstypename) {
+        $0.withMemoryRebound(
+          to: CChar.self,
+          capacity: MemoryLayout.size(ofValue: fsStat.f_fstypename)
+        ) {
+          String(cString: $0)
+        }
+      }
+      let mountedOn = withUnsafePointer(to: fsStat.f_mntonname) {
+        $0.withMemoryRebound(
+          to: CChar.self,
+          capacity: MemoryLayout.size(ofValue: fsStat.f_mntonname)
+        ) {
+          String(cString: $0)
+        }
+      }
+      return fsType == "apfs" && mountedOn == "/System/Volumes/Preboot"
     }
 
     /// Resolves the live source macOS System volume behind any mounted APFS
@@ -760,14 +813,17 @@
 
         // Walk `<sourceGroupUUID>/var/db` staying strictly on `mountDevice`.
         // Stock Apple Silicon macOS creates `/System/Volumes/Preboot/<VG>` with
-        // mode 0777 owned by `root:wheel` while `Preboot`, `var`, `db`, and
-        // `AdminUserRecoveryInfo.plist` are root-owned and non-group/world-writable.
-        let innerDirectories: [(name: String, requireNonWritable: Bool)] = [
+        // mode 0777 owned by `root:wheel`, and macOS 26.7.5+ can also leave `var`
+        // and `var/db` at exact mode 0777 while SIP `early_boot_mount` blocks
+        // writes on `/System/Volumes/Preboot`. Accept 0777 on `var` and `db`
+        // only when SIP write-protection on the APFS Preboot mount is verified.
+        let sipProtectedPreboot = isPrebootSIPWriteProtected(prebootMountPath, mountDevice)
+        let innerDirectories: [(name: String, allowSIPProtected0777: Bool)] = [
           (sourceGroupUUID.uuidString, false),
           ("var", true),
           ("db", true),
         ]
-        for entry in innerDirectories {
+        for (index, entry) in innerDirectories.enumerated() {
           let nextFD = Darwin.openat(
             currentFD,
             entry.name,
@@ -778,11 +834,27 @@
             throw OwnerIdentityError.prebootAdminMetadataUnavailable
           }
           var dirStat = stat()
-          guard fstat(nextFD, &dirStat) == 0,
+          let modeAccepted: Bool
+          if fstat(nextFD, &dirStat) == 0 {
+            if index == 0 {
+              modeAccepted = true
+            } else if (dirStat.st_mode & 0o022) == 0 {
+              modeAccepted = true
+            } else if entry.allowSIPProtected0777,
+              sipProtectedPreboot,
+              (dirStat.st_mode & 0o7777) == 0o0777
+            {
+              modeAccepted = true
+            } else {
+              modeAccepted = false
+            }
+          } else {
+            modeAccepted = false
+          }
+          guard modeAccepted,
             (dirStat.st_mode & S_IFMT) == S_IFDIR,
             dirStat.st_dev == mountDevice,
-            allowedOwnerUIDs.contains(dirStat.st_uid),
-            !entry.requireNonWritable || (dirStat.st_mode & 0o022 == 0)
+            allowedOwnerUIDs.contains(dirStat.st_uid)
           else {
             Darwin.close(nextFD)
             throw OwnerIdentityError.prebootAdminMetadataUnavailable
