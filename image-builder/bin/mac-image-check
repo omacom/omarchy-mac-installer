@@ -30,6 +30,9 @@ name        a public build directory (descriptor, from a channel set): prints
             release tag and Mac revision instead,
             omarchy-mac-<tag without v>-r<revision>-<YYYY.MM.DD>-<package set id>;
             its sha256 stays its identity, and a respin takes a new revision.
+identify    match a Mac's target.booted to a public build's IMAGE and
+            PROVENANCE. Print the image name, payload and its catalog digest
+            without needing the payload itself.
 
 An rc build's records name its release tag and Mac revision (release_tag=,
 mac_revision=, from its inputs record), and its image carries the install
@@ -1103,20 +1106,95 @@ def release_image_name(lane: str, tag: str, revision: str, date: str, package_se
 def image_name(lane: str, directory: Path) -> str:
     check_descriptor(lane, directory)
     fields = parse_fields(directory / "IMAGE")
+    return recorded_image_name(lane, fields, payload_in(directory, lane))
+
+
+def recorded_image_name(lane: str, fields: dict[str, list[str]], payload: Path, payload_digest: str | None = None) -> str:
     require(is_channel(fields), "only a public image built from a channel set is named")
     require(check_recorded_profile(lane, fields, "IMAGE") == "release", "a lab image is not named")
     digest = once(fields, "package_set_sha256", "IMAGE")
     require(re.fullmatch(r"[0-9a-f]{64}", digest) is not None, "IMAGE's package_set_sha256 is malformed")
-    payload = payload_in(directory, lane)
     date = payload_date(payload)
     if lane != "edge":
         name = release_image_name(lane, once(fields, "release_tag", "IMAGE"), once(fields, "mac_revision", "IMAGE"), date, digest)
         require(RELEASE_IMAGE_NAME.fullmatch(name) is not None, f"{name} is not a release image name")
         return name
-    image_id = file_sha256(payload)[:IMAGE_ID_LENGTH]
+    image_id = (payload_digest if payload_digest is not None else file_sha256(payload))[:IMAGE_ID_LENGTH]
     name = f"omarchy-mac-{lane}-{date}-{digest[:PACKAGE_SET_ID_LENGTH]}-{image_id}"
     require(IMAGE_NAME.fullmatch(name) is not None, f"{name} is not an image name")
     return name
+
+
+def matching_image(target: dict[str, str], directories: list[Path]) -> tuple[Path, dict[str, list[str]]]:
+    """A rebuild can have the very same package set. Compare the full digest and the build time."""
+    matches = []
+    for directory in directories:
+        path = directory / "IMAGE"
+        fields = parse_fields(path)
+        digest = once(fields, "package_set_sha256", str(path))
+        require(re.fullmatch(r"[0-9a-f]{64}", digest) is not None, f"{path} has a malformed package set digest")
+        built = recorded_build_time(fields, str(path))
+        if (digest, built) == (target["package_set_sha256"], target["built"]):
+            matches.append((directory, fields))
+    require(len(matches) > 0, "no matching IMAGE for this package set and build time")
+    require(len(matches) == 1, "multiple images match this package set and build time")
+    return matches[0]
+
+
+def identify_image(manifest: Path, directories: list[Path]) -> str:
+    """Find the build a booted Mac came from using only its manifest and the published records."""
+    inspection = _inspection()
+    try:
+        target = inspection.read_image_target(manifest, inspection.CHANNEL_TARGET_FIELDS)
+    except inspection.InspectionError as error:
+        raise CheckError(str(error)) from error
+    require(target["format"] == "1" and target["platform"] == PLATFORM and target["image_profile"] == "release"
+            and not {"candidate_set", "candidate_source_commit"} & inspection.read_target_keys(manifest),
+            "expected a public Apple image target")
+    require("built" in target and build_time(target["built"])
+            and re.fullmatch(r"[0-9a-f]{64}", target["package_set_sha256"]) is not None,
+            "the image target has no valid build identity")
+    require(re.fullmatch(r"[0-9a-f]{40}", target["builder_commit"]) and target["builder_tree_clean"] in ("true", "false"),
+            "the image target has no valid builder")
+
+    directory, image = matching_image(target, directories)
+    provenance = parse_fields(directory / "PROVENANCE")
+    lane = once(image, "lane", "IMAGE")
+    require(lane in LANES and re.fullmatch(r"[0-9a-f]{64}", target["channel_db_sha256"])
+            and target["channel_set"] == f"omarchy-{lane}-{target['channel_db_sha256'][:12]}",
+            "the image target does not name this channel")
+    for where, record in (("IMAGE", image), ("PROVENANCE", provenance)):
+        require(record.get("format") == ["2"] and record.get("platform") == [PLATFORM] and record.get("lane") == [lane],
+                f"{where} does not describe a {lane} Apple image")
+        check_public(record, check_recorded_profile(lane, record, where), where)
+    require(provenance.get("kind") == ["mac-image"] and is_channel(provenance, "input."),
+            "PROVENANCE does not describe a channel image")
+    check_image_target_record({"image_target": target}, provenance, "release", channel=True)
+    for key in ("package_set_sha256", "built", "builder_commit", "builder_tree_clean"):
+        require(image.get(key) == provenance.get(key), f"IMAGE {key} does not match PROVENANCE")
+    for key in (*CHANNEL_IMAGE_INPUTS, *(RELEASE_INPUTS if lane != "edge" else ())):
+        require([once(image, key, "IMAGE")] == provenance.get(f"input.{key}"), f"IMAGE {key} does not match PROVENANCE")
+    inputs = once(image, "input_digest", "IMAGE")
+    require(re.fullmatch(r"[0-9a-f]{64}", inputs) and provenance.get("inputs_sha256") == [inputs],
+            "IMAGE input_digest does not match PROVENANCE")
+    require(image["omarchy_channel"] == [lane], "IMAGE's lane is not its channel")
+    if lane == "edge":
+        require(all(key not in image and f"input.{key}" not in provenance for key in RELEASE_INPUTS),
+                "an edge image names no release tag or revision")
+    else:
+        require(inspection.channel_set.RELEASE_TAGS[lane].fullmatch(image["release_tag"][0]) is not None, "invalid release tag")
+
+    parts = once(provenance, "payload", "PROVENANCE").split("|")
+    require(len(parts) == 3 and re.fullmatch(r"[1-9][0-9]*", parts[1]) and re.fullmatch(r"[0-9a-f]{64}", parts[2]) is not None,
+            "PROVENANCE has a malformed payload")
+    payload, _, digest = parts
+    match = PAYLOAD_NAME.fullmatch(payload)
+    require(match is not None and match.groups() == (lane, None), f"PROVENANCE does not name a public {lane} payload")
+    resolved_at = once(provenance, "input.resolved_at", "PROVENANCE")
+    require(build_time(resolved_at) and payload_date(Path(payload)) == resolved_at[:10].replace("-", "."),
+            "PROVENANCE payload date does not match input.resolved_at")
+    name = recorded_image_name(lane, image, Path(payload), digest)
+    return f"image={name}\npayload={payload}\npayloadDigest=sha256:{digest}"
 
 
 USAGE = """Usage: mac-image-check payload <edge|rc|stable> PAYLOAD.zip INSTALLER_DATA.json [--profile lab]
@@ -1124,10 +1202,22 @@ USAGE = """Usage: mac-image-check payload <edge|rc|stable> PAYLOAD.zip INSTALLER
        mac-image-check tree <edge|rc|stable> ROOT_TREE [FACTORY_TREE] --candidates DIR [--report FILE] [--profile lab]
        mac-image-check provenance <edge|rc|stable> BUILD_DIR
        mac-image-check descriptor <edge|rc|stable> BUILD_DIR
-       mac-image-check name <edge|rc|stable> BUILD_DIR"""
+       mac-image-check name <edge|rc|stable> BUILD_DIR
+       mac-image-check identify TARGET BUILD_DIR [BUILD_DIR ...]"""
 
 
 def main(argv: list[str]) -> int:
+    if argv[1:2] == ["identify"]:
+        if len(argv) < 4 or any(arg.startswith("--") for arg in argv[2:]):
+            print(USAGE, file=sys.stderr)
+            return 64
+        try:
+            print(identify_image(Path(argv[2]), [Path(arg) for arg in argv[3:]]))
+        except (CheckError, OSError, UnicodeError) as error:
+            print(f"mac-image-check: {error}", file=sys.stderr)
+            return 1
+        return 0
+
     rest: list[str] = []
     options: dict[str, Path] = {}
     profile = "release"

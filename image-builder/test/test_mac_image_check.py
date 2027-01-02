@@ -571,6 +571,119 @@ class RcBuildDirectoryTest(unittest.TestCase):
                 self.assertEqual(check.RELEASE_IMAGE_NAME.fullmatch(name) is not None, matches)
 
 
+class IdentifyImageTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.target = self.root / "target.booted"
+        self.out = self.root / "records"
+        self.out.mkdir()
+        self.recovery = self.root / "recovery"
+        self.recovery_digest = fixtures.make_recovery_app(self.recovery)
+
+    def records(self, lane="edge", **options):
+        inputs = dict(CHANNEL_INPUTS, omarchy_channel=lane, channel_set=f"omarchy-{lane}-{CHANNEL_DB[:12]}",
+                      resolved_at="2026-09-25T02:00:00Z", recovery_app_manifest_sha256=self.recovery_digest)
+        if lane != "edge":
+            inputs.update(release_tag="v4.5.0", mac_revision="2")
+        name = NAME.replace("-edge-", f"-{lane}-")
+        build(self.out, inputs=inputs, lane=lane, name=name, pin="", recovery_app=self.recovery,
+              packages=CHANNEL_PACKAGES, candidates=CHANNEL_PACKAGES[:2], sources=(("omarchy-mac", "b" * 40),), **options)
+        target = json.loads((self.out / "INSPECTION").read_text())["image_target"]
+        self.target.write_text("format=1\nplatform=apple-silicon\n" + "".join(f"{k}={v}\n" for k, v in target.items()))
+        digest = sha(self.out / name)
+        for path in self.out.iterdir():
+            if path.name not in ("IMAGE", "PROVENANCE"):
+                path.unlink()
+        return digest
+
+    def identify(self, *directories):
+        return subprocess.run([sys.executable, str(ROOT / "bin/mac-image-check"), "identify", self.target, *directories],
+                              capture_output=True, text=True)
+
+    def test_identify_public_images_without_downloading_a_payload(self):
+        for lane, label in (("edge", "edge"), ("rc", "4.5.0-rc-r2"), ("stable", "4.5.0-r2")):
+            with self.subTest(lane=lane):
+                digest = self.records(lane)
+                image = f"omarchy-mac-{label}-2026.09.25-{package_set(CHANNEL_PACKAGES)[:12]}"
+                if lane == "edge":
+                    image += "-" + digest[:12]
+                result = self.identify(self.out)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout,
+                                 f"image={image}\npayload={NAME.replace('edge', lane)}\npayloadDigest=sha256:{digest}\n")
+
+    def test_identify_uses_the_input_date_when_the_build_finishes_the_next_day(self):
+        self.records()
+        for path in (self.target, self.out / "IMAGE", self.out / "PROVENANCE"):
+            path.write_text(path.read_text().replace(BUILT, "2026-09-26T00:01:02Z"))
+        result = self.identify(self.out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"payload={NAME}\n", result.stdout)
+        self.assertIn("image=omarchy-mac-edge-2026.09.25-", result.stdout)
+
+    def test_identify_requires_one_match_on_both_fields(self):
+        digest = self.records()
+        other = self.root / "rebuild"
+        other.mkdir()
+        image = (self.out / "IMAGE").read_text()
+        digest_of_packages = package_set(CHANNEL_PACKAGES)
+        for old, new in ((BUILT, "2026-09-25T03:04:06Z"), (digest_of_packages, digest_of_packages[:12] + "a" * 52)):
+            with self.subTest(field=old):
+                (other / "IMAGE").write_text(image.replace(old, new))
+                self.assertIn(digest, self.identify(other, self.out).stdout)
+                self.assertIn("no matching", self.identify(other).stderr)
+        (other / "IMAGE").write_text(image)
+        result = self.identify(self.out, other)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("multiple", result.stderr)
+
+    def test_identify_refuses_incomplete_or_conflicting_records(self):
+        digest = self.records()
+        for file, old, new in (
+            (self.target, "built=" + BUILT, ""),
+            (self.target, BUILT, "2026-02-30T03:04:05Z"),
+            (self.target, BUILT, BUILT + "\r"),
+            (self.target, BUILT, BUILT + "\ncandidate_set=test"),
+            (self.target, "image_profile=release", "image_profile=lab"),
+            (self.target, "builder_commit=" + "c" * 40, "builder_commit=" + "b" * 40),
+            (self.out / "IMAGE", BUILT, BUILT + "\nbuilt=" + BUILT),
+            (self.out / "IMAGE", CHANNEL_DB, "0" * 64),
+            (self.out / "IMAGE", "input_digest=", "input_digest=ab"),
+            (self.out / "IMAGE", BUILT, BUILT + "\nmac_revision=1"),
+            (self.out / "PROVENANCE", BUILT, "2026-09-25T03:04:06Z"),
+            (self.out / "PROVENANCE", "lane=edge", "lane=stable"),
+            (self.out / "PROVENANCE", NAME, NAME.replace("-edge-", "-edge-lab-")),
+            (self.out / "PROVENANCE", NAME, NAME.replace("2026.09.25", "2026.09.26")),
+            (self.out / "PROVENANCE", "input.resolved_at=", "input.unrelated="),
+            (self.out / "PROVENANCE", "input.resolved_at=", "input.resolved_at=2026-09-25T02:00:00Z\ninput.resolved_at="),
+            (self.out / "PROVENANCE", "2026-09-25T02:00:00Z", "2026-09-25T25:00:00Z"),
+            (self.out / "PROVENANCE", digest, digest[:12]),
+            (self.out / "PROVENANCE", "payload=", "payload=bad\npayload="),
+        ):
+            with self.subTest(file=file.name, field=old):
+                original = file.read_text()
+                self.assertIn(old, original)
+                file.write_text(original.replace(old, new))
+                result = self.identify(self.out)
+                file.write_text(original)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_identify_never_guesses_an_old_build_or_a_missing_record(self):
+        self.records(legacy=True)
+        self.assertIn("build identity", self.identify(self.out).stderr)
+        self.records()
+        (self.out / "PROVENANCE").unlink()
+        result = self.identify(self.out)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("PROVENANCE", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.identify().returncode, 64)
+        self.assertEqual(self.identify(self.out, "--profile", "lab").returncode, 64)
+
+
 class BuildDirectoryTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

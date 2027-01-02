@@ -160,6 +160,16 @@ built=2026-09-28T03:04:05Z
 
 The zip's own sha256 cannot be here, since root.img holds this file. To map a report to a release asset, find the release whose `IMAGE` asset has the report's `package_set_sha256` and `built` (the package set alone also matches a rebuild from the same inputs, and a lab and a release image of one set); that `IMAGE`'s `image_sha256` lines and `PROVENANCE`'s `payload=` name the payload, whose sha256 is the catalog's `payloadDigest`. Every value is checked against a strict pattern before it is written (`candidate_set` is `[A-Za-z0-9._-]+`), none is secret, and inspection refuses an image whose manifest lacks one or holds a malformed one; `mac-image-check provenance` and `descriptor` require the manifest's values, as `INSPECTION` read them, to be `PROVENANCE`'s and `IMAGE`'s. An image built before builds recorded their identity (preview-3-f22c43fb7903, the m1 and m2 lab kits) has neither key in its manifest, `INSPECTION`, `IMAGE` or `PROVENANCE`, and still passes; one key without the other, or a record that has them while another lacks them, is refused.
 
+To identify the public image a Mac booted, save each possible release's `IMAGE` and `PROVENANCE` in a separate directory. Pass the Mac's manifest (or a copy from the report) and those directories to the checker.
+
+```bash
+image-builder/bin/mac-image-check identify /var/lib/omarchy/image/target.booted releases/*/
+```
+
+The command prints the current [image name](#image-name) in `image=`, the zip filename in `payload=` and the catalog's `payloadDigest=sha256:…`. It reads each `IMAGE` and requires exactly one match on the full package set digest and UTC build time. It then checks the match against the target and the accompanying `PROVENANCE`. The zip date must match the day the inputs were resolved, even if the build finished on a later day. A target without a build identity cannot identify a release. The lookup works offline without the payload zip. Use `descriptor` and `provenance` on a complete build directory to check the bytes.
+
+The records do not store the release tag used for an edge upload. For archived edge releases that predate the image ID, look up the tag without the final hyphen and 12 hex digits of `image=`. Confirm the full `payloadDigest` against the archived catalog before relying on that match.
+
 ## Reproducibility
 
 `IMAGE` records the inputs (the builder commit and whether its tree was clean, the set's receipt, manifest and source commit, and the inputs record's digest) and `package_set_sha256`, the sha256 of every installed package's name, version and archive sha256. Two builds from the same builder commit, inputs record and candidate set give the same `package_set_sha256` and the same input lines; any changed input changes them. `built` is the one line that differs between them, by design: it tells the builds apart. Filesystem images are not byte-identical between builds, and the default UKI's initramfs is autodetected as mkinitcpio does, so its module list follows the build host's devices; the Mac's boot modules come from the asahi hook either way.
