@@ -74,7 +74,7 @@
         FirmwareCatalog.default272DeviceClasses,
         [
           "j604ap", "j614cap", "j616cap",
-          "j613ap", "j615ap", "j504ap", "j514sap", "j516sap",
+          "j613ap", "j615ap", "j504ap", "j514sap", "j516sap", "j514cap", "j516cap",
           "j815ap",
         ]
       )
@@ -86,7 +86,7 @@
         "k114cap", "k114sap", "k116cap", "k116sap",
       ]
       let expected272Boards = expected272OnlyBoards.union(FirmwareCatalog.default272DeviceClasses)
-      XCTAssertEqual(expected272Boards.count, 26)
+      XCTAssertEqual(expected272Boards.count, 28)
 
       let separate26B7124: Set<String> = ["j804ap", "j833ctap"]
       let separate26B8125: Set<String> = ["k114cap", "k114sap", "k116cap", "k116sap"]
@@ -457,7 +457,9 @@
 
     func testM3EdgeModelsUse272OnEdgeAnd1483OnRCAndStableAndRefuseOlderSystemFirmware() throws {
       let catalog = FirmwareCatalog.current
-      for deviceClass in ["j613ap", "j615ap", "j504ap", "j514sap", "j516sap"] {
+      for deviceClass in [
+        "j613ap", "j615ap", "j504ap", "j514sap", "j516sap", "j514cap", "j516cap",
+      ] {
         for host in [
           hostProfile(
             deviceClass: deviceClass,
@@ -566,8 +568,6 @@
         ("j415ap", "13.5"),  // M2
         ("j433ap", "14.8.3"),  // M3 iMac
         ("j434ap", "14.8.3"),  // M3 iMac
-        ("j514cap", "14.8.3"),  // M3 Max (16-core)
-        ("j516cap", "14.8.3"),  // M3 Max (16-core)
         ("j614sap", "26.6.2"),  // M4 Pro 14-inch
         ("j713ap", "26.6.2"),  // M4 Air
         ("j773gap", "26.6.2"),  // M4 desktop

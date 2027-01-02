@@ -122,6 +122,8 @@
         ("j504ap", 0x8122),
         ("j514sap", 0x6030),
         ("j516sap", 0x6030),
+        ("j514cap", 0x6031),
+        ("j516cap", 0x6031),
       ]
       for (deviceClass, chipID) in m3Models {
         let strategy = try Stage1BootObjectBuilder.resolveStrategy(
@@ -211,7 +213,9 @@
     }
 
     func testM3Firmware272KernelDenylistAndUKIUnameStreaming() throws {
-      for deviceClass in ["j613ap", "j615ap", "j504ap", "j514sap", "j516sap"] {
+      for deviceClass in [
+        "j613ap", "j615ap", "j504ap", "j514sap", "j516sap", "j514cap", "j516cap",
+      ] {
         XCTAssertTrue(
           M3Firmware272PayloadRequirements.requiresCheck(
             deviceClass: deviceClass, osFirmware: "27.2"))
@@ -222,7 +226,7 @@
       XCTAssertFalse(
         M3Firmware272PayloadRequirements.requiresCheck(deviceClass: "j815ap", osFirmware: "27.2"))
       XCTAssertFalse(
-        M3Firmware272PayloadRequirements.requiresCheck(deviceClass: "j514cap", osFirmware: "27.2"))
+        M3Firmware272PayloadRequirements.requiresCheck(deviceClass: "j514map", osFirmware: "27.2"))
 
       // Known-too-old kernel releases (< 7.3.0 or 7.3.0 with release < 24) are refused.
       for tooOld in [

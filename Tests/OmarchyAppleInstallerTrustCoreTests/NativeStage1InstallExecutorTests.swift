@@ -4335,8 +4335,8 @@
 
     func testM3On1483OTAPassesPreflightAndSetsIsOTA() async throws {
       let m3Host = HostFirmwareProfile(
-        deviceClass: "j514cap",
-        chipID: 0x6031,
+        deviceClass: "j433ap",
+        chipID: 0x8122,
         systemFirmwareVersion: "mBoot-20457.41.3",
         macOSVersion: "27.2",
         sfrRestoreVersion: "26.2.123.0.0,0",
@@ -4421,6 +4421,8 @@
         ("j504ap", "apple,j504", 0x8122),
         ("j514sap", "apple,j514s", 0x6030),
         ("j516sap", "apple,j516s", 0x6030),
+        ("j514cap", "apple,j514c", 0x6031),
+        ("j516cap", "apple,j516c", 0x6031),
       ]
       let kernel23UKI = makeMinimalARM64PEUKI(uname: "7.3.0-23-1-ARCH")
 

@@ -2653,10 +2653,10 @@
   }
 
   /// Refuses signed edge images whose kernel is known to be too old for macOS
-  /// 27.2 firmware on the five M3 boards (`j613ap`, `j615ap`, `j504ap`,
-  /// `j514sap`, `j516sap`) before any disk mutation. A missing UKI and
-  /// unknown layouts or kernel names pass, so newer signed builds are never
-  /// blocked; a UKI that can't be read stops the install.
+  /// 27.2 firmware on the M3 boards in `m3Default272DeviceClasses` before any
+  /// disk mutation. A missing UKI and unknown layouts or kernel names pass, so
+  /// newer signed builds are never blocked; a UKI that can't be read stops the
+  /// install.
   public enum M3Firmware272PayloadRequirements {
     public static func requiresCheck(deviceClass: String, osFirmware: String) -> Bool {
       guard FirmwareCatalog.m3Default272DeviceClasses.contains(deviceClass.lowercased()),

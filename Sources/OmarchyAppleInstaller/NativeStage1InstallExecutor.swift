@@ -1335,7 +1335,7 @@
         }
 
         // Refuse signed edge images whose kernel is known to be too old for
-        // macOS 27.2 on the five M3 boards before any disk mutation.
+        // macOS 27.2 on those M3 boards before any disk mutation.
         try M3Firmware272PayloadRequirements.validate(
           deviceClass: hostFirmware.deviceClass,
           osFirmware: selectedIPSW.version,
