@@ -60,7 +60,10 @@
       ] {
         let fixture = try fixtureDirectory(relative)
         let runner = RecordingFixtureRunner(directory: fixture)
-        let topology = try StorageTopologyProbe(commands: runner).probe()
+        let topology = try StorageTopologyProbe(
+          commands: runner,
+          mountedVolumes: StubMountedSystemInspector(libraryStates: [:], versionResults: [:])
+        ).probe()
 
         XCTAssertEqual(topology.trappedContainerBytes, 0, relative)
         guard case .completeInstalls(let installs) = topology.recognizeForInstall() else {
@@ -732,15 +735,53 @@
       }
     }
 
+    private func secondaryInfoRunner(
+      _ fixture: URL, overriding fields: [String: String]
+    ) -> OverrideFixtureRunner {
+      OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .partitionInfo(let id) = command, id.rawValue == "disk2s2" else { return data }
+        var info = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        info.merge(fields) { _, value in value }
+        return try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+      }
+    }
+
+    func testSecondarySystemMountPointRequiresMatchingVolumeInfo() throws {
+      let fixture = try fixtureDirectory("m1-pro-2026-09-28/converged-before")
+      let path = "/Volumes/Omarchy"
+      func inspect(_ fields: [String: String]) throws -> StorageAPFSOSInstallation {
+        let topology = try StorageTopologyProbe(
+          commands: secondaryInfoRunner(fixture, overriding: fields),
+          mountedVolumes: StubMountedSystemInspector(
+            libraryStates: [path: .present], versionResults: [path: .found("27.4")]
+          )
+        ).probe()
+        return try XCTUnwrap(topology.container(forPhysicalStore: "disk0s3")?.osInstallations.first)
+      }
+
+      // The captured apfs list omits MountPoint, but diskutil info reports it.
+      let system = try inspect([:])
+      XCTAssertEqual(system.inspectionState, .verifiedMounted)
+      XCTAssertEqual(system.version, "27.4")
+      for (key, value) in [
+        ("DeviceIdentifier", "disk2s3"), ("VolumeUUID", "00000000-0000-0000-0000-000000000000"),
+        ("MountPoint", ""), ("MountPoint", "/"), ("MountPoint", "relative"),
+      ] {
+        XCTAssertEqual(try inspect([key: value]).inspectionState, .unmountedUnverified)
+      }
+    }
+
     func testProbeDoesNotFabricateVersionStringsAndDistinguishesUnmountedFromMountedVolumes()
       throws
     {
       let fixture = try fixtureDirectory("m1-pro-2026-09-28/converged-before")
 
-      // 1. Default unmounted `disk2s2` ("Omarchy") in real converged fixture is marked
+      // 1. Simulate an unmounted `disk2s2` ("Omarchy") and check that it stays
       //    `.unmountedUnverified` with `version == nil` (never fabricated `"stub"`).
       let unmountedTopology = try StorageTopologyProbe(
-        commands: RecordingFixtureRunner(directory: fixture)
+        commands: secondaryInfoRunner(fixture, overriding: ["MountPoint": ""])
       ).probe()
       let unmountedStubContainer = try XCTUnwrap(
         unmountedTopology.container(forPhysicalStore: "disk0s3")
@@ -941,7 +982,7 @@
     func testNativeHostInspectionGateFallsBackOnlyOnUnmountedNonBootedOSContainer() async throws {
       let fixture = try fixtureDirectory("m1-pro-2026-09-28/converged-before")
       let topology = try StorageTopologyProbe(
-        commands: RecordingFixtureRunner(directory: fixture)
+        commands: secondaryInfoRunner(fixture, overriding: ["MountPoint": ""])
       ).probe()
       let firmware = HostFirmwareProfile(
         deviceClass: "j314sap",
