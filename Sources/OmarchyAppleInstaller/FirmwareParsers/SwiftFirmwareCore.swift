@@ -912,13 +912,19 @@
     }
 
     public static func adler32(_ data: Data) -> UInt32 {
-      var s1: UInt32 = 1
-      var s2: UInt32 = 0
-      for byte in data {
-        s1 = (s1 + UInt32(byte)) % 65521
-        s2 = (s2 + s1) % 65521
+      var checksum = zlib.adler32(0, nil, 0)
+      for region in data.regions {
+        region.withUnsafeBytes { raw in
+          guard let base = raw.bindMemory(to: Bytef.self).baseAddress else { return }
+          var offset = 0
+          while offset < raw.count {
+            let chunkLen = min(raw.count - offset, Int(uInt.max))
+            checksum = zlib.adler32(checksum, base.advanced(by: offset), uInt(chunkLen))
+            offset += chunkLen
+          }
+        }
       }
-      return (s2 << 16) | s1
+      return UInt32(truncatingIfNeeded: checksum)
     }
 
     /// Decodes an LZFSE buffer (`bvx2`/`bvxn`/`bvx-`/`bvx1`..`bvx$`) via streaming Darwin `Compression`.

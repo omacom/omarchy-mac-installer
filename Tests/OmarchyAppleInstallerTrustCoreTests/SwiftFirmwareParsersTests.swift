@@ -489,6 +489,72 @@
       XCTAssertEqual(extractedAsmedia[0].1.data.count, SwiftASMediaExtractor.expectedSize)
     }
 
+    func testIMG4Adler32KnownVectorsSlicesAndLargePayloadParity() throws {
+      func referenceAdler32(_ data: Data) -> UInt32 {
+        var s1: UInt32 = 1
+        var s2: UInt32 = 0
+        for byte in data {
+          s1 = (s1 + UInt32(byte)) % 65521
+          s2 = (s2 + s1) % 65521
+        }
+        return (s2 << 16) | s1
+      }
+
+      // Known RFC 1950 / Wikipedia vectors and zlib NMAX (5552) boundary cases.
+      XCTAssertEqual(IMG4PayloadExtractor.adler32(Data()), 0x0000_0001)
+      XCTAssertEqual(IMG4PayloadExtractor.adler32(Data("Wikipedia".utf8)), 0x11E6_0398)
+      XCTAssertEqual(IMG4PayloadExtractor.adler32(Data([0x00])), 0x0001_0001)
+      XCTAssertEqual(IMG4PayloadExtractor.adler32(Data([0xFF])), 0x0100_0100)
+      for nmaxBoundary in [5551, 5552, 5553, 11104] {
+        let filled = Data(repeating: 0xFF, count: nmaxBoundary)
+        XCTAssertEqual(IMG4PayloadExtractor.adler32(filled), referenceAdler32(filled))
+      }
+
+      // Sliced non-zero-start Data subsequences (including empty slice at non-zero index).
+      let padded = Data([0xDE, 0xAD, 0xBE, 0xEF]) + Data("Wikipedia".utf8) + Data([0xCA, 0xFE])
+      let wikiSlice = padded[4..<13]
+      XCTAssertEqual(wikiSlice.startIndex, 4)
+      XCTAssertEqual(IMG4PayloadExtractor.adler32(wikiSlice), 0x11E6_0398)
+      let emptySlice = padded[4..<4]
+      XCTAssertEqual(emptySlice.startIndex, 4)
+      XCTAssertEqual(IMG4PayloadExtractor.adler32(emptySlice), 0x0000_0001)
+
+      // Binary IM4P complzss round-trip checking big-endian header Adler-32.
+      let binaryPayload = Data(
+        (0..<4096).map { idx -> UInt8 in
+          if idx % 64 < 16 { return 0x5A }
+          return UInt8((idx &* 73 &+ 19) & 0xFF)
+        }
+      )
+      let expectedBinaryAdler = referenceAdler32(binaryPayload)
+      XCTAssertEqual(IMG4PayloadExtractor.adler32(binaryPayload), expectedBinaryAdler)
+      let compressed = IMG4PayloadExtractor.compressComplzss(binaryPayload)
+      let headerAdler =
+        (UInt32(compressed[8]) << 24)
+        | (UInt32(compressed[9]) << 16)
+        | (UInt32(compressed[10]) << 8)
+        | UInt32(compressed[11])
+      XCTAssertEqual(headerAdler, expectedBinaryAdler)
+      let im4p = try makeIM4P(type: "krnl", description: "adler32-rt", payload: compressed)
+      XCTAssertEqual(try IMG4PayloadExtractor.extract(from: im4p).data, binaryPayload)
+
+      // Multi-megabyte payload parity against reference byte-by-byte formula (full + slice).
+      let payloadSize = 4 * 1024 * 1024
+      var largePayload = Data(count: payloadSize)
+      largePayload.withUnsafeMutableBytes { raw in
+        guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+        var state: UInt64 = 0x1234_5678_9ABC_DEF0
+        for i in 0..<payloadSize {
+          state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+          ptr[i] = UInt8(truncatingIfNeeded: state >> 56)
+        }
+      }
+      XCTAssertEqual(IMG4PayloadExtractor.adler32(largePayload), referenceAdler32(largePayload))
+      let largeSlice = largePayload[137..<(payloadSize - 59)]
+      XCTAssertEqual(largeSlice.startIndex, 137)
+      XCTAssertEqual(IMG4PayloadExtractor.adler32(largeSlice), referenceAdler32(largeSlice))
+    }
+
     func testTransactionalOutputPublicationRefusesStaleAndMixedArtifacts() throws {
       let tmp = try makeTempDirectory("tx-output")
       let outDir = tmp.appendingPathComponent("out", isDirectory: true)
