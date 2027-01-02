@@ -596,6 +596,9 @@
     /// the available space or layout moved. The page offers to prepare a new
     /// plan through the normal size check.
     public let replanAvailable: Bool
+    /// Whether offering "Check again" can help recover from this failure. Set
+    /// to `false` when re-running against the same image would simply loop.
+    public let allowsRecheck: Bool
 
     public init(
       headline: String,
@@ -607,7 +610,8 @@
       device: HostDisplay? = nil,
       actionURL: URL? = nil,
       actionTitle: String? = nil,
-      replanAvailable: Bool = false
+      replanAvailable: Bool = false,
+      allowsRecheck: Bool = true
     ) {
       self.headline = headline
       self.plainDetail = plainDetail
@@ -619,6 +623,7 @@
       self.actionURL = actionURL
       self.actionTitle = actionTitle
       self.replanAvailable = replanAvailable
+      self.allowsRecheck = allowsRecheck
     }
 
     /// The same failure, shown under the header of the Mac it concerns.
@@ -627,7 +632,8 @@
         headline: headline, plainDetail: plainDetail, technicalDetail: technicalDetail,
         remedy: remedy, retryRecoveryAvailable: retryRecoveryAvailable,
         isBlockedModel: isBlockedModel, device: device, actionURL: actionURL,
-        actionTitle: actionTitle, replanAvailable: replanAvailable)
+        actionTitle: actionTitle, replanAvailable: replanAvailable,
+        allowsRecheck: allowsRecheck)
     }
   }
 

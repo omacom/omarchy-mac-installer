@@ -448,7 +448,7 @@ struct OnePageInstallerView: View {
       .omarchySecondaryButton()
 
     case .failed(let failure):
-      if session.canInspect {
+      if session.canInspect && failure.allowsRecheck {
         Button {
           Task { await recheck() }
         } label: {
@@ -483,6 +483,13 @@ struct OnePageInstallerView: View {
         .disabled(session.isSimulation)
         .omarchyPrimaryButton()
         .keyboardShortcut(.defaultAction)
+      } else if !failure.allowsRecheck {
+        Button {
+          NSApplication.shared.terminate(nil)
+        } label: {
+          footerLabel(PlainLanguage.closeInstaller)
+        }
+        .omarchySecondaryButton()
       }
     }
   }

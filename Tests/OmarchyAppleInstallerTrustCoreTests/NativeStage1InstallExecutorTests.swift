@@ -1178,9 +1178,13 @@
       ispANEOverride: NativeISPANEInputs.PreparedISPANE? = nil,
       repairManifestURL: URL? = nil,
       supportedFirmware: [String] = ["13.5", "26.6.2"],
+      ukiData: Data? = nil,
       stubManifestAssets: [StubManifestAsset] = [],
       mockCentauriFiles: [LiveCapturedFileSource] = [],
-      onFirmwareReaderInput: (@Sendable (NativeFirmwareReaderInput) -> Void)? = nil
+      onFirmwareReaderInput: (@Sendable (NativeFirmwareReaderInput) -> Void)? = nil,
+      ipswPinVerifierOverride: (
+        @Sendable (URL, String, FirmwarePin, StubHostIdentity, URL) throws -> Void
+      )? = nil
     ) throws -> Scenario {
       let workDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("native-exec-scenario-\(UUID().uuidString)", isDirectory: true)
@@ -1217,6 +1221,11 @@
         .init(path: "esp/EFI/BOOT/BOOTAA64.EFI", data: Data("EFI_LOADER".utf8), method: 0),
         .init(path: "esp/m1n1/boot.bin", data: Data("STAGE2_STANDARD".utf8), method: 0),
       ]
+      if let ukiData {
+        zipEntries.append(
+          .init(path: PayloadZIPArchive.auroraUKIMember, data: ukiData, method: 8)
+        )
+      }
       if includeNativeRecoveryInPayload {
         zipEntries.append(
           contentsOf: try customPayloadRecoveryEntries ?? Self.buildRecoveryBundleZIPEntries())
@@ -1544,6 +1553,8 @@
             requirement: capturedRequirement)
         },
         startupDiskBlesser: blesser,
+        ipswPinVerifier: ipswPinVerifierOverride
+          ?? NativeStage1ExecutorDependencies.liveVerifyPinnedIPSW,
         expectedOwner: geteuid(),
         fullReadback: false,
         fsyncFile: fsyncFileOverride ?? { Darwin.fsync($0) },
@@ -4351,6 +4362,249 @@
         FirmwareCatalog.compiledOTAURLs,
         [stubRequest.ipsw.url.absoluteString]
       )
+    }
+
+    private func makeMinimalARM64PEUKI(uname: String) -> Data {
+      let peOffset = 0x80
+      let optionalSize = 112
+      let sectionTableOffset = peOffset + 24 + optionalSize
+      let unameOffset = 0x200
+      let unameBytes = Data(uname.utf8) + Data([0])
+      var data = Data(repeating: 0, count: unameOffset + unameBytes.count)
+      data[0] = 0x4D
+      data[1] = 0x5A
+      var lePEOffset = UInt32(peOffset).littleEndian
+      withUnsafeBytes(of: &lePEOffset) { data.replaceSubrange(60..<64, with: $0) }
+      data.replaceSubrange(peOffset..<(peOffset + 4), with: Data([0x50, 0x45, 0x00, 0x00]))
+      var machine = UInt16(0xAA64).littleEndian
+      var sectionCount = UInt16(1).littleEndian
+      var optSize = UInt16(optionalSize).littleEndian
+      var optMagic = UInt16(0x020B).littleEndian
+      withUnsafeBytes(of: &machine) {
+        data.replaceSubrange((peOffset + 4)..<(peOffset + 6), with: $0)
+      }
+      withUnsafeBytes(of: &sectionCount) {
+        data.replaceSubrange((peOffset + 6)..<(peOffset + 8), with: $0)
+      }
+      withUnsafeBytes(of: &optSize) {
+        data.replaceSubrange((peOffset + 20)..<(peOffset + 22), with: $0)
+      }
+      withUnsafeBytes(of: &optMagic) {
+        data.replaceSubrange((peOffset + 24)..<(peOffset + 26), with: $0)
+      }
+      data.replaceSubrange(
+        sectionTableOffset..<(sectionTableOffset + 8), with: Data(".uname\0\0".utf8))
+      var virtualSize = UInt32(unameBytes.count).littleEndian
+      var rawSize = UInt32(unameBytes.count).littleEndian
+      var rawOffset = UInt32(unameOffset).littleEndian
+      withUnsafeBytes(of: &virtualSize) {
+        data.replaceSubrange((sectionTableOffset + 8)..<(sectionTableOffset + 12), with: $0)
+      }
+      withUnsafeBytes(of: &rawSize) {
+        data.replaceSubrange((sectionTableOffset + 16)..<(sectionTableOffset + 20), with: $0)
+      }
+      withUnsafeBytes(of: &rawOffset) {
+        data.replaceSubrange((sectionTableOffset + 20)..<(sectionTableOffset + 24), with: $0)
+      }
+      data.replaceSubrange(unameOffset..<(unameOffset + unameBytes.count), with: unameBytes)
+      return data
+    }
+
+    func testM3On272RefusesSignedKernel23ImageBeforeAnyDiskChangeIncludingReusedAsset() async throws
+    {
+      let m3Models: [(deviceClass: String, deviceIdentifier: String, chipID: UInt32)] = [
+        ("j613ap", "apple,j613", 0x8122),
+        ("j615ap", "apple,j615", 0x8122),
+        ("j504ap", "apple,j504", 0x8122),
+        ("j514sap", "apple,j514s", 0x6030),
+        ("j516sap", "apple,j516s", 0x6030),
+      ]
+      let kernel23UKI = makeMinimalARM64PEUKI(uname: "7.3.0-23-1-ARCH")
+
+      for model in m3Models {
+        let host = HostFirmwareProfile(
+          deviceClass: model.deviceClass,
+          chipID: model.chipID,
+          systemFirmwareVersion: "mBoot-20457.41.3",
+          macOSVersion: "27.2",
+          sfrRestoreVersion: "26.2.123.0.0,0",
+          boardID: 0x08
+        )
+        let s = try buildScenario(
+          candidateKind: "free",
+          hostFirmware: host,
+          customPayloadRecoveryEntries: try Self.buildRecoveryBundleZIPEntries(
+            supportedBootModes: ["raw", "macho-standard", "macho"]),
+          extraESPEntries: [
+            .init(path: "esp/aurora/stage1.macho", data: makeValidMachOStage1(), method: 0)
+          ],
+          supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"],
+          ukiData: kernel23UKI,
+          ipswPinVerifierOverride: { _, _, _, _, _ in }
+        )
+        defer { try? FileManager.default.removeItem(at: s.workDir) }
+
+        // Prove a Schema 4 signed edge catalog (no expiry, fresh rollback store)
+        // admits this Dec 31 kernel-23 27.2 image and VerifiedArtifactStager
+        // reuses the already-downloaded file on disk.
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let publicKeyBytes = signingKey.publicKey.rawRepresentation
+        let trustRoot = try AppOwnedTrustRoot(
+          rawRepresentation: publicKeyBytes,
+          expectedFingerprint: SHA256Digest(hashing: publicKeyBytes).rawValue
+        )
+        let engineBytes = try Data(contentsOf: s.package.engineURL)
+        let metadataBytes = try Data(contentsOf: s.package.metadataURL)
+        let payloadBytes = try Data(contentsOf: s.package.payloadURL)
+        let catalogJSON: [String: Any] = [
+          "schemaVersion": 4,
+          "channel": "edge",
+          "sequence": 1_798_684_976,
+          "issuedAt": "2026-12-31T02:42:56Z",
+          "installer": [
+            "minimumVersion": "2.5.0",
+            "latestVersion": "2.5.0",
+            "downloadURL": "https://downloads.example.com/installer.dmg",
+          ],
+          "models": [
+            [
+              "deviceIdentifier": model.deviceIdentifier,
+              "status": "enabled",
+              "asahiInstallerTag": "v0.9.2",
+              "asahiInstallerRevision": String(repeating: "a", count: 40),
+              "asahiInstallerDataRevision": String(repeating: "b", count: 40),
+              "downstreamRevision": String(repeating: "c", count: 40),
+              "engineVersion": "v0.9.2-omarchy.20261226.84c12fd0118d",
+              "engineDigest": SHA256Digest(hashing: engineBytes).rawValue,
+              "metadataDigest": SHA256Digest(hashing: metadataBytes).rawValue,
+              "payloadDigest": SHA256Digest(hashing: payloadBytes).rawValue,
+              "evidenceRevision": "omarchy-mac-edge-2026.12.31-391de150e9e2-d45ccdd17aa3",
+              "engineArtifact": [
+                "sourceURL": "https://downloads.example.com/engine.tar.gz",
+                "fileName": s.package.engineURL.lastPathComponent,
+                "sizeBytes": engineBytes.count,
+              ],
+              "metadataArtifact": [
+                "sourceURL": "https://downloads.example.com/installer_data.json",
+                "fileName": s.package.metadataURL.lastPathComponent,
+                "sizeBytes": metadataBytes.count,
+              ],
+              "payloadArtifact": [
+                "sourceURL": "https://downloads.example.com/omarchy-test.zip",
+                "fileName": s.package.payloadURL.lastPathComponent,
+                "sizeBytes": payloadBytes.count,
+              ],
+            ]
+          ],
+        ]
+        let catalogPayload = try JSONSerialization.data(
+          withJSONObject: catalogJSON, options: [.sortedKeys])
+        let catalogSignature = try signingKey.signature(for: catalogPayload)
+        let validatedCatalog = try AppleInstallerTrustCore().validateSupportCatalog(
+          payload: catalogPayload,
+          signature: catalogSignature,
+          trustRoot: trustRoot,
+          now: Date(),
+          expectedChannel: "edge",
+          previouslyAccepted: nil,
+          currentInstallerVersion: InstallerVersion("2.5.0"),
+          installerVersionPolicy: .failClosed
+        )
+        let modelAdmission = validatedCatalog.admission(for: model.deviceIdentifier)
+        guard case .admitted(let admission) = modelAdmission else {
+          XCTFail("Signed Schema 4 catalog should admit \(model.deviceIdentifier)")
+          return
+        }
+        let payloadArtifact = try XCTUnwrap(admission.delivery?.payload)
+        let stagedPayload = try await VerifiedArtifactStager().stage(
+          payloadArtifact,
+          in: s.package.payloadURL.deletingLastPathComponent()
+        )
+        XCTAssertTrue(stagedPayload.reusedExistingFile)
+        XCTAssertEqual(stagedPayload.fileURL.path, s.package.payloadURL.path)
+
+        do {
+          _ = try await s.executor.execute(
+            s.package, authorization: s.authorization, operation: .install)
+          XCTFail(
+            "Expected kernel 7.3.0-23-1-ARCH image on 27.2 to be refused for \(model.deviceClass)")
+        } catch PinnedAsahiEngineExecutionError.engineFailed(let report) {
+          XCTAssertEqual(report.notice.reason, .imageTooOldForFirmware)
+          XCTAssertTrue(
+            report.notice.diskUnchanged,
+            "Refusal for \(model.deviceClass) must happen before any disk change")
+          XCTAssertTrue(
+            report.notice.summary.contains("7.3.0-23-1-ARCH")
+              && report.notice.summary.contains("27.2"),
+            "Unexpected summary: \(report.notice.summary)")
+        }
+        XCTAssertEqual(s.disk.readResizeLimitsCalls, 0)
+        XCTAssertEqual(s.disk.addPartitionCalls, 0)
+        XCTAssertNil(s.stubBuilder.lastRequest)
+      }
+    }
+
+    func testM3On272AcceptsKernel24AndNewerAndUnknownFormsAndLeavesRCAndStableUntouched()
+      async throws
+    {
+      let host = HostFirmwareProfile(
+        deviceClass: "j613ap",
+        chipID: 0x8122,
+        systemFirmwareVersion: "mBoot-20457.41.3",
+        macOSVersion: "27.2",
+        sfrRestoreVersion: "26.2.123.0.0,0",
+        boardID: 0x08
+      )
+
+      // 1. Real 24-1-ARCH, 24-0.1-ARCH test package, 7.4 RC, and unreadable/missing UKI pass.
+      let passingUKIs: [Data?] = [
+        makeMinimalARM64PEUKI(uname: "7.3.0-24-1-ARCH"),
+        makeMinimalARM64PEUKI(uname: "7.3.0-24-0.1-ARCH"),
+        makeMinimalARM64PEUKI(uname: "7.4.0-rc1-1-ARCH"),
+        Data("NOT_A_PE_BINARY".utf8),
+        nil,
+      ]
+      for ukiData in passingUKIs {
+        let okEdge = try buildScenario(
+          candidateKind: "free",
+          hostFirmware: host,
+          customPayloadRecoveryEntries: try Self.buildRecoveryBundleZIPEntries(
+            supportedBootModes: ["raw", "macho-standard", "macho"]),
+          extraESPEntries: [
+            .init(path: "esp/aurora/stage1.macho", data: makeValidMachOStage1(), method: 0)
+          ],
+          supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2", "27.2"],
+          ukiData: ukiData,
+          ipswPinVerifierOverride: { _, _, _, _, _ in }
+        )
+        defer { try? FileManager.default.removeItem(at: okEdge.workDir) }
+        let edgeTranscript = try await okEdge.executor.execute(
+          okEdge.package, authorization: okEdge.authorization, operation: .install)
+        XCTAssertEqual(
+          try AppleInstallerTrustCore().validateEngineTranscript(edgeTranscript).completion,
+          .awaitingRecovery)
+        XCTAssertEqual(okEdge.stubBuilder.lastRequest?.ipsw.version, "27.2")
+      }
+
+      // 2. RC / Stable (no 27.2 in supported_fw) with kernel 7.3.0-23-1-ARCH stays on 14.8.3.
+      let rcStable = try buildScenario(
+        candidateKind: "free",
+        hostFirmware: host,
+        customPayloadRecoveryEntries: try Self.buildRecoveryBundleZIPEntries(
+          supportedBootModes: ["raw", "macho-standard", "macho"]),
+        extraESPEntries: [
+          .init(path: "esp/aurora/stage1.macho", data: makeValidMachOStage1(), method: 0)
+        ],
+        supportedFirmware: ["13.5", "14.8.3", "26.5.1", "26.6.2"],
+        ukiData: makeMinimalARM64PEUKI(uname: "7.3.0-23-1-ARCH")
+      )
+      defer { try? FileManager.default.removeItem(at: rcStable.workDir) }
+      let rcTranscript = try await rcStable.executor.execute(
+        rcStable.package, authorization: rcStable.authorization, operation: .install)
+      XCTAssertEqual(
+        try AppleInstallerTrustCore().validateEngineTranscript(rcTranscript).completion,
+        .awaitingRecovery)
+      XCTAssertEqual(rcStable.stubBuilder.lastRequest?.ipsw.version, "14.8.3")
     }
 
     func testSelectedRestoreURLAllowlistRejectsUntrustedOrQueryZIPs() throws {

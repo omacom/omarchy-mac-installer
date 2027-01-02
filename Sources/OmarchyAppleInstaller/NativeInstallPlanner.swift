@@ -441,6 +441,7 @@
     case noFittingFirmware
     case systemFirmwareOlderThanMacOS(String)
     case firmwareBelowRelease(FirmwareShortfall)
+    case imageTooOldForFirmware(kernelRelease: String, osFirmware: String)
     case pinnedSourceMismatch(build: String)
 
     public var engineErrorMessage: String {
@@ -455,6 +456,9 @@
         return "system firmware is older than macOS \(version)"
       case .firmwareBelowRelease(let shortfall):
         return shortfall.summary
+      case .imageTooOldForFirmware(let kernelRelease, let osFirmware):
+        return
+          "This Omarchy edge image (kernel \(kernelRelease)) is too old for macOS \(osFirmware) firmware on this Mac."
       case .pinnedSourceMismatch(let build):
         return "restore image does not match pinned build \(build)"
       }
@@ -474,18 +478,23 @@
     public static let qualifiedDefaultCap = "27.2"
     public static let minimumHostMacOSVersion = "13.5"
 
+    /// M3 Air, 14-inch M3 MacBook Pro, and M3 Pro MacBook Pro boards that
+    /// default to macOS 27.2 stub firmware on edge images.
+    public static let m3Default272DeviceClasses: Set<String> = [
+      "j613ap", "j615ap", "j504ap", "j514sap", "j516sap",
+    ]
+
     /// Multi-firmware boards explicitly opted into macOS 27.2 as their default
     /// stub firmware when the image lists `"27.2"` in `supported_fw`.
     /// Boards with no non-27.2 IPSW at or above their hardware minimum always
     /// allow 27.2 without being listed here.
-    public static let default272DeviceClasses: Set<String> = [
-      // M4 MacBook Pro
-      "j604ap", "j614cap", "j616cap",
-      // M3 Air, 14-inch M3 MacBook Pro, and M3 Pro MacBook Pro
-      "j613ap", "j615ap", "j504ap", "j514sap", "j516sap",
-      // M5 Air
-      "j815ap",
-    ]
+    public static let default272DeviceClasses: Set<String> =
+      m3Default272DeviceClasses.union([
+        // M4 MacBook Pro
+        "j604ap", "j614cap", "j616cap",
+        // M5 Air
+        "j815ap",
+      ])
 
     /// Boards blocked from selecting macOS 27.2 in every mode (normal,
     /// relaxed, and expert), including `26B123`: the kernel can't drive the
@@ -1630,6 +1639,13 @@
         case .firmwareBelowRelease:
           return EngineFailureNotice(
             reason: .firmwareBelowRelease,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary: firmwareError.engineErrorMessage
+          )
+        case .imageTooOldForFirmware:
+          return EngineFailureNotice(
+            reason: .imageTooOldForFirmware,
             exitStatus: 1,
             diskUnchanged: true,
             summary: firmwareError.engineErrorMessage

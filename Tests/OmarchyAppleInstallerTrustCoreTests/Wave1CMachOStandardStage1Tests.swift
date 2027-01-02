@@ -180,6 +180,162 @@
       }
     }
 
+    func testM3Firmware272KernelDenylistAndUKIUnameStreaming() throws {
+      for deviceClass in ["j613ap", "j615ap", "j504ap", "j514sap", "j516sap"] {
+        XCTAssertTrue(
+          M3Firmware272PayloadRequirements.requiresCheck(
+            deviceClass: deviceClass, osFirmware: "27.2"))
+        XCTAssertFalse(
+          M3Firmware272PayloadRequirements.requiresCheck(
+            deviceClass: deviceClass, osFirmware: "14.8.3"))
+      }
+      XCTAssertFalse(
+        M3Firmware272PayloadRequirements.requiresCheck(deviceClass: "j815ap", osFirmware: "27.2"))
+      XCTAssertFalse(
+        M3Firmware272PayloadRequirements.requiresCheck(deviceClass: "j514cap", osFirmware: "27.2"))
+
+      // Known-too-old kernel releases (< 7.3.0 or 7.3.0 with release < 24) are refused.
+      for tooOld in [
+        "7.3.0-23-1-ARCH",
+        "7.3.0-23-0.1-ARCH",
+        "7.3.0-23-aurora",
+        "7.3.0-aurora23-1-ARCH",
+        "7.3.0-aurora23",
+        "7.3.0-0-1-ARCH",
+        "7.2.9-99-1-ARCH",
+        "6.19.0-5-ARCH",
+      ] {
+        XCTAssertTrue(
+          M3Firmware272PayloadRequirements.isKnownTooOldKernelRelease(tooOld),
+          "Expected \(tooOld) to be refused"
+        )
+      }
+
+      // Release 24+, newer kernels, RC builds, test packages, and unknown forms pass.
+      for allowed in [
+        "7.3.0-24-1-ARCH",
+        "7.3.0-24-0.1-ARCH",
+        "7.3.0-24-aurora",
+        "7.3.0-25-1-ARCH",
+        "7.3.0-aurora24-1-ARCH",
+        "7.3.0-aurora25-1-ARCH",
+        "7.4.0-rc1-1-ARCH",
+        "7.4.0-ARCH",
+        "7.4.0",
+        "8.0.0-1-ARCH",
+        "7.3.0-custom",
+        "7.3.0",
+        "unknown-kernel-name",
+        "",
+      ] {
+        XCTAssertFalse(
+          M3Firmware272PayloadRequirements.isKnownTooOldKernelRelease(allowed),
+          "Expected \(allowed) to be allowed"
+        )
+      }
+
+      // Direct PayloadZIPArchive.readUKIUname tests:
+      // 1) Small UKI, 2) .uname straddling the 8 KiB PE header buffer boundary,
+      // 3) Multi-chunk >1 MiB offset streaming.
+      func makePEUKI(uname: String, unameOffset: Int) -> Data {
+        let peOffset = 0x80
+        let optionalSize = 112
+        let sectionTableOffset = peOffset + 24 + optionalSize
+        let unameBytes = Data(uname.utf8) + Data([0])
+        var data = Data(repeating: 0, count: unameOffset + unameBytes.count)
+        data[0] = 0x4D
+        data[1] = 0x5A
+        var lePEOffset = UInt32(peOffset).littleEndian
+        withUnsafeBytes(of: &lePEOffset) { data.replaceSubrange(60..<64, with: $0) }
+        data.replaceSubrange(peOffset..<(peOffset + 4), with: Data([0x50, 0x45, 0x00, 0x00]))
+        var machine = UInt16(0xAA64).littleEndian
+        var sectionCount = UInt16(1).littleEndian
+        var optSize = UInt16(optionalSize).littleEndian
+        var optMagic = UInt16(0x020B).littleEndian
+        withUnsafeBytes(of: &machine) {
+          data.replaceSubrange((peOffset + 4)..<(peOffset + 6), with: $0)
+        }
+        withUnsafeBytes(of: &sectionCount) {
+          data.replaceSubrange((peOffset + 6)..<(peOffset + 8), with: $0)
+        }
+        withUnsafeBytes(of: &optSize) {
+          data.replaceSubrange((peOffset + 20)..<(peOffset + 22), with: $0)
+        }
+        withUnsafeBytes(of: &optMagic) {
+          data.replaceSubrange((peOffset + 24)..<(peOffset + 26), with: $0)
+        }
+        data.replaceSubrange(
+          sectionTableOffset..<(sectionTableOffset + 8), with: Data(".uname\0\0".utf8))
+        var virtualSize = UInt32(unameBytes.count).littleEndian
+        var rawSize = UInt32(unameBytes.count).littleEndian
+        var rawOffset = UInt32(unameOffset).littleEndian
+        withUnsafeBytes(of: &virtualSize) {
+          data.replaceSubrange((sectionTableOffset + 8)..<(sectionTableOffset + 12), with: $0)
+        }
+        withUnsafeBytes(of: &rawSize) {
+          data.replaceSubrange((sectionTableOffset + 16)..<(sectionTableOffset + 20), with: $0)
+        }
+        withUnsafeBytes(of: &rawOffset) {
+          data.replaceSubrange((sectionTableOffset + 20)..<(sectionTableOffset + 24), with: $0)
+        }
+        data.replaceSubrange(unameOffset..<(unameOffset + unameBytes.count), with: unameBytes)
+        return data
+      }
+
+      let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("uki-stream-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+      for (uname, offset) in [
+        ("7.3.0-23-1-ARCH", 0x200),
+        ("7.3.0-24-0.1-ARCH", 8_188),
+        ("7.4.0-rc1-1-ARCH", 1_200_000),
+      ] {
+        let zipData = try PayloadZIPArchiveTests.buildZIP([
+          .init(
+            path: PayloadZIPArchive.auroraUKIMember,
+            data: makePEUKI(uname: uname, unameOffset: offset),
+            method: 8
+          )
+        ])
+        let zipURL = tmpDir.appendingPathComponent("uki-\(offset).zip")
+        try zipData.write(to: zipURL)
+        let fh = try FileHandle(forReadingFrom: zipURL)
+        defer { try? fh.close() }
+        let archive = try PayloadZIPArchive(
+          fileHandle: fh,
+          fileName: zipURL.lastPathComponent,
+          totalSizeBytes: UInt64(zipData.count),
+          containerSHA256: SHA256Digest(hashing: zipData)
+        )
+        XCTAssertEqual(try archive.readUKIUname(), uname, "offset=\(offset)")
+      }
+
+      // Corrupt or missing UKI passes validate() without blocking signed images.
+      let corruptZIP = try PayloadZIPArchiveTests.buildZIP([
+        .init(
+          path: PayloadZIPArchive.auroraUKIMember,
+          data: Data("NOT_A_PE_BINARY".utf8),
+          method: 0
+        )
+      ])
+      let corruptURL = tmpDir.appendingPathComponent("corrupt.zip")
+      try corruptZIP.write(to: corruptURL)
+      let corruptFH = try FileHandle(forReadingFrom: corruptURL)
+      defer { try? corruptFH.close() }
+      let corruptArchive = try PayloadZIPArchive(
+        fileHandle: corruptFH,
+        fileName: corruptURL.lastPathComponent,
+        totalSizeBytes: UInt64(corruptZIP.count),
+        containerSHA256: SHA256Digest(hashing: corruptZIP)
+      )
+      XCTAssertNoThrow(
+        try M3Firmware272PayloadRequirements.validate(
+          deviceClass: "j613ap", osFirmware: "27.2", payloadZIP: corruptArchive)
+      )
+    }
+
     func testStandardMachOValidationAndFillTargetsStandardStage2Path() throws {
       let macho = makeMinimalMachOStage1()
       try Stage1BootObjectBuilder.validateMachOStage1(

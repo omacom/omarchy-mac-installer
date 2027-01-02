@@ -375,7 +375,10 @@
     public static let recoveryAppPrefix =
       "esp/aurora/recovery/\(InstallerProductIdentity.recoveryAppBundleName)/"
     public static let recoveryManifestMember = "esp/aurora/recovery/omarchy-recovery-app.json"
+    public static let auroraUKIMember = "esp/EFI/Linux/omarchy_linux-aurora.efi"
     private static let readbackChunkBytes = 4 * 1_024 * 1_024
+    private static let maximumPEHeaderBytes = 8 * 1_024
+    private static let maximumUKIUnameBytes = 256
 
     public let fileName: String
     public let totalSizeBytes: UInt64
@@ -604,6 +607,152 @@
         result.append(chunk)
       }
       return result
+    }
+
+    /// Streams an ARM64 PE32+ UKI member and extracts its `.uname` section
+    /// without buffering the entire UKI in memory.
+    public func readUKIUname(at path: String = PayloadZIPArchive.auroraUKIMember) throws -> String {
+      try verifyCurrentDescriptor()
+      guard let record = recordsByPath[path], !record.info.isDirectory else {
+        throw PayloadZIPArchiveError.missingRequiredMember(path)
+      }
+      var headerBuffer = Data()
+      var parsedSection: (offset: UInt64, length: Int)?
+      var unameBytes = Data()
+      var streamOffset: UInt64 = 0
+
+      try streamRecord(record) { chunk in
+        let chunkStart = streamOffset
+        let chunkEnd = chunkStart + UInt64(chunk.count)
+        defer { streamOffset = chunkEnd }
+
+        if parsedSection == nil, headerBuffer.count < Self.maximumPEHeaderBytes {
+          let take = min(chunk.count, Self.maximumPEHeaderBytes - headerBuffer.count)
+          headerBuffer.append(chunk.prefix(take))
+          if let section = try Self.parsePEUnameSectionLocation(
+            from: headerBuffer,
+            totalSize: record.info.uncompressedSize
+          ) {
+            parsedSection = section
+            if section.offset < UInt64(headerBuffer.count) {
+              let start = Int(section.offset)
+              let available = min(section.length, headerBuffer.count - start)
+              unameBytes.append(headerBuffer[start..<(start + available)])
+            }
+            let alreadyCapturedEnd = max(UInt64(headerBuffer.count), section.offset)
+            let targetEnd = section.offset + UInt64(section.length)
+            if chunkEnd > alreadyCapturedEnd, targetEnd > alreadyCapturedEnd {
+              let copyStart = max(chunkStart, alreadyCapturedEnd)
+              let copyEnd = min(chunkEnd, targetEnd)
+              if copyEnd > copyStart {
+                let localStart = chunk.startIndex + Int(copyStart - chunkStart)
+                let localEnd = chunk.startIndex + Int(copyEnd - chunkStart)
+                unameBytes.append(chunk[localStart..<localEnd])
+              }
+            }
+            return
+          }
+        }
+
+        if let section = parsedSection, unameBytes.count < section.length {
+          let targetStart = section.offset + UInt64(unameBytes.count)
+          let targetEnd = section.offset + UInt64(section.length)
+          let copyStart = max(chunkStart, targetStart)
+          let copyEnd = min(chunkEnd, targetEnd)
+          if copyEnd > copyStart {
+            let localStart = chunk.startIndex + Int(copyStart - chunkStart)
+            let localEnd = chunk.startIndex + Int(copyEnd - chunkStart)
+            unameBytes.append(chunk[localStart..<localEnd])
+          }
+        }
+      }
+
+      guard let section = parsedSection, unameBytes.count == section.length else {
+        throw PayloadZIPArchiveError.invalidArchive(
+          "UKI \(path) is missing a readable ARM64 PE32+ .uname section"
+        )
+      }
+      let trimmedBytes = unameBytes.prefix { $0 != 0 }
+      guard let raw = String(data: Data(trimmedBytes), encoding: .utf8) else {
+        throw PayloadZIPArchiveError.invalidArchive("UKI \(path) .uname section is not UTF-8")
+      }
+      let release = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !release.isEmpty else {
+        throw PayloadZIPArchiveError.invalidArchive("UKI \(path) .uname section is empty")
+      }
+      return release
+    }
+
+    static func parsePEUnameSectionLocation(
+      from header: Data,
+      totalSize: UInt64
+    ) throws -> (offset: UInt64, length: Int)? {
+      guard header.count >= 64 else { return nil }
+      let base = header.startIndex
+      guard header[base] == 0x4D, header[base + 1] == 0x5A else {
+        throw PayloadZIPArchiveError.invalidArchive("UKI is not a PE image")
+      }
+      let peOffset = Int(readUInt32LE(header, at: 60))
+      guard peOffset >= 64, peOffset + 24 <= Self.maximumPEHeaderBytes else {
+        throw PayloadZIPArchiveError.invalidArchive("UKI PE header offset out of bounds")
+      }
+      guard header.count >= peOffset + 24 else { return nil }
+      guard header[base + peOffset] == 0x50, header[base + peOffset + 1] == 0x45,
+        header[base + peOffset + 2] == 0, header[base + peOffset + 3] == 0
+      else {
+        throw PayloadZIPArchiveError.invalidArchive("UKI is missing PE signature")
+      }
+      let machine = readUInt16LE(header, at: peOffset + 4)
+      let sectionCount = Int(readUInt16LE(header, at: peOffset + 6))
+      let optionalSize = Int(readUInt16LE(header, at: peOffset + 20))
+      let tableOffset = peOffset + 24 + optionalSize
+      let tableEnd = tableOffset + sectionCount * 40
+      guard machine == 0xAA64,
+        (1...96).contains(sectionCount),
+        optionalSize >= 112,
+        tableEnd <= Self.maximumPEHeaderBytes
+      else {
+        throw PayloadZIPArchiveError.invalidArchive("UKI is not a bounded ARM64 PE32+ image")
+      }
+      guard header.count >= tableEnd else { return nil }
+      let optionalMagic = readUInt16LE(header, at: peOffset + 24)
+      guard optionalMagic == 0x020B else {
+        throw PayloadZIPArchiveError.invalidArchive("UKI is not a PE32+ image")
+      }
+
+      for index in 0..<sectionCount {
+        let entry = tableOffset + index * 40
+        let nameBytes = header[(base + entry)..<(base + entry + 8)].prefix { $0 != 0 }
+        guard let name = String(data: Data(nameBytes), encoding: .ascii), name == ".uname" else {
+          continue
+        }
+        let virtualSize = UInt64(readUInt32LE(header, at: entry + 8))
+        let rawSize = UInt64(readUInt32LE(header, at: entry + 16))
+        let rawOffset = UInt64(readUInt32LE(header, at: entry + 20))
+        guard rawOffset >= UInt64(tableEnd),
+          rawSize > 0,
+          virtualSize > 0,
+          rawOffset + rawSize <= totalSize
+        else {
+          throw PayloadZIPArchiveError.invalidArchive("UKI .uname section bounds are invalid")
+        }
+        let length = Int(min(UInt64(Self.maximumUKIUnameBytes), min(virtualSize, rawSize)))
+        return (offset: rawOffset, length: length)
+      }
+      throw PayloadZIPArchiveError.invalidArchive("UKI is missing .uname section")
+    }
+
+    private static func readUInt16LE(_ data: Data, at offset: Int) -> UInt16 {
+      let base = data.startIndex + offset
+      return UInt16(data[base]) | (UInt16(data[base + 1]) << 8)
+    }
+
+    private static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
+      let base = data.startIndex + offset
+      return UInt32(data[base])
+        | (UInt32(data[base + 1]) << 8)
+        | (UInt32(data[base + 2]) << 16)
+        | (UInt32(data[base + 3]) << 24)
     }
 
     /// Streams a ZIP member directly to `destinationURL` atomically with

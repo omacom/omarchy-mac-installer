@@ -2639,4 +2639,77 @@
       return result
     }
   }
+
+  /// Refuses signed edge images whose kernel is known to be too old for macOS
+  /// 27.2 firmware on the five M3 boards (`j613ap`, `j615ap`, `j504ap`,
+  /// `j514sap`, `j516sap`) before any disk mutation. Unreadable or unrecognized
+  /// future kernel naming forms pass so newer signed builds are never blocked.
+  public enum M3Firmware272PayloadRequirements {
+    public static func requiresCheck(deviceClass: String, osFirmware: String) -> Bool {
+      guard FirmwareCatalog.m3Default272DeviceClasses.contains(deviceClass.lowercased()),
+        let fwKey = try? FirmwareVersionKey(osFirmware),
+        let min272 = try? FirmwareVersionKey("27.2"),
+        (try? FirmwareVersionKey.compare(fwKey, min272)) != .orderedAscending
+      else {
+        return false
+      }
+      return true
+    }
+
+    public static func validate(
+      deviceClass: String,
+      osFirmware: String,
+      payloadZIP: PayloadZIPArchive
+    ) throws {
+      guard requiresCheck(deviceClass: deviceClass, osFirmware: osFirmware) else {
+        return
+      }
+      // Signed images whose UKI is missing or uses a newer layout/name pass.
+      guard let kernelRelease = try? payloadZIP.readUKIUname() else {
+        return
+      }
+      if isKnownTooOldKernelRelease(kernelRelease) {
+        throw FirmwareEligibilityError.imageTooOldForFirmware(
+          kernelRelease: kernelRelease,
+          osFirmware: osFirmware
+        )
+      }
+    }
+
+    /// Returns `true` only when `release` is known to be older than
+    /// `linux-aurora` 7.3.0 release 24: any kernel version below `7.3.0`, or
+    /// `7.3.0` with a release number below `24` (`-23-1-ARCH`, `-23-aurora`,
+    /// `-aurora23`, `-23-0.1-ARCH`, etc.). Unknown or newer forms return `false`.
+    public static func isKnownTooOldKernelRelease(_ release: String) -> Bool {
+      let trimmed = release.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { return false }
+
+      let parts = trimmed.split(separator: "-", omittingEmptySubsequences: false)
+      guard let versionPart = parts.first else { return false }
+      let numeric = versionPart.split(separator: ".", omittingEmptySubsequences: false)
+      guard numeric.count == 3,
+        let major = Int(numeric[0]),
+        let minor = Int(numeric[1]),
+        let patch = Int(numeric[2]),
+        major >= 0, minor >= 0, patch >= 0
+      else {
+        return false
+      }
+
+      if (major, minor, patch) != (7, 3, 0) {
+        return (major, minor, patch) < (7, 3, 0)
+      }
+
+      guard parts.count >= 2 else { return false }
+      let relToken = String(parts[1])
+      if let rev = Int(relToken), rev >= 0 {
+        return rev < 24
+      }
+      let lower = relToken.lowercased()
+      if lower.hasPrefix("aurora"), let rev = Int(lower.dropFirst("aurora".count)), rev >= 0 {
+        return rev < 24
+      }
+      return false
+    }
+  }
 #endif

@@ -1291,6 +1291,14 @@
             "selected Stage 2 \(stage2SourceMember) exceeds \(label) limit")
         }
 
+        // Refuse signed edge images whose kernel is known to be too old for
+        // macOS 27.2 on the five M3 boards before any disk mutation.
+        try M3Firmware272PayloadRequirements.validate(
+          deviceClass: hostFirmware.deviceClass,
+          osFirmware: selectedIPSW.version,
+          payloadZIP: payloadZIP
+        )
+
         // Dry-run Stage 1 boot object validation.
         switch strategy {
         case .confinedMachO(let selection):
