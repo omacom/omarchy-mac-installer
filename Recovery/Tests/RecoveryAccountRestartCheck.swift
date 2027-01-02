@@ -111,6 +111,8 @@ struct RecoveryFailure: Error { let message: String }
     } catch let error as RecoveryFailure {
       precondition(error.message == "Select “Omarchy” before restarting.")
     }
-    print("PASS restart ordering, deferred account resume, upgrade default guard and no restart before committed setup")
+    print(
+      "PASS restart ordering, deferred account resume, upgrade default guard and no restart before committed setup"
+    )
   }
 }

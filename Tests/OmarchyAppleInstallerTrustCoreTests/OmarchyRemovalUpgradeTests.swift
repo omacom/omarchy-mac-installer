@@ -566,7 +566,7 @@
       XCTAssertEqual(disk.state, state)
     }
 
-    // MARK: State 4 (macos-272.sh prepare complete, handoff.env present, Stub2 unpopulated)
+    // MARK: State 4 (prepare complete, handoff.env present, Stub2 unpopulated)
 
     func testState4SharedESPAndOwnESPProvenByHandoffEnv() throws {
       // 4a: shared-esp (M4: 6 GB old stub + 6 GB empty upgrade stub, handoff.env on ESP1).
@@ -1334,7 +1334,8 @@
       func deleteContainer(_ stub: RemovalPartition, disk: String) throws {
         removalOperations.append("container:\(stub.uuid)")
         if removalOperations.count == removalFailAt {
-          throw RemovalFailure(message: "injected failure at removal step \(removalOperations.count)")
+          throw RemovalFailure(
+            message: "injected failure at removal step \(removalOperations.count)")
         }
         state.partitions.removeAll { $0.uuid == stub.uuid }
         state.containers.removeAll { $0.storeUUID == stub.uuid }
@@ -1342,7 +1343,8 @@
       func erasePartition(_ partition: RemovalPartition, disk: String) throws {
         removalOperations.append("erase:\(partition.uuid)")
         if removalOperations.count == removalFailAt {
-          throw RemovalFailure(message: "injected failure at removal step \(removalOperations.count)")
+          throw RemovalFailure(
+            message: "injected failure at removal step \(removalOperations.count)")
         }
         state.partitions.removeAll { $0.uuid == partition.uuid }
       }
@@ -1352,7 +1354,8 @@
       ) throws {
         removalOperations.append("grow:\(macOS.uuid)")
         if removalOperations.count == removalFailAt {
-          throw RemovalFailure(message: "injected failure at removal step \(removalOperations.count)")
+          throw RemovalFailure(
+            message: "injected failure at removal step \(removalOperations.count)")
         }
         if let idx = state.partitions.firstIndex(where: { $0.uuid == macOS.uuid }) {
           let next = state.partitions.filter { $0.offset > macOS.offset }.map(\.offset).min()!
@@ -1407,7 +1410,8 @@
       let reviewA = try await serverA.removal(ticketID: nil, confirmation: "", authorization: nil)
       let ticketA = try XCTUnwrap(reviewA.ticket)
       let replyA = try await serverA.removal(
-        ticketID: ticketA.id, confirmation: ticketA.confirmation, authorization: try Self.adminAuth())
+        ticketID: ticketA.id, confirmation: ticketA.confirmation,
+        authorization: try Self.adminAuth())
       XCTAssertTrue(replyA.completed, replyA.message)
       // Journal MUST be retired out of workingDirectory after full removal!
       XCTAssertFalse(

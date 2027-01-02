@@ -822,7 +822,16 @@ cmd_prepare() {
   [ "$(sha256_file "$STAGE2_PATH")" = "$pre_stage2_sha" ] || fail "$STAGE2_REL changed unexpectedly"
   [ "$(sha256_file "$ESP1_LIMINE_PATH")" = "$pre_lim_sha" ] || fail "limine.conf changed unexpectedly"
 
-  echo "Done. Restart into macOS, open Omarchy Installer, and choose Upgrade."
+  local app_name="the installer app"
+  local identity_conf
+  identity_conf="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/Packaging/identity.conf"
+  if [ -f "$identity_conf" ]; then
+    app_name="$(
+      # shellcheck source=../Packaging/identity.conf
+      . "$identity_conf" && printf '%s' "${INSTALLER_APP_NAME:-the installer app}"
+    )"
+  fi
+  echo "Done. Restart into macOS, open $app_name, and choose Upgrade."
 }
 
 cmd_undo() {

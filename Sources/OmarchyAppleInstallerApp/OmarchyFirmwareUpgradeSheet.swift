@@ -219,32 +219,42 @@ enum UpgradeSheetCopy {
         isUndo: true, stepIndex: 0, totalSteps: 1, phase: "restoring")
     case .undo:
       if lower.contains("restoring") {
-        return FirmwareUpgradeProgressSnapshot(isUndo: true, stepIndex: 0, totalSteps: 3, phase: "restoring")
+        return FirmwareUpgradeProgressSnapshot(
+          isUndo: true, stepIndex: 0, totalSteps: 3, phase: "restoring")
       }
       if lower.contains("removing") {
-        return FirmwareUpgradeProgressSnapshot(isUndo: true, stepIndex: 0, totalSteps: 3, phase: "removing")
+        return FirmwareUpgradeProgressSnapshot(
+          isUndo: true, stepIndex: 0, totalSteps: 3, phase: "removing")
       }
       if lower.contains("returning") || lower.contains("growing") {
-        return FirmwareUpgradeProgressSnapshot(isUndo: true, stepIndex: 1, totalSteps: 3, phase: "growing")
+        return FirmwareUpgradeProgressSnapshot(
+          isUndo: true, stepIndex: 1, totalSteps: 3, phase: "growing")
       }
       if lower.contains("retiring") {
-        return FirmwareUpgradeProgressSnapshot(isUndo: true, stepIndex: 2, totalSteps: 3, phase: "cleaning")
+        return FirmwareUpgradeProgressSnapshot(
+          isUndo: true, stepIndex: 2, totalSteps: 3, phase: "cleaning")
       }
-      return FirmwareUpgradeProgressSnapshot(isUndo: true, stepIndex: 0, totalSteps: 3, phase: "removing")
+      return FirmwareUpgradeProgressSnapshot(
+        isUndo: true, stepIndex: 0, totalSteps: 3, phase: "removing")
     case .prepare, .postRecovery:
       if lower.contains("resizing") {
-        return FirmwareUpgradeProgressSnapshot(isUndo: false, stepIndex: 0, totalSteps: 4, phase: "resizing")
+        return FirmwareUpgradeProgressSnapshot(
+          isUndo: false, stepIndex: 0, totalSteps: 4, phase: "resizing")
       }
       if lower.contains("creating") {
-        return FirmwareUpgradeProgressSnapshot(isUndo: false, stepIndex: 1, totalSteps: 4, phase: "creating")
+        return FirmwareUpgradeProgressSnapshot(
+          isUndo: false, stepIndex: 1, totalSteps: 4, phase: "creating")
       }
       if lower.contains("installing") || lower.contains("downloading") {
-        return FirmwareUpgradeProgressSnapshot(isUndo: false, stepIndex: 2, totalSteps: 4, phase: "downloading")
+        return FirmwareUpgradeProgressSnapshot(
+          isUndo: false, stepIndex: 2, totalSteps: 4, phase: "downloading")
       }
       if lower.contains("arming") {
-        return FirmwareUpgradeProgressSnapshot(isUndo: false, stepIndex: 3, totalSteps: 4, phase: "finishing")
+        return FirmwareUpgradeProgressSnapshot(
+          isUndo: false, stepIndex: 3, totalSteps: 4, phase: "finishing")
       }
-      return FirmwareUpgradeProgressSnapshot(isUndo: false, stepIndex: 0, totalSteps: 4, phase: "resizing")
+      return FirmwareUpgradeProgressSnapshot(
+        isUndo: false, stepIndex: 0, totalSteps: 4, phase: "resizing")
     }
   }
 
@@ -289,7 +299,8 @@ enum UpgradeSheetCopy {
     if lower.contains("partly built") || lower.contains("unexpectedly empty") {
       return PlainErrorDisplay(
         headline: headline,
-        whatHappened: "An earlier upgrade stopped partway and left an incomplete Omarchy 27.2 area.",
+        whatHappened:
+          "An earlier upgrade stopped partway and left an incomplete Omarchy 27.2 area.",
         safety: "Your current Omarchy and all your files are untouched.",
         nextStep:
           "Click Undo Upgrade to remove only Omarchy 27.2 and return its space to macOS, then try again. Do not use Remove Omarchy unless you want to delete all of Omarchy and its files."
@@ -354,7 +365,8 @@ enum UpgradeSheetCopy {
         headline: headline,
         whatHappened: "This Mac needs macOS 27.2 or later before upgrading Omarchy firmware.",
         safety: "Nothing was changed on your disk.",
-        nextStep: "Update macOS in System Settings, then reopen Omarchy Installer."
+        nextStep:
+          "Update macOS in System Settings, then reopen \(InstallerProductIdentity.appName)."
       )
     }
 
@@ -393,7 +405,8 @@ enum UpgradeSheetCopy {
     if lower.contains("approved by recovery") {
       return PlainErrorDisplay(
         headline: headline,
-        whatHappened: "Omarchy 27.2 has already been approved in Recovery and can’t be undone here.",
+        whatHappened:
+          "Omarchy 27.2 has already been approved in Recovery and can’t be undone here.",
         safety: "Nothing was changed on your disk.",
         nextStep: "Close this window. Restart to use Omarchy on 27.2."
       )
@@ -430,7 +443,7 @@ enum UpgradeSheetCopy {
         headline: headline,
         whatHappened: "The installer helper needs to be reinstalled before continuing.",
         safety: "Nothing was changed on your disk.",
-        nextStep: "Close this window, reinstall Omarchy Installer, and try again."
+        nextStep: "Close this window, reinstall \(InstallerProductIdentity.appName), and try again."
       )
     }
 
@@ -924,8 +937,8 @@ struct OmarchyFirmwareUpgradeSheet: View {
     case .helperPassword(let reenabling, let error):
       Text(
         reenabling
-          ? "Omarchy Installer’s helper was turned off in Login Items. Enter your macOS administrator password to turn it back on."
-          : "Enter your macOS administrator password so Omarchy Installer can update its helper and check your disk."
+          ? "\(InstallerProductIdentity.appName)’s helper was turned off in Login Items. Enter your macOS administrator password to turn it back on."
+          : "Enter your macOS administrator password so \(InstallerProductIdentity.appName) can update its helper and check your disk."
       )
       .font(OmarchyTheme.detail)
       .foregroundStyle(OmarchyTheme.secondaryText)
@@ -1360,9 +1373,11 @@ struct OmarchyFirmwareUpgradeSheet: View {
         mode = .error(
           UpgradeSheetCopy.PlainErrorDisplay(
             headline: "Helper Not Available",
-            whatHappened: "Omarchy Installer’s privileged helper isn’t installed.",
+            whatHappened:
+              "\(InstallerProductIdentity.appName)’s privileged helper isn’t installed.",
             safety: "Nothing was changed on your disk.",
-            nextStep: "Reinstall Omarchy Installer from the latest package and try again."
+            nextStep:
+              "Reinstall \(InstallerProductIdentity.appName) from the latest package and try again."
           ),
           canRetry: true,
           action: .prepare)
@@ -1375,7 +1390,8 @@ struct OmarchyFirmwareUpgradeSheet: View {
         mode = .error(
           UpgradeSheetCopy.PlainErrorDisplay(
             headline: "Helper Turned Off",
-            whatHappened: "Omarchy Installer’s helper is turned off in Login Items.",
+            whatHappened:
+              "\(InstallerProductIdentity.appName)’s helper is turned off in Login Items.",
             safety: "Nothing was changed on your disk.",
             nextStep: "Turn it back on in System Settings → Login Items, then click Check Again."
           ),
@@ -1430,9 +1446,10 @@ struct OmarchyFirmwareUpgradeSheet: View {
         mode = .error(
           UpgradeSheetCopy.PlainErrorDisplay(
             headline: "Helper Version Mismatch",
-            whatHappened: "The installed helper doesn’t match this version of Omarchy Installer.",
+            whatHappened:
+              "The installed helper doesn’t match this version of \(InstallerProductIdentity.appName).",
             safety: "Nothing was changed on your disk.",
-            nextStep: "Reinstall Omarchy Installer and try again."
+            nextStep: "Reinstall \(InstallerProductIdentity.appName) and try again."
           ),
           canRetry: true,
           action: .prepare)
@@ -1645,106 +1662,106 @@ struct OmarchyFirmwareUpgradeSheet: View {
   }
 }
 
-  /// Main-window finish page shown once macOS 27.2 preparation is complete
-  /// (and whenever the app reopens while waiting for Recovery), reusing the
-  /// fresh install's layout, headline, numbered steps, and graceful shutdown.
-  struct FirmwareUpgradeFinishPage: View {
-    let shutdownMessage: String?
-    let onUndo: () -> Void
-    let onRestoreDefault: (() -> Void)?
-    let onShutDown: () -> Void
+/// Main-window finish page shown once macOS 27.2 preparation is complete
+/// (and whenever the app reopens while waiting for Recovery), reusing the
+/// fresh install's layout, headline, numbered steps, and graceful shutdown.
+struct FirmwareUpgradeFinishPage: View {
+  let shutdownMessage: String?
+  let onUndo: () -> Void
+  let onRestoreDefault: (() -> Void)?
+  let onShutDown: () -> Void
 
-    init(
-      shutdownMessage: String?,
-      onUndo: @escaping () -> Void,
-      onRestoreDefault: (() -> Void)? = nil,
-      onShutDown: @escaping () -> Void
-    ) {
-      self.shutdownMessage = shutdownMessage
-      self.onUndo = onUndo
-      self.onRestoreDefault = onRestoreDefault
-      self.onShutDown = onShutDown
-    }
+  init(
+    shutdownMessage: String?,
+    onUndo: @escaping () -> Void,
+    onRestoreDefault: (() -> Void)? = nil,
+    onShutDown: @escaping () -> Void
+  ) {
+    self.shutdownMessage = shutdownMessage
+    self.onUndo = onUndo
+    self.onRestoreDefault = onRestoreDefault
+    self.onShutDown = onShutDown
+  }
 
-    var body: some View {
-      InstallerPageLayout(contentAlignment: .center, footerAlignment: .trailing) {
-        VStack(spacing: Space.s + Space.xxs) {
-          OmarchyWordmark()
-            .frame(maxWidth: 396, maxHeight: 93)
+  var body: some View {
+    InstallerPageLayout(contentAlignment: .center, footerAlignment: .trailing) {
+      VStack(spacing: Space.s + Space.xxs) {
+        OmarchyWordmark()
+          .frame(maxWidth: 396, maxHeight: 93)
+      }
+    } content: {
+      VStack(alignment: .leading, spacing: Space.s) {
+        Text(PlainLanguage.recoveryHeadline)
+          .font(OmarchyTheme.heading)
+          .padding(.bottom, Space.xs)
+
+        ForEach(UpgradeSheetCopy.readySteps) { step in
+          RecoveryStepRow(step: step)
         }
-      } content: {
-        VStack(alignment: .leading, spacing: Space.s) {
-          Text(PlainLanguage.recoveryHeadline)
-            .font(OmarchyTheme.heading)
-            .padding(.bottom, Space.xs)
 
-          ForEach(UpgradeSheetCopy.readySteps) { step in
-            RecoveryStepRow(step: step)
-          }
-
-          VStack(alignment: .leading, spacing: Space.xxs) {
-            Text(UpgradeSheetCopy.readyChangedMindNote)
-              .font(OmarchyTheme.caption)
-              .foregroundStyle(OmarchyTheme.secondaryText)
-              .fixedSize(horizontal: false, vertical: true)
-            if let onRestoreDefault {
-              Button("Restore previous startup disk without deleting Omarchy 27.2") {
-                onRestoreDefault()
-              }
-              .buttonStyle(.link)
-              .font(OmarchyTheme.caption)
+        VStack(alignment: .leading, spacing: Space.xxs) {
+          Text(UpgradeSheetCopy.readyChangedMindNote)
+            .font(OmarchyTheme.caption)
+            .foregroundStyle(OmarchyTheme.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+          if let onRestoreDefault {
+            Button("Restore previous startup disk without deleting Omarchy 27.2") {
+              onRestoreDefault()
             }
-          }
-          .padding(.top, Space.xxs)
-
-          if let shutdownMessage {
-            CautionCallout(text: shutdownMessage)
+            .buttonStyle(.link)
+            .font(OmarchyTheme.caption)
           }
         }
-      } actions: {
-        HStack(spacing: Space.s + Space.xxs) {
-          Button {
-            onUndo()
-          } label: {
-            Text("Undo Upgrade")
-              .frame(minWidth: 72)
-          }
-          .omarchySecondaryButton()
+        .padding(.top, Space.xxs)
 
-          Button {
-            onShutDown()
-          } label: {
-            Text(PlainLanguage.recoveryShutDown)
-              .frame(minWidth: 72)
-          }
-          .omarchyPrimaryButton()
+        if let shutdownMessage {
+          CautionCallout(text: shutdownMessage)
         }
       }
-      .foregroundStyle(OmarchyTheme.text)
-      .background(OmarchyTheme.window)
-    }
-  }
+    } actions: {
+      HStack(spacing: Space.s + Space.xxs) {
+        Button {
+          onUndo()
+        } label: {
+          Text("Undo Upgrade")
+            .frame(minWidth: 72)
+        }
+        .omarchySecondaryButton()
 
-  /// Sends the same graceful shutdown Apple Event as the Apple menu and fresh install.
-  @MainActor
-  enum FirmwareUpgradeSystemShutdown {
-    static func requestGracefulShutdown() -> Bool {
-      let target = NSAppleEventDescriptor(bundleIdentifier: "com.apple.loginwindow")
-      let event = NSAppleEventDescriptor(
-        eventClass: AEEventClass(kCoreEventClass),
-        eventID: AEEventID(kAEShutDown),
-        targetDescriptor: target,
-        returnID: AEReturnID(kAutoGenerateReturnID),
-        transactionID: AETransactionID(kAnyTransactionID)
-      )
-      do {
-        _ = try event.sendEvent(options: [.noReply], timeout: 3)
-        return true
-      } catch {
-        return false
+        Button {
+          onShutDown()
+        } label: {
+          Text(PlainLanguage.recoveryShutDown)
+            .frame(minWidth: 72)
+        }
+        .omarchyPrimaryButton()
       }
     }
+    .foregroundStyle(OmarchyTheme.text)
+    .background(OmarchyTheme.window)
   }
+}
+
+/// Sends the same graceful shutdown Apple Event as the Apple menu and fresh install.
+@MainActor
+enum FirmwareUpgradeSystemShutdown {
+  static func requestGracefulShutdown() -> Bool {
+    let target = NSAppleEventDescriptor(bundleIdentifier: "com.apple.loginwindow")
+    let event = NSAppleEventDescriptor(
+      eventClass: AEEventClass(kCoreEventClass),
+      eventID: AEEventID(kAEShutDown),
+      targetDescriptor: target,
+      returnID: AEReturnID(kAutoGenerateReturnID),
+      transactionID: AETransactionID(kAnyTransactionID)
+    )
+    do {
+      _ = try event.sendEvent(options: [.noReply], timeout: 3)
+      return true
+    } catch {
+      return false
+    }
+  }
+}
 
 #if DEBUG
   /// Renders each state of `OmarchyFirmwareUpgradeSheet` (and the main-window
@@ -1768,7 +1785,8 @@ struct OmarchyFirmwareUpgradeSheet: View {
     static func render(state: UpgradeSheetPreviewState, to pngURL: URL) throws -> CGSize {
       let isMainWindow = state == .ready
       let window = NSWindow(
-        contentRect: CGRect(x: 0, y: 0, width: isMainWindow ? 760 : 460, height: isMainWindow ? 500 : 300),
+        contentRect: CGRect(
+          x: 0, y: 0, width: isMainWindow ? 760 : 460, height: isMainWindow ? 500 : 300),
         styleMask: [.borderless],
         backing: .buffered,
         defer: false)

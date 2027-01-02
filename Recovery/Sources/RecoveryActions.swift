@@ -591,7 +591,8 @@ enum RecoveryActions {
             // already-staged Stage 2 on the target ESP read-only instead.
             try check(
               try Data(contentsOf: target) == stage2,
-              "The staged startup software on the target ESP is missing or does not match. Nothing on the ESP was changed.")
+              "The staged startup software on the target ESP is missing or does not match. Nothing on the ESP was changed."
+            )
           } else {
             try atomic(stage2, to: target)
           }

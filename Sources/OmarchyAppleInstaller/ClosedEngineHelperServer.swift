@@ -672,7 +672,8 @@
           isUndo: action == .undo || action == .restoreDefault,
           stepIndex: 0,
           totalSteps: action == .undo ? 3 : (action == .restoreDefault ? 1 : 4),
-          phase: action == .restoreDefault ? "restoring" : (action == .undo ? "removing" : "resizing")
+          phase: action == .restoreDefault
+            ? "restoring" : (action == .undo ? "removing" : "resizing")
         ).encodedJSONString())
       return await Task.detached { () -> OmarchyFirmwareUpgradeReply in
         defer { progressBox.set("") }
@@ -1775,7 +1776,8 @@
       }
     }
     do {
-      let name = String(record.deletingPathExtension().lastPathComponent.dropFirst("removal-".count))
+      let name = String(
+        record.deletingPathExtension().lastPathComponent.dropFirst("removal-".count))
       try retireExecutionJournals(
         in: workingDirectory, removal: name, only: only, synchronize: synchronize)
       if unconditionalClearRecoveryMarkers {

@@ -418,7 +418,8 @@
           if failShrinkTrapsContainer {
             macOSCurrentBytes = toBytes
             throw OmarchyFirmwareUpgradeFailure(
-              message: "diskutil failed: Error -69606: A problem occurred while resizing APFS Container structures"
+              message:
+                "diskutil failed: Error -69606: A problem occurred while resizing APFS Container structures"
             )
           }
           if failShrinkLeavesGap {
@@ -426,7 +427,8 @@
             throw OmarchyFirmwareUpgradeFailure(message: "interrupted after shrink")
           }
           throw OmarchyFirmwareUpgradeFailure(
-            message: "diskutil failed: Error -69606: A problem occurred while resizing APFS Container structures"
+            message:
+              "diskutil failed: Error -69606: A problem occurred while resizing APFS Container structures"
           )
         }
         applyMacOSResize(toBytes: toBytes, shrinkPartition: true)
@@ -518,7 +520,9 @@
           recoveryArmed = true
           currentDefaultBootGroupUUID = stub2VGID
           throw OmarchyFirmwareUpgradeFailure(
-            message: "Simulated interruption after selecting “\(journal.upgradeStubName)” as startup disk.")
+            message:
+              "Simulated interruption after selecting “\(journal.upgradeStubName)” as startup disk."
+          )
         }
         if failArm {
           throw OmarchyFirmwareUpgradeFailure(
@@ -677,7 +681,8 @@
 
     // MARK: 3. Full Preflight Before Any Disk Write
 
-    func testRefusesWrongLimineBLAKE2bHashMissingVendorfwBadStage1AndFailedPreflightBeforeAnyWrite() {
+    func testRefusesWrongLimineBLAKE2bHashMissingVendorfwBadStage1AndFailedPreflightBeforeAnyWrite()
+    {
       // Wrong 128-hex Limine hash (must NOT pass just because "#" exists!)
       let badHash = FakeUpgradeDisk(chip: "t6034", boardTarget: "J514m")
       badHash.esp1ReadinessFiles = Self.makeReadinessFiles(
@@ -727,7 +732,8 @@
 
     // MARK: 4. Unified Single-ESP `Installer → Recovery → Done!` Flow (T6034, M3, M4)
 
-    func testT6034SingleESPFullFlowCarvesOnceUsesSidecarStage2AndRestoresPriorDefault() async throws {
+    func testT6034SingleESPFullFlowCarvesOnceUsesSidecarStage2AndRestoresPriorDefault() async throws
+    {
       let disk = FakeUpgradeDisk(chip: "t6034", boardTarget: "J514m")
       let originalPartitions = disk.state.partitions
       let plan = try OmarchyFirmwareUpgradePlan(disks: disk)
@@ -739,7 +745,8 @@
       XCTAssertEqual(ticket.macOSBytesAfter, 488_000_000_000 - 6_000_000_000)
       XCTAssertEqual(ticket.plannedChanges.count, 3)
       XCTAssertTrue(ticket.handoffInstructions.contains { $0.contains("Omarchy 27.2") })
-      XCTAssertFalse(ticket.handoffInstructions.contains { $0.contains("choose Options → Continue") })
+      XCTAssertFalse(
+        ticket.handoffInstructions.contains { $0.contains("choose Options → Continue") })
 
       let reply = try await OmarchyFirmwareUpgradeExecutor(disks: disk).execute(plan)
       XCTAssertTrue(reply.completed)
@@ -748,7 +755,8 @@
       // Fresh-install order: 27.2 stays the default from the end of Prepare.
       XCTAssertEqual(disk.currentDefaultBootGroupUUID, disk.stub2VGID)
       XCTAssertEqual(disk.journal?.needsDefaultRestore, true)
-      XCTAssertTrue(disk.operations.contains("populateStubAndRecovery:omarchy/upgrade-272/boot.bin"))
+      XCTAssertTrue(
+        disk.operations.contains("populateStubAndRecovery:omarchy/upgrade-272/boot.bin"))
       XCTAssertEqual(disk.operations.filter { $0.hasPrefix("shrink:") }.count, 1)
       XCTAssertTrue(disk.operations.contains("armUpgradeForRecovery:\(disk.oldInstall.group)"))
       for orig in originalPartitions where orig.uuid != F.mac {
@@ -836,7 +844,8 @@
       // D) Finished macOS prep (.recoveryArmed) -> second run succeeds cleanly without shrinking or rebuilding
       unarmedDisk.operations = []
       let armedPlan2 = try OmarchyFirmwareUpgradePlan(disks: unarmedDisk)
-      let armedReply2 = try await OmarchyFirmwareUpgradeExecutor(disks: unarmedDisk).execute(armedPlan2)
+      let armedReply2 = try await OmarchyFirmwareUpgradeExecutor(disks: unarmedDisk).execute(
+        armedPlan2)
       XCTAssertTrue(armedReply2.completed)
       XCTAssertFalse(armedReply2.diskChanged)
       XCTAssertTrue(armedReply2.message.contains("ready for Recovery"))
@@ -847,7 +856,8 @@
         systemUUID: unarmedDisk.stub2SystemUUID,
         prebootUUID: unarmedDisk.stub2PrebootUUID)
       let enrolledPlan = try OmarchyFirmwareUpgradePlan(disks: unarmedDisk)
-      let enrolledReply = try await OmarchyFirmwareUpgradeExecutor(disks: unarmedDisk).execute(enrolledPlan)
+      let enrolledReply = try await OmarchyFirmwareUpgradeExecutor(disks: unarmedDisk).execute(
+        enrolledPlan)
       XCTAssertTrue(enrolledReply.completed)
       XCTAssertFalse(enrolledReply.diskChanged)
       XCTAssertTrue(enrolledReply.message.contains("already enrolled"))
@@ -861,7 +871,9 @@
         _ = try await OmarchyFirmwareUpgradeExecutor(disks: disk).execute(plan)
         XCTFail("Expected fail-closed refusal when prior default boot group is unknown")
       } catch let failure as OmarchyFirmwareUpgradeFailure {
-        XCTAssertTrue(failure.message.contains("fallback default") || failure.message.contains("current startup disk"))
+        XCTAssertTrue(
+          failure.message.contains("fallback default")
+            || failure.message.contains("current startup disk"))
       }
       XCTAssertEqual(disk.journal?.phase, .stubPopulated)
       XCTAssertFalse(disk.recoveryArmed)
@@ -944,7 +956,8 @@
 
       // Sanitized real macOS 27.3.1 (M4 Pro J616s) command outputs (synthetic UUIDs only).
       let realSwVers = Data("27.3.1\n".utf8)
-      let realIoregChosen = Data("+-o chosen  <class IOService>\n      \"chip-id\" = <40600000>\n".utf8)
+      let realIoregChosen = Data(
+        "+-o chosen  <class IOService>\n      \"chip-id\" = <40600000>\n".utf8)
       let realBlessPlist = Data(
         """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -1102,7 +1115,9 @@
         if exec == "/usr/sbin/diskutil" {
           if args == ["info", "-plist", "/"] { return realRootInfo }
           if args == ["info", "-plist", "disk0s2"] { return realDisk0s2Info }
-          if args == ["apfs", "resizeContainer", "disk0s2", "limits", "-plist"] { return realLimitsPlist }
+          if args == ["apfs", "resizeContainer", "disk0s2", "limits", "-plist"] {
+            return realLimitsPlist
+          }
           if args == ["info", "-plist", "/dev/disk3s2"] { return realOldOmarchySysInfo }
           if args == ["info", "-plist", "disk0s8"] { return realStub2SliceInfo }
           if args == ["apfs", "list", "-plist", "disk5"] { return realStub2APFSList }
@@ -1151,15 +1166,21 @@
             """.utf8)
         }
         if args == ["info", "-plist", "disk0s1"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_ISC</string><key>DeviceIdentifier</key><string>disk0s1</string><key>DiskUUID</key><string>\(F.isc)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>24576</integer><key>Size</key><integer>524288000</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_ISC</string><key>DeviceIdentifier</key><string>disk0s1</string><key>DiskUUID</key><string>\(F.isc)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>24576</integer><key>Size</key><integer>524288000</integer></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s2"] { return realDisk0s2Info }
         if args == ["info", "-plist", "disk0s8"] { return realStub2SliceInfo }
         if args == ["info", "-plist", "disk0s3"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_Recovery</string><key>DeviceIdentifier</key><string>disk0s3</string><key>DiskUUID</key><string>\(F.recovery)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>994631290880</integer><key>Size</key><integer>5368709120</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_Recovery</string><key>DeviceIdentifier</key><string>disk0s3</string><key>DiskUUID</key><string>\(F.recovery)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>994631290880</integer><key>Size</key><integer>5368709120</integer></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk4s3"] {
-          return Data("<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>\(synthMacVGID)</string></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>\(synthMacVGID)</string></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk5s1"] || args == ["info", "-plist", "disk5s2"] {
           return realStub2SysInfo
@@ -1186,9 +1207,11 @@
 
       // 3. inspectUpgradeStub() parses real APFSVolumeUUID & /Aurora/Recovery/State/installation.json.
       let fm = FileManager.default
-      let installData = mountDir.appendingPathComponent("Aurora/Recovery/InstallData", isDirectory: true)
+      let installData = mountDir.appendingPathComponent(
+        "Aurora/Recovery/InstallData", isDirectory: true)
       let stateDir = mountDir.appendingPathComponent("Aurora/Recovery/State", isDirectory: true)
-      let coreServices = mountDir.appendingPathComponent("System/Library/CoreServices", isDirectory: true)
+      let coreServices = mountDir.appendingPathComponent(
+        "System/Library/CoreServices", isDirectory: true)
       try fm.createDirectory(at: installData, withIntermediateDirectories: true)
       try fm.createDirectory(at: stateDir, withIntermediateDirectories: true)
       try fm.createDirectory(at: coreServices, withIntermediateDirectories: true)
@@ -1258,7 +1281,8 @@
       }
 
       // Missing -R= signing requirement must fail closed (never bare codesign).
-      let fakeTemplate = workDir.appendingPathComponent("Omarchy Installer.app", isDirectory: true)
+      let fakeTemplate = workDir.appendingPathComponent(
+        InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
       try FileManager.default.createDirectory(
         at: fakeTemplate.appendingPathComponent("Contents/MacOS", isDirectory: true),
         withIntermediateDirectories: true)
@@ -1280,7 +1304,9 @@
       }
     }
 
-    func testNeedsDefaultRestoreIsSavedBeforeFirstBlessAndRestoredByChangedMyMindAction() async throws {
+    func testNeedsDefaultRestoreIsSavedBeforeFirstBlessAndRestoredByChangedMyMindAction()
+      async throws
+    {
       let disk = FakeUpgradeDisk(chip: "t6034", boardTarget: "J514m")
       let plan1 = try OmarchyFirmwareUpgradePlan(disks: disk)
       let reply1 = try await OmarchyFirmwareUpgradeExecutor(disks: disk).execute(plan1)
@@ -1291,7 +1317,8 @@
       XCTAssertEqual(disk.journal?.needsDefaultRestore, true)
       XCTAssertEqual(disk.journal?.phase, .recoveryArmed)
       XCTAssertEqual(disk.currentDefaultBootGroupUUID, disk.stub2VGID)
-      let reopenTicket = try OmarchyFirmwareUpgradePlan(disks: disk, action: .prepare).ticket(id: UUID())
+      let reopenTicket = try OmarchyFirmwareUpgradePlan(disks: disk, action: .prepare).ticket(
+        id: UUID())
       XCTAssertTrue(reopenTicket.waitingForRecovery)
       XCTAssertTrue(reopenTicket.canUndo)
 
@@ -1305,7 +1332,8 @@
       XCTAssertTrue(disk.operations.contains("restorePreviousDefaultBoot:\(disk.oldInstall.group)"))
       XCTAssertTrue(disk.state.partitions.contains { $0.uuid == disk.stub2PartUUID })
       // After restoring old default, reopen no longer claims waitingForRecovery until re-selected!
-      let afterRestoreTicket = try OmarchyFirmwareUpgradePlan(disks: disk, action: .prepare).ticket(id: UUID())
+      let afterRestoreTicket = try OmarchyFirmwareUpgradePlan(disks: disk, action: .prepare).ticket(
+        id: UUID())
       XCTAssertFalse(afterRestoreTicket.waitingForRecovery)
       XCTAssertTrue(afterRestoreTicket.canUndo)
     }
@@ -1340,18 +1368,26 @@
       op.commands = { exec, args, _ in
         if exec == "/usr/sbin/bless", args == ["--getBoot", "--plist"] {
           let dev = box.defaultGroup == oldGroup ? "/dev/disk4s1" : "/dev/disk5s2"
-          return Data("<plist version=\"1.0\"><dict><key>Boot Volume</key><string>\(dev)</string></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Boot Volume</key><string>\(dev)</string></dict></plist>"
+              .utf8)
         }
         if exec == "/usr/sbin/diskutil" {
           if args == ["info", "-plist", "/dev/disk4s1"] {
-            return Data("<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>\(oldGroup)</string></dict></plist>".utf8)
+            return Data(
+              "<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>\(oldGroup)</string></dict></plist>"
+                .utf8)
           }
           if args == ["info", "-plist", "/dev/disk5s2"] {
-            return Data("<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>B3333333-3333-4333-8333-333333333333</string></dict></plist>".utf8)
+            return Data(
+              "<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>B3333333-3333-4333-8333-333333333333</string></dict></plist>"
+                .utf8)
           }
           if args == ["info", "-plist", "disk4s1"] {
             let mp = box.mountedReadOnly && !box.unmounted ? fakeOldMount.path : ""
-            return Data("<plist version=\"1.0\"><dict><key>MountPoint</key><string>\(mp)</string></dict></plist>".utf8)
+            return Data(
+              "<plist version=\"1.0\"><dict><key>MountPoint</key><string>\(mp)</string></dict></plist>"
+                .utf8)
           }
           if args == ["mount", "readOnly", "disk4s1"] {
             box.mountedReadOnly = true
@@ -1413,28 +1449,44 @@
             """.utf8)
         }
         if args == ["info", "-plist", "/"] {
-          return Data("<plist version=\"1.0\"><dict><key>Internal</key><true/><key>APFSPhysicalStores</key><array><dict><key>APFSPhysicalStore</key><string>disk0s2</string></dict></array><key>APFSContainerReference</key><string>disk3</string><key>APFSVolumeGroupID</key><string>\(macGroup)</string></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Internal</key><true/><key>APFSPhysicalStores</key><array><dict><key>APFSPhysicalStore</key><string>disk0s2</string></dict></array><key>APFSContainerReference</key><string>disk3</string><key>APFSVolumeGroupID</key><string>\(macGroup)</string></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>GUID_partition_scheme</string><key>DeviceIdentifier</key><string>disk0</string><key>DeviceTreePath</key><string>IODeviceTree:/arm-io/ans</string><key>Internal</key><true/><key>Size</key><integer>1000000000000</integer><key>VirtualOrPhysical</key><string>Physical</string><key>WholeDisk</key><true/></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>GUID_partition_scheme</string><key>DeviceIdentifier</key><string>disk0</string><key>DeviceTreePath</key><string>IODeviceTree:/arm-io/ans</string><key>Internal</key><true/><key>Size</key><integer>1000000000000</integer><key>VirtualOrPhysical</key><string>Physical</string><key>WholeDisk</key><true/></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s1"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_ISC</string><key>DeviceIdentifier</key><string>disk0s1</string><key>DiskUUID</key><string>\(F.isc)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>24576</integer><key>Size</key><integer>524288000</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_ISC</string><key>DeviceIdentifier</key><string>disk0s1</string><key>DiskUUID</key><string>\(F.isc)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>24576</integer><key>Size</key><integer>524288000</integer></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s2"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s2</string><key>DiskUUID</key><string>\(F.mac)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>524312576</integer><key>Size</key><integer>488000000000</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s2</string><key>DiskUUID</key><string>\(F.mac)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>524312576</integer><key>Size</key><integer>488000000000</integer></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s4"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s4</string><key>DiskUUID</key><string>A1111111-1111-4111-8111-111111111111</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>488524312576</integer><key>Size</key><integer>2499805184</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s4</string><key>DiskUUID</key><string>A1111111-1111-4111-8111-111111111111</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>488524312576</integer><key>Size</key><integer>2499805184</integer></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s3"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_Recovery</string><key>DeviceIdentifier</key><string>disk0s3</string><key>DiskUUID</key><string>\(F.recovery)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>994631290880</integer><key>Size</key><integer>5368709120</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_Recovery</string><key>DeviceIdentifier</key><string>disk0s3</string><key>DiskUUID</key><string>\(F.recovery)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>994631290880</integer><key>Size</key><integer>5368709120</integer></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk3s1"] {
-          return Data("<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>\(macGroup)</string></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>\(macGroup)</string></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk4s1"] {
-          return Data("<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>\(oldGroup)</string></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>\(oldGroup)</string></dict></plist>"
+              .utf8)
         }
         throw OmarchyFirmwareUpgradeFailure(message: "unexpected removalDisks \(args)")
       }
@@ -1537,17 +1589,18 @@
         """
       try Data(driverCode.utf8).write(to: driverURL)
 
-      let sources = [
-        "Account/RecoveryDigest.swift",
-        "RecoveryBaseline.swift",
-        "EnrollmentGate.swift",
-        "RecoveryOwner.swift",
-        "Account/AuraStage1.swift",
-        "BootSelection.swift",
-        "AuthorizationPrompt.swift",
-        "InstallConfiguration.swift",
-        "UpgradeConfiguration.swift",
-      ].map { recoveryDir.appendingPathComponent($0).path } + [driverURL.path]
+      let sources =
+        [
+          "Account/RecoveryDigest.swift",
+          "RecoveryBaseline.swift",
+          "EnrollmentGate.swift",
+          "RecoveryOwner.swift",
+          "Account/AuraStage1.swift",
+          "BootSelection.swift",
+          "AuthorizationPrompt.swift",
+          "InstallConfiguration.swift",
+          "UpgradeConfiguration.swift",
+        ].map { recoveryDir.appendingPathComponent($0).path } + [driverURL.path]
 
       let binURL = tmpDir.appendingPathComponent("check-real-recovery")
       let compileOut = try BoundedProcessRunner.run(
@@ -1564,7 +1617,7 @@
       XCTAssertTrue(text.contains("REAL_RECOVERY_DECODE_OK"), "Unexpected output: \(text)")
     }
 
-    // MARK: 6. Undo Upgrade (Every Stop Point, Refusals, Real Operator + Real Plists, 2A/2B Notes)
+    // MARK: 6. Undo Upgrade (Every Stop Point, Refusals, Real Operator + Real Plists)
 
     func testUndoUpgradeWorksFromEveryStopPointAndResumesIfInterrupted() async throws {
       let initialMacBytes: UInt64 = 488_000_000_000
@@ -1591,7 +1644,8 @@
       XCTAssertEqual(undoGapTicket.action, .undo)
       XCTAssertTrue(undoGapTicket.summary.contains("Omarchy"))
       XCTAssertTrue(undoGapTicket.untouchedGuarantees.joined().contains("deletes all of Omarchy"))
-      let undoGapReply = try await OmarchyFirmwareUpgradeExecutor(disks: gapDisk).execute(undoGapPlan)
+      let undoGapReply = try await OmarchyFirmwareUpgradeExecutor(disks: gapDisk).execute(
+        undoGapPlan)
       XCTAssertTrue(undoGapReply.completed)
       XCTAssertFalse(gapDisk.operations.contains { $0.hasPrefix("deleteUpgradeStubContainer:") })
       XCTAssertTrue(gapDisk.operations.contains("growMacOSAfterUndo:\(F.mac)"))
@@ -1611,12 +1665,14 @@
       let undoBareReply = try await OmarchyFirmwareUpgradeExecutor(disks: bareDisk).execute(
         try OmarchyFirmwareUpgradePlan(disks: bareDisk, action: .undo))
       XCTAssertTrue(undoBareReply.completed)
-      XCTAssertTrue(bareDisk.operations.contains("deleteUpgradeStubContainer:\(bareDisk.stub2PartUUID)"))
+      XCTAssertTrue(
+        bareDisk.operations.contains("deleteUpgradeStubContainer:\(bareDisk.stub2PartUUID)"))
       XCTAssertTrue(bareDisk.operations.contains("growMacOSAfterUndo:\(F.mac)"))
       XCTAssertEqual(bareDisk.macOSCurrentBytes, initialMacBytes)
       XCTAssertNil(bareDisk.journal)
       // Old Omarchy + ESP1 + Linux untouched!
-      XCTAssertTrue(bareDisk.state.partitions.contains { $0.uuid == bareDisk.oldInstall.stubPartUUID })
+      XCTAssertTrue(
+        bareDisk.state.partitions.contains { $0.uuid == bareDisk.oldInstall.stubPartUUID })
       XCTAssertTrue(bareDisk.state.partitions.contains { $0.uuid == bareDisk.oldInstall.espUUID })
 
       // C) Stop point: partly built .partial stub -> Undo removes only 27.2 even when prepare fails!
@@ -1629,11 +1685,13 @@
       partialDisk.stubStateOverride = .partial(detail: "2 of 4 volumes created")
       partialDisk.operations = []
       let undoPartialPlan = try OmarchyFirmwareUpgradePlan(disks: partialDisk, action: .undo)
-      let undoPartialReply = try await OmarchyFirmwareUpgradeExecutor(disks: partialDisk).execute(undoPartialPlan)
+      let undoPartialReply = try await OmarchyFirmwareUpgradeExecutor(disks: partialDisk).execute(
+        undoPartialPlan)
       XCTAssertTrue(undoPartialReply.completed)
       XCTAssertEqual(partialDisk.macOSCurrentBytes, initialMacBytes)
       XCTAssertFalse(partialDisk.state.partitions.contains { $0.uuid == partialDisk.stub2PartUUID })
-      XCTAssertTrue(partialDisk.state.partitions.contains { $0.uuid == partialDisk.oldInstall.stubPartUUID })
+      XCTAssertTrue(
+        partialDisk.state.partitions.contains { $0.uuid == partialDisk.oldInstall.stubPartUUID })
       XCTAssertNil(partialDisk.journal)
 
       // D) Stop point: 27.2 is the default startup disk (`needsDefaultRestore == true`)
@@ -1644,21 +1702,31 @@
         try OmarchyFirmwareUpgradePlan(disks: stuckDefaultDisk))
       XCTAssertEqual(stuckDefaultDisk.journal?.needsDefaultRestore, true)
       XCTAssertEqual(stuckDefaultDisk.currentDefaultBootGroupUUID, stuckDefaultDisk.stub2VGID)
-      let waitingTicket = try OmarchyFirmwareUpgradePlan(disks: stuckDefaultDisk, action: .prepare).ticket(id: UUID())
+      let waitingTicket = try OmarchyFirmwareUpgradePlan(disks: stuckDefaultDisk, action: .prepare)
+        .ticket(id: UUID())
       XCTAssertTrue(waitingTicket.waitingForRecovery)
       XCTAssertTrue(waitingTicket.canUndo)
 
       stuckDefaultDisk.operations = []
       let undoStuckPlan = try OmarchyFirmwareUpgradePlan(disks: stuckDefaultDisk, action: .undo)
       XCTAssertTrue(undoStuckPlan.undoNeedsDefaultRestore)
-      let undoStuckReply = try await OmarchyFirmwareUpgradeExecutor(disks: stuckDefaultDisk).execute(undoStuckPlan)
+      let undoStuckReply = try await OmarchyFirmwareUpgradeExecutor(disks: stuckDefaultDisk)
+        .execute(undoStuckPlan)
       XCTAssertTrue(undoStuckReply.completed)
-      XCTAssertEqual(stuckDefaultDisk.currentDefaultBootGroupUUID, stuckDefaultDisk.oldInstall.group)
-      let restoreIdx = stuckDefaultDisk.operations.firstIndex { $0.hasPrefix("restorePreviousDefaultBoot:") }
-      let deleteIdx = stuckDefaultDisk.operations.firstIndex { $0.hasPrefix("deleteUpgradeStubContainer:") }
+      XCTAssertEqual(
+        stuckDefaultDisk.currentDefaultBootGroupUUID, stuckDefaultDisk.oldInstall.group)
+      let restoreIdx = stuckDefaultDisk.operations.firstIndex {
+        $0.hasPrefix("restorePreviousDefaultBoot:")
+      }
+      let deleteIdx = stuckDefaultDisk.operations.firstIndex {
+        $0.hasPrefix("deleteUpgradeStubContainer:")
+      }
       let growIdx = stuckDefaultDisk.operations.firstIndex { $0.hasPrefix("growMacOSAfterUndo:") }
       let retireIdx = stuckDefaultDisk.operations.firstIndex { $0.hasPrefix("retireJournal:") }
-      XCTAssertNotNil(restoreIdx); XCTAssertNotNil(deleteIdx); XCTAssertNotNil(growIdx); XCTAssertNotNil(retireIdx)
+      XCTAssertNotNil(restoreIdx)
+      XCTAssertNotNil(deleteIdx)
+      XCTAssertNotNil(growIdx)
+      XCTAssertNotNil(retireIdx)
       XCTAssertLessThan(restoreIdx!, deleteIdx!)
       XCTAssertLessThan(deleteIdx!, growIdx!)
       XCTAssertLessThan(growIdx!, retireIdx!)
@@ -1733,7 +1801,8 @@
       // 5. 27.2 is the ONLY Omarchy area left (old "Omarchy" deleted) -> refuse!
       disk.state = RemovalSnapshot(
         disk: disk.state.disk, devicePath: disk.state.devicePath, diskSize: disk.state.diskSize,
-        macOSStoreUUID: disk.state.macOSStoreUUID, macOSContainerUUID: disk.state.macOSContainerUUID,
+        macOSStoreUUID: disk.state.macOSStoreUUID,
+        macOSContainerUUID: disk.state.macOSContainerUUID,
         partitions: disk.state.partitions.filter { $0.uuid != disk.oldInstall.stubPartUUID },
         containers: disk.state.containers.filter { $0.storeUUID != disk.oldInstall.stubPartUUID },
         macOSContainerCeiling: disk.state.macOSContainerCeiling,
@@ -1744,7 +1813,7 @@
       }
     }
 
-    func testRealMacFirmwareUpgradeOperatorUndoWithRealMacOS2731PlistsAnd2BChecks() throws {
+    func testRealMacFirmwareUpgradeOperatorUndoWithRealMacOS2731Plists() throws {
       let workDir = FileManager.default.temporaryDirectory.appendingPathComponent(
         "real-undo-op-\(UUID().uuidString)", isDirectory: true)
       let mountDir = workDir.appendingPathComponent("stub2-mount", isDirectory: true)
@@ -1765,7 +1834,8 @@
       try Data("{}".utf8).write(
         to: mountDir.appendingPathComponent("Aurora/Recovery/InstallData/install-config.json"))
       try Data("plist".utf8).write(
-        to: mountDir.appendingPathComponent("System/Library/CoreServices/SystemVersion-disabled.plist"))
+        to: mountDir.appendingPathComponent(
+          "System/Library/CoreServices/SystemVersion-disabled.plist"))
       try Data("iapm".utf8).write(to: mountDir.appendingPathComponent(".IAPhysicalMedia"))
       defer { try? FileManager.default.removeItem(at: workDir) }
 
@@ -1800,19 +1870,20 @@
           """
         if !box.stubDeleted {
           parts += """
-            <dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string><key>Size</key><integer>6000000000</integer></dict>
-          """
+              <dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string><key>Size</key><integer>6000000000</integer></dict>
+            """
         }
         if box.oldPresent {
           parts += """
-            <dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s4</string><key>DiskUUID</key><string>\(synthOldPart)</string><key>Size</key><integer>2499805184</integer></dict>
-          """
+              <dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s4</string><key>DiskUUID</key><string>\(synthOldPart)</string><key>Size</key><integer>2499805184</integer></dict>
+            """
         }
         parts += """
             <dict><key>Content</key><string>Apple_APFS_Recovery</string><key>DeviceIdentifier</key><string>disk0s3</string><key>DiskUUID</key><string>\(F.recovery)</string><key>Size</key><integer>5368709120</integer></dict>
           """
         return Data(
-          "<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><array><dict><key>Content</key><string>GUID_partition_scheme</string><key>DeviceIdentifier</key><string>disk0</string><key>Size</key><integer>1000000000000</integer><key>Partitions</key><array>\(parts)</array></dict></array></dict></plist>".utf8
+          "<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><array><dict><key>Content</key><string>GUID_partition_scheme</string><key>DeviceIdentifier</key><string>disk0</string><key>Size</key><integer>1000000000000</integer><key>Partitions</key><array>\(parts)</array></dict></array></dict></plist>"
+            .utf8
         )
       }
 
@@ -1822,20 +1893,22 @@
           """
         if !box.stubDeleted {
           conts += """
-            <dict><key>APFSContainerUUID</key><string>\(synthStub2Cont)</string><key>ContainerReference</key><string>disk5</string><key>PhysicalStores</key><array><dict><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string></dict></array><key>Volumes</key><array>
-              <dict><key>APFSVolumeUUID</key><string>\(synthStub2Data)</string><key>DeviceIdentifier</key><string>disk5s1</string><key>Name</key><string>Omarchy 27.2 - Data</string><key>Roles</key><array><string>Data</string></array></dict>
-              <dict><key>APFSVolumeUUID</key><string>\(synthStub2Sys)</string><key>DeviceIdentifier</key><string>disk5s2</string><key>Name</key><string>Omarchy 27.2</string><key>Roles</key><array><string>System</string></array></dict>
-              <dict><key>APFSVolumeUUID</key><string>\(synthStub2Pre)</string><key>DeviceIdentifier</key><string>disk5s3</string><key>Name</key><string>Preboot</string><key>Roles</key><array><string>Preboot</string></array></dict>
-              <dict><key>APFSVolumeUUID</key><string>\(synthStub2Rec)</string><key>DeviceIdentifier</key><string>disk5s4</string><key>Name</key><string>Recovery</string><key>Roles</key><array><string>Recovery</string></array></dict>
-            </array></dict>
-          """
+              <dict><key>APFSContainerUUID</key><string>\(synthStub2Cont)</string><key>ContainerReference</key><string>disk5</string><key>PhysicalStores</key><array><dict><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string></dict></array><key>Volumes</key><array>
+                <dict><key>APFSVolumeUUID</key><string>\(synthStub2Data)</string><key>DeviceIdentifier</key><string>disk5s1</string><key>Name</key><string>Omarchy 27.2 - Data</string><key>Roles</key><array><string>Data</string></array></dict>
+                <dict><key>APFSVolumeUUID</key><string>\(synthStub2Sys)</string><key>DeviceIdentifier</key><string>disk5s2</string><key>Name</key><string>Omarchy 27.2</string><key>Roles</key><array><string>System</string></array></dict>
+                <dict><key>APFSVolumeUUID</key><string>\(synthStub2Pre)</string><key>DeviceIdentifier</key><string>disk5s3</string><key>Name</key><string>Preboot</string><key>Roles</key><array><string>Preboot</string></array></dict>
+                <dict><key>APFSVolumeUUID</key><string>\(synthStub2Rec)</string><key>DeviceIdentifier</key><string>disk5s4</string><key>Name</key><string>Recovery</string><key>Roles</key><array><string>Recovery</string></array></dict>
+              </array></dict>
+            """
         }
         if box.oldPresent {
           conts += """
-            <dict><key>APFSContainerUUID</key><string>\(synthOldCont)</string><key>ContainerReference</key><string>disk3</string><key>PhysicalStores</key><array><dict><key>DeviceIdentifier</key><string>disk0s4</string><key>DiskUUID</key><string>\(synthOldPart)</string></dict></array><key>Volumes</key><array><dict><key>APFSVolumeUUID</key><string>\(synthOldSys)</string><key>DeviceIdentifier</key><string>disk3s2</string><key>Name</key><string>Omarchy</string><key>Roles</key><array><string>System</string></array></dict></array></dict>
-          """
+              <dict><key>APFSContainerUUID</key><string>\(synthOldCont)</string><key>ContainerReference</key><string>disk3</string><key>PhysicalStores</key><array><dict><key>DeviceIdentifier</key><string>disk0s4</string><key>DiskUUID</key><string>\(synthOldPart)</string></dict></array><key>Volumes</key><array><dict><key>APFSVolumeUUID</key><string>\(synthOldSys)</string><key>DeviceIdentifier</key><string>disk3s2</string><key>Name</key><string>Omarchy</string><key>Roles</key><array><string>System</string></array></dict></array></dict>
+            """
         }
-        return Data("<plist version=\"1.0\"><dict><key>Containers</key><array>\(conts)</array></dict></plist>".utf8)
+        return Data(
+          "<plist version=\"1.0\"><dict><key>Containers</key><array>\(conts)</array></dict></plist>"
+            .utf8)
       }
 
       var op = MacFirmwareUpgradeOperator(workingDirectory: workDir)
@@ -1854,35 +1927,53 @@
             """.utf8)
         }
         if args == ["info", "-plist", "/"] {
-          return Data("<plist version=\"1.0\"><dict><key>Internal</key><true/><key>APFSPhysicalStores</key><array><dict><key>APFSPhysicalStore</key><string>disk0s2</string></dict></array><key>APFSContainerReference</key><string>disk4</string><key>APFSVolumeGroupID</key><string>\(synthMacVGID)</string></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Internal</key><true/><key>APFSPhysicalStores</key><array><dict><key>APFSPhysicalStore</key><string>disk0s2</string></dict></array><key>APFSContainerReference</key><string>disk4</string><key>APFSVolumeGroupID</key><string>\(synthMacVGID)</string></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>GUID_partition_scheme</string><key>DeviceIdentifier</key><string>disk0</string><key>DeviceTreePath</key><string>IODeviceTree:/arm-io/ans</string><key>Internal</key><true/><key>Size</key><integer>1000000000000</integer><key>VirtualOrPhysical</key><string>Physical</string><key>WholeDisk</key><true/></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>GUID_partition_scheme</string><key>DeviceIdentifier</key><string>disk0</string><key>DeviceTreePath</key><string>IODeviceTree:/arm-io/ans</string><key>Internal</key><true/><key>Size</key><integer>1000000000000</integer><key>VirtualOrPhysical</key><string>Physical</string><key>WholeDisk</key><true/></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s1"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_ISC</string><key>DeviceIdentifier</key><string>disk0s1</string><key>DiskUUID</key><string>\(F.isc)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>24576</integer><key>Size</key><integer>524288000</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_ISC</string><key>DeviceIdentifier</key><string>disk0s1</string><key>DiskUUID</key><string>\(F.isc)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>24576</integer><key>Size</key><integer>524288000</integer></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s2"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s2</string><key>DiskUUID</key><string>\(F.mac)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>524312576</integer><key>Size</key><integer>350945842176</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s2</string><key>DiskUUID</key><string>\(F.mac)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>524312576</integer><key>Size</key><integer>350945842176</integer></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s8"] {
-          return Data("<plist version=\"1.0\"><dict><key>APFSContainerReference</key><string>disk5</string><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>351470154752</integer><key>Size</key><integer>6000000000</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>APFSContainerReference</key><string>disk5</string><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>351470154752</integer><key>Size</key><integer>6000000000</integer></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s4"] {
-          return Data("<plist version=\"1.0\"><dict><key>APFSContainerReference</key><string>disk3</string><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s4</string><key>DiskUUID</key><string>\(synthOldPart)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>357470154752</integer><key>Size</key><integer>2499805184</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>APFSContainerReference</key><string>disk3</string><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s4</string><key>DiskUUID</key><string>\(synthOldPart)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>357470154752</integer><key>Size</key><integer>2499805184</integer></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s3"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_Recovery</string><key>DeviceIdentifier</key><string>disk0s3</string><key>DiskUUID</key><string>\(F.recovery)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>994631290880</integer><key>Size</key><integer>5368709120</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_Recovery</string><key>DeviceIdentifier</key><string>disk0s3</string><key>DiskUUID</key><string>\(F.recovery)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>994631290880</integer><key>Size</key><integer>5368709120</integer></dict></plist>"
+              .utf8)
         }
         throw OmarchyFirmwareUpgradeFailure(message: "unexpected removalDisks \(args)")
       }
       op.commands = { exec, args, _ in
         if exec == "/usr/sbin/diskutil" {
           if args == ["info", "-plist", "disk0s8"] {
-            return Data("<plist version=\"1.0\"><dict><key>APFSContainerReference</key><string>disk5</string><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string><key>ParentWholeDisk</key><string>disk0</string></dict></plist>".utf8)
+            return Data(
+              "<plist version=\"1.0\"><dict><key>APFSContainerReference</key><string>disk5</string><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string><key>ParentWholeDisk</key><string>disk0</string></dict></plist>"
+                .utf8)
           }
           if args == ["info", "-plist", "disk0s2"] {
-            return Data("<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s2</string><key>DiskUUID</key><string>\(F.mac)</string><key>ParentWholeDisk</key><string>disk0</string></dict></plist>".utf8)
+            return Data(
+              "<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s2</string><key>DiskUUID</key><string>\(F.mac)</string><key>ParentWholeDisk</key><string>disk0</string></dict></plist>"
+                .utf8)
           }
           if args == ["apfs", "list", "-plist"] { return makeAllAPFS() }
           if args == ["apfs", "list", "-plist", "disk5"] {
@@ -1903,10 +1994,14 @@
           }
           if args == ["info", "-plist", "disk5s2"] {
             let mp = box.stubMounted ? mountDir.path : ""
-            return Data("<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>\(synthStub2VGID)</string><key>MountPoint</key><string>\(mp)</string></dict></plist>".utf8)
+            return Data(
+              "<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>\(synthStub2VGID)</string><key>MountPoint</key><string>\(mp)</string></dict></plist>"
+                .utf8)
           }
           if args.first == "info", args.last?.hasPrefix("disk5s") == true {
-            return Data("<plist version=\"1.0\"><dict><key>MountPoint</key><string></string></dict></plist>".utf8)
+            return Data(
+              "<plist version=\"1.0\"><dict><key>MountPoint</key><string></string></dict></plist>"
+                .utf8)
           }
           if args == ["mount", "readOnly", "disk5s2"] {
             box.stubMounted = true
@@ -1923,9 +2018,12 @@
             return Data()
           }
           if args == ["apfs", "resizeContainer", "disk0s2", "limits", "-plist"] {
-            let maxSize = box.macGrown ? 356_945_842_176 : (box.stubDeleted ? 356_945_842_176 : 350_945_842_176)
+            let maxSize =
+              box.macGrown ? 356_945_842_176 : (box.stubDeleted ? 356_945_842_176 : 350_945_842_176)
             let curSize = box.macGrown ? 356_945_842_176 : 350_945_842_176
-            return Data("<plist version=\"1.0\"><dict><key>CurrentSize</key><integer>\(curSize)</integer><key>MaximumSize</key><integer>\(maxSize)</integer></dict></plist>".utf8)
+            return Data(
+              "<plist version=\"1.0\"><dict><key>CurrentSize</key><integer>\(curSize)</integer><key>MaximumSize</key><integer>\(maxSize)</integer></dict></plist>"
+                .utf8)
           }
           if args == ["apfs", "resizeContainer", "disk0s2", "0"] {
             box.diskutilMutations.append(args)
@@ -1967,7 +2065,7 @@
       }
       box.oldPresent = true
 
-      // 3. Real unmountAllVolumesInContainer (2A Note 4) unmounts mounted stub volume cleanly!
+      // 3. Real unmountAllVolumesInContainer unmounts mounted stub volume cleanly.
       box.stubMounted = true
       op.unmountAllVolumesInContainer(synthStub2Cont)
       XCTAssertTrue(box.unmountedDevs.contains("disk5s2"))
@@ -2014,22 +2112,25 @@
       XCTAssertEqual(retiredEntries.count, 1)
       XCTAssertTrue(retiredEntries[0].hasPrefix("undo-"))
 
-      // 5. 2B Nit 1: rewriteIAPhysicalMedia throws on corrupt/missing plist and updates valid plist strictly!
+      // 5. rewriteIAPhysicalMedia throws on corrupt/missing plist and updates valid plist strictly.
       let badMarker = workDir.appendingPathComponent("bad-iapm.plist")
       try Data("not a plist".utf8).write(to: badMarker)
       XCTAssertThrowsError(
         try MacFirmwareUpgradeOperator.rewriteIAPhysicalMedia(
-          at: badMarker, appName: "Omarchy Installer.app", stubName: "Omarchy 27.2"))
+          at: badMarker, appName: InstallerProductIdentity.recoveryAppBundleName,
+          stubName: "Omarchy 27.2"))
       let goodMarker = workDir.appendingPathComponent("good-iapm.plist")
       let initData = try PropertyListSerialization.data(
         fromPropertyList: ["AppName": "Old.app", "KeepKey": true], format: .xml, options: 0)
       try initData.write(to: goodMarker)
       try MacFirmwareUpgradeOperator.rewriteIAPhysicalMedia(
-        at: goodMarker, appName: "Omarchy Installer.app", stubName: "Omarchy 27.2")
+        at: goodMarker, appName: InstallerProductIdentity.recoveryAppBundleName,
+        stubName: "Omarchy 27.2")
       let readBack =
         try PropertyListSerialization.propertyList(
           from: Data(contentsOf: goodMarker), format: nil) as? [String: Any]
-      XCTAssertEqual(readBack?["AppName"] as? String, "Omarchy Installer.app")
+      XCTAssertEqual(
+        readBack?["AppName"] as? String, InstallerProductIdentity.recoveryAppBundleName)
       XCTAssertEqual(readBack?["KeepKey"] as? Bool, true)
     }
 
@@ -2040,7 +2141,8 @@
       _ = try await OmarchyFirmwareUpgradeExecutor(disks: disk).execute(
         try OmarchyFirmwareUpgradePlan(disks: disk))
       // While waiting for Recovery, .prepare reports waitingForRecovery == true and canUndo == true
-      let waitingTicket = try OmarchyFirmwareUpgradePlan(disks: disk, action: .prepare).ticket(id: UUID())
+      let waitingTicket = try OmarchyFirmwareUpgradePlan(disks: disk, action: .prepare).ticket(
+        id: UUID())
       XCTAssertTrue(waitingTicket.waitingForRecovery)
       XCTAssertTrue(waitingTicket.canUndo)
 
@@ -2079,7 +2181,8 @@
       let disk = FakeUpgradeDisk(chip: "t6034", boardTarget: "J514m")
       _ = try await OmarchyFirmwareUpgradeExecutor(disks: disk).execute(
         try OmarchyFirmwareUpgradePlan(disks: disk))
-      let prepTicket = try OmarchyFirmwareUpgradePlan(disks: disk, action: .prepare).ticket(id: UUID())
+      let prepTicket = try OmarchyFirmwareUpgradePlan(disks: disk, action: .prepare).ticket(
+        id: UUID())
       XCTAssertTrue(prepTicket.canUndo)
 
       // 1) bless throws during .undo plan -> refuses before delete!
@@ -2174,44 +2277,68 @@
       op.removalDisks.safetyProbe = StubRemovalHostSafetyProbe()
       op.removalDisks.commands = { args in
         if args == ["list", "-plist", "internal", "physical"] {
-          return Data("<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><array><dict><key>Content</key><string>GUID_partition_scheme</string><key>DeviceIdentifier</key><string>disk0</string><key>Size</key><integer>1000000000000</integer><key>Partitions</key><array><dict><key>Content</key><string>Apple_APFS_ISC</string><key>DeviceIdentifier</key><string>disk0s1</string><key>DiskUUID</key><string>\(F.isc)</string><key>Size</key><integer>524288000</integer></dict><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s2</string><key>DiskUUID</key><string>\(F.mac)</string><key>Size</key><integer>350945842176</integer></dict><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string><key>Size</key><integer>6000000000</integer></dict><dict><key>Content</key><string>Apple_APFS_Recovery</string><key>DeviceIdentifier</key><string>disk0s3</string><key>DiskUUID</key><string>\(F.recovery)</string><key>Size</key><integer>5368709120</integer></dict></array></dict></array></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><array><dict><key>Content</key><string>GUID_partition_scheme</string><key>DeviceIdentifier</key><string>disk0</string><key>Size</key><integer>1000000000000</integer><key>Partitions</key><array><dict><key>Content</key><string>Apple_APFS_ISC</string><key>DeviceIdentifier</key><string>disk0s1</string><key>DiskUUID</key><string>\(F.isc)</string><key>Size</key><integer>524288000</integer></dict><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s2</string><key>DiskUUID</key><string>\(F.mac)</string><key>Size</key><integer>350945842176</integer></dict><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string><key>Size</key><integer>6000000000</integer></dict><dict><key>Content</key><string>Apple_APFS_Recovery</string><key>DeviceIdentifier</key><string>disk0s3</string><key>DiskUUID</key><string>\(F.recovery)</string><key>Size</key><integer>5368709120</integer></dict></array></dict></array></dict></plist>"
+              .utf8)
         }
         if args == ["apfs", "list", "-plist"] {
-          return Data("<plist version=\"1.0\"><dict><key>Containers</key><array><dict><key>APFSContainerUUID</key><string>\(F.macContainer)</string><key>CapacityCeiling</key><integer>350945842176</integer><key>CapacityFree</key><integer>62584528896</integer><key>ContainerReference</key><string>disk4</string><key>PhysicalStores</key><array><dict><key>DeviceIdentifier</key><string>disk0s2</string><key>DiskUUID</key><string>\(F.mac)</string></dict></array><key>Volumes</key><array><dict><key>APFSVolumeUUID</key><string>\(F.macSys)</string><key>DeviceIdentifier</key><string>disk4s3</string><key>Name</key><string>Macintosh HD</string><key>Roles</key><array><string>System</string></array></dict></array></dict><dict><key>APFSContainerUUID</key><string>\(synthStub2Cont)</string><key>ContainerReference</key><string>disk5</string><key>PhysicalStores</key><array><dict><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string></dict></array><key>Volumes</key><array><dict><key>APFSVolumeUUID</key><string>\(synthStub2Data)</string><key>DeviceIdentifier</key><string>disk5s1</string><key>Name</key><string>Omarchy 27.2 - Data</string><key>Roles</key><array><string>Data</string></array></dict><dict><key>APFSVolumeUUID</key><string>\(synthStub2Sys)</string><key>DeviceIdentifier</key><string>disk5s2</string><key>Name</key><string>Omarchy 27.2</string><key>Roles</key><array><string>System</string></array></dict><dict><key>APFSVolumeUUID</key><string>\(synthStub2Pre)</string><key>DeviceIdentifier</key><string>disk5s3</string><key>Name</key><string>Preboot</string><key>Roles</key><array><string>Preboot</string></array></dict><dict><key>APFSVolumeUUID</key><string>\(synthStub2Rec)</string><key>DeviceIdentifier</key><string>disk5s4</string><key>Name</key><string>Recovery</string><key>Roles</key><array><string>Recovery</string></array></dict></array></dict></array></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Containers</key><array><dict><key>APFSContainerUUID</key><string>\(F.macContainer)</string><key>CapacityCeiling</key><integer>350945842176</integer><key>CapacityFree</key><integer>62584528896</integer><key>ContainerReference</key><string>disk4</string><key>PhysicalStores</key><array><dict><key>DeviceIdentifier</key><string>disk0s2</string><key>DiskUUID</key><string>\(F.mac)</string></dict></array><key>Volumes</key><array><dict><key>APFSVolumeUUID</key><string>\(F.macSys)</string><key>DeviceIdentifier</key><string>disk4s3</string><key>Name</key><string>Macintosh HD</string><key>Roles</key><array><string>System</string></array></dict></array></dict><dict><key>APFSContainerUUID</key><string>\(synthStub2Cont)</string><key>ContainerReference</key><string>disk5</string><key>PhysicalStores</key><array><dict><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string></dict></array><key>Volumes</key><array><dict><key>APFSVolumeUUID</key><string>\(synthStub2Data)</string><key>DeviceIdentifier</key><string>disk5s1</string><key>Name</key><string>Omarchy 27.2 - Data</string><key>Roles</key><array><string>Data</string></array></dict><dict><key>APFSVolumeUUID</key><string>\(synthStub2Sys)</string><key>DeviceIdentifier</key><string>disk5s2</string><key>Name</key><string>Omarchy 27.2</string><key>Roles</key><array><string>System</string></array></dict><dict><key>APFSVolumeUUID</key><string>\(synthStub2Pre)</string><key>DeviceIdentifier</key><string>disk5s3</string><key>Name</key><string>Preboot</string><key>Roles</key><array><string>Preboot</string></array></dict><dict><key>APFSVolumeUUID</key><string>\(synthStub2Rec)</string><key>DeviceIdentifier</key><string>disk5s4</string><key>Name</key><string>Recovery</string><key>Roles</key><array><string>Recovery</string></array></dict></array></dict></array></dict></plist>"
+              .utf8)
         }
         if args == ["apfs", "listVolumeGroups", "-plist"] {
-          return Data("<plist version=\"1.0\"><dict><key>Containers</key><array><dict><key>VolumeGroups</key><array><dict><key>APFSVolumeGroupUUID</key><string>\(F.macVGID)</string><key>Volumes</key><array><dict><key>DiskUUID</key><string>\(F.macSys)</string></dict></array></dict></array></dict></array></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Containers</key><array><dict><key>VolumeGroups</key><array><dict><key>APFSVolumeGroupUUID</key><string>\(F.macVGID)</string><key>Volumes</key><array><dict><key>DiskUUID</key><string>\(F.macSys)</string></dict></array></dict></array></dict></array></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "/"] {
-          return Data("<plist version=\"1.0\"><dict><key>Internal</key><true/><key>APFSPhysicalStores</key><array><dict><key>APFSPhysicalStore</key><string>disk0s2</string></dict></array><key>APFSContainerReference</key><string>disk4</string><key>APFSVolumeGroupID</key><string>\(F.macVGID)</string></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Internal</key><true/><key>APFSPhysicalStores</key><array><dict><key>APFSPhysicalStore</key><string>disk0s2</string></dict></array><key>APFSContainerReference</key><string>disk4</string><key>APFSVolumeGroupID</key><string>\(F.macVGID)</string></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>GUID_partition_scheme</string><key>DeviceIdentifier</key><string>disk0</string><key>DeviceTreePath</key><string>IODeviceTree:/arm-io/ans</string><key>Internal</key><true/><key>Size</key><integer>1000000000000</integer><key>VirtualOrPhysical</key><string>Physical</string><key>WholeDisk</key><true/></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>GUID_partition_scheme</string><key>DeviceIdentifier</key><string>disk0</string><key>DeviceTreePath</key><string>IODeviceTree:/arm-io/ans</string><key>Internal</key><true/><key>Size</key><integer>1000000000000</integer><key>VirtualOrPhysical</key><string>Physical</string><key>WholeDisk</key><true/></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s1"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_ISC</string><key>DeviceIdentifier</key><string>disk0s1</string><key>DiskUUID</key><string>\(F.isc)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>24576</integer><key>Size</key><integer>524288000</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_ISC</string><key>DeviceIdentifier</key><string>disk0s1</string><key>DiskUUID</key><string>\(F.isc)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>24576</integer><key>Size</key><integer>524288000</integer></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s2"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s2</string><key>DiskUUID</key><string>\(F.mac)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>524312576</integer><key>Size</key><integer>350945842176</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s2</string><key>DiskUUID</key><string>\(F.mac)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>524312576</integer><key>Size</key><integer>350945842176</integer></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s8"] {
-          return Data("<plist version=\"1.0\"><dict><key>APFSContainerReference</key><string>disk5</string><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>351470154752</integer><key>Size</key><integer>6000000000</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>APFSContainerReference</key><string>disk5</string><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>351470154752</integer><key>Size</key><integer>6000000000</integer></dict></plist>"
+              .utf8)
         }
         if args == ["info", "-plist", "disk0s3"] {
-          return Data("<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_Recovery</string><key>DeviceIdentifier</key><string>disk0s3</string><key>DiskUUID</key><string>\(F.recovery)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>994631290880</integer><key>Size</key><integer>5368709120</integer></dict></plist>".utf8)
+          return Data(
+            "<plist version=\"1.0\"><dict><key>Content</key><string>Apple_APFS_Recovery</string><key>DeviceIdentifier</key><string>disk0s3</string><key>DiskUUID</key><string>\(F.recovery)</string><key>ParentWholeDisk</key><string>disk0</string><key>PartitionMapPartitionOffset</key><integer>994631290880</integer><key>Size</key><integer>5368709120</integer></dict></plist>"
+              .utf8)
         }
         throw OmarchyFirmwareUpgradeFailure(message: "unexpected removalDisks \(args)")
       }
       op.commands = { exec, args, _ in
         if exec == "/usr/sbin/diskutil" {
           if args == ["info", "-plist", "disk0s8"] {
-            return Data("<plist version=\"1.0\"><dict><key>APFSContainerReference</key><string>disk5</string><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string><key>ParentWholeDisk</key><string>disk0</string></dict></plist>".utf8)
+            return Data(
+              "<plist version=\"1.0\"><dict><key>APFSContainerReference</key><string>disk5</string><key>Content</key><string>Apple_APFS</string><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string><key>ParentWholeDisk</key><string>disk0</string></dict></plist>"
+                .utf8)
           }
           if args == ["apfs", "list", "-plist", "disk5"] {
-            return Data("<plist version=\"1.0\"><dict><key>Containers</key><array><dict><key>APFSContainerUUID</key><string>\(synthStub2Cont)</string><key>ContainerReference</key><string>disk5</string><key>PhysicalStores</key><array><dict><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string></dict></array><key>Volumes</key><array><dict><key>APFSVolumeUUID</key><string>\(synthStub2Data)</string><key>DeviceIdentifier</key><string>disk5s1</string><key>Name</key><string>Omarchy 27.2 - Data</string><key>Roles</key><array><string>Data</string></array></dict><dict><key>APFSVolumeUUID</key><string>\(synthStub2Sys)</string><key>DeviceIdentifier</key><string>disk5s2</string><key>Name</key><string>Omarchy 27.2</string><key>Roles</key><array><string>System</string></array></dict><dict><key>APFSVolumeUUID</key><string>\(synthStub2Pre)</string><key>DeviceIdentifier</key><string>disk5s3</string><key>Name</key><string>Preboot</string><key>Roles</key><array><string>Preboot</string></array></dict><dict><key>APFSVolumeUUID</key><string>\(synthStub2Rec)</string><key>DeviceIdentifier</key><string>disk5s4</string><key>Name</key><string>Recovery</string><key>Roles</key><array><string>Recovery</string></array></dict></array></dict></array></dict></plist>".utf8)
+            return Data(
+              "<plist version=\"1.0\"><dict><key>Containers</key><array><dict><key>APFSContainerUUID</key><string>\(synthStub2Cont)</string><key>ContainerReference</key><string>disk5</string><key>PhysicalStores</key><array><dict><key>DeviceIdentifier</key><string>disk0s8</string><key>DiskUUID</key><string>\(synthStub2Part)</string></dict></array><key>Volumes</key><array><dict><key>APFSVolumeUUID</key><string>\(synthStub2Data)</string><key>DeviceIdentifier</key><string>disk5s1</string><key>Name</key><string>Omarchy 27.2 - Data</string><key>Roles</key><array><string>Data</string></array></dict><dict><key>APFSVolumeUUID</key><string>\(synthStub2Sys)</string><key>DeviceIdentifier</key><string>disk5s2</string><key>Name</key><string>Omarchy 27.2</string><key>Roles</key><array><string>System</string></array></dict><dict><key>APFSVolumeUUID</key><string>\(synthStub2Pre)</string><key>DeviceIdentifier</key><string>disk5s3</string><key>Name</key><string>Preboot</string><key>Roles</key><array><string>Preboot</string></array></dict><dict><key>APFSVolumeUUID</key><string>\(synthStub2Rec)</string><key>DeviceIdentifier</key><string>disk5s4</string><key>Name</key><string>Recovery</string><key>Roles</key><array><string>Recovery</string></array></dict></array></dict></array></dict></plist>"
+                .utf8)
           }
           if args == ["info", "-plist", "disk5s2"] {
-            return Data("<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>\(synthStub2VGID)</string><key>MountPoint</key><string>\(mountDir.path)</string></dict></plist>".utf8)
+            return Data(
+              "<plist version=\"1.0\"><dict><key>APFSVolumeGroupID</key><string>\(synthStub2VGID)</string><key>MountPoint</key><string>\(mountDir.path)</string></dict></plist>"
+                .utf8)
           }
         }
         throw OmarchyFirmwareUpgradeFailure(message: "unexpected cmd \(exec) \(args)")
@@ -2257,7 +2384,8 @@
         oldESPUUID: fakeDisk.oldInstall.espUUID, linuxPartUUIDs: [],
         phase: .recoveryArmed, stubPartUUID: fakeDisk.stub2PartUUID,
         stubContainerUUID: fakeDisk.stub2ContainerUUID, stubVGID: fakeDisk.stub2VGID)
-      let prepTicket = try OmarchyFirmwareUpgradePlan(disks: fakeDisk, action: .prepare).ticket(id: UUID())
+      let prepTicket = try OmarchyFirmwareUpgradePlan(disks: fakeDisk, action: .prepare).ticket(
+        id: UUID())
       XCTAssertFalse(prepTicket.waitingForRecovery)
       XCTAssertFalse(prepTicket.canUndo)
       XCTAssertThrowsError(try OmarchyFirmwareUpgradePlan(disks: fakeDisk, action: .undo)) { err in

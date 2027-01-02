@@ -82,8 +82,9 @@ import Foundation
     sharedInstall["bootMode"] = "macho"
     sharedInstall["stage2Path"] = "m1n1/boot-ctxr.bin"
     let sharedConfig = try InstallConfiguration.decode(encode(sharedInstall))
-    guard case .upgrade(let decodedShared) = try RecoveryOperationMode.resolve(
-      config: sharedConfig, upgradeData: encode(validUpgrade))
+    guard
+      case .upgrade(let decodedShared) = try RecoveryOperationMode.resolve(
+        config: sharedConfig, upgradeData: encode(validUpgrade))
     else { preconditionFailure("expected shared-ESP .upgrade mode") }
     precondition(decodedShared.sharedESP && decodedShared.targetESPUUID == espOld)
 
@@ -114,23 +115,23 @@ import Foundation
       ("schema", 2),
       ("schema", true),
       ("operation", "fresh"),
-      ("mode", "upgrade"), // old key name replaced by "operation"
+      ("mode", "upgrade"),  // old key name replaced by "operation"
       ("targetFirmware", "27.2-beta"),
       ("targetVolumeName", "Wrong Name"),
       ("targetSystemUUID", sysOld),
       ("targetGroupUUID", grpOld),
       ("targetPrebootUUID", "00000000-0000-0000-0000-000000000000"),
       ("targetContainerUUID", "44444444-4444-4444-8444-44444444444a"),
-      ("targetESPUUID", espNew), // mismatches upgConfig.espUUID and oldESPUUID
-      ("oldVolumeName", "Omarchy 27.2"), // collides with target
-      ("oldSystemUUID", sysNew), // collides with target
-      ("oldGroupUUID", grpNew), // collides with target
-      ("oldContainerUUID", cntNew), // collides with target
-      ("oldESPUUID", espNew), // sharedESP=true requires equal ESPs
-      ("sharedESP", false), // single-ESP schema 1 forbids sharedESP=false
+      ("targetESPUUID", espNew),  // mismatches upgConfig.espUUID and oldESPUUID
+      ("oldVolumeName", "Omarchy 27.2"),  // collides with target
+      ("oldSystemUUID", sysNew),  // collides with target
+      ("oldGroupUUID", grpNew),  // collides with target
+      ("oldContainerUUID", cntNew),  // collides with target
+      ("oldESPUUID", espNew),  // sharedESP=true requires equal ESPs
+      ("sharedESP", false),  // single-ESP schema 1 forbids sharedESP=false
       ("sharedESP", 1),
-      ("preserveDefaultGroupUUID", grpOld), // removed in schema 1
-      ("oldGroupUUID", srcGrp), // collides with macOS source group
+      ("preserveDefaultGroupUUID", grpOld),  // removed in schema 1
+      ("oldGroupUUID", srcGrp),  // collides with macOS source group
       ("extraKey", "disallowed"),
     ]
     for (key, bad) in mutations {
@@ -163,7 +164,9 @@ import Foundation
         systemUUID: sysNew, hasSetupLauncher: true, upgradeMode: true)
       precondition(msg.contains("Omarchy 27.2"), "upgrade message missing target name: \(msg)")
       if issue == .wrongPair || issue == .powerButtonRequired {
-        precondition(msg.contains("will select"), "wrong-Recovery repair message should explain selection: \(msg)")
+        precondition(
+          msg.contains("will select"),
+          "wrong-Recovery repair message should explain selection: \(msg)")
         precondition(issue.repairButtonTitle == "Set Startup Disk and Shut Down")
       }
       let title = issue.title(volumeName: "Omarchy 27.2", upgradeMode: true)
@@ -206,7 +209,9 @@ import Foundation
     precondition(plainSteps == ["bless", "shutdown"] && targetIsDefaultBoot && hiddenVolume)
     let rightIssue = EnrollmentGate.issue(
       isRecovery: true, isRoot: true, policy: pairedPolicy, targetIsDefault: targetIsDefaultBoot)
-    precondition(rightIssue == nil, "Expected paired 1TR after repair to pass gate, got \(String(describing: rightIssue))")
+    precondition(
+      rightIssue == nil,
+      "Expected paired 1TR after repair to pass gate, got \(String(describing: rightIssue))")
 
     // (ii) plain bless fails on hidden volume -> remounts, shows, retries bless, hides again, reads back, shuts down.
     struct HiddenBlessFailure: Error {}
@@ -368,8 +373,9 @@ import Foundation
     oneEspInstall["bootMode"] = "macho-standard"
     oneEspInstall["stage2Path"] = "omarchy/upgrade-272/boot.bin"
     let oneEspConfig = try InstallConfiguration.decode(encode(oneEspInstall))
-    guard case .upgrade(let decodedOneEsp) = try RecoveryOperationMode.resolve(
-      config: oneEspConfig, upgradeData: encode(validUpgrade))
+    guard
+      case .upgrade(let decodedOneEsp) = try RecoveryOperationMode.resolve(
+        config: oneEspConfig, upgradeData: encode(validUpgrade))
     else { preconditionFailure("expected one-ESP sidecar .upgrade mode") }
     precondition(decodedOneEsp.sharedESP && decodedOneEsp.targetESPUUID == espOld)
 
@@ -381,7 +387,8 @@ import Foundation
     precondition(
       UpgradeRuntime.launchSurface(isUpgrade: true, hasInstallationReceipt: false) == .install)
     precondition(
-      UpgradeRuntime.launchSurface(isUpgrade: false, hasInstallationReceipt: true) == .repairStartup)
+      UpgradeRuntime.launchSurface(isUpgrade: false, hasInstallationReceipt: true) == .repairStartup
+    )
     precondition(!UpgradeRuntime.allowsRepairOrTuning(isUpgrade: true))
     precondition(UpgradeRuntime.allowsRepairOrTuning(isUpgrade: false))
 
@@ -468,17 +475,19 @@ import Foundation
       UpgradeRuntime.secondRunAction(
         inRecovery: true, targetVolumeName: "Omarchy 27.2", oldVolumeName: "Omarchy",
         isTargetDefault: { true }, hasOwner: true) == .completeSelected)
-    guard case .promptStartupDiskSelection(let promptOutcome) = UpgradeRuntime.secondRunAction(
-      inRecovery: true, targetVolumeName: "Omarchy 27.2", oldVolumeName: "Omarchy",
-      isTargetDefault: { false }, hasOwner: true)
+    guard
+      case .promptStartupDiskSelection(let promptOutcome) = UpgradeRuntime.secondRunAction(
+        inRecovery: true, targetVolumeName: "Omarchy 27.2", oldVolumeName: "Omarchy",
+        isTargetDefault: { false }, hasOwner: true)
     else { preconditionFailure("expected promptStartupDiskSelection when not default with owner") }
     precondition(
       !UpgradeRuntime.completionMessage(
         upgrade: ctx, outcome: promptOutcome, alreadyComplete: true
       ).contains("Restart to start Omarchy on 27.2"))
-    guard case .completeNotSelected(let noOwnerOutcome) = UpgradeRuntime.secondRunAction(
-      inRecovery: true, targetVolumeName: "Omarchy 27.2", oldVolumeName: "Omarchy",
-      isTargetDefault: { throw BlessFailed() }, hasOwner: false)
+    guard
+      case .completeNotSelected(let noOwnerOutcome) = UpgradeRuntime.secondRunAction(
+        inRecovery: true, targetVolumeName: "Omarchy 27.2", oldVolumeName: "Omarchy",
+        isTargetDefault: { throw BlessFailed() }, hasOwner: false)
     else { preconditionFailure("expected completeNotSelected when unreadable without owner") }
     precondition(
       !UpgradeRuntime.completionMessage(
@@ -506,8 +515,9 @@ import Foundation
       UpgradeRuntime.refreshedStartupSelection(
         targetVolumeName: "Omarchy 27.2", oldVolumeName: "Omarchy", isTargetDefault: { true })
         == .selected)
-    guard case .selectionFailed = UpgradeRuntime.refreshedStartupSelection(
-      targetVolumeName: "Omarchy 27.2", oldVolumeName: "Omarchy", isTargetDefault: { false })
+    guard
+      case .selectionFailed = UpgradeRuntime.refreshedStartupSelection(
+        targetVolumeName: "Omarchy 27.2", oldVolumeName: "Omarchy", isTargetDefault: { false })
     else { preconditionFailure("expected selectionFailed while still not default") }
 
     // 16. Vendor firmware baseline is unconditionally required in upgrade manifests.
@@ -540,6 +550,8 @@ import Foundation
     let verifiedFw = try RecoveryBaseline.firmware(manifest: completeManifest, root: tmpRoot)
     precondition(Set(verifiedFw.keys) == Set(RecoveryBaseline.vendorPaths))
 
-    print("PASS upgrade configuration schema 1, vendorfw baseline, wrong-Recovery repair, second-run startup-disk recovery, and copy")
+    print(
+      "PASS upgrade configuration schema 1, vendorfw baseline, wrong-Recovery repair, second-run startup-disk recovery, and copy"
+    )
   }
 }

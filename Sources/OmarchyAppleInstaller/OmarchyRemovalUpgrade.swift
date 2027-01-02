@@ -2,7 +2,7 @@
   import Foundation
 
   /// The added 27.2 firmware-upgrade startup area sitting in front of the
-  /// original installation (or remaining after `linux-272.sh finish` removed the
+  /// original installation (or remaining after upgrade cleanup removed the
   /// old startup container and, in `own-esp` mode, old ESP1).
   struct RemovalUpgradeArea: Codable, Equatable, Sendable {
     /// The 6 GB 27.2 APFS startup container (`Omarchy 27.2`), or `nil` when
@@ -135,7 +135,7 @@
     }
   }
 
-  /// Parsed `handoff.env` written by `macos-272.sh prepare --commit`.
+  /// Parsed `handoff.env` written during legacy `own-esp` preparation.
   /// Strictly accepts `KEY='VALUE'` lines only and normalizes all UUIDs.
   struct RemovalUpgradeHandoff: Codable, Equatable, Sendable {
     let digest: SHA256Digest
@@ -327,8 +327,8 @@
         let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
         requiredKeys.isSubset(of: Set(object.keys)),
         Set(object.keys).isSubset(of: allowedKeys),
-        (object["state"] == nil
-          || ((object["state"] as? String).map { !$0.isEmpty } ?? false)),
+        object["state"] == nil
+          || ((object["state"] as? String).map { !$0.isEmpty } ?? false),
         validOptionalUUIDOrNull(object["priorDefaultGroupUUID"]),
         validOptionalUUIDOrNull(object["upgradeStubSystemUUID"]),
         validOptionalUUIDOrNull(object["upgradeStubPrebootUUID"]),
@@ -458,7 +458,7 @@
 
   /// Linux root-filesystem target extracted from `limine.conf` on an ESP.
   /// Used to cross-bind `ESP2` (`EFI-272`) to `ESP1` (`EFI - OMARC`) after
-  /// `linux-272.sh prepare --commit` deletes `handoff.env`.
+  /// preparation removes `handoff.env`.
   struct RemovalLimineTarget: Codable, Equatable, Sendable {
     let digest: SHA256Digest
     let rootUUIDs: [String]
@@ -646,7 +646,8 @@
       guard let text = String(data: data, encoding: .utf8) else { return nil }
       guard
         let pattern = try? NSRegularExpression(
-          pattern: #"^VGID="([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})"$"#
+          pattern:
+            #"^VGID="([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})"$"#
         )
       else { return nil }
       var matches = [String]()
@@ -928,8 +929,9 @@
       let macSystem = snapshot.containers.first(where: {
         $0.storeUUID == macOS.uuid && $0.uuid == macOSContainerUUID
       })?.volumes.first(where: { $0.roles == ["System"] })
-      guard (try? cfg.validate(macOSSystemUUID: macSystem?.uuid, macOSGroupUUID: macSystem?.group))
-        != nil
+      guard
+        (try? cfg.validate(macOSSystemUUID: macSystem?.uuid, macOSGroupUUID: macSystem?.group))
+          != nil
       else { return false }
       guard let stub = found.upgrade.stub,
         let system = found.upgrade.system,
@@ -995,7 +997,8 @@
           && journal.oldStubVGID
             == original.system.group.flatMap({ UUID(uuidString: $0)?.uuidString })
           && journal.oldESPUUID == UUID(uuidString: original.esp.uuid)?.uuidString
-          && journal.linuxPartUUIDs == original.linux.compactMap { UUID(uuidString: $0.uuid)?.uuidString }
+          && journal.linuxPartUUIDs
+            == original.linux.compactMap { UUID(uuidString: $0.uuid)?.uuidString }
       case .oldStubRemoved(let esp1, let linux):
         return journal.oldESPUUID == UUID(uuidString: esp1.uuid)?.uuidString
           && journal.linuxPartUUIDs == linux.compactMap { UUID(uuidString: $0.uuid)?.uuidString }
@@ -1052,7 +1055,8 @@
       let surviving = [esp1] + linux
       switch esp1InstallerRecord {
       case .missing:
-        return "its EFI partition (\(esp1.identifier)) has no installer record (asahi/installer.log)"
+        return
+          "its EFI partition (\(esp1.identifier)) has no installer record (asahi/installer.log)"
       case .unreadable:
         return
           "the installer record on its EFI partition (asahi/installer.log) has entries that couldn’t be read"
@@ -1101,7 +1105,7 @@
   }
 
   extension RemovalLayout {
-    /// A 27.2 upgrade startup container is always at least 6 GB (`macos-272.sh --size-gb >= 6`).
+    /// A 27.2 upgrade startup container is always at least 6 GB.
     static let upgradeStubSize: ClosedRange<UInt64> = 5_800_000_000...6_200_000_000
     /// Gap left when a single stub (2.5 GB M3 or 6.0 GB M4/27.2) was deleted.
     static let deletedStubGaps: [ClosedRange<UInt64>] = [
@@ -1109,7 +1113,7 @@
     ]
     /// Gap left when a 6 GB upgrade stub was deleted between `ESP2` and `Stub1`.
     static let deletedUpgradeStubGap: ClosedRange<UInt64> = 5_800_000_000...6_250_000_000
-    /// Gap left when `linux-272.sh finish` deletes both old Stub1 (2.5 or 6.0 GB)
+    /// Gap left when upgrade cleanup deletes both old Stub1 (2.5 or 6.0 GB)
     /// and old ESP1 (~524 MB) in `own-esp` mode.
     static let deletedOldAreaGap: ClosedRange<UInt64> = 2_700_000_000...7_300_000_000
 
@@ -1174,7 +1178,7 @@
 
       // Shape A: shared-esp, both areas: [Stub2(6 GB, 4-role OR bare/partial journaled), Stub1, ESP1, Linux{0..2}]
       if middle.count >= 3, middle.count <= 5,
-        (kinds[0] == .stub || kinds[0] == .journaledUpgradeStub),
+        kinds[0] == .stub || kinds[0] == .journaledUpgradeStub,
         upgradeStubSize.contains(middle[0].size),
         middle[1].offset - middle[0].end < memberGap,
         let upgradeID = upgradeStubIdentity(middle[0], kind: kinds[0]),
@@ -1191,7 +1195,7 @@
       // Shape B: own-esp, both areas: [ESP2, Stub2(6 GB, 4-role OR bare/partial journaled), Stub1, ESP1, Linux{0..2}]
       if middle.count >= 4, middle.count <= 6,
         kinds[0] == .esp, middle[0].size <= maximumESP,
-        (kinds[1] == .stub || kinds[1] == .journaledUpgradeStub),
+        kinds[1] == .stub || kinds[1] == .journaledUpgradeStub,
         upgradeStubSize.contains(middle[1].size),
         middle[1].offset - middle[0].end < memberGap,
         middle[2].offset - middle[1].end < memberGap,

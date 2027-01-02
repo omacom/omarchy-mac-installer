@@ -9,10 +9,11 @@
   struct MacFirmwareUpgradeOperator: FirmwareUpgradeOperating {
     let workingDirectory: URL
     var removalDisks: MacRemovalDiskOperator
-    var commands: @Sendable (_ executable: String, _ arguments: [String], _ timeout: TimeInterval?)
-      throws -> Data = {
-        try Self.runCommand($0, $1, timeout: $2)
-      }
+    var commands:
+      @Sendable (_ executable: String, _ arguments: [String], _ timeout: TimeInterval?)
+        throws -> Data = {
+          try Self.runCommand($0, $1, timeout: $2)
+        }
     var targetTypeReader: @Sendable () throws -> String = {
       try SysctlHardwarePropertyReader().string(named: "hw.targettype")
     }
@@ -20,17 +21,18 @@
     var startupDiskBlesser: any StartupDiskBlessing = LiveStartupDiskBlesser()
     var firmwareReader: any HostFirmwareReading = IOKitHostFirmwareReader()
     var stubBuilderFactory:
-      @Sendable (@escaping @Sendable (FirmwareUpgradeProgressSnapshot) -> Void) -> any StubBuilding = {
-        onProgress in
-        AppleStubBuilder(
-          imageDecryptor: ProgressReportingImageDecryptor(
-            base: InProcessRestoreImageDecryptor(),
-            onProgress: onProgress),
-          ipswFetcher: ProgressCountingStubIPSWFetcher(
-            base: LiveStubIPSWFetcher(),
-            onProgress: onProgress)
-        )
-      }
+      @Sendable (@escaping @Sendable (FirmwareUpgradeProgressSnapshot) -> Void) -> any StubBuilding =
+        {
+          onProgress in
+          AppleStubBuilder(
+            imageDecryptor: ProgressReportingImageDecryptor(
+              base: InProcessRestoreImageDecryptor(),
+              onProgress: onProgress),
+            ipswFetcher: ProgressCountingStubIPSWFetcher(
+              base: LiveStubIPSWFetcher(),
+              onProgress: onProgress)
+          )
+        }
     var stagingFreeBytesProvider: @Sendable (URL) -> UInt64? =
       NativeStubStagingRequirement.availableFreeBytes(at:)
     var recoverySigningRequirementProvider: @Sendable () -> String? = {
@@ -382,7 +384,9 @@
       }
 
       // Bare 1-volume APFS container with no roles (ready for AppleStubBuilder.buildStub).
-      let assignedRoles = volumes.flatMap { ($0["Roles"] as? [String]) ?? [] }.filter { !$0.isEmpty }
+      let assignedRoles = volumes.flatMap { ($0["Roles"] as? [String]) ?? [] }.filter {
+        !$0.isEmpty
+      }
       if volumes.count == 1 && assignedRoles.isEmpty {
         return .bare
       }
@@ -392,7 +396,8 @@
       let dataVols = volumes.filter { ($0["Roles"] as? [String]) == ["Data"] }
       let prebootVols = volumes.filter { ($0["Roles"] as? [String]) == ["Preboot"] }
       let recoveryVols = volumes.filter { ($0["Roles"] as? [String]) == ["Recovery"] }
-      guard sysVols.count == 1, dataVols.count == 1, prebootVols.count == 1, recoveryVols.count == 1,
+      guard sysVols.count == 1, dataVols.count == 1, prebootVols.count == 1,
+        recoveryVols.count == 1,
         let sysDev = sysVols[0]["DeviceIdentifier"] as? String,
         let rawSysUUID = sysVols[0]["APFSVolumeUUID"] as? String,
         let sysUUID = UUID(uuidString: rawSysUUID)?.uuidString,
@@ -422,9 +427,12 @@
       }
       let fm = FileManager.default
       let root = mount.path
-      let hasUpgradeCfg = fm.fileExists(atPath: root + "/Aurora/Recovery/InstallData/upgrade-config.json")
-      let hasInstallCfg = fm.fileExists(atPath: root + "/Aurora/Recovery/InstallData/install-config.json")
-      let hasInstallationJSON = fm.fileExists(atPath: root + "/Aurora/Recovery/State/installation.json")
+      let hasUpgradeCfg = fm.fileExists(
+        atPath: root + "/Aurora/Recovery/InstallData/upgrade-config.json")
+      let hasInstallCfg = fm.fileExists(
+        atPath: root + "/Aurora/Recovery/InstallData/install-config.json")
+      let hasInstallationJSON = fm.fileExists(
+        atPath: root + "/Aurora/Recovery/State/installation.json")
       let hasRecoveryApp = fm.fileExists(
         atPath: root + "/" + InstallerProductIdentity.recoveryAppBundleName)
       let hasIAPM = fm.fileExists(atPath: root + "/.IAPhysicalMedia")
@@ -465,7 +473,8 @@
       disk: String
     ) throws -> CreatedUpgradeStub {
       let macSlice = try resolveSlice(uuid: macOSPartUUID, expectedType: "Apple_APFS", disk: disk)
-      _ = try commands("/usr/sbin/diskutil", ["addPartition", macSlice, "APFS", stubName, "0"], nil)
+      _ = try commands(
+        "/usr/sbin/diskutil", ["addPartition", macSlice, "APFS", stubName, "0"], nil)
 
       let afterSnap = try snapshot()
       let newParts = afterSnap.partitions.filter { !beforePartitionUUIDs.contains($0.uuid) }
@@ -661,12 +670,12 @@
       _ = try commands("/usr/bin/ditto", [recoveryTemplateURL.path, dstApp.path], 120)
       _ = try commands("/usr/sbin/chown", ["-R", "root:wheel", dstApp.path], 60)
       _ = try commands("/bin/chmod", ["-R", "go-w", dstApp.path], 60)
-      // Re-verify the copied Recovery app's signature & manifest on target volume (2B nit).
+      // Re-verify the copied Recovery app's signature & manifest on target volume.
       try verifyRecoveryBundle(at: dstApp, bootMode: chip.expectedRecoveryBootMode)
 
       let setupScript =
         "#!/bin/sh\nset -eu\nroot=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n"
-        + "exec \"$root/Omarchy Installer.app/Contents/MacOS/OmarchyRecovery\" \"$@\"\n"
+        + "exec \"$root/\(InstallerProductIdentity.recoveryAppBundleName)/Contents/MacOS/OmarchyRecovery\" \"$@\"\n"
       let setupURL = sysRoot.appendingPathComponent("setup")
       try Data(setupScript.utf8).write(to: setupURL, options: .atomic)
       _ = chmod(setupURL.path, 0o755)
@@ -675,7 +684,7 @@
       if fm.fileExists(atPath: stubResult.step2ScriptURL.deletingLastPathComponent().path) {
         let step2Launcher =
           "#!/bin/sh\nset -eu\nroot=$(CDPATH= cd -- \"$(dirname -- \"$0\")/../../..\" && pwd)\n"
-          + "exec \"$root/Omarchy Installer.app/Contents/MacOS/OmarchyRecovery\" \"$@\"\n"
+          + "exec \"$root/\(InstallerProductIdentity.recoveryAppBundleName)/Contents/MacOS/OmarchyRecovery\" \"$@\"\n"
         try Data(step2Launcher.utf8).write(to: stubResult.step2ScriptURL, options: .atomic)
         _ = chmod(stubResult.step2ScriptURL.path, 0o755)
       }
@@ -708,7 +717,8 @@
       }
       guard !ownerUIDs.isEmpty else {
         throw OmarchyFirmwareUpgradeFailure(
-          message: "No verified macOS owner GeneratedUID found in Preboot AdminUserRecoveryInfo.plist."
+          message:
+            "No verified macOS owner GeneratedUID found in Preboot AdminUserRecoveryInfo.plist."
         )
       }
 
@@ -818,7 +828,7 @@
       try manifestData.write(to: manifestURL, options: .atomic)
       _ = chmod(manifestURL.path, 0o600)
 
-      // Update .IAPhysicalMedia strictly so Recovery launches Omarchy Installer.app (fail-closed on read/parse error).
+      // Update .IAPhysicalMedia strictly so Recovery launches the bundled Recovery app.
       try Self.rewriteIAPhysicalMedia(
         at: stubResult.iaPhysicalMediaURL,
         appName: InstallerProductIdentity.recoveryAppBundleName,
@@ -937,7 +947,7 @@
         )
       }
       guard
-        (priorDefaultGroup == journal.oldStubVGID || priorDefaultGroup == journal.macOSVGID),
+        priorDefaultGroup == journal.oldStubVGID || priorDefaultGroup == journal.macOSVGID,
         priorDefaultGroup != journal.stubVGID
       else {
         throw OmarchyFirmwareUpgradeFailure(
@@ -954,15 +964,15 @@
       )
     }
 
-      private func restorePreviousDefaultBoot(
+    private func restorePreviousDefaultBoot(
       priorDefaultGroupUUID: String,
       journal: FirmwareUpgradeJournal,
       snapshot snap: RemovalSnapshot,
       authorization: MachineOwnerAuthorization
     ) throws {
       guard
-        (priorDefaultGroupUUID == journal.oldStubVGID
-          || priorDefaultGroupUUID == journal.macOSVGID),
+        priorDefaultGroupUUID == journal.oldStubVGID
+          || priorDefaultGroupUUID == journal.macOSVGID,
         priorDefaultGroupUUID != journal.stubVGID
       else {
         throw OmarchyFirmwareUpgradeFailure(
@@ -1445,7 +1455,8 @@
 
       guard !hasActiveResizeProcess() else {
         throw OmarchyFirmwareUpgradeFailure(
-          message: "Another macOS disk resize started before removing “\(stubName)”. Nothing was deleted.",
+          message:
+            "Another macOS disk resize started before removing “\(stubName)”. Nothing was deleted.",
           safeToRetry: true
         )
       }
@@ -1460,7 +1471,8 @@
     ) throws {
       guard !hasActiveResizeProcess() else {
         throw OmarchyFirmwareUpgradeFailure(
-          message: "Another macOS disk resize is running. Wait for it to finish and try Undo Upgrade again.",
+          message:
+            "Another macOS disk resize is running. Wait for it to finish and try Undo Upgrade again.",
           safeToRetry: true
         )
       }
@@ -1502,7 +1514,8 @@
           timeout: 60)
         let afterCurrent = try uint64(afterLimits, "CurrentSize")
         let afterMaximum = try uint64(afterLimits, "MaximumSize")
-        guard afterMaximum <= afterCurrent + OmarchyFirmwareUpgradePlan.alignmentToleranceBytes else {
+        guard afterMaximum <= afterCurrent + OmarchyFirmwareUpgradePlan.alignmentToleranceBytes
+        else {
           throw OmarchyFirmwareUpgradeFailure(
             message:
               "macOS did not finish reclaiming the freed space (\(RemovalText.size(afterMaximum - afterCurrent)) still unallocated). Try Undo Upgrade again.",
@@ -1564,7 +1577,8 @@
     }
 
     /// Strictly reads, updates, and writes `.IAPhysicalMedia` (throws on missing or corrupt plist).
-    static func rewriteIAPhysicalMedia(at markerURL: URL, appName: String, stubName: String) throws {
+    static func rewriteIAPhysicalMedia(at markerURL: URL, appName: String, stubName: String) throws
+    {
       let markerData: Data
       do {
         markerData = try Data(contentsOf: markerURL)
@@ -1611,7 +1625,8 @@
 
     private func readChipIdentifier() throws -> String {
       let chosen = String(
-        decoding: try commands("/usr/sbin/ioreg", ["-rd1", "-p", "IODeviceTree", "-n", "chosen"], 30),
+        decoding: try commands(
+          "/usr/sbin/ioreg", ["-rd1", "-p", "IODeviceTree", "-n", "chosen"], 30),
         as: UTF8.self)
       if let match = try? NSRegularExpression(pattern: #""chip-id"\s*=\s*<([0-9a-fA-F]+)>"#)
         .firstMatch(in: chosen, range: NSRange(chosen.startIndex..., in: chosen)),
@@ -1649,7 +1664,8 @@
       return name.isEmpty || name == "root" ? nil : name
     }
 
-    private func mountReadWriteIfNeeded(device: String) throws -> (path: String, mountedByUs: Bool) {
+    private func mountReadWriteIfNeeded(device: String) throws -> (path: String, mountedByUs: Bool)
+    {
       let before = try plist("/usr/sbin/diskutil", ["info", "-plist", device], timeout: 60)
       if let mp = before["MountPoint"] as? String, !mp.isEmpty {
         return (mp, false)
@@ -1684,7 +1700,8 @@
           as? [String: Any]
       else {
         throw OmarchyFirmwareUpgradeFailure(
-          message: "Unexpected plist response from \(executable) \(arguments.joined(separator: " "))."
+          message:
+            "Unexpected plist response from \(executable) \(arguments.joined(separator: " "))."
         )
       }
       return obj

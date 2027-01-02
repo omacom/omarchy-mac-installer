@@ -444,7 +444,8 @@
         targetVolumeName.count <= 80, oldVolumeName.count <= 80,
         targetVolumeName != oldVolumeName,
         !targetVolumeName.contains("/"), !oldVolumeName.contains("/"),
-        targetVolumeName.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+        targetVolumeName.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }
+        ),
         oldVolumeName.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
       else {
         throw OmarchyFirmwareUpgradeFailure(
@@ -539,8 +540,10 @@
         return nil
       }
       guard
-        let match = try? NSRegularExpression(pattern: #"^([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)(-|$)"#)
-          .firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+        let match = try? NSRegularExpression(
+          pattern: #"^([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)(-|$)"#
+        )
+        .firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
         let r1 = Range(match.range(at: 1), in: trimmed),
         let r2 = Range(match.range(at: 2), in: trimmed),
         let r3 = Range(match.range(at: 3), in: trimmed),
@@ -625,7 +628,8 @@
           FirmwareUpgradeReadiness.self, from: files.readinessJSON)
       } catch {
         throw OmarchyFirmwareUpgradeFailure(
-          message: "Omarchy’s 27.2 readiness record on the EFI partition is unreadable. \(updateHint)"
+          message:
+            "Omarchy’s 27.2 readiness record on the EFI partition is unreadable. \(updateHint)"
         )
       }
       guard readiness.schema == 1, readiness.targetFirmware == "27.2" else {
@@ -657,7 +661,8 @@
       }
       guard readiness.dwc3InUKI else {
         throw OmarchyFirmwareUpgradeFailure(
-          message: "Omarchy’s boot image does not yet include the USB driver (dwc3-apple). \(updateHint)"
+          message:
+            "Omarchy’s boot image does not yet include the USB driver (dwc3-apple). \(updateHint)"
         )
       }
       guard !readiness.deepSleepRegressed else {
@@ -1160,7 +1165,7 @@
       return (major, minor)
     }
 
-    public static func isAtLeast27_2(_ version: String) -> Bool {
+    public static func isAtLeast272(_ version: String) -> Bool {
       guard let parsed = parseDottedVersion(version) else { return false }
       return parsed.major > 27 || (parsed.major == 27 && parsed.minor >= 2)
     }
@@ -1397,7 +1402,7 @@
       let validatedChip = try FirmwareUpgradeBoardPolicy.validate(
         chip: facts.chip, boardTarget: facts.boardTarget, approvedBoards: approvedBoards)
 
-      guard FirmwareUpgradeDiagnostics.isAtLeast27_2(facts.macOSVersion) else {
+      guard FirmwareUpgradeDiagnostics.isAtLeast272(facts.macOSVersion) else {
         throw OmarchyFirmwareUpgradeFailure(
           message:
             "macOS is version \(facts.macOSVersion). Update macOS to 27.2 or later first, then reopen Upgrade Firmware. Nothing was changed."
@@ -1502,7 +1507,7 @@
         }
         if let priorDefault = existing.priorDefaultGroupUUID, !priorDefault.isEmpty {
           guard
-            (priorDefault == existing.oldStubVGID || priorDefault == existing.macOSVGID),
+            priorDefault == existing.oldStubVGID || priorDefault == existing.macOSVGID,
             priorDefault != existing.stubVGID
           else {
             throw OmarchyFirmwareUpgradeFailure(
@@ -1582,9 +1587,11 @@
             "Found “\(foundOriginal.name)”, but \(problem). Nothing was changed."
         )
       }
-      guard let origStubContainer = liveSnapshot.containers.first(where: {
-        $0.storeUUID == foundOriginal.stub.uuid
-      }) else {
+      guard
+        let origStubContainer = liveSnapshot.containers.first(where: {
+          $0.storeUUID == foundOriginal.stub.uuid
+        })
+      else {
         throw OmarchyFirmwareUpgradeFailure(
           message:
             "Could not resolve the existing Omarchy APFS container UUID. Nothing was changed."
@@ -1613,7 +1620,7 @@
             "Could not verify the current firmware version of “\(foundOriginal.name)”. Nothing was changed."
         )
       }
-      if FirmwareUpgradeDiagnostics.isAtLeast27_2(oldFW) {
+      if FirmwareUpgradeDiagnostics.isAtLeast272(oldFW) {
         throw OmarchyFirmwareUpgradeFailure(
           message:
             "“\(foundOriginal.name)” is already on firmware \(oldFW) (27.2 or newer). No firmware upgrade is needed. Nothing was changed."
@@ -2126,7 +2133,7 @@
             OmarchyFirmwareUpgradeChange(
               title: "Install macOS 27.2 startup files & Recovery app",
               detail:
-                "Sets up 27.2 on “\(Self.defaultStubName)” and prepares Omarchy Installer for Recovery",
+                "Sets up 27.2 on “\(Self.defaultStubName)” and prepares \(InstallerProductIdentity.appName) for Recovery",
               bytes: 0))
         }
         if phase != .recoveryArmed && phase != .postRecoveryComplete {
@@ -2256,7 +2263,7 @@
           journal.priorDefaultGroupUUID = plan.original.system.group ?? plan.macOSVGID
         }
         guard let prior = journal.priorDefaultGroupUUID,
-          (prior == journal.oldStubVGID || prior == journal.macOSVGID),
+          prior == journal.oldStubVGID || prior == journal.macOSVGID,
           prior != journal.stubVGID
         else {
           throw reportFailure(
@@ -2343,11 +2350,12 @@
         if plan.undoNeedsDefaultRestore || journal.needsDefaultRestore
           || (stubVGID != nil && !stubVGID!.isEmpty && liveDefault == stubVGID)
         {
-          if journal.priorDefaultGroupUUID == nil || journal.priorDefaultGroupUUID?.isEmpty == true {
+          if journal.priorDefaultGroupUUID == nil || journal.priorDefaultGroupUUID?.isEmpty == true
+          {
             journal.priorDefaultGroupUUID = plan.original.system.group ?? plan.macOSVGID
           }
           guard let prior = journal.priorDefaultGroupUUID,
-            (prior == journal.oldStubVGID || prior == journal.macOSVGID),
+            prior == journal.oldStubVGID || prior == journal.macOSVGID,
             prior != stubVGID, prior != journal.stubVGID
           else {
             throw reportFailure(
@@ -2429,7 +2437,8 @@
           )
         } catch {
           throw reportFailure(
-            step: "growing macOS “\(plan.macOSName)” back after removing “\(journal.upgradeStubName)”",
+            step:
+              "growing macOS “\(plan.macOSName)” back after removing “\(journal.upgradeStubName)”",
             rawError: (error as? OmarchyFirmwareUpgradeFailure)?.message
               ?? error.localizedDescription,
             isResize: true,

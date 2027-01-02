@@ -136,7 +136,8 @@ struct OnePageInstallerView: View {
     case .inspecting: "inspecting"
     case .unsupported: "unsupported"
     case .welcome: "welcome"
-    case .existingInstallRefused: "existing:\(pendingRecoveryHandoff != nil):\(upgradeWaitingForRecovery)"
+    case .existingInstallRefused:
+      "existing:\(pendingRecoveryHandoff != nil):\(upgradeWaitingForRecovery)"
     case .preparingPlan: "preparing"
     case .planPrepared: "planPrepared"
     case .planReview: "planReview"

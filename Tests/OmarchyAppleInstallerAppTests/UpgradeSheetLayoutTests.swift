@@ -31,7 +31,8 @@
       for pattern in Self.forbiddenJargonPatterns {
         let match = text.range(of: pattern, options: [.regularExpression, .caseInsensitive])
         XCTAssertNil(
-          match, "\(context) contains forbidden pattern \(pattern): \(text)", file: file, line: line)
+          match, "\(context) contains forbidden pattern \(pattern): \(text)", file: file, line: line
+        )
       }
     }
 
@@ -48,7 +49,7 @@
             UpgradeSheetCopy.planSubtitle(for: planTicket),
             UpgradeSheetCopy.detailsStartupNote,
           ] + UpgradeSheetCopy.planBullets(for: planTicket)
-            + UpgradeSheetCopy.detailsRows(for: planTicket).flatMap { [$0.label, $0.value] })
+          + UpgradeSheetCopy.detailsRows(for: planTicket).flatMap { [$0.label, $0.value] })
           .joined(separator: "\n")
         XCTAssertTrue(planText.contains("14.8.3 → 27.2"))
         XCTAssertFalse(planText.contains("(stub)"))
@@ -74,26 +75,34 @@
       XCTAssertEqual(UpgradeSheetCopy.readySteps[2].title, "Finish the upgrade")
       let readyText =
         (UpgradeSheetCopy.readySteps.flatMap { [$0.title, $0.detail ?? ""] }
-          + [UpgradeSheetCopy.readyChangedMindNote])
+        + [UpgradeSheetCopy.readyChangedMindNote])
         .joined(separator: "\n")
       assertNoForbiddenJargon(readyText, context: "Ready")
 
       // Structured progress snapshots
       let snapshots: [FirmwareUpgradeProgressSnapshot] = [
-        FirmwareUpgradeProgressSnapshot(isUndo: false, stepIndex: 0, totalSteps: 4, phase: "resizing"),
-        FirmwareUpgradeProgressSnapshot(isUndo: false, stepIndex: 1, totalSteps: 4, phase: "creating"),
+        FirmwareUpgradeProgressSnapshot(
+          isUndo: false, stepIndex: 0, totalSteps: 4, phase: "resizing"),
+        FirmwareUpgradeProgressSnapshot(
+          isUndo: false, stepIndex: 1, totalSteps: 4, phase: "creating"),
         FirmwareUpgradeProgressSnapshot(
           isUndo: false, stepIndex: 2, totalSteps: 4, phase: "downloading",
           bytesCompleted: 1_200_000_000, bytesTotal: 3_400_000_000),
-        FirmwareUpgradeProgressSnapshot(isUndo: false, stepIndex: 2, totalSteps: 4, phase: "decrypting"),
+        FirmwareUpgradeProgressSnapshot(
+          isUndo: false, stepIndex: 2, totalSteps: 4, phase: "decrypting"),
         FirmwareUpgradeProgressSnapshot(
           isUndo: false, stepIndex: 2, totalSteps: 4, phase: "copying",
           bytesCompleted: 45_000_000, bytesTotal: 90_000_000),
-        FirmwareUpgradeProgressSnapshot(isUndo: false, stepIndex: 3, totalSteps: 4, phase: "finishing"),
-        FirmwareUpgradeProgressSnapshot(isUndo: true, stepIndex: 0, totalSteps: 1, phase: "restoring"),
-        FirmwareUpgradeProgressSnapshot(isUndo: true, stepIndex: 0, totalSteps: 3, phase: "removing"),
-        FirmwareUpgradeProgressSnapshot(isUndo: true, stepIndex: 1, totalSteps: 3, phase: "growing"),
-        FirmwareUpgradeProgressSnapshot(isUndo: true, stepIndex: 2, totalSteps: 3, phase: "cleaning"),
+        FirmwareUpgradeProgressSnapshot(
+          isUndo: false, stepIndex: 3, totalSteps: 4, phase: "finishing"),
+        FirmwareUpgradeProgressSnapshot(
+          isUndo: true, stepIndex: 0, totalSteps: 1, phase: "restoring"),
+        FirmwareUpgradeProgressSnapshot(
+          isUndo: true, stepIndex: 0, totalSteps: 3, phase: "removing"),
+        FirmwareUpgradeProgressSnapshot(
+          isUndo: true, stepIndex: 1, totalSteps: 3, phase: "growing"),
+        FirmwareUpgradeProgressSnapshot(
+          isUndo: true, stepIndex: 2, totalSteps: 3, phase: "cleaning"),
       ]
       for snap in snapshots {
         let encoded = snap.encodedJSONString()
@@ -161,7 +170,10 @@
         ("Not enough movable free space on macOS to carve 6.0 GB", false, false),
         ("6.0 GB of unallocated free space already sits directly after macOS", false, false),
         ("Stage 1 boot object omarchy/upgrade-272/aura-boot.macho is invalid", false, false),
-        ("AppleStubBuilder failed while personalizing stub with Mach-O boot.bin and policy", true, true),
+        (
+          "AppleStubBuilder failed while personalizing stub with Mach-O boot.bin and policy", true,
+          true
+        ),
         ("Omarchy 27.2 is the only Omarchy startup area left", false, false),
       ]
       for (raw, diskChanged, canUndo) in rawErrorSamples {
@@ -240,7 +252,8 @@
         at: decStart)
       XCTAssertEqual(tracker.displayedFraction, afterMid)
       XCTAssertNil(tracker.measuredRemainingText(at: decStart.addingTimeInterval(45)))
-      XCTAssertTrue(tracker.secondaryStatusText(at: decStart.addingTimeInterval(45)).contains("elapsed"))
+      XCTAssertTrue(
+        tracker.secondaryStatusText(at: decStart.addingTimeInterval(45)).contains("elapsed"))
 
       // Final in-flight step never reaches 100% before completion.
       tracker.update(
@@ -323,7 +336,8 @@
           let pngData = try Data(contentsOf: pngURL)
           XCTAssertGreaterThan(pngData.count, 1000, "\(state.rawValue) PNG too small")
           // Verify valid PNG magic header
-          XCTAssertEqual(Array(pngData.prefix(8)), [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+          XCTAssertEqual(
+            Array(pngData.prefix(8)), [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
         }
       }
     #endif
