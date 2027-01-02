@@ -36,8 +36,7 @@ jobs:
       github.repository == 'omacom/omarchy-mac-installer' &&
       github.event_name != 'pull_request' &&
       github.event_name != 'pull_request_target'
-    # Namespace's bleeding-edge kernel, as mac-image.yml: a full build needs FAT.
-    runs-on: namespace-profile-arm64-linux-apple-12x32;kernel.release-channel=bleeding-edge
+    runs-on: namespace-profile-arm64-linux-apple-12x32
     timeout-minutes: 90
     env:
       BUILD_IMAGE: ${{ inputs.build-image }}
